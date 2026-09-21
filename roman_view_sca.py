@@ -811,7 +811,6 @@ def main():
             aperture_radius_fwhm=args.aper,
             annulus_inner_fwhm=args.annulus_inner,
             annulus_outer_fwhm=args.annulus_outer,
-            bkg_poly_degree=args.bkg_poly_degree,
             snr_threshold=args.snr_threshold,
         )
         if phot_table is not None and args.phot_out:
