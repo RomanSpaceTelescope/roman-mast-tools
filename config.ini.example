@@ -4,7 +4,7 @@
 
 [paths]
 # Base output directory - customize this for your system
-output_root = /mnt/roman-science-east-2/mrizzo/outputs
+output_root = /path/to/your/output/directory
 
 # Alternative examples:
 # output_root = ~/roman_phot_data
