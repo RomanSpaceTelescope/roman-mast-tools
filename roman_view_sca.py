@@ -66,7 +66,7 @@ _SCA_ROTATION = {n: 0 for n in range(1, 19)}
 # Streaming
 # ---------------------------------------------------------------------------
 
-def stream_sca(uri, filename=None, *, sip_degree=4, asdf_file=None):
+def stream_sca(uri, filename=None, *, sip_degree=4, asdf_file=None, return_photcal=False):
     """Open an ASDF file and return (data_f32, detector, wcs_hdr, dq).
 
     Three input modes:
@@ -76,13 +76,36 @@ def stream_sca(uri, filename=None, *, sip_degree=4, asdf_file=None):
 
     Materialises ``dm.data`` and computes the SIP WCS approximation while the
     ASDF file handle is still open (gwcs needs the live tree for to_fits_sip).
+
+    When ``return_photcal=True``, returns a 5-tuple with
+    ``conversion_megajanskys`` appended (float or None if not present).
     """
     import roman_datamodels as rdm
+
+    def _extract(dm):
+        data     = np.asarray(dm.data[...], dtype=np.float32)
+        detector = str(dm.meta.instrument.detector).upper()
+        try:
+            dq = np.asarray(dm.dq[...], dtype=np.int32)
+        except AttributeError:
+            dq = None
+        photcal = None
+        if return_photcal:
+            try:
+                photcal = float(dm.meta.photometry.conversion_megajanskys)
+            except (AttributeError, KeyError, TypeError):
+                pass
+        print(f'[view_sca] computing SIP WCS (degree={sip_degree}) ...', file=sys.stderr)
+        gwcs    = dm.meta.wcs
+        wcs_hdr = gwcs.to_fits_sip(bounding_box=gwcs.bounding_box, degree=sip_degree)
+        print(f'[view_sca] {detector}  shape={data.shape}', file=sys.stderr)
+        return (data, detector, wcs_hdr, dq, photcal) if return_photcal else (data, detector, wcs_hdr, dq)
 
     if asdf_file is not None:
         # Already have an open AsdfFile (from roman_mast streaming)
         print(f'[view_sca] using provided AsdfFile', file=sys.stderr)
         dm = rdm.open(asdf_file)
+        return _extract(dm)
     elif uri.startswith('s3://'):
         # S3 file path (anonymous access)
         path = uri.rstrip('/') + '/' + filename
@@ -90,17 +113,7 @@ def stream_sca(uri, filename=None, *, sip_degree=4, asdf_file=None):
         print(f'[view_sca] streaming from S3: {path}', file=sys.stderr)
         with fs.open(path, 'rb') as f:
             dm = rdm.open(f)
-            data     = np.asarray(dm.data[...], dtype=np.float32)
-            detector = str(dm.meta.instrument.detector).upper()
-            try:
-                dq = np.asarray(dm.dq[...], dtype=np.int32)
-            except AttributeError:
-                dq = None   # uncal products have no DQ layer
-            print(f'[view_sca] computing SIP WCS (degree={sip_degree}) ...', file=sys.stderr)
-            gwcs    = dm.meta.wcs
-            wcs_hdr = gwcs.to_fits_sip(bounding_box=gwcs.bounding_box, degree=sip_degree)
-        print(f'[view_sca] {detector}  shape={data.shape}', file=sys.stderr)
-        return data, detector, wcs_hdr, dq
+            return _extract(dm)
     else:
         # Local file path — materialise inside the with block; ASDF blocks are
         # lazily mapped and become inaccessible once the file handle is closed.
@@ -108,30 +121,7 @@ def stream_sca(uri, filename=None, *, sip_degree=4, asdf_file=None):
         print(f'[view_sca] reading from local: {path}', file=sys.stderr)
         with open(path, 'rb') as f:
             dm = rdm.open(f)
-            data     = np.asarray(dm.data[...], dtype=np.float32)
-            detector = str(dm.meta.instrument.detector).upper()
-            try:
-                dq = np.asarray(dm.dq[...], dtype=np.int32)
-            except AttributeError:
-                dq = None
-            print(f'[view_sca] computing SIP WCS (degree={sip_degree}) ...', file=sys.stderr)
-            gwcs    = dm.meta.wcs
-            wcs_hdr = gwcs.to_fits_sip(bounding_box=gwcs.bounding_box, degree=sip_degree)
-        print(f'[view_sca] {detector}  shape={data.shape}', file=sys.stderr)
-        return data, detector, wcs_hdr, dq
-
-    # asdf_file path (already-open handle from roman_mast streaming)
-    data     = np.asarray(dm.data[...], dtype=np.float32)
-    detector = str(dm.meta.instrument.detector).upper()
-    try:
-        dq = np.asarray(dm.dq[...], dtype=np.int32)
-    except AttributeError:
-        dq = None
-    print(f'[view_sca] computing SIP WCS (degree={sip_degree}) ...', file=sys.stderr)
-    gwcs    = dm.meta.wcs
-    wcs_hdr = gwcs.to_fits_sip(bounding_box=gwcs.bounding_box, degree=sip_degree)
-    print(f'[view_sca] {detector}  shape={data.shape}', file=sys.stderr)
-    return data, detector, wcs_hdr, dq
+            return _extract(dm)
 
 
 # ---------------------------------------------------------------------------

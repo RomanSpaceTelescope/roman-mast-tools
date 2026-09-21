@@ -115,33 +115,33 @@ def _is_writable_root(path):
     return False
 
 
-def load_config():
+def load_config(quiet=False):
     """Load configuration from config file.
-    
+
     Searches in order:
     1. Path specified by --config argument
     2. ~/config.ini
     3. ./config.ini (current directory)
     4. Falls back to current directory if no config found
-    
+
     Returns
     -------
     str : Output root directory path
     """
     config = configparser.ConfigParser()
-    
+
     # Default search paths
     search_paths = [
         Path.home() / 'config.ini',
         Path('./config.ini'),
     ]
-    
+
     config_path = None
     for path in search_paths:
         if path.exists():
             config_path = path
             break
-    
+
     if config_path:
         config.read(config_path)
         if 'paths' in config and 'output_root' in config['paths']:
@@ -151,18 +151,21 @@ def load_config():
             output_root = os.path.expandvars(output_root)
             # Verify the resolved path is actually writable on this system
             if _is_writable_root(output_root):
-                print(f'[roman_phot] Using output_root from {config_path}: {output_root}',
-                      file=sys.stderr)
+                if not quiet:
+                    print(f'[roman_phot] Using output_root from {config_path}: {output_root}',
+                          file=sys.stderr)
                 return output_root
-            print(f'[roman_phot] output_root from {config_path} ({output_root}) is not '
-                  f'writable on this system; falling back to current directory',
-                  file=sys.stderr)
+            if not quiet:
+                print(f'[roman_phot] output_root from {config_path} ({output_root}) is not '
+                      f'writable on this system; falling back to current directory',
+                      file=sys.stderr)
 
     # Fallback to current directory
     fallback = os.getcwd()
-    print(f'[roman_phot] No config file found or config not usable; '
-          f'using current directory: {fallback}',
-          file=sys.stderr)
+    if not quiet:
+        print(f'[roman_phot] No config file found or config not usable; '
+              f'using current directory: {fallback}',
+              file=sys.stderr)
     return fallback
 
 # ---------------------------------------------------------------------------
@@ -170,141 +173,176 @@ def load_config():
 # ---------------------------------------------------------------------------
 
 def phot_one_sca(uri, filename, *, phot_kwargs, bkg_kwargs=None, png_path=None,
-                 image_mosaic=False):
+                 image_mosaic=False, quiet=False, use_mjy=True):
     """Stream one SCA and run aperture photometry.
 
-    Returns a dict with keys: sca, detector, table, stats, sp, bkg_map, thumb.
+    Returns a dict with keys: sca, detector, table, stats, sp, bkg_map, thumb,
+    conversion_megajanskys.
     bkg_map is None when bkg_kwargs is None; thumb is None when image_mosaic is False.
     Returns None on failure (logs a warning).
     """
     import time
+
+    # Redirect stdout and stderr to suppress [phot] messages when quiet
+    if quiet:
+        import os as _os
+        stdout_fd = sys.stdout.fileno()
+        stderr_fd = sys.stderr.fileno()
+        old_stdout = _os.dup(stdout_fd)
+        old_stderr = _os.dup(stderr_fd)
+        devnull = _os.open(_os.devnull, _os.O_WRONLY)
+        _os.dup2(devnull, stdout_fd)
+        _os.dup2(devnull, stderr_fd)
+        _os.close(devnull)
+
     pid = os.getpid()
     t_start = time.perf_counter()
     def log(stage):
-        print(f'[pid {pid}] {filename[-30:]} {stage} '
-              f'@ {time.perf_counter()-t_start:.1f}s', file=sys.stderr, flush=True)
+        if not quiet:
+            print(f'[pid {pid}] {filename[-30:]} {stage} '
+                  f'@ {time.perf_counter()-t_start:.1f}s', file=sys.stderr, flush=True)
 
     from roman_view_sca import stream_sca, display_in_mpl, display_residuals_mpl
     from photometry import run_aperture_photometry
 
-    log('start')
     try:
-        data, detector, _wcs_hdr, dq = stream_sca(uri, filename)
-    except Exception as exc:
-        print(f'[roman_phot] WARNING: failed to stream {filename}: {exc}', file=sys.stderr)
-        return None
-    log('stream done')
-
-    parsed = parse_filename(filename)
-    sca_num = parsed['sca_num']
-
-    try:
-        sources, phot_table, sp, stats = run_aperture_photometry(
-            data, dq=dq, **phot_kwargs
-        )
-    except Exception as exc:
-        print(f'[roman_phot] WARNING: photometry failed for SCA {sca_num}: {exc}', file=sys.stderr)
-        return None
-    log('phot done')
-
-    if phot_table is not None and len(phot_table) > 0:
-        phot_table['sca'] = sca_num
-        phot_table['detector'] = detector
-        # Move sca/detector to the front
-        col_order = ['sca', 'detector'] + [c for c in phot_table.colnames
-                                            if c not in ('sca', 'detector')]
-        phot_table = phot_table[col_order]
-
-    snr_arr = phot_table['snr'] if (phot_table is not None and
-                                     len(phot_table) > 0 and
-                                     'snr' in phot_table.colnames) else None
-
-    print(
-        f'[roman_phot] SCA {sca_num:02d} ({detector}): '
-        f'bkg={stats["bkg_level"]:.3g}  rms={stats["bkg_rms_median"]:.3g}  '
-        f'n_sources={stats["n_sources"]}' +
-        (f'  snr=[{float(snr_arr.min()):.1f}, {float(np.median(snr_arr)):.1f}, {float(snr_arr.max()):.1f}]'
-         if snr_arr is not None and len(snr_arr) > 0 else ''),
-        file=sys.stderr,
-    )
-
-    bkg_map = None
-    bkg_map_full = None
-    if bkg_kwargs is not None:
-        # Extract superpixel_full before passing to background_map_one_sca
-        superpixel_full = bkg_kwargs.get('superpixel_full')
-        bkg_kwargs_filtered = {k: v for k, v in bkg_kwargs.items() if k != 'superpixel_full'}
-
+        log('start')
         try:
-            bkg_map = background_map_one_sca(data, dq, data_sub=stats['data_sub'], **bkg_kwargs_filtered)
+            data, detector, _wcs_hdr, dq, conversion_megajanskys = stream_sca(
+                uri, filename, return_photcal=True)
         except Exception as exc:
-            print(f'[roman_phot] WARNING: background map failed for SCA {sca_num}: {exc}',
-                  file=sys.stderr)
+            print(f'[roman_phot] WARNING: failed to stream {filename}: {exc}', file=sys.stderr)
+            return None
+        log('stream done')
 
-        # Also compute fine-resolution fitted background for bkg_mosaic_full.png
-        if superpixel_full is not None:
-            try:
-                bkg_fit = stats.get('bkg_fit')
-                if bkg_fit is not None:
-                    bkg_map_full = bin_to_superpixels(bkg_fit, superpixel_full)
-            except Exception as exc:
-                print(f'[roman_phot] WARNING: full background map failed for SCA {sca_num}: {exc}',
-                      file=sys.stderr)
-    log('bkg map done')
+        if use_mjy and conversion_megajanskys is not None:
+            data = data * conversion_megajanskys
 
-    if png_path is not None:
+        parsed = parse_filename(filename)
+        sca_num = parsed['sca_num']
+
         try:
-            display_in_mpl(
-                data, detector, dq=dq,
-                title=f'{detector}  {filename}',
-                sources=sources, phot_table=phot_table, sp=sp, stats=stats,
-                save_path=png_path,
+            sources, phot_table, sp, stats = run_aperture_photometry(
+                data, dq=dq, **phot_kwargs
             )
-            print(f'[roman_phot] SCA {sca_num:02d} image -> {png_path}', file=sys.stderr)
         except Exception as exc:
-            print(f'[roman_phot] WARNING: image PNG failed for SCA {sca_num}: {exc}',
-                  file=sys.stderr)
+            print(f'[roman_phot] WARNING: photometry failed for SCA {sca_num}: {exc}', file=sys.stderr)
+            return None
+        log('phot done')
 
-        bkg_fit = stats.get('bkg_fit')
-        data_sub = stats.get('data_sub')
-        if data_sub is not None:
-            resid_path = png_path.replace('.png', '_bkg.png')
+        if phot_table is not None and len(phot_table) > 0:
+            phot_table['sca'] = sca_num
+            phot_table['detector'] = detector
+            # Move sca/detector to the front
+            col_order = ['sca', 'detector'] + [c for c in phot_table.colnames
+                                                if c not in ('sca', 'detector')]
+            phot_table = phot_table[col_order]
+
+        snr_arr = phot_table['snr'] if (phot_table is not None and
+                                         len(phot_table) > 0 and
+                                         'snr' in phot_table.colnames) else None
+
+        if not quiet:
+            print(
+                f'[roman_phot] SCA {sca_num:02d} ({detector}): '
+                f'bkg={stats["bkg_level"]:.3g}  rms={stats["bkg_rms_median"]:.3g}  '
+                f'n_sources={stats["n_sources"]}' +
+                (f'  snr=[{float(snr_arr.min()):.1f}, {float(np.median(snr_arr)):.1f}, {float(snr_arr.max()):.1f}]'
+                 if snr_arr is not None and len(snr_arr) > 0 else ''),
+                file=sys.stderr,
+            )
+
+        bkg_map = None
+        bkg_map_full = None
+        if bkg_kwargs is not None:
+            # Extract superpixel_full before passing to background_map_one_sca
+            superpixel_full = bkg_kwargs.get('superpixel_full')
+            bkg_kwargs_filtered = {k: v for k, v in bkg_kwargs.items() if k != 'superpixel_full'}
+
             try:
-                display_residuals_mpl(
-                    data_sub, detector,
-                    bkg_fit=bkg_fit,
-                    bkg_level=stats['bkg_level'],
-                    residual_rms=stats['bkg_rms_median'],
-                    poly_degree=stats.get('poly_degree'),
-                    dq=dq,
-                    save_path=resid_path,
-                )
-                print(f'[roman_phot] SCA {sca_num:02d} bkg/residuals -> {resid_path}',
-                      file=sys.stderr)
+                bkg_map = background_map_one_sca(data, dq, data_sub=stats['data_sub'], quiet=quiet, **bkg_kwargs_filtered)
             except Exception as exc:
-                print(f'[roman_phot] WARNING: bkg PNG failed for SCA {sca_num}: {exc}',
-                      file=sys.stderr)
-    log('png saved')
+                if not quiet:
+                    print(f'[roman_phot] WARNING: background map failed for SCA {sca_num}: {exc}',
+                          file=sys.stderr)
 
-    thumb = data[::2, ::2].astype(np.float32) if image_mosaic else None
+            # Also compute fine-resolution fitted background for bkg_mosaic_full.png
+            if superpixel_full is not None:
+                try:
+                    bkg_fit = stats.get('bkg_fit')
+                    if bkg_fit is not None:
+                        bkg_map_full = bin_to_superpixels(bkg_fit, superpixel_full)
+                except Exception as exc:
+                    if not quiet:
+                        print(f'[roman_phot] WARNING: full background map failed for SCA {sca_num}: {exc}',
+                              file=sys.stderr)
+        log('bkg map done')
 
-    # Strip full-resolution arrays before pickling the result back to the parent.
-    # bkg_fit, data_sub, bkg_rms are each ~67 MB; they were only needed inside
-    # this worker (for the PNGs and bkg_map above) and are not used in the parent.
-    stats_slim = {k: v for k, v in stats.items()
-                  if k not in ('bkg_fit', 'data_sub', 'bkg_rms')}
+        if png_path is not None:
+            try:
+                display_in_mpl(
+                    data, detector, dq=dq,
+                    title=f'{detector}  {filename}',
+                    sources=sources, phot_table=phot_table, sp=sp, stats=stats,
+                    save_path=png_path,
+                )
+                if not quiet:
+                    print(f'[roman_phot] SCA {sca_num:02d} image -> {png_path}', file=sys.stderr)
+            except Exception as exc:
+                if not quiet:
+                    print(f'[roman_phot] WARNING: image PNG failed for SCA {sca_num}: {exc}',
+                          file=sys.stderr)
 
-    log('return')
-    return {
-        'sca': sca_num,
-        'detector': detector,
-        'table': phot_table,
-        'stats': stats_slim,
-        'sp': sp,
-        'bkg_map': bkg_map,
-        'bkg_map_full': bkg_map_full,
-        'thumb': thumb,
-    }
+            bkg_fit = stats.get('bkg_fit')
+            data_sub = stats.get('data_sub')
+            if data_sub is not None:
+                resid_path = png_path.replace('.png', '_bkg.png')
+                try:
+                    display_residuals_mpl(
+                        data_sub, detector,
+                        bkg_fit=bkg_fit,
+                        bkg_level=stats['bkg_level'],
+                        residual_rms=stats['bkg_rms_median'],
+                        poly_degree=stats.get('poly_degree'),
+                        dq=dq,
+                        save_path=resid_path,
+                    )
+                    if not quiet:
+                        print(f'[roman_phot] SCA {sca_num:02d} bkg/residuals -> {resid_path}',
+                              file=sys.stderr)
+                except Exception as exc:
+                    if not quiet:
+                        print(f'[roman_phot] WARNING: bkg PNG failed for SCA {sca_num}: {exc}',
+                              file=sys.stderr)
+        log('png saved')
+
+        thumb = data[::2, ::2].astype(np.float32) if image_mosaic else None
+
+        # Strip full-resolution arrays before pickling the result back to the parent.
+        # bkg_fit, data_sub, bkg_rms are each ~67 MB; they were only needed inside
+        # this worker (for the PNGs and bkg_map above) and are not used in the parent.
+        stats_slim = {k: v for k, v in stats.items()
+                      if k not in ('bkg_fit', 'data_sub', 'bkg_rms')}
+
+        log('return')
+        return {
+            'sca': sca_num,
+            'detector': detector,
+            'table': phot_table,
+            'stats': stats_slim,
+            'sp': sp,
+            'bkg_map': bkg_map,
+            'bkg_map_full': bkg_map_full,
+            'thumb': thumb,
+            'conversion_megajanskys': conversion_megajanskys,
+        }
+    finally:
+        # Restore stdout and stderr
+        if quiet:
+            _os.dup2(old_stdout, stdout_fd)
+            _os.dup2(old_stderr, stderr_fd)
+            _os.close(old_stdout)
+            _os.close(old_stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -409,7 +447,7 @@ def bin_to_superpixels(data, superpixel):
 
 
 def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
-                            dilate_radius=20, bkg_poly_degree=3, data_sub=None):
+                            dilate_radius=20, bkg_poly_degree=3, data_sub=None, quiet=False):
     """Compute a superpixel background map for one SCA.
 
     Steps:
@@ -476,17 +514,19 @@ def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
     n_src = int(np.sum(src_mask))
     n_tot = src_mask.size
     n_chunks = _ROMAN_SCA_FULL_SIZE // superpixel
-    print(
-        f'[roman_phot] bkg map: {n_chunks}×{n_chunks} superpixels  '
-        f'source mask={100*n_src/n_tot:.1f}%  rms={rms:.4g}',
-        file=sys.stderr,
-    )
+    if not quiet:
+        print(
+            f'[roman_phot] bkg map: {n_chunks}×{n_chunks} superpixels  '
+            f'source mask={100*n_src/n_tot:.1f}%  rms={rms:.4g}',
+            file=sys.stderr,
+        )
     return binned
 
 
 
 def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None,
-                          exp_start=None, pitch=None, roll=None):
+                          exp_start=None, pitch=None, roll=None, quiet=False,
+                          unit='MJy/sr'):
     """Render a WFI focal-plane image mosaic from decimated SCA thumbnails.
 
     Parameters
@@ -507,6 +547,8 @@ def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None
         Sun-relative pitch angle in degrees.
     roll : float or None
         Off-normal roll angle in degrees.
+    quiet : bool
+        Suppress output messages.
     """
     import matplotlib.pyplot as plt
     import matplotlib.cm as cm
@@ -519,12 +561,22 @@ def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None
 
     thumbs = {k: v for k, v in sca_thumbs.items() if v is not None}
     if not thumbs:
-        print('[roman_phot] WARNING: no image thumbnails to render; skipping image mosaic',
-              file=sys.stderr)
+        if not quiet:
+            print('[roman_phot] WARNING: no image thumbnails to render; skipping image mosaic',
+                  file=sys.stderr)
         return
 
     all_data = np.concatenate([v.ravel() for v in thumbs.values()])
-    norm = simple_norm(all_data, 'asinh', vmin=0.5, vmax=4)
+    # Dynamic stretch: 0.5% to 99.5% percentile (filter non-finite values)
+    finite_data = all_data[np.isfinite(all_data)]
+    if len(finite_data) > 0:
+        vmin = np.percentile(finite_data, 0.5)
+        vmax = np.percentile(finite_data, 99.5)
+    else:
+        vmin, vmax = 0, 1
+    # Never use a minimum less than 0.05
+    vmin = max(vmin, 0.05)
+    norm = simple_norm(all_data, 'asinh', vmin=vmin, vmax=vmax)
 
     half = _ROMAN_SCA_FULL_SIZE * _ROMAN_PIXEL_SCALE_MM / 2  # 20.48 mm
 
@@ -582,7 +634,7 @@ def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None
     # Add colorbar inside the plot area
     sm = cm.ScalarMappable(norm=norm, cmap='viridis')
     cbar = fig.colorbar(sm, ax=ax, fraction=0.02, pad=0.02, location='right')
-    cbar.set_label('DN/s', color='white', fontsize=10)
+    cbar.set_label(unit, color='white', fontsize=10)
     cbar.ax.yaxis.set_tick_params(color='white')
     plt.setp(cbar.ax.yaxis.get_ticklabels(), color='white')
 
@@ -633,12 +685,14 @@ def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None
     fig.tight_layout()
     fig.savefig(out_path, dpi=300, facecolor=fig.get_facecolor())
     plt.close(fig)
-    print(f'[roman_phot] image mosaic -> {out_path}', file=sys.stderr)
+    if not quiet:
+        print(f'[roman_phot] image mosaic -> {out_path}', file=sys.stderr)
 
 
 def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
                         pct_lo=2, pct_hi=98, stretch_mode='symmetric',
-                        ra=None, dec=None, exp_start=None, pitch=None, roll=None):
+                        ra=None, dec=None, exp_start=None, pitch=None, roll=None, quiet=False,
+                        unit='MJy/sr'):
     """Render a WFI focal-plane background mosaic and save to a PNG.
 
     Parameters
@@ -682,7 +736,8 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
     # Infer tile shape from available maps
     tile_shapes = [v.shape for v in sca_maps.values() if v is not None]
     if not tile_shapes:
-        print(f'[roman_phot] WARNING: no background maps to render; skipping PNG', file=sys.stderr)
+        if not quiet:
+            print(f'[roman_phot] WARNING: no background maps to render; skipping PNG', file=sys.stderr)
         return
     tile_h, tile_w = tile_shapes[0]
 
@@ -704,7 +759,8 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
                                 if v is not None and np.any(np.isfinite(v))])
     all_vals = all_vals[np.isfinite(all_vals)]
     if len(all_vals) == 0:
-        print(f'[roman_phot] WARNING: background mosaic is entirely NaN; skipping PNG', file=sys.stderr)
+        if not quiet:
+            print(f'[roman_phot] WARNING: background mosaic is entirely NaN; skipping PNG', file=sys.stderr)
         return
 
     if stretch_mode == 'percentile':
@@ -713,13 +769,13 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
         vmax = np.percentile(all_vals, pct_hi)
         norm = mcolors.Normalize(vmin=vmin, vmax=vmax)
         cmap = 'viridis'
-        cbar_label = 'Background level (DN/s)'
+        cbar_label = f'Background level ({unit})'
     else:
         # Symmetric around zero (viridis)
         abs_lim = max(abs(np.percentile(all_vals, pct_lo)), abs(np.percentile(all_vals, pct_hi)))
         norm = mcolors.Normalize(vmin=-abs_lim, vmax=abs_lim)
         cmap = 'viridis'
-        cbar_label = 'Background residual (DN/s)'
+        cbar_label = f'Background residual ({unit})'
 
     aspect = (x_hi - x_lo) / (y_hi - y_lo)
     fig_w = 12.0
@@ -829,11 +885,12 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
     fig.tight_layout()
     fig.savefig(out_path, dpi=300, facecolor=fig.get_facecolor())
     plt.close(fig)
-    print(f'[roman_phot] background mosaic -> {out_path}', file=sys.stderr)
+    if not quiet:
+        print(f'[roman_phot] background mosaic -> {out_path}', file=sys.stderr)
 
 
 def make_source_dot_mosaic_png(sources_csv_path, out_path, *, title=None,
-                                ra=None, dec=None, exp_start=None, pitch=None, roll=None):
+                                ra=None, dec=None, exp_start=None, pitch=None, roll=None, quiet=False):
     """Render all detected sources as dots in the WFI focal-plane layout.
 
     Parameters
@@ -867,7 +924,8 @@ def make_source_dot_mosaic_png(sources_csv_path, out_path, *, title=None,
     try:
         sources = Table.read(sources_csv_path, format='ascii.csv')
     except Exception as exc:
-        print(f'[roman_phot] WARNING: cannot read sources for dot mosaic: {exc}', file=sys.stderr)
+        if not quiet:
+            print(f'[roman_phot] WARNING: cannot read sources for dot mosaic: {exc}', file=sys.stderr)
         return
 
     # Support both column naming conventions (photutils uses x_center/y_center;
@@ -877,8 +935,9 @@ def make_source_dot_mosaic_png(sources_csv_path, out_path, *, title=None,
         sources.rename_column('y_center', 'y_centroid')
     required = {'sca', 'x_centroid', 'y_centroid'}
     if not required.issubset(sources.colnames):
-        print(f'[roman_phot] WARNING: sources CSV missing columns {required - set(sources.colnames)}; '
-              f'skipping dot mosaic', file=sys.stderr)
+        if not quiet:
+            print(f'[roman_phot] WARNING: sources CSV missing columns {required - set(sources.colnames)}; '
+                  f'skipping dot mosaic', file=sys.stderr)
         return
 
     half = _ROMAN_SCA_FULL_SIZE * _ROMAN_PIXEL_SCALE_MM / 2  # 20.48 mm
@@ -973,7 +1032,8 @@ def make_source_dot_mosaic_png(sources_csv_path, out_path, *, title=None,
     fig.tight_layout()
     fig.savefig(out_path, dpi=300, facecolor=fig.get_facecolor())
     plt.close(fig)
-    print(f'[roman_phot] source dot mosaic -> {out_path}', file=sys.stderr)
+    if not quiet:
+        print(f'[roman_phot] source dot mosaic -> {out_path}', file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -981,7 +1041,8 @@ def make_source_dot_mosaic_png(sources_csv_path, out_path, *, title=None,
 # ---------------------------------------------------------------------------
 
 def phot_exposure(uri_filename_pairs, *, phot_kwargs=None, bkg_kwargs=None,
-                  out_dir=None, max_workers=8, image_mosaic=False):
+                  out_dir=None, max_workers=8, image_mosaic=False, quiet=False, exp_label=None,
+                  use_mjy=True):
     """Run photometry on a list of (uri, filename) pairs in parallel.
 
     Returns a list of result dicts (sorted by SCA number), with None entries
@@ -1004,26 +1065,46 @@ def phot_exposure(uri_filename_pairs, *, phot_kwargs=None, bkg_kwargs=None,
     ctx = multiprocessing.get_context('fork')
 
     results = {}
+
+    # Progress bar setup
+    pbar = None
+    if quiet:
+        try:
+            from tqdm import tqdm
+            pbar = tqdm(total=n_tasks, desc='Processing SCAs', unit='SCA', file=sys.stderr)
+        except ImportError:
+            pass
+
     with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as pool:
         futures = {}
         for uri, fn in uri_filename_pairs:
             meta = parse_filename(fn)
             sca_num = meta['sca_num']
-            png_path = os.path.join(out_dir, f'sca{sca_num:02d}.png') if out_dir else None
+            if exp_label:
+                png_path = os.path.join(out_dir, f'{exp_label}_sca{sca_num:02d}.png') if out_dir else None
+            else:
+                png_path = os.path.join(out_dir, f'sca{sca_num:02d}.png') if out_dir else None
             futures[pool.submit(phot_one_sca, uri, fn,
                                 phot_kwargs=phot_kwargs, bkg_kwargs=bkg_kwargs,
-                                png_path=png_path, image_mosaic=image_mosaic)] = fn
+                                png_path=png_path, image_mosaic=image_mosaic,
+                                quiet=quiet, use_mjy=use_mjy)] = fn
         for fut in as_completed(futures):
             res = fut.result()
             if res is not None:
                 results[res['sca']] = res
+            if pbar:
+                pbar.update(1)
+
+    if pbar:
+        pbar.close()
 
     return [results[k] for k in sorted(results)]
 
 
 def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
                               phot_kwargs, bkg_kwargs=None,
-                              png_path=None, image_mosaic=False):
+                              png_path=None, image_mosaic=False, quiet=False,
+                              conversion_megajanskys=None, use_mjy=True):
     """Subprocess worker: run photometry on pre-loaded arrays (MAST path).
 
     Like `phot_one_sca` but receives numpy arrays directly instead of
@@ -1036,120 +1117,149 @@ def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
     import time
     from photometry import run_aperture_photometry
 
+    # Redirect stdout and stderr to suppress [phot] messages when quiet
+    if quiet:
+        import os as _os
+        stdout_fd = sys.stdout.fileno()
+        stderr_fd = sys.stderr.fileno()
+        old_stdout = _os.dup(stdout_fd)
+        old_stderr = _os.dup(stderr_fd)
+        devnull = _os.open(_os.devnull, _os.O_WRONLY)
+        _os.dup2(devnull, stdout_fd)
+        _os.dup2(devnull, stderr_fd)
+        _os.close(devnull)
+
     pid = os.getpid()
     t_start = time.perf_counter()
     def log(stage):
-        print(f'[pid {pid}] SCA{sca_num:02d} {stage} '
-              f'@ {time.perf_counter()-t_start:.1f}s', file=sys.stderr, flush=True)
+        if not quiet:
+            print(f'[pid {pid}] SCA{sca_num:02d} {stage} '
+                  f'@ {time.perf_counter()-t_start:.1f}s', file=sys.stderr, flush=True)
 
-    log('start')
     try:
-        sources, phot_table, sp, stats = run_aperture_photometry(
-            data, dq=dq, **phot_kwargs
-        )
-    except Exception as exc:
-        print(f'[roman_phot] WARNING: photometry failed for SCA {sca_num}: {exc}',
-              file=sys.stderr)
-        return None
-    log('phot done')
+        log('start')
 
-    if phot_table is not None and len(phot_table) > 0:
-        phot_table['sca'] = sca_num
-        phot_table['detector'] = detector
-        col_order = ['sca', 'detector'] + [c for c in phot_table.colnames
-                                            if c not in ('sca', 'detector')]
-        phot_table = phot_table[col_order]
-
-    snr_arr = (phot_table['snr'] if phot_table is not None and len(phot_table) > 0
-               and 'snr' in phot_table.colnames else None)
-    print(
-        f'[roman_phot] SCA {sca_num:02d} ({detector}): '
-        f'bkg={stats["bkg_level"]:.3g}  rms={stats["bkg_rms_median"]:.3g}  '
-        f'n_sources={stats["n_sources"]}' +
-        (f'  snr=[{float(snr_arr.min()):.1f}, {float(np.median(snr_arr)):.1f}, {float(snr_arr.max()):.1f}]'
-         if snr_arr is not None and len(snr_arr) > 0 else ''),
-        file=sys.stderr,
-    )
-
-    bkg_map = None
-    bkg_map_full = None
-    if bkg_kwargs is not None:
-        # Extract superpixel_full before passing to background_map_one_sca
-        superpixel_full = bkg_kwargs.get('superpixel_full')
-        bkg_kwargs_filtered = {k: v for k, v in bkg_kwargs.items() if k != 'superpixel_full'}
+        if use_mjy and conversion_megajanskys is not None:
+            data = data * conversion_megajanskys
 
         try:
-            bkg_map = background_map_one_sca(
-                data, dq, data_sub=stats.get('data_sub'), **bkg_kwargs_filtered
+            sources, phot_table, sp, stats = run_aperture_photometry(
+                data, dq=dq, **phot_kwargs
             )
         except Exception as exc:
-            print(f'[roman_phot] WARNING: background map failed for SCA {sca_num}: {exc}',
+            print(f'[roman_phot] WARNING: photometry failed for SCA {sca_num}: {exc}',
                   file=sys.stderr)
+            return None
+        log('phot done')
 
-        # Also compute fine-resolution fitted background for bkg_mosaic_full.png
-        if superpixel_full is not None:
-            try:
-                bkg_fit = stats.get('bkg_fit')
-                if bkg_fit is not None:
-                    bkg_map_full = bin_to_superpixels(bkg_fit, superpixel_full)
-            except Exception as exc:
-                print(f'[roman_phot] WARNING: full background map failed for SCA {sca_num}: {exc}',
-                      file=sys.stderr)
-    log('bkg map done')
+        if phot_table is not None and len(phot_table) > 0:
+            phot_table['sca'] = sca_num
+            phot_table['detector'] = detector
+            col_order = ['sca', 'detector'] + [c for c in phot_table.colnames
+                                                if c not in ('sca', 'detector')]
+            phot_table = phot_table[col_order]
 
-    if png_path is not None:
-        try:
-            from roman_view_sca import display_in_mpl
-            display_in_mpl(
-                data, detector, dq=dq,
-                title=f'{detector}  SCA{sca_num:02d}',
-                sources=sources, phot_table=phot_table, sp=sp, stats=stats,
-                save_path=png_path,
+        snr_arr = (phot_table['snr'] if phot_table is not None and len(phot_table) > 0
+                   and 'snr' in phot_table.colnames else None)
+        if not quiet:
+            print(
+                f'[roman_phot] SCA {sca_num:02d} ({detector}): '
+                f'bkg={stats["bkg_level"]:.3g}  rms={stats["bkg_rms_median"]:.3g}  '
+                f'n_sources={stats["n_sources"]}' +
+                (f'  snr=[{float(snr_arr.min()):.1f}, {float(np.median(snr_arr)):.1f}, {float(snr_arr.max()):.1f}]'
+                 if snr_arr is not None and len(snr_arr) > 0 else ''),
+                file=sys.stderr,
             )
-            print(f'[roman_phot] SCA {sca_num:02d} image -> {png_path}', file=sys.stderr)
-        except Exception as exc:
-            print(f'[roman_phot] WARNING: image PNG failed for SCA {sca_num}: {exc}',
-                  file=sys.stderr)
 
-        data_sub = stats.get('data_sub')
-        if data_sub is not None:
-            resid_path = png_path.replace('.png', '_bkg.png')
+        bkg_map = None
+        bkg_map_full = None
+        if bkg_kwargs is not None:
+            # Extract superpixel_full before passing to background_map_one_sca
+            superpixel_full = bkg_kwargs.get('superpixel_full')
+            bkg_kwargs_filtered = {k: v for k, v in bkg_kwargs.items() if k != 'superpixel_full'}
+
             try:
-                from roman_view_sca import display_residuals_mpl
-                display_residuals_mpl(
-                    data_sub, detector,
-                    bkg_fit=stats.get('bkg_fit'),
-                    bkg_level=stats['bkg_level'],
-                    residual_rms=stats['bkg_rms_median'],
-                    poly_degree=stats.get('poly_degree'),
-                    dq=dq,
-                    save_path=resid_path,
+                bkg_map = background_map_one_sca(
+                    data, dq, data_sub=stats.get('data_sub'), quiet=quiet, **bkg_kwargs_filtered
                 )
-                print(f'[roman_phot] SCA {sca_num:02d} bkg/residuals -> {resid_path}',
-                      file=sys.stderr)
             except Exception as exc:
-                print(f'[roman_phot] WARNING: bkg PNG failed for SCA {sca_num}: {exc}',
-                      file=sys.stderr)
-    log('png saved')
+                if not quiet:
+                    print(f'[roman_phot] WARNING: background map failed for SCA {sca_num}: {exc}',
+                          file=sys.stderr)
 
-    thumb = data[::2, ::2].astype(np.float32) if image_mosaic else None
-    stats_slim = {k: v for k, v in stats.items()
-                  if k not in ('bkg_fit', 'data_sub', 'bkg_rms')}
-    log('return')
-    return {
-        'sca': sca_num,
-        'detector': detector,
-        'table': phot_table,
-        'stats': stats_slim,
-        'sp': sp,
-        'bkg_map': bkg_map,
-        'bkg_map_full': bkg_map_full,
-        'thumb': thumb,
-    }
+            # Also compute fine-resolution fitted background for bkg_mosaic_full.png
+            if superpixel_full is not None:
+                try:
+                    bkg_fit = stats.get('bkg_fit')
+                    if bkg_fit is not None:
+                        bkg_map_full = bin_to_superpixels(bkg_fit, superpixel_full)
+                except Exception as exc:
+                    print(f'[roman_phot] WARNING: full background map failed for SCA {sca_num}: {exc}',
+                          file=sys.stderr)
+        log('bkg map done')
+
+        if png_path is not None:
+            try:
+                from roman_view_sca import display_in_mpl
+                display_in_mpl(
+                    data, detector, dq=dq,
+                    title=f'{detector}  SCA{sca_num:02d}',
+                    sources=sources, phot_table=phot_table, sp=sp, stats=stats,
+                    save_path=png_path,
+                )
+                print(f'[roman_phot] SCA {sca_num:02d} image -> {png_path}', file=sys.stderr)
+            except Exception as exc:
+                print(f'[roman_phot] WARNING: image PNG failed for SCA {sca_num}: {exc}',
+                      file=sys.stderr)
+
+            data_sub = stats.get('data_sub')
+            if data_sub is not None:
+                resid_path = png_path.replace('.png', '_bkg.png')
+                try:
+                    from roman_view_sca import display_residuals_mpl
+                    display_residuals_mpl(
+                        data_sub, detector,
+                        bkg_fit=stats.get('bkg_fit'),
+                        bkg_level=stats['bkg_level'],
+                        residual_rms=stats['bkg_rms_median'],
+                        poly_degree=stats.get('poly_degree'),
+                        dq=dq,
+                        save_path=resid_path,
+                    )
+                    print(f'[roman_phot] SCA {sca_num:02d} bkg/residuals -> {resid_path}',
+                          file=sys.stderr)
+                except Exception as exc:
+                    print(f'[roman_phot] WARNING: bkg PNG failed for SCA {sca_num}: {exc}',
+                          file=sys.stderr)
+        log('png saved')
+
+        thumb = data[::2, ::2].astype(np.float32) if image_mosaic else None
+        stats_slim = {k: v for k, v in stats.items()
+                      if k not in ('bkg_fit', 'data_sub', 'bkg_rms')}
+        log('return')
+        return {
+            'sca': sca_num,
+            'detector': detector,
+            'table': phot_table,
+            'stats': stats_slim,
+            'sp': sp,
+            'bkg_map': bkg_map,
+            'bkg_map_full': bkg_map_full,
+            'thumb': thumb,
+            'conversion_megajanskys': conversion_megajanskys,
+        }
+    finally:
+        # Restore stdout and stderr
+        if quiet:
+            _os.dup2(old_stdout, stdout_fd)
+            _os.dup2(old_stderr, stderr_fd)
+            _os.close(old_stdout)
+            _os.close(old_stderr)
 
 
 def phot_exposure_mast(dm_dict, *, phot_kwargs=None, bkg_kwargs=None,
-                       out_dir=None, max_workers=8, image_mosaic=False):
+                       out_dir=None, max_workers=8, image_mosaic=False, quiet=False, exp_label=None,
+                       use_mjy=True):
     """Run photometry on a ``{sca: DataModel}`` dict from MAST streaming.
 
     Equivalent of `phot_exposure` for the MAST path.  Extracts numpy arrays
@@ -1161,7 +1271,7 @@ def phot_exposure_mast(dm_dict, *, phot_kwargs=None, bkg_kwargs=None,
     ----------
     dm_dict : dict[int, DataModel]
         As returned by `roman_fits.stream_materialized`.
-    phot_kwargs, bkg_kwargs, out_dir, max_workers, image_mosaic
+    phot_kwargs, bkg_kwargs, out_dir, max_workers, image_mosaic, quiet, exp_label
         Same semantics as in `phot_exposure`.
 
     Returns
@@ -1205,8 +1315,16 @@ def phot_exposure_mast(dm_dict, *, phot_kwargs=None, bkg_kwargs=None,
             detector = str(dm.meta.instrument.detector)
         except AttributeError:
             detector = f'WFI{sca_num:02d}'
-        png_path = os.path.join(out_dir, f'sca{sca_num:02d}.png') if out_dir else None
-        tasks.append((data, dq, detector, sca_num, png_path))
+        photcal = None
+        try:
+            photcal = float(dm.meta.photometry.conversion_megajanskys)
+        except (AttributeError, KeyError, TypeError):
+            pass
+        if exp_label:
+            png_path = os.path.join(out_dir, f'{exp_label}_sca{sca_num:02d}.png') if out_dir else None
+        else:
+            png_path = os.path.join(out_dir, f'sca{sca_num:02d}.png') if out_dir else None
+        tasks.append((data, dq, detector, sca_num, png_path, photcal))
 
     if not tasks:
         return []
@@ -1214,10 +1332,19 @@ def phot_exposure_mast(dm_dict, *, phot_kwargs=None, bkg_kwargs=None,
     n_workers = min(max_workers, len(tasks), os.cpu_count() or max_workers)
     ctx = multiprocessing.get_context('fork')
 
+    # Progress bar setup
+    pbar = None
+    if quiet:
+        try:
+            from tqdm import tqdm
+            pbar = tqdm(total=len(tasks), desc='Processing SCAs', unit='SCA', file=sys.stderr)
+        except ImportError:
+            pass
+
     results = {}
     with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as pool:
         futures = {}
-        for data, dq, detector, sca_num, png_path in tasks:
+        for data, dq, detector, sca_num, png_path, photcal in tasks:
             futures[pool.submit(
                 phot_one_sca_from_arrays,
                 data, dq, detector, sca_num,
@@ -1225,23 +1352,33 @@ def phot_exposure_mast(dm_dict, *, phot_kwargs=None, bkg_kwargs=None,
                 bkg_kwargs=bkg_kwargs,
                 png_path=png_path,
                 image_mosaic=image_mosaic,
+                quiet=quiet,
+                conversion_megajanskys=photcal,
+                use_mjy=use_mjy,
             )] = sca_num
         for fut in as_completed(futures):
             res = fut.result()
             if res is not None:
                 results[res['sca']] = res
+            if pbar:
+                pbar.update(1)
+
+    if pbar:
+        pbar.close()
 
     return [results[k] for k in sorted(results)]
 
 
-def stream_image_mosaic(uri_filename_pairs, *, max_workers=8):
+def stream_image_mosaic(uri_filename_pairs, *, max_workers=8, use_mjy=True):
     """Stream all SCAs and return a dict of {sca_num: decimated thumbnail}."""
     from roman_view_sca import stream_sca
 
     def _stream_one(uri, fn):
         try:
-            data, _det, _wcs, _dq = stream_sca(uri, fn)
+            data, _det, _wcs, _dq, photcal = stream_sca(uri, fn, return_photcal=True)
             sca_num = parse_filename(fn)['sca_num']
+            if use_mjy and photcal is not None:
+                data = data * photcal
             return sca_num, data[::2, ::2].astype(np.float32)
         except Exception as exc:
             print(f'[roman_phot] WARNING: failed to stream {fn}: {exc}', file=sys.stderr)
@@ -1324,7 +1461,7 @@ def build_summary(results):
 # Mosaic data persistence
 # ---------------------------------------------------------------------------
 
-def save_mosaic_data(sca_maps, sca_maps_full, out_path):
+def save_mosaic_data(sca_maps, sca_maps_full, out_path, quiet=False):
     """Save background maps to a compressed .npz file.
 
     Parameters
@@ -1335,6 +1472,8 @@ def save_mosaic_data(sca_maps, sca_maps_full, out_path):
         SCA number → 2D fine background array (or None).
     out_path : str
         Destination .npz path.
+    quiet : bool
+        Suppress output messages.
     """
     arrays = {}
     for sca_num, arr in sca_maps.items():
@@ -1344,7 +1483,8 @@ def save_mosaic_data(sca_maps, sca_maps_full, out_path):
         if arr is not None:
             arrays[f'bkg_full_{sca_num:02d}'] = arr
     np.savez_compressed(out_path, **arrays)
-    print(f'[roman_phot] mosaic data -> {out_path}', file=sys.stderr)
+    if not quiet:
+        print(f'[roman_phot] mosaic data -> {out_path}', file=sys.stderr)
 
 
 def load_mosaic_data(path):
@@ -1498,7 +1638,8 @@ def make_histograms_from_csv(csv_path, output_path, columns=None, bins=30, outli
 # ---------------------------------------------------------------------------
 
 def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
-                      ra=None, dec=None, exp_start=None, pitch=None, roll=None):
+                      ra=None, dec=None, exp_start=None, pitch=None, roll=None,
+                      program_dir=None, unit='MJy/sr'):
     """Write CSV/PNG outputs from a completed photometry results list.
 
     Shared by both the MAST and URI-file code paths so the output logic
@@ -1514,57 +1655,64 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
     if args.per_sca:
         for r in results:
             if r['table'] is not None and len(r['table']) > 0:
-                path = p(f'sca{r["sca"]:02d}.csv')
+                path = p(f'{exp_label}_sca{r["sca"]:02d}.csv')
                 r['table'].write(path, format='ascii.csv', overwrite=True)
-                print(f'[roman_phot] wrote {path}', file=sys.stderr)
+                if not args.quiet:
+                    print(f'[roman_phot] wrote {path}', file=sys.stderr)
 
     tables = [r['table'] for r in results if r['table'] is not None and len(r['table']) > 0]
     if tables:
         combined = vstack(tables, metadata_conflicts='silent')
-        combined.write(p('sources.csv'), format='ascii.csv', overwrite=True)
-        print(f'[roman_phot] combined source table ({len(combined)} rows) -> {p("sources.csv")}',
-              file=sys.stderr)
+        combined.write(p(f'{exp_label}_sources.csv'), format='ascii.csv', overwrite=True)
+        if not args.quiet:
+            print(f'[roman_phot] combined source table ({len(combined)} rows) -> {p(f"{exp_label}_sources.csv")}',
+                  file=sys.stderr)
     else:
-        print('[roman_phot] WARNING: no sources detected in any SCA; combined CSV not written',
-              file=sys.stderr)
+        if not args.quiet:
+            print('[roman_phot] WARNING: no sources detected in any SCA; combined CSV not written',
+                  file=sys.stderr)
 
     summary = build_summary(results)
     if len(summary) > 0:
-        summary.write(p('summary.csv'), format='ascii.csv', overwrite=True)
-        print(f'[roman_phot] summary ({len(summary)} SCAs) -> {p("summary.csv")}',
-              file=sys.stderr)
+        summary.write(p(f'{exp_label}_summary.csv'), format='ascii.csv', overwrite=True)
+        if not args.quiet:
+            print(f'[roman_phot] summary ({len(summary)} SCAs) -> {p(f"{exp_label}_summary.csv")}',
+                  file=sys.stderr)
 
-    # Metadata to pass to mosaic functions
-    meta_kwargs = dict(ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll)
+    # Metadata to pass to mosaic functions (unit excluded — not all functions accept it)
+    meta_kwargs = dict(ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll, quiet=args.quiet)
 
     mosaic_tasks = []
     sca_maps = {}
     if args.bkg_mosaic:
         sca_maps = {r['sca']: r['bkg_map'] for r in results}
         sca_maps_full = {r['sca']: r['bkg_map_full'] for r in results}
-        save_mosaic_data(sca_maps, sca_maps_full, p('mosaic_data.npz'))
-        mosaic_tasks.append((make_bkg_mosaic_png, (sca_maps, p('bkg_mosaic.png')),
+        save_mosaic_data(sca_maps, sca_maps_full, p(f'{exp_label}_mosaic_data.npz'), quiet=args.quiet)
+        mosaic_tasks.append((make_bkg_mosaic_png, (sca_maps, p(f'{exp_label}_bkg_mosaic.png')),
                              dict(superpixel=args.bkg_superpixel,
                                   title=exp_title,
+                                  unit=unit,
                                   **meta_kwargs)))
 
         # Full focal-plane fitted background mosaic at fine resolution
-        mosaic_tasks.append((make_bkg_mosaic_png, (sca_maps_full, p('bkg_mosaic_full.png')),
+        mosaic_tasks.append((make_bkg_mosaic_png, (sca_maps_full, p(f'{exp_label}_bkg_mosaic_full.png')),
                              dict(superpixel=args.bkg_superpixel_full,
                                   stretch_mode='percentile',
                                   title=exp_title,
+                                  unit=unit,
                                   **meta_kwargs)))
 
         if tables:
             mosaic_tasks.append((make_source_dot_mosaic_png,
-                                 (p('sources.csv'), p('source_mosaic.png')),
+                                 (p(f'{exp_label}_sources.csv'), p(f'{exp_label}_source_mosaic.png')),
                                  dict(title=exp_title,
                                       **meta_kwargs)))
 
     if args.image_mosaic:
         sca_thumbs = {r['sca']: r['thumb'] for r in results}
-        mosaic_tasks.append((make_image_mosaic_png, (sca_thumbs, p('image_mosaic.png')),
+        mosaic_tasks.append((make_image_mosaic_png, (sca_thumbs, p(f'{exp_label}_image_mosaic.png')),
                              dict(title=exp_title,
+                                  unit=unit,
                                   **meta_kwargs)))
 
     if mosaic_tasks:
@@ -1576,8 +1724,39 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                 fut.result()
 
     if not args.no_hist and tables:
-        make_histograms_from_csv(p('sources.csv'), p('histograms.png'),
+        make_histograms_from_csv(p(f'{exp_label}_sources.csv'), p(f'{exp_label}_histograms.png'),
                                  columns=['aperture_sum_0', 'snr'])
+
+    # Create symlinks in program-level background/ and image/ folders
+    if program_dir and (args.bkg_mosaic or args.image_mosaic):
+        if args.bkg_mosaic:
+            bkg_dir = os.path.join(program_dir, 'background')
+            os.makedirs(bkg_dir, exist_ok=True)
+
+            # bkg_mosaic.png goes in a subfolder
+            bkg_coarse_dir = os.path.join(bkg_dir, 'coarse')
+            os.makedirs(bkg_coarse_dir, exist_ok=True)
+            bkg_link = os.path.join(bkg_coarse_dir, f'{exp_label}_bkg_mosaic.png')
+            bkg_target = os.path.join('..', '..', exp_label, f'{exp_label}_bkg_mosaic.png')
+            if os.path.lexists(bkg_link):
+                os.remove(bkg_link)
+            os.symlink(bkg_target, bkg_link)
+
+            # bkg_mosaic_full.png goes in the root of background/
+            bkg_full_link = os.path.join(bkg_dir, f'{exp_label}_bkg_mosaic_full.png')
+            bkg_full_target = os.path.join('..', exp_label, f'{exp_label}_bkg_mosaic_full.png')
+            if os.path.lexists(bkg_full_link):
+                os.remove(bkg_full_link)
+            os.symlink(bkg_full_target, bkg_full_link)
+
+        if args.image_mosaic:
+            img_dir = os.path.join(program_dir, 'image')
+            os.makedirs(img_dir, exist_ok=True)
+            img_link = os.path.join(img_dir, f'{exp_label}_image_mosaic.png')
+            img_target = os.path.join('..', exp_label, f'{exp_label}_image_mosaic.png')
+            if os.path.lexists(img_link):
+                os.remove(img_link)
+            os.symlink(img_target, img_link)
 
 
 def main():
@@ -1651,10 +1830,14 @@ def main():
                     help='Minimum SNR to keep a source (default: 5.0)')
 
     # Background mosaic options
-    ap.add_argument('--bkg-mosaic', action='store_true',
-                    help='Produce background + source-density mosaic PNGs and save mosaic_data.npz')
-    ap.add_argument('--image-mosaic', action='store_true',
-                    help='Produce a focal-plane image mosaic PNG (::2 decimation, 300 dpi)')
+    ap.add_argument('--bkg-mosaic', action='store_true', default=True,
+                    help='Produce background + source-density mosaic PNGs and save mosaic_data.npz (default: enabled)')
+    ap.add_argument('--no-bkg-mosaic', dest='bkg_mosaic', action='store_false',
+                    help='Disable background mosaic generation')
+    ap.add_argument('--image-mosaic', action='store_true', default=True,
+                    help='Produce a focal-plane image mosaic PNG (::2 decimation, 300 dpi) (default: enabled)')
+    ap.add_argument('--no-image-mosaic', dest='image_mosaic', action='store_false',
+                    help='Disable image mosaic generation')
     ap.add_argument('--remake-mosaics', metavar='PATH',
                     help='Skip photometry; regenerate mosaic PNGs from a previously saved mosaic_data.npz')
     ap.add_argument('--bkg-superpixel', type=int, default=512, metavar='N',
@@ -1670,7 +1853,29 @@ def main():
     ap.add_argument('--no-hist', action='store_true',
                     help='Skip histogram generation at the end')
 
+    ap.add_argument(
+        '--DN', action='store_true',
+        help='Keep data in DN/s units instead of the default MJy/sr conversion. '
+             'When set, conversion_megajanskys from the ASDF metadata is not applied.',
+    )
+
     args = ap.parse_args()
+
+    # If --quiet is set (from roman_mast add_list_data_args), apply it to photometry
+    if not hasattr(args, 'quiet'):
+        args.quiet = False
+
+    # Suppress warnings and logging when quiet
+    if args.quiet:
+        import warnings
+        warnings.filterwarnings('ignore')
+        import logging
+        # Suppress astroquery INFO messages
+        logging.getLogger('astroquery').setLevel(logging.CRITICAL)
+        logging.getLogger('roman_mast').setLevel(logging.CRITICAL)
+        # Also suppress astropy log INFO messages that go to stderr
+        from astropy import log as astropy_log
+        astropy_log.setLevel('ERROR')
 
     from astropy.table import vstack, Table
 
@@ -1680,22 +1885,22 @@ def main():
         out_dir = os.path.dirname(os.path.abspath(args.remake_mosaics))
         exp_label = os.path.basename(out_dir)
         make_bkg_mosaic_png(
-            sca_maps, os.path.join(out_dir, 'bkg_mosaic.png'),
+            sca_maps, os.path.join(out_dir, f'{exp_label}_bkg_mosaic.png'),
             superpixel=args.bkg_superpixel,
-            title=f'WFI {exp_label} — background mosaic',
+            title=f'WFI {exp_label}',
         )
         if sca_maps_full:
             make_bkg_mosaic_png(
-                sca_maps_full, os.path.join(out_dir, 'bkg_mosaic_full.png'),
+                sca_maps_full, os.path.join(out_dir, f'{exp_label}_bkg_mosaic_full.png'),
                 superpixel=args.bkg_superpixel_full,
                 stretch_mode='percentile',
-                title=f'WFI {exp_label} — background mosaic (full)',
+                title=f'WFI {exp_label}',
             )
-        sources_csv = os.path.join(out_dir, 'sources.csv')
+        sources_csv = os.path.join(out_dir, f'{exp_label}_sources.csv')
         if os.path.exists(sources_csv):
             make_source_dot_mosaic_png(
-                sources_csv, os.path.join(out_dir, 'source_mosaic.png'),
-                title=f'WFI {exp_label} — sources',
+                sources_csv, os.path.join(out_dir, f'{exp_label}_source_mosaic.png'),
+                title=f'WFI {exp_label}',
             )
         return
 
@@ -1780,6 +1985,10 @@ def main():
             exp_title  = (f'WFI {exp.visit_id}  '
                           f'Exp: {exp.exposure:04d}  '
                           f'{exp.optical_element or "?"}')
+
+            # Extract program from visit_id (first 5 characters)
+            program = exp.visit_id[:5]
+
             if getattr(args, 'config', None):
                 config = configparser.ConfigParser()
                 config.read(args.config)
@@ -1795,11 +2004,15 @@ def main():
                               file=sys.stderr)
                     output_root = os.getcwd()
             else:
-                output_root = load_config()
+                output_root = load_config(quiet=args.quiet)
 
-            out_dir = os.path.join(output_root, exp_label)
+            # Create program folder structure
+            program_dir = os.path.join(output_root, program)
+            os.makedirs(program_dir, exist_ok=True)
+            out_dir = os.path.join(program_dir, exp_label)
             os.makedirs(out_dir, exist_ok=True)
-            print(f'[roman_phot] output directory: {out_dir}/', file=sys.stderr)
+            if not args.quiet:
+                print(f'[roman_phot] output directory: {out_dir}/', file=sys.stderr)
 
             def p(name, _d=out_dir):
                 return os.path.join(_d, name)
@@ -1827,6 +2040,7 @@ def main():
                         bkg_poly_degree=args.bkg_poly,
                     )
 
+                use_mjy = not args.DN
                 results = phot_exposure_mast(
                     dm_dict,
                     phot_kwargs=phot_kwargs,
@@ -1834,6 +2048,9 @@ def main():
                     out_dir=out_dir,
                     max_workers=args.workers,
                     image_mosaic=args.image_mosaic,
+                    quiet=args.quiet,
+                    exp_label=exp_label,
+                    use_mjy=use_mjy,
                 )
 
                 # Compute pitch/roll if roman_opup_tools is available
@@ -1842,8 +2059,9 @@ def main():
                     from roman_mast import compute_pitch_roll
                     pitch_deg, roll_deg = compute_pitch_roll(exp)
                 except (ImportError, Exception) as e:
-                    print(f'[roman_phot] WARNING: could not compute pitch/roll: {e}',
-                          file=sys.stderr)
+                    if not args.quiet:
+                        print(f'[roman_phot] WARNING: could not compute pitch/roll: {e}',
+                              file=sys.stderr)
 
                 _run_phot_results(
                     args, results,
@@ -1852,6 +2070,8 @@ def main():
                     ra=exp.ra_v1, dec=exp.dec_v1,
                     exp_start=str(exp.exposure_start_time) if exp.exposure_start_time else None,
                     pitch=pitch_deg, roll=roll_deg,
+                    program_dir=program_dir,
+                    unit='DN/s' if args.DN else 'MJy/sr',
                 )
             finally:
                 from roman_mast import close_streams
@@ -1874,7 +2094,8 @@ def main():
         if not pairs:
             sys.exit('[roman_phot] ERROR: no SCAs remain after --scas filter')
 
-    print(f'[roman_phot] {len(pairs)} SCA(s) to process', file=sys.stderr)
+    if not args.quiet:
+        print(f'[roman_phot] {len(pairs)} SCA(s) to process', file=sys.stderr)
 
     # Derive exposure label from the first filename: {visit_id}_{exposure_num}
     first_meta = parse_filename(pairs[0][1])
@@ -1882,6 +2103,10 @@ def main():
     exp_title = (f'WFI {first_meta["visit_id"]}  '
                  f'Exp: {first_meta["exposure_num"]}  '
                  f'{first_meta["filter"]}')
+
+    # Extract program from visit_id (first 5 characters)
+    program = first_meta["visit_id"][:5]
+
     if getattr(args, 'config', None):
         config = configparser.ConfigParser()
         config.read(args.config)
@@ -1890,21 +2115,37 @@ def main():
         output_root = os.path.expandvars(output_root)
     else:
         output_root = load_config()
-    out_dir = os.path.join(output_root, exp_label)
+
+    # Create program folder structure
+    program_dir = os.path.join(output_root, program)
+    os.makedirs(program_dir, exist_ok=True)
+    out_dir = os.path.join(program_dir, exp_label)
     os.makedirs(out_dir, exist_ok=True)
-    print(f'[roman_phot] output directory: {out_dir}/', file=sys.stderr)
+    if not args.quiet:
+        print(f'[roman_phot] output directory: {out_dir}/', file=sys.stderr)
 
     def p(name):
         """Return path inside the exposure output directory."""
         return os.path.join(out_dir, name)
 
+    use_mjy = not args.DN
+
     # --image-mosaic only: stream + decimate, skip all photometry
     if args.image_mosaic and not args.bkg_mosaic:
-        thumbs = stream_image_mosaic(pairs, max_workers=args.workers)
+        thumbs = stream_image_mosaic(pairs, max_workers=args.workers, use_mjy=use_mjy)
         make_image_mosaic_png(
-            thumbs, p('image_mosaic.png'),
-            title=f'{exp_title} — image mosaic',
+            thumbs, p(f'{exp_label}_image_mosaic.png'),
+            title=exp_title,
+            unit='DN/s' if args.DN else 'MJy/sr',
         )
+        # Create symlink in program-level image/ folder
+        img_dir = os.path.join(program_dir, 'image')
+        os.makedirs(img_dir, exist_ok=True)
+        img_link = os.path.join(img_dir, f'{exp_label}_image_mosaic.png')
+        img_target = os.path.join('..', exp_label, f'{exp_label}_image_mosaic.png')
+        if os.path.lexists(img_link):
+            os.remove(img_link)
+        os.symlink(img_target, img_link)
         return
 
     phot_kwargs = dict(
@@ -1929,7 +2170,8 @@ def main():
     results = phot_exposure(pairs, phot_kwargs=phot_kwargs,
                             bkg_kwargs=bkg_kwargs, out_dir=out_dir,
                             max_workers=args.workers,
-                            image_mosaic=args.image_mosaic)
+                            image_mosaic=args.image_mosaic, quiet=args.quiet,
+                            exp_label=exp_label, use_mjy=use_mjy)
 
     # URI-file path doesn't have exposure metadata, so all values are None
     _run_phot_results(
@@ -1937,6 +2179,8 @@ def main():
         exp_label=exp_label, exp_title=exp_title,
         out_dir=out_dir, p=p,
         ra=None, dec=None, exp_start=None, pitch=None, roll=None,
+        program_dir=program_dir,
+        unit='DN/s' if args.DN else 'MJy/sr',
     )
 
 
