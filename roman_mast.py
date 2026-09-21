@@ -285,18 +285,19 @@ def _norm_exposure(exp):
 # visit) all narrow server-side — MAST decodes the visit_id itself. `pass_` and
 # `execution_plan` have trailing/embedded underscores because Python.
 _FILTER_MAP = {
-    'program':         ('program',         None),
-    'execution_plan':  ('execution_plan',  None),
-    'pass_':           ('pass',            None),
-    'segment':         ('segment',         None),
-    'observation':     ('observation',     None),
-    'visit':           ('visit',           None),
-    'detector':        ('detector',        _norm_detector),
-    'visit_id':        ('visit_id',        None),
-    'exposure':        ('observation_id',  _norm_exposure),
-    'optical_element': ('optical_element', None),
-    'exposure_type':   ('exposure_type',   None),
-    'product_type':    ('product_type',    None),
+    'program':              ('program',              None),
+    'execution_plan':       ('execution_plan',       None),
+    'pass_':                ('pass',                 None),
+    'segment':              ('segment',              None),
+    'observation':          ('observation',          None),
+    'visit':                ('visit',                None),
+    'detector':             ('detector',             _norm_detector),
+    'visit_id':             ('visit_id',             None),
+    'exposure':             ('observation_id',       _norm_exposure),
+    'optical_element':      ('optical_element',      None),
+    'exposure_type':        ('exposure_type',        None),
+    'product_type':         ('product_type',         None),
+    'exposure_start_time':  ('exposure_start_time',  None),
 }
 
 
@@ -782,6 +783,63 @@ def compute_pitch_roll(exp: 'Exposure') -> tuple:
 # Main entrypoint
 # ---------------------------------------------------------------------------
 
+def _parse_cutoff(days=None, start_date=None):
+    """Return a timezone-aware UTC datetime cutoff from either *days* or *start_date*."""
+    import datetime as _dt
+    if days is not None:
+        return _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=float(days))
+    if isinstance(start_date, _dt.datetime):
+        dt = start_date
+        return dt if dt.tzinfo else dt.replace(tzinfo=_dt.timezone.utc)
+    s = str(start_date).strip()
+    if len(s) == 10:
+        return _dt.datetime.strptime(s, '%Y-%m-%d').replace(tzinfo=_dt.timezone.utc)
+    dt = _dt.datetime.fromisoformat(s)
+    return dt if dt.tzinfo else dt.replace(tzinfo=_dt.timezone.utc)
+
+
+def _filter_by_date(results, *, days=None, start_date=None):
+    """Return a row-filtered copy of *results* keeping only rows on or after cutoff.
+
+    Rows with a missing/unparseable ``exposure_start_time`` are kept, not dropped.
+    """
+    import datetime as _dt
+
+    cutoff = _parse_cutoff(days=days, start_date=start_date)
+    _log(f"Applying start-date filter: exposure_start_time >= "
+         f"{cutoff.strftime('%Y-%m-%dT%H:%M:%S')} UTC")
+
+    if 'exposure_start_time' not in results.colnames:
+        _log("WARNING: exposure_start_time column not present — date filter skipped")
+        return results
+
+    keep = []
+    for i, row in enumerate(results):
+        val = row['exposure_start_time']
+        # astropy MaskedColumn: masked cells → keep (don't silently drop)
+        try:
+            if getattr(val, 'mask', False):
+                keep.append(i)
+                continue
+        except Exception:
+            pass
+        t = str(val).strip() if val is not None else ''
+        if not t or t in ('--', 'None', ''):
+            keep.append(i)
+            continue
+        try:
+            row_dt = _dt.datetime.fromisoformat(t.rstrip('Z'))
+            if row_dt.tzinfo is None:
+                row_dt = row_dt.replace(tzinfo=_dt.timezone.utc)
+            if row_dt >= cutoff:
+                keep.append(i)
+        except ValueError:
+            keep.append(i)   # unparseable — keep rather than silently drop
+
+    _log(f"Date filter: kept {len(keep)} of {len(results)} rows")
+    return results[keep]
+
+
 def list_data(
     *,
     program=None,
@@ -804,6 +862,8 @@ def list_data(
     token=None,
     server=None,
     enumerate_products=False,
+    days=None,
+    start_date=None,
 ):
     """Query MAST for Roman WFI data matching the given filters.
 
@@ -846,6 +906,15 @@ def list_data(
         (get_unique_product_list + filter_products) — this is a second server
         round-trip that can take a very long time on wide searches. In this
         mode the `kinds` list becomes an OR-filter of file_suffix values.
+    days : int | float, optional
+        Keep only exposures whose ``exposure_start_time`` falls within the
+        last *days* days from now (UTC).  Applied client-side after
+        ``query_criteria`` returns.  Mutually exclusive with ``start_date``.
+    start_date : str | datetime, optional
+        Keep only exposures on or after this UTC date/time.  Accepts ISO-8601
+        strings (``'2025-01-15'``, ``'2025-01-15T12:00:00'``) or a
+        ``datetime`` object.  Applied client-side.  Mutually exclusive with
+        ``days``.
 
     Returns
     -------
@@ -855,6 +924,9 @@ def list_data(
         with _timed("Authenticating with MAST"):
             missions = connect(token=token, server=server)
 
+    if days is not None and start_date is not None:
+        raise ValueError("Specify at most one of 'days' and 'start_date'")
+
     if sca_only:
         if product_type not in (None, 'l2'):
             raise ValueError(
@@ -862,12 +934,19 @@ def list_data(
             )
         product_type = 'l2'
 
+    # Build the ">= YYYY-MM-DDTHH:MM:SS" range string MAST accepts for datetime fields.
+    est_filter = None
+    if days is not None or start_date is not None:
+        cutoff = _parse_cutoff(days=days, start_date=start_date)
+        est_filter = f'>= {cutoff.strftime("%Y-%m-%dT%H:%M:%S")}'
+
     search = _build_search(
         program=program, execution_plan=execution_plan, pass_=pass_,
         segment=segment, observation=observation, visit=visit,
         detector=detector, visit_id=visit_id, exposure=exposure,
         optical_element=optical_element, exposure_type=exposure_type,
         product_type=product_type,
+        exposure_start_time=est_filter,
     )
     _log(f"Search criteria: {search or '(none — matching everything)'}")
     if not search:
@@ -1171,7 +1250,6 @@ _COLUMNS = [
     ('pitch',        'Pitch',         7,  '>',   _c_float('pitch',  '7.3f'),     'pitch_roll'),
     ('roll',         'Roll',          7,  '>',   _c_float('roll',   '7.3f'),     'pitch_roll'),
     ('pi',           'PI',           22,  '<',   _c_pi,                          'proposal'),
-    ('program_title','Program Title', 40,  '<',   _c_title,                       'proposal'),
     ('start',        'Start (UTC)',  19,  '<',   _c_start,                       None),
     ('end',          'End (UTC)',    19,  '<',   _c_end,                         None),
 ]
@@ -1433,6 +1511,10 @@ def add_list_data_args(parser):
                         default=None,
                         help='Optical element, e.g. F062, F129, F184. '
                              '`--filter` is an alias.')
+    parser.add_argument('--no-dark',         action='store_true',
+                        help='Exclude DARK exposures (server-side filter on '
+                             'optical_element). Ignored if --optical-element '
+                             'is also set.')
     parser.add_argument('--exposure-type',   default=None,
                         help='Exposure type, e.g. WFI_IMAGE')
     parser.add_argument('--product-type',    default=None,
@@ -1466,6 +1548,15 @@ def add_list_data_args(parser):
                         help="MAST server URL override, e.g. "
                              "'https://mastint.stsci.edu' for the I&T instance. "
                              "Temporary; also settable via roman_mast.MAST_SERVER.")
+    parser.add_argument('--days',            type=float, default=None,
+                        metavar='N',
+                        help='Keep only exposures from the last N days (UTC). '
+                             'Mutually exclusive with --start-date.')
+    parser.add_argument('--start-date',      dest='start_date', default=None,
+                        metavar='DATE',
+                        help='Keep only exposures on or after DATE '
+                             '(ISO-8601, e.g. 2025-01-15 or 2025-01-15T12:00:00 UTC). '
+                             'Mutually exclusive with --days.')
 
 
 def list_data_from_args(args):
@@ -1497,7 +1588,9 @@ def list_data_from_args(args):
         detector=args.detector,
         visit_id=args.visit_id,
         exposure=args.exposure,
-        optical_element=args.optical_element,
+        optical_element=(args.optical_element
+                         if args.optical_element
+                         else ('!= DARK' if getattr(args, 'no_dark', False) else None)),
         exposure_type=args.exposure_type,
         product_type=args.product_type,
         sca_only=args.sca_only,
@@ -1505,6 +1598,8 @@ def list_data_from_args(args):
         kinds=kinds,
         server=getattr(args, 'server', None),
         enumerate_products=args.enumerate_products,
+        days=getattr(args, 'days', None),
+        start_date=getattr(args, 'start_date', None),
     )
 
 
