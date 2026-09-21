@@ -266,6 +266,18 @@ groups:
     - WFI_MCU_B_U7_CASE_T
     - WFI_MCU_B_FPGA_CASE_T
 
+  temp_mpa_area:
+    label: MPA Area Temperatures
+    y_label: Temperature (K)
+    mnemonics:
+      WFI_MCU_B_MPA_T_CTRLSENS:             "MPA Control Sensor"
+      WFI_MCE_ADC_WTSM04:                   "COBA near EWA"
+      WFI_MCE_TEMP_EWA:                     "EWA Motor"
+      TCEA_TME_EXT_THERMISTOR_101:          "AMS CT 16 P"
+      TCEA_TME_EXT_THERMISTOR_17:           "TOMA CT 82 P"
+      TCEA_TME_EXT_THERMISTOR_134:          "FMS CT 127 P"
+      TCEA_TME_EXT_THERMISTOR_50:           "AOM 183 P"
+
   # -----------------------------------------------------------------
   # FPS thermal overview — alias that expands to a union of other
   # groups.  `includes:` is resolved at load time; any smoothing /
