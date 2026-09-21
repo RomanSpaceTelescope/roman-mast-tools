@@ -90,21 +90,31 @@ def _connect_ds9():
     print('[rgb] connecting to DS9 via pyds9', file=sys.stderr)
     return pyds9.DS9(target=DS9_TARGET) if DS9_TARGET else pyds9.DS9()
 
-# Preferred output layout: mounted shared storage on server nodes. Falls
-# back to CWD-relative if the mount isn't present (e.g. laptop dev).
-_PREFERRED_OUT_MOUNT = '/mnt/roman-science-east-2'
-_PREFERRED_OUT_SUBDIR = 'mrizzo'
+def _default_out_dir(subdir: str, config_path=None) -> str:
+    """Return output_root/subdir from config.ini (same logic as roman_phot),
+    falling back to CWD/subdir when no config is found or the path is not
+    writable on this machine."""
+    import configparser
+    from pathlib import Path
+    from roman_phot import _is_writable_root
 
+    config = configparser.ConfigParser()
+    search = ([Path(config_path)] if config_path
+              else [Path.home() / 'config.ini', Path('./config.ini')])
+    for p in search:
+        if Path(p).exists():
+            config.read(p)
+            break
 
-def _default_out_dir(subdir: str) -> str:
-    """Return an absolute path under the preferred output root if the shared
-    mount is present, else under the current working directory. Creates the
-    per-user subdir and any intermediate program/leaf dirs as needed."""
-    if os.path.isdir(_PREFERRED_OUT_MOUNT):
-        base = os.path.join(_PREFERRED_OUT_MOUNT, _PREFERRED_OUT_SUBDIR,
-                            subdir)
-    else:
-        base = os.path.abspath(subdir)
+    root = None
+    if 'paths' in config and 'output_root' in config['paths']:
+        candidate = os.path.expandvars(os.path.expanduser(config['paths']['output_root']))
+        if _is_writable_root(candidate):
+            root = candidate
+    if root is None:
+        root = os.getcwd()
+
+    base = os.path.join(root, subdir)
     os.makedirs(base, exist_ok=True)
     return base
 
@@ -932,10 +942,12 @@ def main():
     ap.add_argument('--blue', default=None, help='Blue-layer spec')
     ap.add_argument('--out-dir', default=None,
                     help='Output directory for aligned FITS and PNGs. '
-                         'Default: a descriptive p<program>/<pass_exp_'
-                         'filters[_scaNN|_mosaic]> folder under the shared '
-                         'science mount when it exists, else under the '
-                         'current directory.')
+                         'Default: output_root from config.ini (see '
+                         '--config), else current directory.')
+    ap.add_argument('--config', default=None, metavar='PATH',
+                    help='Path to config.ini (default: ~/config.ini then '
+                         './config.ini). Sets output_root used when '
+                         '--out-dir is not given.')
     ap.add_argument('--from-cache', action='store_true',
                     help='Skip MAST streaming + alignment; load the aligned '
                          'FITS files from --out-dir, then save/push as '
@@ -1030,7 +1042,7 @@ def main():
 
     if args.mosaic:
         out_dir = (os.path.abspath(args.out_dir) if args.out_dir
-                   else _default_out_dir(_spec_dir_name(specs) + '_mosaic'))
+                   else _default_out_dir(_spec_dir_name(specs) + '_mosaic', args.config))
         os.makedirs(out_dir, exist_ok=True)
         print(f'[rgb] output dir: {out_dir}', file=sys.stderr)
         run_mosaic(
@@ -1049,7 +1061,7 @@ def main():
 
     sca = args.sca
     out_dir = (os.path.abspath(args.out_dir) if args.out_dir
-               else _default_out_dir(_spec_dir_name(specs, sca=sca)))
+               else _default_out_dir(_spec_dir_name(specs, sca=sca), args.config))
     os.makedirs(out_dir, exist_ok=True)
     print(f'[rgb] output dir: {out_dir}', file=sys.stderr)
     png_path = _resolve_png_path(args.save_png, out_dir,
