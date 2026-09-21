@@ -4,7 +4,16 @@ Each RGB channel is specified as a comma-separated key=value list of
 `roman_mast.list_data` filters, plus `exposure=N` to pick which exposure
 inside that query. Any filter accepted by roman_mast (program, pass,
 execution_plan, segment, observation, visit, detector, optical_element,
-data_level) can be used.
+data_level) can be used.  `filter=Fxxx` is a shortcut for
+`optical_element=Fxxx`.
+
+IMPORTANT: each channel spec must be a single shell word that starts with
+`key=value` — do NOT attach the spec to the flag with `=`:
+
+    WRONG:  --blue=filter=F062,exposure=4   (argparse sees "filter=F062,exposure=4"
+                                             as the value but the shell may also
+                                             mis-parse the leading `=`)
+    RIGHT:  --blue filter=F062,exposure=4
 
 Example (program 1047 pass 1, three filters):
 
@@ -12,6 +21,18 @@ Example (program 1047 pass 1, three filters):
         --blue  program=1047,pass=1,observation=12,exposure=2 \\
         --green program=1047,pass=1,observation=5,exposure=2  \\
         --red   program=1047,pass=1,observation=9,exposure=2
+
+Select by filter name with the --filters shorthand (blue,green,red order):
+
+    roman-color --mosaic --program 1043 --workers 24 \\
+        --exposure 4 --filters F062,F129,F213
+
+Equivalent long form using explicit per-channel specs:
+
+    roman-color --mosaic --program 1043 --workers 24 \\
+        --blue  filter=F062,exposure=4 \\
+        --green filter=F129,exposure=4 \\
+        --red   filter=F213,exposure=4
 
 Full focal plane, saved as stitched uncompressed FITS without DS9:
 
@@ -218,6 +239,11 @@ def fetch_sca(spec: dict, sca: int):
         raise RuntimeError(f'SCA {sca} missing for exp={exposure_number}')
     try:
         data = np.asarray(dm.data[...], dtype=np.float32)
+        try:
+            photcal = float(dm.meta.photometry.conversion_megajanskys)
+            data = data * photcal
+        except (AttributeError, KeyError, TypeError):
+            pass
         gwcs = dm.meta.wcs
         wcs_hdr = gwcs.to_fits_sip(bounding_box=gwcs.bounding_box, degree=4)
         filt = str(exp.optical_element)
@@ -248,6 +274,11 @@ def fetch_exposure(spec: dict, scas, max_workers: int = 8):
                       file=sys.stderr)
                 continue
             data = np.asarray(dm.data[...], dtype=np.float32)
+            try:
+                photcal = float(dm.meta.photometry.conversion_megajanskys)
+                data = data * photcal
+            except (AttributeError, KeyError, TypeError):
+                pass
             gwcs = dm.meta.wcs
             hdr = gwcs.to_fits_sip(bounding_box=gwcs.bounding_box, degree=4)
             per_sca[sca] = {'data': data, 'hdr': hdr}
@@ -863,11 +894,21 @@ def main():
                     help='Global observation number inherited by all layers.')
     ap.add_argument('--visit', type=int, default=None,
                     help='Global visit number inherited by all layers.')
-    ap.add_argument('--red', required=True,
+    ap.add_argument('--filters', default=None, metavar='BLUE,GREEN,RED',
+                    help='Shorthand: three comma-separated filter names in '
+                         'blue,green,red order (e.g. F062,F129,F213). '
+                         'Synthesizes --blue filter=F062,exposure=N etc. '
+                         'Requires --exposure (or exposure= in each spec). '
+                         'Mutually exclusive with explicit --blue/--green/--red.')
+    ap.add_argument('--exposure', type=int, default=None, metavar='N',
+                    help='Global exposure number inherited by all three layers '
+                         '(override per-layer via the spec). Required when '
+                         '--filters is used.')
+    ap.add_argument('--red', default=None,
                     help='Red-layer spec, e.g. '
                          'observation=9,exposure=2  or  filter=F184,exposure=2')
-    ap.add_argument('--green', required=True, help='Green-layer spec')
-    ap.add_argument('--blue', required=True, help='Blue-layer spec')
+    ap.add_argument('--green', default=None, help='Green-layer spec')
+    ap.add_argument('--blue', default=None, help='Blue-layer spec')
     ap.add_argument('--out-dir', default=None,
                     help='Output directory for aligned FITS '
                          '(default: rgb_sca<N>)')
@@ -901,6 +942,34 @@ def main():
                          '--save-fits / --headless-png for file output on '
                          'machines without DS9 or pyds9.')
     args = ap.parse_args()
+
+    # --filters shorthand: synthesize --blue/--green/--red from filter names.
+    if args.filters is not None:
+        if args.blue or args.green or args.red:
+            ap.error('--filters is mutually exclusive with --blue/--green/--red')
+        parts = [f.strip() for f in args.filters.split(',')]
+        if len(parts) != 3:
+            ap.error('--filters expects exactly three comma-separated filter names '
+                     '(blue,green,red), e.g. F062,F129,F213')
+        exp_n = args.exposure
+        if exp_n is None:
+            ap.error('--filters requires --exposure N')
+        args.blue  = f'filter={parts[0]},exposure={exp_n}'
+        args.green = f'filter={parts[1]},exposure={exp_n}'
+        args.red   = f'filter={parts[2]},exposure={exp_n}'
+    else:
+        if not (args.blue and args.green and args.red):
+            ap.error('supply either --filters BLUE,GREEN,RED or all three of '
+                     '--blue/--green/--red')
+        # --exposure without --filters: inject into any spec that lacks exposure=
+        if args.exposure is not None:
+            def _inject_exposure(spec_str, exp_n):
+                if 'exposure=' not in spec_str:
+                    return spec_str + f',exposure={exp_n}'
+                return spec_str
+            args.blue  = _inject_exposure(args.blue,  args.exposure)
+            args.green = _inject_exposure(args.green, args.exposure)
+            args.red   = _inject_exposure(args.red,   args.exposure)
 
     def _resolve_png_path(p, base):
         if p is None:

@@ -215,6 +215,7 @@ def phot_one_sca(uri, filename, *, phot_kwargs, bkg_kwargs=None, png_path=None,
             return None
         log('stream done')
 
+        data_dn = data  # keep DN/s copy for background maps
         if use_mjy and conversion_megajanskys is not None:
             data = data * conversion_megajanskys
 
@@ -259,8 +260,9 @@ def phot_one_sca(uri, filename, *, phot_kwargs, bkg_kwargs=None, png_path=None,
             superpixel_full = bkg_kwargs.get('superpixel_full')
             bkg_kwargs_filtered = {k: v for k, v in bkg_kwargs.items() if k != 'superpixel_full'}
 
+            # Background maps stay in DN/s regardless of MJy conversion on science data
             try:
-                bkg_map = background_map_one_sca(data, dq, data_sub=stats['data_sub'], quiet=quiet, **bkg_kwargs_filtered)
+                bkg_map = background_map_one_sca(data_dn, dq, quiet=quiet, **bkg_kwargs_filtered)
             except Exception as exc:
                 if not quiet:
                     print(f'[roman_phot] WARNING: background map failed for SCA {sca_num}: {exc}',
@@ -269,9 +271,14 @@ def phot_one_sca(uri, filename, *, phot_kwargs, bkg_kwargs=None, png_path=None,
             # Also compute fine-resolution fitted background for bkg_mosaic_full.png
             if superpixel_full is not None:
                 try:
-                    bkg_fit = stats.get('bkg_fit')
-                    if bkg_fit is not None:
-                        bkg_map_full = bin_to_superpixels(bkg_fit, superpixel_full)
+                    bkg_map_full = background_map_one_sca(
+                        data_dn, dq,
+                        superpixel=superpixel_full,
+                        mask_sigma=bkg_kwargs_filtered.get('mask_sigma', 1.5),
+                        dilate_radius=bkg_kwargs_filtered.get('dilate_radius', 20),
+                        bkg_poly_degree=bkg_kwargs_filtered.get('bkg_poly_degree', 3),
+                        quiet=quiet,
+                    )
                 except Exception as exc:
                     if not quiet:
                         print(f'[roman_phot] WARNING: full background map failed for SCA {sca_num}: {exc}',
@@ -317,6 +324,7 @@ def phot_one_sca(uri, filename, *, phot_kwargs, bkg_kwargs=None, png_path=None,
         log('png saved')
 
         thumb = data[::2, ::2].astype(np.float32) if image_mosaic else None
+        stamp = data[::4, ::4].astype(np.float32) if image_mosaic else None
 
         # Strip full-resolution arrays before pickling the result back to the parent.
         # bkg_fit, data_sub, bkg_rms are each ~67 MB; they were only needed inside
@@ -334,6 +342,7 @@ def phot_one_sca(uri, filename, *, phot_kwargs, bkg_kwargs=None, png_path=None,
             'bkg_map': bkg_map,
             'bkg_map_full': bkg_map_full,
             'thumb': thumb,
+            'stamp': stamp,
             'conversion_megajanskys': conversion_megajanskys,
         }
     finally:
@@ -1139,6 +1148,7 @@ def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
     try:
         log('start')
 
+        data_dn = data  # keep DN/s copy for background maps
         if use_mjy and conversion_megajanskys is not None:
             data = data * conversion_megajanskys
 
@@ -1178,9 +1188,10 @@ def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
             superpixel_full = bkg_kwargs.get('superpixel_full')
             bkg_kwargs_filtered = {k: v for k, v in bkg_kwargs.items() if k != 'superpixel_full'}
 
+            # Background maps stay in DN/s regardless of MJy conversion on science data
             try:
                 bkg_map = background_map_one_sca(
-                    data, dq, data_sub=stats.get('data_sub'), quiet=quiet, **bkg_kwargs_filtered
+                    data_dn, dq, quiet=quiet, **bkg_kwargs_filtered
                 )
             except Exception as exc:
                 if not quiet:
@@ -1190,9 +1201,14 @@ def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
             # Also compute fine-resolution fitted background for bkg_mosaic_full.png
             if superpixel_full is not None:
                 try:
-                    bkg_fit = stats.get('bkg_fit')
-                    if bkg_fit is not None:
-                        bkg_map_full = bin_to_superpixels(bkg_fit, superpixel_full)
+                    bkg_map_full = background_map_one_sca(
+                        data_dn, dq,
+                        superpixel=superpixel_full,
+                        mask_sigma=bkg_kwargs_filtered.get('mask_sigma', 1.5),
+                        dilate_radius=bkg_kwargs_filtered.get('dilate_radius', 20),
+                        bkg_poly_degree=bkg_kwargs_filtered.get('bkg_poly_degree', 3),
+                        quiet=quiet,
+                    )
                 except Exception as exc:
                     print(f'[roman_phot] WARNING: full background map failed for SCA {sca_num}: {exc}',
                           file=sys.stderr)
@@ -1234,6 +1250,7 @@ def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
         log('png saved')
 
         thumb = data[::2, ::2].astype(np.float32) if image_mosaic else None
+        stamp = data[::4, ::4].astype(np.float32) if image_mosaic else None
         stats_slim = {k: v for k, v in stats.items()
                       if k not in ('bkg_fit', 'data_sub', 'bkg_rms')}
         log('return')
@@ -1246,6 +1263,7 @@ def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
             'bkg_map': bkg_map,
             'bkg_map_full': bkg_map_full,
             'thumb': thumb,
+            'stamp': stamp,
             'conversion_megajanskys': conversion_megajanskys,
         }
     finally:
@@ -1688,10 +1706,11 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
         sca_maps = {r['sca']: r['bkg_map'] for r in results}
         sca_maps_full = {r['sca']: r['bkg_map_full'] for r in results}
         save_mosaic_data(sca_maps, sca_maps_full, p(f'{exp_label}_mosaic_data.npz'), quiet=args.quiet)
+        # Background mosaics always in DN/s (maps computed before MJy conversion)
         mosaic_tasks.append((make_bkg_mosaic_png, (sca_maps, p(f'{exp_label}_bkg_mosaic.png')),
                              dict(superpixel=args.bkg_superpixel,
                                   title=exp_title,
-                                  unit=unit,
+                                  unit='DN/s',
                                   **meta_kwargs)))
 
         # Full focal-plane fitted background mosaic at fine resolution
@@ -1699,7 +1718,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                              dict(superpixel=args.bkg_superpixel_full,
                                   stretch_mode='percentile',
                                   title=exp_title,
-                                  unit=unit,
+                                  unit='DN/s',
                                   **meta_kwargs)))
 
         if tables:
@@ -1711,6 +1730,11 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
     if args.image_mosaic:
         sca_thumbs = {r['sca']: r['thumb'] for r in results}
         mosaic_tasks.append((make_image_mosaic_png, (sca_thumbs, p(f'{exp_label}_image_mosaic.png')),
+                             dict(title=exp_title,
+                                  unit=unit,
+                                  **meta_kwargs)))
+        sca_stamps = {r['sca']: r.get('stamp') for r in results}
+        mosaic_tasks.append((make_image_mosaic_png, (sca_stamps, p(f'{exp_label}_stamp_mosaic.png')),
                              dict(title=exp_title,
                                   unit=unit,
                                   **meta_kwargs)))
@@ -1757,6 +1781,14 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
             if os.path.lexists(img_link):
                 os.remove(img_link)
             os.symlink(img_target, img_link)
+
+            stamp_dir = os.path.join(program_dir, 'postage-stamp')
+            os.makedirs(stamp_dir, exist_ok=True)
+            stamp_link = os.path.join(stamp_dir, f'{exp_label}_stamp_mosaic.png')
+            stamp_target = os.path.join('..', exp_label, f'{exp_label}_stamp_mosaic.png')
+            if os.path.lexists(stamp_link):
+                os.remove(stamp_link)
+            os.symlink(stamp_target, stamp_link)
 
 
 def main():
@@ -1981,10 +2013,13 @@ def main():
 
         for exp_idx in exp_indices:
             exp = res.select(exp_idx)
-            exp_label = f'{exp.visit_id}_{exp.exposure:04d}'
+            element = (exp.optical_element or 'unknown').lower()
+            exp_label = f'{exp.visit_id}_{exp.exposure:04d}_{element}'
+            exp_time_s = float(exp.exposure_time) if exp.exposure_time is not None else None
+            exp_time_str = f'  {exp_time_s:.1f}s' if exp_time_s is not None else ''
             exp_title  = (f'WFI {exp.visit_id}  '
                           f'Exp: {exp.exposure:04d}  '
-                          f'{exp.optical_element or "?"}')
+                          f'{exp.optical_element or "?"}{exp_time_str}')
 
             # Extract program from visit_id (first 5 characters)
             program = exp.visit_id[:5]
@@ -2099,7 +2134,8 @@ def main():
 
     # Derive exposure label from the first filename: {visit_id}_{exposure_num}
     first_meta = parse_filename(pairs[0][1])
-    exp_label = f'{first_meta["visit_id"]}_{first_meta["exposure_num"]}'
+    element = first_meta['filter'].lower()
+    exp_label = f'{first_meta["visit_id"]}_{first_meta["exposure_num"]}_{element}'
     exp_title = (f'WFI {first_meta["visit_id"]}  '
                  f'Exp: {first_meta["exposure_num"]}  '
                  f'{first_meta["filter"]}')
@@ -2133,12 +2169,19 @@ def main():
     # --image-mosaic only: stream + decimate, skip all photometry
     if args.image_mosaic and not args.bkg_mosaic:
         thumbs = stream_image_mosaic(pairs, max_workers=args.workers, use_mjy=use_mjy)
+        img_unit = 'DN/s' if args.DN else 'MJy/sr'
         make_image_mosaic_png(
             thumbs, p(f'{exp_label}_image_mosaic.png'),
             title=exp_title,
-            unit='DN/s' if args.DN else 'MJy/sr',
+            unit=img_unit,
         )
-        # Create symlink in program-level image/ folder
+        stamps = {sca: t[::2, ::2] for sca, t in thumbs.items() if t is not None}
+        make_image_mosaic_png(
+            stamps, p(f'{exp_label}_stamp_mosaic.png'),
+            title=exp_title,
+            unit=img_unit,
+        )
+        # Create symlinks in program-level image/ and postage-stamp/ folders
         img_dir = os.path.join(program_dir, 'image')
         os.makedirs(img_dir, exist_ok=True)
         img_link = os.path.join(img_dir, f'{exp_label}_image_mosaic.png')
@@ -2146,6 +2189,13 @@ def main():
         if os.path.lexists(img_link):
             os.remove(img_link)
         os.symlink(img_target, img_link)
+        stamp_dir = os.path.join(program_dir, 'postage-stamp')
+        os.makedirs(stamp_dir, exist_ok=True)
+        stamp_link = os.path.join(stamp_dir, f'{exp_label}_stamp_mosaic.png')
+        stamp_target = os.path.join('..', exp_label, f'{exp_label}_stamp_mosaic.png')
+        if os.path.lexists(stamp_link):
+            os.remove(stamp_link)
+        os.symlink(stamp_target, stamp_link)
         return
 
     phot_kwargs = dict(
