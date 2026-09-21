@@ -646,8 +646,9 @@ def main():
                          '"_NNNN_" field in Roman filenames). Default: 1.')
     ap.add_argument('--sca', type=int, required=False, metavar='N',
                     help='SCA number to view (1-18). Required when using roman_mast query mode.')
-    ap.add_argument('--optical-element', default=None, metavar='ELEM',
-                    help='Filter name (e.g. F106, F129)')
+    ap.add_argument('--optical-element', '--filter', dest='optical_element',
+                    default=None, metavar='ELEM',
+                    help='Filter/optical element name (e.g. F106, F129)')
     ap.add_argument('--detector', default=None, metavar='NAME',
                     help='Detector name (e.g. WFI04)')
     ap.add_argument('--data-level', type=int, choices=[1, 2], default=2, metavar='N',
