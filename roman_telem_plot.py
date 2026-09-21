@@ -840,7 +840,7 @@ def _annotate_span_callouts(
     color_map = _program_color_map(spans)
 
     if label_fn is None:
-        label_fn = lambda s: s.label
+        label_fn = lambda s: s.label[:35]
 
     # Optionally deduplicate labels (rarely needed for CARs)
     if unique_only:
