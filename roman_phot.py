@@ -535,7 +535,7 @@ def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
 
 def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None,
                           exp_start=None, pitch=None, roll=None, quiet=False,
-                          unit='MJy/sr'):
+                          unit='MJy/sr', fig_w=14.0):
     """Render a WFI focal-plane image mosaic from decimated SCA thumbnails.
 
     Parameters
@@ -598,7 +598,6 @@ def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None
     y_hi = max(all_cy) + half + pad
 
     aspect = (x_hi - x_lo) / (y_hi - y_lo)
-    fig_w = 14.0
     fig_h = fig_w / aspect
     fig, ax = plt.subplots(figsize=(fig_w, fig_h), facecolor='#1a1a1a')
     ax.set_facecolor('#1a1a1a')
@@ -649,7 +648,7 @@ def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None
 
     # Title inside the plot area, lowered by ~100 pixels
     # Convert 100 pixels to data coordinates (approximate)
-    fig_dpi = 300
+    fig_dpi = round(300 * fig_w / 14.0)
     fig_height_inches = fig_h
     y_range = y_hi - y_lo
     offset_data = 100 / fig_dpi * y_range / fig_height_inches
@@ -692,7 +691,7 @@ def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None
 
     ax.axis('off')
     fig.tight_layout()
-    fig.savefig(out_path, dpi=300, facecolor=fig.get_facecolor())
+    fig.savefig(out_path, dpi=fig_dpi, facecolor=fig.get_facecolor())
     plt.close(fig)
     if not quiet:
         print(f'[roman_phot] image mosaic -> {out_path}', file=sys.stderr)
@@ -1737,6 +1736,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
         mosaic_tasks.append((make_image_mosaic_png, (sca_stamps, p(f'{exp_label}_stamp_mosaic.png')),
                              dict(title=exp_title,
                                   unit=unit,
+                                  fig_w=5.0,
                                   **meta_kwargs)))
 
     if mosaic_tasks:
@@ -2180,6 +2180,7 @@ def main():
             stamps, p(f'{exp_label}_stamp_mosaic.png'),
             title=exp_title,
             unit=img_unit,
+            fig_w=5.0,
         )
         # Create symlinks in program-level image/ and postage-stamp/ folders
         img_dir = os.path.join(program_dir, 'image')
