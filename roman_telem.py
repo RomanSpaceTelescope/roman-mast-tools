@@ -1111,13 +1111,17 @@ def _build_parser() -> argparse.ArgumentParser:
                           "new passes.")
     ice.add_argument("--ice-reference-pass", default=None, metavar="PASS_ID",
                      help="Pass (first 10 visit_id digits, e.g. 0103902001) to "
-                          "normalize %% change against (default: first pass of "
-                          "each segment).")
+                          "normalize %% change against (default: first non-warm-up "
+                          "pass of each segment).")
     ice.add_argument("--ice-reset-after", nargs="+", default=None, metavar="PASS",
                      help="Last pass before each RCS power cycle (pass number or "
                           "full pass id). Traces break there and each segment is "
                           "re-referenced to its first pass. Default: known resets "
                           "for program 1039 (after pass 11); 'none' disables.")
+    ice.add_argument("--ice-warmup-pass", nargs="+", default=None, metavar="PASS",
+                     help="Passes to plot (hollow markers) but never use as a "
+                          "reference. Default: known warm-up passes for program "
+                          "1039 (pass 1); 'none' disables.")
     ice.add_argument("--ice-no-title", action="store_true",
                      help="Omit the figure title (for captioned publication figures).")
 
@@ -1267,6 +1271,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             resets_after=(None if args.ice_reset_after is None
                           else [] if [r.lower() for r in args.ice_reset_after] == ["none"]
                           else args.ice_reset_after),
+            warmup_passes=(None if args.ice_warmup_pass is None
+                           else [] if [w.lower() for w in args.ice_warmup_pass] == ["none"]
+                           else args.ice_warmup_pass),
             title=not args.ice_no_title,
             max_retries=args.max_retries,
             retry_delay=args.retry_delay,

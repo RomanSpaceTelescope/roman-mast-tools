@@ -369,6 +369,13 @@ KNOWN_RCS_RESETS = {
     "0103902011": "RCS power cycle between passes 11 and 13 (2026-09-13/14)",
 }
 
+# Passes still plotted (hollow markers) but never used as a reference: the
+# first pass after RCS turn-on, where every LED state and both PDs sit off the
+# otherwise flat pre-reset level.  Override with --ice-warmup-pass.
+KNOWN_WARMUP_PASSES = {
+    "0103902001": "first pass of the program; PDs still settling",
+}
+
 
 def pass_number(pass_id: str) -> int:
     """'0103902011' -> 11 (the AAA field of the visit_id)."""
@@ -404,13 +411,15 @@ def missing_passes(pass_ids: Sequence[str]) -> List[int]:
 
 def summarize_steps(exp_stats: pd.DataFrame,
                     reference_pass: Optional[str] = None,
-                    resets_after: Sequence[str] = ()) -> pd.DataFrame:
+                    resets_after: Sequence[str] = (),
+                    warmup_passes: Sequence[str] = ()) -> pd.DataFrame:
     """Per-(pass, step, mnemonic) statistics and percent change relative to the
     same step in a reference pass.
 
     Passes are split into segments at each RCS reset (`resets_after` = the last
-    pass before a reset).  Every segment is referenced to its own first pass,
-    except the segment containing `reference_pass`, which uses that pass.
+    pass before a reset).  Every segment is referenced to its own first pass
+    that is not in `warmup_passes` (warm-up passes stay in the table, flagged
+    `warmup`), except the segment containing `reference_pass`, which uses it.
 
     A step with several exposures uses the sample-weighted mean of their
     medians; `std` is the in-exposure sample scatter (pooled) and `sem` its
@@ -449,10 +458,14 @@ def summarize_steps(exp_stats: pd.DataFrame,
     reset_nums = sorted(pass_number(p) for p in resets_after)
     ss["segment"] = [sum(pass_number(p) > r for r in reset_nums) for p in ss["pass_id"]]
 
+    ss["warmup"] = ss["pass_id"].isin(set(warmup_passes))
+
     refs = []
     for (mnem, step, seg), sub in ss.groupby(["mnemonic", "step", "segment"]):
         hit = sub[sub["pass_id"] == reference_pass] if reference_pass else sub.iloc[:0]
-        row = hit.iloc[0] if not hit.empty else sub.iloc[0]
+        usable = sub[~sub["warmup"]]
+        row = (hit.iloc[0] if not hit.empty
+               else usable.iloc[0] if not usable.empty else sub.iloc[0])
         refs.append({"mnemonic": mnem, "step": step, "segment": seg,
                      "ref_pass": row["pass_id"], "ref_median": row["median"]})
     ss = ss.merge(pd.DataFrame(refs), on=["mnemonic", "step", "segment"], how="left")
@@ -588,7 +601,12 @@ def plot_ice_trend(
                 st = style[m]
                 for _, seg in d.groupby("segment"):
                     ax.plot(seg["time"], seg["change_pct"], color=st["color"],
-                            marker=st["marker"], ms=2.8, lw=1.1, mew=0)
+                            lw=1.1, zorder=2)
+                    ok, wu = seg[~seg["warmup"]], seg[seg["warmup"]]
+                    ax.plot(ok["time"], ok["change_pct"], ls="none", color=st["color"],
+                            marker=st["marker"], ms=2.8, mew=0, zorder=3)
+                    ax.plot(wu["time"], wu["change_pct"], ls="none", color=st["color"],
+                            marker=st["marker"], ms=3.4, mew=0.9, mfc="white", zorder=3)
                 levels.append(f"{PD_LABELS.get(m, m)} {d['median'].median():.3f} V")
             ax.axhline(0, color="0.6", lw=0.6, zorder=0)
             for rt in reset_times:
@@ -624,8 +642,12 @@ def plot_ice_trend(
         if reset_times:
             handles.append(Line2D([], [], color="0.35", lw=0.8, ls=(0, (4, 3)),
                                   label="RCS power cycle"))
-        key.legend(handles=handles, loc="upper left", frameon=False,
-                   borderaxespad=0, handlelength=2.2)
+        if step_stats["warmup"].any():
+            handles.append(Line2D([], [], color="0.35", ls="none", marker="o",
+                                  ms=4, mew=0.9, mfc="white",
+                                  label="Warm-up pass (not a reference)"))
+        leg = key.legend(handles=handles, loc="upper left", frameon=False,
+                         borderaxespad=0, handlelength=2.2)
 
         ref_nums = sorted({pass_number(p) for p in step_stats["ref_pass"]})
         miss = missing_passes(step_stats["pass_id"].unique())
@@ -639,15 +661,19 @@ def plot_ice_trend(
         notes = [
             "Each point: median PD voltage during the exposure, relative",
             f"to the same LED state in {_passes(ref_nums)}"
-            + (" (first pass of each segment)." if len(ref_nums) > 1 else "."),
+            + (" (one per segment)." if len(ref_nums) > 1 else "."),
         ]
         if miss:
             notes.append(f"No data for {_passes(miss)}.")
         notes.append(f"Statistical errors ≤ {max_err:.1g} % (smaller than markers).")
         if any(st.startswith("band") for st in steps):
             notes.append("LED centers/FWHM measured at 200 K (RCS LEDP table).")
-        key.text(0.0, 0.0, "\n".join(notes), transform=key.transAxes,
-                 ha="left", va="bottom", fontsize=6.8, color="0.25", linespacing=1.45)
+        # Notes go directly under the legend (measured after a draw)
+        fig.canvas.draw()
+        leg_bottom = key.transAxes.inverted().transform(
+            (0, leg.get_window_extent().y0))[1]
+        key.text(0.0, leg_bottom - 0.06, "\n".join(notes), transform=key.transAxes,
+                 ha="left", va="top", fontsize=6.8, color="0.25", linespacing=1.45)
 
         if title:
             n_pass = step_stats["pass_id"].nunique()
@@ -686,6 +712,7 @@ def run_ice_trend(
     cache_dir: Optional[str] = None,
     reference_pass: Optional[str] = None,
     resets_after: Optional[Sequence[str]] = None,
+    warmup_passes: Optional[Sequence[str]] = None,
     title: bool = True,
     max_retries: int = 3,
     retry_delay: float = 1.0,
@@ -699,7 +726,7 @@ def run_ice_trend(
 
     `resets_after` lists the last pass before each RCS reset (full pass id or
     pass number); None uses KNOWN_RCS_RESETS for the default program, [] means
-    no resets.  If `output` is given, step stats go to that path and exposure
+    no resets.  `warmup_passes` works the same way with KNOWN_WARMUP_PASSES.  If `output` is given, step stats go to that path and exposure
     stats to `<stem>_exposures<ext>`.
     """
     passes = query_ice_passes(
@@ -731,14 +758,23 @@ def run_ice_trend(
     # Only resets inside the queried range split anything
     lo, hi = pass_number(known[0]), pass_number(known[-1])
     resets_after = [r for r in resets_after if lo <= pass_number(r) < hi]
+    if warmup_passes is None:
+        warmup_passes = list(KNOWN_WARMUP_PASSES) if program == DEFAULT_PROGRAM else []
+    else:
+        warmup_passes = _normalize_pass_ids(warmup_passes, known)
 
     step_stats = summarize_steps(exp_stats, reference_pass=reference_pass,
-                                 resets_after=resets_after)
+                                 resets_after=resets_after,
+                                 warmup_passes=warmup_passes)
 
     if verbose:
         if resets_after:
             print(f"\nRCS resets after pass(es): "
                   f"{', '.join(str(pass_number(r)) for r in resets_after)}")
+        wu = [w for w in warmup_passes if w in set(known)]
+        if wu:
+            print(f"Warm-up pass(es), not used as reference: "
+                  f"{', '.join(str(pass_number(w)) for w in wu)}")
         miss = missing_passes(known)
         if miss:
             print(f"Missing passes: {', '.join(map(str, miss))}")
