@@ -24,7 +24,9 @@ this module:
      each step relative to the same step in a reference pass.  RCS power
      cycles (KNOWN_RCS_RESETS / --ice-reset-after) split the series into
      segments, each referenced to its own first pass, and
-  5. plots one small panel per step with PD1/PD2 overlaid (journal-width,
+  5. plots one small panel per illumination state (dark, LED bands 1-6,
+     labeled with center wavelength and matching WFI filter from MAST's
+     `led` metadata) with PD1/PD2 overlaid (journal-width,
      vector output via .pdf/.svg).
 
 Invoked from the `roman-telem --ice-monitor` CLI flag, or from Python:
@@ -50,6 +52,20 @@ PD_LABELS = {
     "WFI_MCE_SRCS_PD2_V": "PD2",
 }
 
+# RCS LED package bands: band -> (matching WFI filter, measured center nm,
+# measured FWHM range nm), at 200 K.  Source: roman_technical_information,
+# data/WideFieldInstrument/RelativeCalibrationSystem/WFI_RCS_LEDP_centers_FWHM.ecsv
+# (last updated 2025-Aug-29).  MAST's `led` column and the telemetry
+# WFI_MCE_SRCS_BANK{1,2}SEL_LED{n} both number LEDs by this band.
+RCS_LED_BANDS = {
+    1: ("F062", 624, "618-627"),
+    2: ("F087", 853, "845-858"),
+    3: ("F106", 1039, "1021-1050"),
+    4: ("F129", 1270, "1241-1293"),
+    5: ("F158", 1481, "1448-1516"),
+    6: ("F184", 1670, "1622-1706"),
+}
+
 
 # ---------------------------------------------------------------------------
 # Pass / exposure windows from MAST
@@ -59,10 +75,14 @@ PD_LABELS = {
 class IceExposure:
     visit_id: str
     exposure: int
-    step: str                      # segment/observation/visit within the pass
+    step: str                      # illumination state: 'dark', 'band1'..'band6'
+                                   # (or observation key if MAST has no LED info)
+    observation: str               # segment/observation/visit within the pass
     optical_element: Optional[str]
     start: pd.Timestamp
     end: pd.Timestamp
+    led: Optional[int] = None      # RCS LED band from MAST (None for darks)
+    exposure_type: Optional[str] = None
 
 
 @dataclass
@@ -90,6 +110,44 @@ def _split_visit_id(visit_id: str) -> Tuple[str, str]:
     """PPPPPCCAAASSSOOOVVV -> (pass_id 'PPPPPCCAAA', step 'SSS.OOO.VVV')."""
     v = str(visit_id)
     return v[:10], f"{v[10:13]}.{v[13:16]}.{v[16:19]}"
+
+
+def _query_led_states(program, detector, token, server, verbose) -> dict:
+    """{(visit_id, start rounded to 1 s): (led, exposure_type)} from MAST.
+
+    `led` / `exposure_type` aren't carried on roman_mast.Exposure, so this is
+    one extra metadata query.  Returns {} (labels fall back to observation
+    numbers) if it fails."""
+    import roman_mast
+    try:
+        m = roman_mast.connect(token=token, server=server)
+        kw = {"program": program}
+        if detector:
+            kw["detector"] = detector
+        tab = m.query_criteria(**kw, select_cols=[
+            "visit_id", "exposure_start_time", "led", "exposure_type"])
+    except Exception as e:
+        if verbose:
+            print(f"⚠ Could not query MAST LED metadata ({e}); "
+                  f"labeling steps by observation number.")
+        return {}
+    out = {}
+    for row in tab:
+        led = row["led"]
+        try:
+            led = int(led)
+        except (TypeError, ValueError):
+            led = None
+        key = (str(row["visit_id"]),
+               _naive(str(row["exposure_start_time"])).round("1s"))
+        out[key] = (led, str(row["exposure_type"]))
+    return out
+
+
+def _state_key(led: Optional[int], exposure_type: Optional[str]) -> str:
+    if led is None or "DARK" in (exposure_type or "").upper():
+        return "dark"
+    return f"band{led}"
 
 
 def query_ice_passes(
@@ -121,6 +179,8 @@ def query_ice_passes(
         server=server,
     )
 
+    leds = _query_led_states(program, detector, token, server, verbose)
+
     t_lo = _naive(start) if start is not None else None
     t_hi = _naive(end) if end is not None else None
 
@@ -132,15 +192,20 @@ def query_ice_passes(
         t0, t1 = _naive(win[0]), _naive(win[1])
         if (t_lo is not None and t1 < t_lo) or (t_hi is not None and t0 > t_hi):
             continue
-        pass_id, step = _split_visit_id(exp.visit_id)
+        pass_id, obs = _split_visit_id(exp.visit_id)
+        led_info = leds.get((str(exp.visit_id), t0.round("1s")))
+        led, etype = led_info if led_info else (None, None)
         p = passes.setdefault(pass_id, IcePass(pass_id=pass_id))
         p.exposures.append(IceExposure(
             visit_id=str(exp.visit_id),
             exposure=int(exp.exposure),
-            step=step,
+            step=_state_key(led, etype) if led_info else obs,
+            observation=obs,
             optical_element=getattr(exp, "optical_element", None),
             start=t0,
             end=t1,
+            led=led,
+            exposure_type=etype,
         ))
 
     out = sorted(passes.values(), key=lambda p: p.start)
@@ -279,6 +344,9 @@ def summarize_exposures(samples: pd.DataFrame,
                 rows.append({
                     "pass_id": p.pass_id,
                     "step": e.step,
+                    "observation": e.observation,
+                    "led": e.led,
+                    "exposure_type": e.exposure_type,
                     "visit_id": e.visit_id,
                     "exposure": e.exposure,
                     "optical_element": e.optical_element,
@@ -357,6 +425,8 @@ def summarize_steps(exp_stats: pd.DataFrame,
         std = float(np.sqrt(np.nansum(g["std"] ** 2 * w) / w.sum()))
         rows.append({
             "pass_id": pid, "step": step, "mnemonic": mnem,
+            "observation": ",".join(sorted(set(g["observation"]))),
+            "exposure_type": ",".join(sorted(set(map(str, g["exposure_type"])))),
             "start": g["start"].min(),
             "end": g["end"].max(),
             "n_exposures": len(g),
@@ -388,18 +458,46 @@ def summarize_steps(exp_stats: pd.DataFrame,
     ss = ss.merge(pd.DataFrame(refs), on=["mnemonic", "step", "segment"], how="left")
     ss["change_pct"] = 100.0 * (ss["median"] / ss["ref_median"] - 1.0)
     ss["change_pct_sem"] = 100.0 * ss["sem"] / ss["ref_median"]
-    return ss
+    return add_band_columns(ss)
 
 
 # ---------------------------------------------------------------------------
 # Plot
 # ---------------------------------------------------------------------------
 
-def _step_labels(steps: Sequence[str]) -> dict:
-    """'001.003.001' -> 'Step 3' when segment/visit never vary, else full key."""
-    parts = [s.split(".") for s in steps]
-    simple = len({p[0] for p in parts}) == 1 and len({p[2] for p in parts}) == 1
-    return {s: (f"Step {int(p[1])}" if simple else s) for s, p in zip(steps, parts)}
+def _step_order(step: str):
+    """Dark first, then LED bands by wavelength, then anything else."""
+    if step == "dark":
+        return (0, 0, step)
+    if step.startswith("band") and step[4:].isdigit():
+        return (1, int(step[4:]), step)
+    return (2, 0, step)
+
+
+def step_label(step: str) -> Tuple[str, str]:
+    """(bold panel title, detail) for a step key, e.g.
+    ('Band 3 · 1039 nm', 'F106, FWHM 1021-1050 nm')."""
+    if step == "dark":
+        return "Dark", "no LED"
+    if step.startswith("band") and step[4:].isdigit():
+        band = int(step[4:])
+        if band in RCS_LED_BANDS:
+            filt, center, fwhm = RCS_LED_BANDS[band]
+            return f"Band {band} · {center} nm", f"{filt} · FWHM {fwhm.replace('-', '–')} nm"
+        return f"Band {band}", ""
+    parts = step.split(".")          # observation-key fallback
+    return (f"Obs {int(parts[1])}" if len(parts) == 3 else step), ""
+
+
+def add_band_columns(step_stats: pd.DataFrame) -> pd.DataFrame:
+    """Add led_band / band_filter / band_center_nm columns from `step`."""
+    band = step_stats["step"].str.extract(r"^band(\d+)$")[0].astype("Int64")
+    step_stats["led_band"] = band
+    step_stats["band_filter"] = band.map(
+        lambda b: RCS_LED_BANDS[b][0] if pd.notna(b) and b in RCS_LED_BANDS else None)
+    step_stats["band_center_nm"] = band.map(
+        lambda b: RCS_LED_BANDS[b][1] if pd.notna(b) and b in RCS_LED_BANDS else None)
+    return step_stats
 
 
 # PD identity: color (categorical slots 1-2) + marker, so it survives
@@ -456,8 +554,7 @@ def plot_ice_trend(
 
     mnems = list(dict.fromkeys(sorted(step_stats["mnemonic"])))
     style = {m: _PD_STYLE[i % len(_PD_STYLE)] for i, m in enumerate(mnems)}
-    steps = sorted(step_stats["step"].unique())
-    labels = _step_labels(steps)
+    steps = sorted(step_stats["step"].unique(), key=_step_order)
 
     # Reset marker times: midway between the last pass before and first after
     pass_t = step_stats.groupby("pass_id")["time"].agg(["min", "max"]).sort_index()
@@ -475,7 +572,7 @@ def plot_ice_trend(
 
     with plt.rc_context(_PUB_RC):
         fig, axes = plt.subplots(
-            nrows, ncols, figsize=(7.2, 1.5 * nrows + (0.55 if title else 0.15)),
+            nrows, ncols, figsize=(7.2, 1.62 * nrows + (0.55 if title else 0.15)),
             sharex=True, sharey=True, squeeze=False, layout="constrained",
         )
         flat = list(axes.flat)
@@ -496,8 +593,12 @@ def plot_ice_trend(
             ax.axhline(0, color="0.6", lw=0.6, zorder=0)
             for rt in reset_times:
                 ax.axvline(rt, color="0.35", lw=0.8, ls=(0, (4, 3)), zorder=0)
-            ax.set_title(labels[s], loc="left", fontweight="bold", pad=3)
-            ax.text(1.0, 1.0, "  ·  ".join(levels), transform=ax.transAxes,
+            head, detail = step_label(s)
+            ax.set_title(head, loc="left", fontweight="bold", pad=11)
+            if detail:
+                ax.text(0.0, 1.015, detail, transform=ax.transAxes,
+                        ha="left", va="bottom", fontsize=6.5, color="0.35")
+            ax.text(1.0, 1.015, "  ·  ".join(levels), transform=ax.transAxes,
                     ha="right", va="bottom", fontsize=6.5, color="0.35")
             ax.grid(True, axis="y", color="0.9", lw=0.5)
             if i % ncols == 0:
@@ -536,13 +637,15 @@ def plot_ice_trend(
             return f"passes {', '.join(nums[:-1])} and {nums[-1]}"
 
         notes = [
-            "Each point: median PD voltage during the step's exposure,",
-            f"relative to the same step in {_passes(ref_nums)}"
+            "Each point: median PD voltage during the exposure, relative",
+            f"to the same LED state in {_passes(ref_nums)}"
             + (" (first pass of each segment)." if len(ref_nums) > 1 else "."),
         ]
         if miss:
             notes.append(f"No data for {_passes(miss)}.")
         notes.append(f"Statistical errors ≤ {max_err:.1g} % (smaller than markers).")
+        if any(st.startswith("band") for st in steps):
+            notes.append("LED centers/FWHM measured at 200 K (RCS LEDP table).")
         key.text(0.0, 0.0, "\n".join(notes), transform=key.transAxes,
                  ha="left", va="bottom", fontsize=6.8, color="0.25", linespacing=1.45)
 
