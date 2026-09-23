@@ -687,7 +687,12 @@ def make_aperture_correction(filter_name, detector_name, aperture_radius_pix,
 
     from concurrent.futures import ThreadPoolExecutor, as_completed
     tasks = [(j, i) for j in range(grid_size) for i in range(grid_size)]
-    n_workers = min(len(tasks), (os.cpu_count() or 4))
+    # This function is typically called from inside a per-SCA subprocess of
+    # roman-phot, so nesting os.cpu_count() threads here would oversubscribe
+    # CPU + RAM (each thread holds a full stpsf.WFI + FFT buffer). Default to
+    # a small number; allow override via env var.
+    n_workers = int(os.environ.get('ROMAN_APCORR_THREADS', '2'))
+    n_workers = max(1, min(n_workers, len(tasks)))
     with ThreadPoolExecutor(max_workers=n_workers) as pool:
         for fut in as_completed([pool.submit(_one_point, t) for t in tasks]):
             j, i, x, y, ee_val = fut.result()
