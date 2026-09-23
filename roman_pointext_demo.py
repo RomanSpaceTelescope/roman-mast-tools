@@ -438,7 +438,8 @@ def merge_passes(src_p, src_e, match_radius=MATCH_RADIUS_PIX):
         ext_only['detected_in'] = np.array(['ext'] * len(ext_only))
         # Make column sets compatible: keep intersection
         common_cols = [c for c in merged.colnames if c in ext_only.colnames]
-        merged = vstack([merged[common_cols], ext_only[common_cols]])
+        merged = vstack([merged[common_cols], ext_only[common_cols]],
+                        metadata_conflicts='silent')
 
     return merged
 
