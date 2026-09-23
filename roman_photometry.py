@@ -23,6 +23,9 @@ from astropy.table import Table, vstack
 from astropy.coordinates import SkyCoord
 from astropy import units as u
 
+import photutils as _photutils
+_photutils.future_column_names = True
+
 from photutils.aperture import (
     CircularAperture, CircularAnnulus,
     aperture_photometry, ApertureStats,
@@ -401,21 +404,11 @@ def detect_sources_segmentation(data_sub, bkg_rms, bad_mask=None,
     if 'segment_flux' in tbl.colnames:
         tbl.rename_column('segment_flux', 'flux')
 
-    # photutils 3.0 renamed semimajor_sigma -> semimajor_axis. Support both.
-    _acol = 'semimajor_sigma' if 'semimajor_sigma' in tbl.colnames else (
-            'semimajor_axis' if 'semimajor_axis' in tbl.colnames else None)
-    _bcol = 'semiminor_sigma' if 'semiminor_sigma' in tbl.colnames else (
-            'semiminor_axis' if 'semiminor_axis' in tbl.colnames else None)
-    if _acol and _bcol:
-        a = np.asarray(tbl[_acol]).astype(float)
-        b = np.asarray(tbl[_bcol]).astype(float)
+    if 'semimajor_axis' in tbl.colnames and 'semiminor_axis' in tbl.colnames:
+        a = np.asarray(tbl['semimajor_axis']).astype(float)
+        b = np.asarray(tbl['semiminor_axis']).astype(float)
         tbl['elongation']  = a / np.maximum(b, 1e-6)
         tbl['ellipticity'] = 1.0 - b / np.maximum(a, 1e-6)
-        # Normalize the column names downstream code expects.
-        if _acol != 'semimajor_sigma':
-            tbl['semimajor_sigma'] = a
-        if _bcol != 'semiminor_sigma':
-            tbl['semiminor_sigma'] = b
 
     if 'flux' in tbl.colnames:
         tbl.sort('flux', reverse=True)

@@ -474,15 +474,8 @@ def compute_morphology(merged, data_sub, bad_mask, fwhm_pix=FWHM_POINT_PIX):
         except AttributeError:
             return np.asarray(c, dtype=float)
 
-    # ---- Ellipticity ----
-    # photutils renamed semimajor_sigma -> semimajor_axis in 3.0
-    # (both are the 1-sigma standard deviation along the axis).
-    a = _col('semimajor_sigma')
-    if a is None or not np.any(np.isfinite(a)):
-        a = _col('semimajor_axis')
-    b = _col('semiminor_sigma')
-    if b is None or not np.any(np.isfinite(b)):
-        b = _col('semiminor_axis')
+    a = _col('semimajor_axis')
+    b = _col('semiminor_axis')
     if a is not None and b is not None and np.any(np.isfinite(a)):
         e = 1.0 - b / np.maximum(a, 1e-6)
         e = np.where(np.isfinite(e), e, 0.0)
@@ -529,6 +522,13 @@ def compute_morphology(merged, data_sub, bad_mask, fwhm_pix=FWHM_POINT_PIX):
     core_r    = max(0.5 * fwhm_pix, 1.0)      # inner aperture
     ann_in    = fwhm_pix                       # annulus inner
     ann_out   = 2.0 * fwhm_pix                 # annulus outer
+
+    # Enforce a minimum aperture size so concentration is physically meaningful
+    # even when fwhm_pix is small (e.g. the 1.5 px detection kernel).
+    # Roman WFI pixels are ~0.11 arcsec; a real PSF core needs at least 2 px.
+    core_r = max(core_r, 2.0)
+    ann_in = max(ann_in, core_r + 0.5)
+    ann_out = max(ann_out, ann_in + 2.0)
 
     ap_core = CircularAperture(positions, r=core_r)
     ap_ring = CircularAnnulus(positions, r_in=ann_in, r_out=ann_out)
@@ -807,13 +807,12 @@ def plot_detection_overview(data_sub, merged, points_phot, ext_phot,
                    s=40, facecolors='none', edgecolors='cyan',
                    lw=0.8, label=f"point ({len(points_phot)})")
     if len(ext_phot) > 0:
-        # Draw ellipses sized by 2*semimajor_sigma if available
         xs = np.asarray(ext_phot['x_centroid'])
         ys = np.asarray(ext_phot['y_centroid'])
-        if 'semimajor_sigma' in ext_phot.colnames:
-            a = np.asarray(ext_phot['semimajor_sigma']).astype(float)
-            b = (np.asarray(ext_phot['semiminor_sigma']).astype(float)
-                 if 'semiminor_sigma' in ext_phot.colnames else a)
+        if 'semimajor_axis' in ext_phot.colnames:
+            a = np.asarray(ext_phot['semimajor_axis']).astype(float)
+            b = (np.asarray(ext_phot['semiminor_axis']).astype(float)
+                 if 'semiminor_axis' in ext_phot.colnames else a)
             pa = (np.asarray(ext_phot['orientation']).astype(float)
                   if 'orientation' in ext_phot.colnames else np.zeros_like(a))
             for xi, yi, ai, bi, pai in zip(xs, ys, a, b, pa):
@@ -976,15 +975,11 @@ def show_interactive(data_sub, residual, merged, points_phot, ext_phot,
     if len(ext_phot) > 0:
         xs = np.asarray(ext_phot['x_centroid']).astype(float)
         ys = np.asarray(ext_phot['y_centroid']).astype(float)
-        if 'semimajor_sigma' in ext_phot.colnames:
-            a = np.asarray(ext_phot['semimajor_sigma']).astype(float)
-        elif 'semimajor_axis' in ext_phot.colnames:
+        if 'semimajor_axis' in ext_phot.colnames:
             a = np.asarray(ext_phot['semimajor_axis']).astype(float)
         else:
             a = np.full(len(ext_phot), 3.0)
-        if 'semiminor_sigma' in ext_phot.colnames:
-            b = np.asarray(ext_phot['semiminor_sigma']).astype(float)
-        elif 'semiminor_axis' in ext_phot.colnames:
+        if 'semiminor_axis' in ext_phot.colnames:
             b = np.asarray(ext_phot['semiminor_axis']).astype(float)
         else:
             b = a
