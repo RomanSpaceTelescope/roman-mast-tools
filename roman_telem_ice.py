@@ -20,8 +20,9 @@ this module:
   2. queries the EDB *only* inside each pass window (plus a small pad),
      optionally caching each pass on disk,
   3. keeps the PD samples that fall inside an exposure, and
-  4. reduces them to per-(pass, step) statistics with the percent change of
-     each step relative to the same step in a reference pass.  RCS power
+  4. reduces them to per-(pass, step) statistics, subtracts each pass's
+     dark from its LED steps, and computes the percent change of each step
+     relative to the same step in a reference pass.  RCS power
      cycles (KNOWN_RCS_RESETS / --ice-reset-after) split the series into
      segments, each referenced to its own first pass, and
   5. plots one small panel per illumination state (dark, LED bands 1-6,
@@ -412,7 +413,8 @@ def missing_passes(pass_ids: Sequence[str]) -> List[int]:
 def summarize_steps(exp_stats: pd.DataFrame,
                     reference_pass: Optional[str] = None,
                     resets_after: Sequence[str] = (),
-                    warmup_passes: Sequence[str] = ()) -> pd.DataFrame:
+                    warmup_passes: Sequence[str] = (),
+                    dark_subtract: bool = True) -> pd.DataFrame:
     """Per-(pass, step, mnemonic) statistics and percent change relative to the
     same step in a reference pass.
 
@@ -421,9 +423,16 @@ def summarize_steps(exp_stats: pd.DataFrame,
     that is not in `warmup_passes` (warm-up passes stay in the table, flagged
     `warmup`), except the segment containing `reference_pass`, which uses it.
 
+    If `dark_subtract` (default), each LED step's signal is its median minus
+    the same PD's dark median from the same pass (`signal`, `dark_median`,
+    `dark_pass`; the nearest pass in time if a pass has no dark), and the
+    percent change is of that net signal.  The dark step itself is trended
+    raw.  Without a dark step, or with dark_subtract=False, `signal` is the
+    raw median.
+
     A step with several exposures uses the sample-weighted mean of their
     medians; `std` is the in-exposure sample scatter (pooled) and `sem` its
-    standard error."""
+    standard error (dark SEM added in quadrature when subtracting)."""
     if exp_stats.empty:
         return pd.DataFrame()
 
@@ -460,6 +469,27 @@ def summarize_steps(exp_stats: pd.DataFrame,
 
     ss["warmup"] = ss["pass_id"].isin(set(warmup_passes))
 
+    # Per-pass dark subtraction for LED steps
+    ss["signal"] = ss["median"]
+    ss["signal_sem"] = ss["sem"]
+    ss["dark_median"] = np.nan
+    ss["dark_pass"] = None
+    darks = ss[ss["step"] == "dark"]
+    if dark_subtract and not darks.empty:
+        is_led = ss["step"] != "dark"
+        for mnem, dk in darks.groupby("mnemonic"):
+            dk = dk.sort_values("time")
+            sel = is_led & (ss["mnemonic"] == mnem)
+            for i in ss.index[sel]:
+                same = dk[dk["pass_id"] == ss.at[i, "pass_id"]]
+                d = same.iloc[0] if not same.empty else \
+                    dk.iloc[(dk["time"] - ss.at[i, "time"]).abs().argmin()]
+                ss.at[i, "dark_median"] = d["median"]
+                ss.at[i, "dark_pass"] = d["pass_id"]
+                ss.at[i, "signal"] = ss.at[i, "median"] - d["median"]
+                ss.at[i, "signal_sem"] = float(np.hypot(ss.at[i, "sem"], d["sem"]))
+    ss["dark_subtracted"] = ss["dark_median"].notna()
+
     refs = []
     for (mnem, step, seg), sub in ss.groupby(["mnemonic", "step", "segment"]):
         hit = sub[sub["pass_id"] == reference_pass] if reference_pass else sub.iloc[:0]
@@ -467,10 +497,10 @@ def summarize_steps(exp_stats: pd.DataFrame,
         row = (hit.iloc[0] if not hit.empty
                else usable.iloc[0] if not usable.empty else sub.iloc[0])
         refs.append({"mnemonic": mnem, "step": step, "segment": seg,
-                     "ref_pass": row["pass_id"], "ref_median": row["median"]})
+                     "ref_pass": row["pass_id"], "ref_signal": row["signal"]})
     ss = ss.merge(pd.DataFrame(refs), on=["mnemonic", "step", "segment"], how="left")
-    ss["change_pct"] = 100.0 * (ss["median"] / ss["ref_median"] - 1.0)
-    ss["change_pct_sem"] = 100.0 * ss["sem"] / ss["ref_median"]
+    ss["change_pct"] = 100.0 * (ss["signal"] / ss["ref_signal"] - 1.0)
+    ss["change_pct_sem"] = 100.0 * ss["signal_sem"] / ss["ref_signal"]
     return add_band_columns(ss)
 
 
@@ -658,11 +688,20 @@ def plot_ice_trend(
                 return f"pass {nums[0]}"
             return f"passes {', '.join(nums[:-1])} and {nums[-1]}"
 
-        notes = [
-            "Each point: median PD voltage during the exposure, relative",
-            f"to the same LED state in {_passes(ref_nums)}"
-            + (" (one per segment)." if len(ref_nums) > 1 else "."),
-        ]
+        if step_stats["dark_subtracted"].any():
+            notes = [
+                "LED panels: median PD voltage during the exposure minus",
+                f"the same pass's dark, relative to {_passes(ref_nums)}"
+                + (" (one per" if len(ref_nums) > 1 else "."),
+            ] + (["RCS segment)."] if len(ref_nums) > 1 else []) + [
+                "Dark panel: raw dark voltage, same references.",
+            ]
+        else:
+            notes = [
+                "Each point: median PD voltage during the exposure, relative",
+                f"to the same LED state in {_passes(ref_nums)}"
+                + (" (one per segment)." if len(ref_nums) > 1 else "."),
+            ]
         if miss:
             notes.append(f"No data for {_passes(miss)}.")
         notes.append(f"Statistical errors ≤ {max_err:.1g} % (smaller than markers).")
@@ -713,6 +752,7 @@ def run_ice_trend(
     reference_pass: Optional[str] = None,
     resets_after: Optional[Sequence[str]] = None,
     warmup_passes: Optional[Sequence[str]] = None,
+    dark_subtract: bool = True,
     title: bool = True,
     max_retries: int = 3,
     retry_delay: float = 1.0,
@@ -765,7 +805,8 @@ def run_ice_trend(
 
     step_stats = summarize_steps(exp_stats, reference_pass=reference_pass,
                                  resets_after=resets_after,
-                                 warmup_passes=warmup_passes)
+                                 warmup_passes=warmup_passes,
+                                 dark_subtract=dark_subtract)
 
     if verbose:
         if resets_after:
@@ -779,8 +820,8 @@ def run_ice_trend(
         if miss:
             print(f"Missing passes: {', '.join(map(str, miss))}")
         latest = step_stats.sort_values("time").groupby(["mnemonic", "step"]).tail(1)
-        cols = ["mnemonic", "step", "ref_pass", "ref_median",
-                "pass_id", "median", "change_pct"]
+        cols = ["mnemonic", "step", "ref_pass", "ref_signal",
+                "pass_id", "signal", "change_pct"]
         print("\nLatest pass vs. reference, per step:")
         print(latest[cols].sort_values(["mnemonic", "step"])
               .to_string(index=False, float_format="%.5g"))

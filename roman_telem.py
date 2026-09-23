@@ -1122,6 +1122,9 @@ def _build_parser() -> argparse.ArgumentParser:
                      help="Passes to plot (hollow markers) but never use as a "
                           "reference. Default: known warm-up passes for program "
                           "1039 (pass 1); 'none' disables.")
+    ice.add_argument("--ice-no-dark-sub", action="store_true",
+                     help="Trend raw LED PD voltages instead of subtracting the "
+                          "same pass's dark PD level (default: subtract).")
     ice.add_argument("--ice-no-title", action="store_true",
                      help="Omit the figure title (for captioned publication figures).")
 
@@ -1274,6 +1277,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             warmup_passes=(None if args.ice_warmup_pass is None
                            else [] if [w.lower() for w in args.ice_warmup_pass] == ["none"]
                            else args.ice_warmup_pass),
+            dark_subtract=not args.ice_no_dark_sub,
             title=not args.ice_no_title,
             max_retries=args.max_retries,
             retry_delay=args.retry_delay,
