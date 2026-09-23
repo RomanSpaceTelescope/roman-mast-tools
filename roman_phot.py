@@ -1022,7 +1022,7 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
 def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
                         pct_lo=2, pct_hi=98, stretch_mode='symmetric',
                         ra=None, dec=None, exp_start=None, pitch=None, roll=None, quiet=False,
-                        unit='MJy/sr'):
+                        unit='MJy/sr', dpi=None):
     """Render a WFI focal-plane background mosaic and save to a PNG.
 
     Parameters
@@ -1217,10 +1217,10 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
 
     # Title inside the plot area, lowered by ~100 pixels (same as image mosaic)
     # Convert 100 pixels to data coordinates
-    fig_dpi = 300
+    fig_dpi = dpi if dpi is not None else 300
     fig_height_inches = fig_h
     y_range = y_hi - y_lo
-    offset_data = 100 / fig_dpi * y_range / fig_height_inches
+    offset_data = 100 / 300 * y_range / fig_height_inches
     ax.text(0.5 * (x_hi + x_lo), y_hi - offset_data,
             title_text,
             color='white', fontsize=12, ha='center', va='top',
@@ -1228,7 +1228,7 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
 
     ax.axis('off')
     fig.tight_layout()
-    fig.savefig(out_path, dpi=300, facecolor=fig.get_facecolor())
+    fig.savefig(out_path, dpi=fig_dpi, facecolor=fig.get_facecolor())
     plt.close(fig)
     if not quiet:
         print(f'[roman_phot] background mosaic -> {out_path}', file=sys.stderr)
@@ -2193,6 +2193,21 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                                   unit='DN/s',
                                   **meta_kwargs)))
 
+        # Postage-stamp versions of the coarse bkg mosaics (dpi=75, quick-view)
+        mosaic_tasks.append((make_bkg_mosaic_png, (sca_maps_fit, p(f'{exp_label}_bkg_stamp_fit.png')),
+                             dict(superpixel=args.bkg_superpixel,
+                                  stretch_mode='percentile',
+                                  title=f'{exp_title} — fitted background',
+                                  unit='DN/s',
+                                  dpi=75,
+                                  **meta_kwargs)))
+        mosaic_tasks.append((make_bkg_mosaic_png, (sca_maps_residual, p(f'{exp_label}_bkg_stamp_residual.png')),
+                             dict(superpixel=args.bkg_superpixel,
+                                  title=f'{exp_title} — background residual',
+                                  unit='DN/s',
+                                  dpi=75,
+                                  **meta_kwargs)))
+
         if tables:
             # Prefer point_sources.csv (has x/y cols) for the dot mosaic; fall back to combined
             _dot_src = (p(f'{exp_label}_point_sources.csv')
@@ -2245,6 +2260,17 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
             for suffix in ('fit', 'residual'):
                 fname = f'{exp_label}_bkg_mosaic_{suffix}.png'
                 lnk = os.path.join(bkg_coarse_dir, fname)
+                tgt = os.path.join('..', '..', exp_label, fname)
+                if os.path.lexists(lnk):
+                    os.remove(lnk)
+                os.symlink(tgt, lnk)
+
+            # postage-stamp bkg mosaics
+            bkg_stamp_dir = os.path.join(bkg_dir, 'postage-stamp')
+            os.makedirs(bkg_stamp_dir, exist_ok=True)
+            for suffix in ('fit', 'residual'):
+                fname = f'{exp_label}_bkg_stamp_{suffix}.png'
+                lnk = os.path.join(bkg_stamp_dir, fname)
                 tgt = os.path.join('..', '..', exp_label, fname)
                 if os.path.lexists(lnk):
                     os.remove(lnk)
@@ -2427,11 +2453,24 @@ def main():
                 stretch_mode='percentile',
                 title=f'WFI {exp_label} — fitted background',
             )
+            make_bkg_mosaic_png(
+                sca_maps_fit, os.path.join(out_dir, f'{exp_label}_bkg_stamp_fit.png'),
+                superpixel=args.bkg_superpixel,
+                stretch_mode='percentile',
+                title=f'WFI {exp_label} — fitted background',
+                dpi=75,
+            )
         if sca_maps_residual:
             make_bkg_mosaic_png(
                 sca_maps_residual, os.path.join(out_dir, f'{exp_label}_bkg_mosaic_residual.png'),
                 superpixel=args.bkg_superpixel,
                 title=f'WFI {exp_label} — background residual',
+            )
+            make_bkg_mosaic_png(
+                sca_maps_residual, os.path.join(out_dir, f'{exp_label}_bkg_stamp_residual.png'),
+                superpixel=args.bkg_superpixel,
+                title=f'WFI {exp_label} — background residual',
+                dpi=75,
             )
         if sca_maps_full_fit:
             make_bkg_mosaic_png(
