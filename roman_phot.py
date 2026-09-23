@@ -638,7 +638,6 @@ def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
     None if the image is too small.
     """
     from astropy.stats import sigma_clipped_stats
-    from astropy.modeling import models, fitting
     from astropy.convolution import Gaussian2DKernel, convolve
     from photutils.segmentation import detect_sources
     from scipy.ndimage import binary_dilation, generate_binary_structure, iterate_structure
@@ -647,19 +646,13 @@ def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
     mask = (dq != 0) if dq is not None else np.zeros_like(data, dtype=bool)
 
     if data_sub is None:
-        # Polynomial background fit (same logic as run_aperture_photometry)
-        poly_init = models.Polynomial2D(degree=bkg_poly_degree)
-        fitter = fitting.LinearLSQFitter()
-        ds = 4
-        y_ds, x_ds = np.mgrid[0:ny:ds, 0:nx:ds]
-        valid = ~mask[::ds, ::ds]
-        if np.any(valid):
-            data_ds = data[::ds, ::ds]
-            poly = fitter(poly_init, x_ds[valid], y_ds[valid], data_ds[valid])
-            y_full, x_full = np.mgrid[:ny, :nx]
-            bkg_fit = poly(x_full, y_full)
-        else:
-            bkg_fit = np.zeros_like(data, dtype=float)
+        # Mesh-based Background2D handles arbitrary large-scale structure
+        # (stray light, gradients) that a global 2D polynomial can't follow.
+        from roman_photometry import fit_background_iterative
+        bkg, _bkg_rms, _src_mask = fit_background_iterative(
+            data, bad_mask=mask, box_size=128, filter_size=5,
+        )
+        bkg_fit = np.asarray(bkg.background, dtype=float)
         data_sub = data - bkg_fit
 
     # RMS of background residual (sigma-clipped, excluding bad pixels)
