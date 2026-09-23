@@ -172,6 +172,30 @@ def load_config(quiet=False):
 # Per-SCA photometry
 # ---------------------------------------------------------------------------
 
+def _add_radec(tbl, wcs_hdr):
+    """Add ra/dec columns to a source table using a FITS SIP WCS header.
+
+    Looks for pixel coordinates in x/y (point sources) or
+    x_centroid/y_centroid (extended sources).  Skips silently if the
+    table is empty, the WCS is None, or the columns are absent.
+    """
+    if tbl is None or len(tbl) == 0 or wcs_hdr is None:
+        return
+    from astropy.wcs import WCS
+    xcol = next((c for c in ('x', 'x_centroid', 'x_center') if c in tbl.colnames), None)
+    ycol = next((c for c in ('y', 'y_centroid', 'y_center') if c in tbl.colnames), None)
+    if xcol is None or ycol is None:
+        return
+    try:
+        wcs = WCS(wcs_hdr)
+        x = np.asarray(tbl[xcol], dtype=float)
+        y = np.asarray(tbl[ycol], dtype=float)
+        sky = wcs.pixel_to_world(x, y)
+        tbl['ra']  = np.asarray(sky.ra.deg,  dtype=float)
+        tbl['dec'] = np.asarray(sky.dec.deg, dtype=float)
+    except Exception:
+        pass
+
 def _run_legacy_photometry(data, dq, phot_kwargs):
     """Run the old DAOStarFinder + polynomial background pipeline (photometry.py).
 
@@ -401,24 +425,38 @@ def phot_one_sca(uri, filename, *, phot_kwargs, bkg_kwargs=None, png_path=None,
         start_time  = meta.get('start_time') or '2027-01-01T00:00:00'
         pixel_area  = meta.get('pixel_area')
 
-        try:
-            if phot_kwargs.get('use_legacy'):
-                pts_phot, ext_phot, diag = _run_legacy_photometry(data, dq, phot_kwargs)
-            else:
-                pts_phot, ext_phot, diag = _run_pointext_photometry(
-                    data, err, dq, detector, filter_name, start_time, pixel_area, phot_kwargs,
-                )
-        except Exception as exc:
-            print(f'[roman_phot] WARNING: photometry failed for SCA {sca_num}: {exc}', file=sys.stderr)
-            return None
+        _is_spectroscopic = filter_name.upper() in ('PRISM', 'GRISM')
+        if _is_spectroscopic and not quiet:
+            print(f'[roman_phot] SCA {sca_num:02d}: {filter_name} is spectroscopic — '
+                  f'skipping photometry, running background only', file=sys.stderr)
+
+        if _is_spectroscopic:
+            from astropy.table import Table
+            pts_phot = Table()
+            ext_phot = Table()
+            diag = {'bkg_level': float('nan'), 'bkg_rms_median': float('nan'),
+                    'n_point_final': 0, 'n_extended_final': 0, 'zp_ab_used': float('nan')}
+        else:
+            try:
+                if phot_kwargs.get('use_legacy'):
+                    pts_phot, ext_phot, diag = _run_legacy_photometry(data, dq, phot_kwargs)
+                else:
+                    pts_phot, ext_phot, diag = _run_pointext_photometry(
+                        data, err, dq, detector, filter_name, start_time, pixel_area, phot_kwargs,
+                    )
+            except Exception as exc:
+                print(f'[roman_phot] WARNING: photometry failed for SCA {sca_num}: {exc}', file=sys.stderr)
+                return None
         log('phot done')
 
         for tbl in (pts_phot, ext_phot):
             if tbl is not None and len(tbl) > 0:
                 tbl['sca'] = sca_num
                 tbl['detector'] = detector
+        _add_radec(pts_phot, _wcs_hdr)
+        _add_radec(ext_phot, _wcs_hdr)
 
-        if not quiet:
+        if not quiet and not _is_spectroscopic:
             print(
                 f'[roman_phot] SCA {sca_num:02d} ({detector}): '
                 f'bkg={diag["bkg_level"]:.3g}  rms={diag["bkg_rms_median"]:.3g}  '
@@ -658,7 +696,7 @@ def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
 
 def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None,
                           exp_start=None, pitch=None, roll=None, quiet=False,
-                          unit='MJy/sr', fig_w=14.0):
+                          unit='MJy/sr', fig_w=14.0, dpi=None):
     """Render a WFI focal-plane image mosaic from decimated SCA thumbnails.
 
     Parameters
@@ -771,10 +809,10 @@ def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None
 
     # Title inside the plot area, lowered by ~100 pixels
     # Convert 100 pixels to data coordinates (approximate)
-    fig_dpi = round(300 * fig_w / 14.0)
+    fig_dpi = dpi if dpi is not None else round(300 * fig_w / 14.0)
     fig_height_inches = fig_h
     y_range = y_hi - y_lo
-    offset_data = 100 / fig_dpi * y_range / fig_height_inches
+    offset_data = 100 / round(300 * fig_w / 14.0) * y_range / fig_height_inches
 
     # Build title with RA, DEC, exp_start on first line, pitch/roll on second
     title_text = title or 'Roman WFI'
@@ -1326,7 +1364,7 @@ def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
                               png_path=None, image_mosaic=False, quiet=False,
                               conversion_megajanskys=None, use_mjy=True,
                               filter_name='UNKNOWN', start_time='2027-01-01T00:00:00',
-                              pixel_area=None):
+                              pixel_area=None, wcs_hdr=None):
     """Subprocess worker: run photometry on pre-loaded arrays (MAST path).
 
     Like `phot_one_sca` but receives numpy arrays directly instead of
@@ -1364,26 +1402,40 @@ def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
         if use_mjy and conversion_megajanskys is not None:
             data = data * conversion_megajanskys
 
-        try:
-            if phot_kwargs.get('use_legacy'):
-                pts_phot, ext_phot, diag = _run_legacy_photometry(data, dq, phot_kwargs)
-            else:
-                # err is not passed in from MAST path — synthesize if needed
-                pts_phot, ext_phot, diag = _run_pointext_photometry(
-                    data, None, dq, detector, filter_name, start_time, pixel_area, phot_kwargs,
-                )
-        except Exception as exc:
-            print(f'[roman_phot] WARNING: photometry failed for SCA {sca_num}: {exc}',
-                  file=sys.stderr)
-            return None
+        _is_spectroscopic = filter_name.upper() in ('PRISM', 'GRISM')
+        if _is_spectroscopic and not quiet:
+            print(f'[roman_phot] SCA {sca_num:02d}: {filter_name} is spectroscopic — '
+                  f'skipping photometry, running background only', file=sys.stderr)
+
+        if _is_spectroscopic:
+            from astropy.table import Table
+            pts_phot = Table()
+            ext_phot = Table()
+            diag = {'bkg_level': float('nan'), 'bkg_rms_median': float('nan'),
+                    'n_point_final': 0, 'n_extended_final': 0, 'zp_ab_used': float('nan')}
+        else:
+            try:
+                if phot_kwargs.get('use_legacy'):
+                    pts_phot, ext_phot, diag = _run_legacy_photometry(data, dq, phot_kwargs)
+                else:
+                    # err is not passed in from MAST path — synthesize if needed
+                    pts_phot, ext_phot, diag = _run_pointext_photometry(
+                        data, None, dq, detector, filter_name, start_time, pixel_area, phot_kwargs,
+                    )
+            except Exception as exc:
+                print(f'[roman_phot] WARNING: photometry failed for SCA {sca_num}: {exc}',
+                      file=sys.stderr)
+                return None
         log('phot done')
 
         for tbl in (pts_phot, ext_phot):
             if tbl is not None and len(tbl) > 0:
                 tbl['sca'] = sca_num
                 tbl['detector'] = detector
+        _add_radec(pts_phot, wcs_hdr)
+        _add_radec(ext_phot, wcs_hdr)
 
-        if not quiet:
+        if not quiet and not _is_spectroscopic:
             print(
                 f'[roman_phot] SCA {sca_num:02d} ({detector}): '
                 f'bkg={diag["bkg_level"]:.3g}  rms={diag["bkg_rms_median"]:.3g}  '
@@ -1521,12 +1573,18 @@ def phot_exposure_mast(dm_dict, *, phot_kwargs=None, bkg_kwargs=None,
             pixel_area = float(dm.meta.photometry.pixel_area)
         except (AttributeError, KeyError, TypeError):
             pass
+        wcs_hdr = None
+        try:
+            from roman_view_sca import _compute_sip_wcs
+            wcs_hdr = _compute_sip_wcs(dm)
+        except Exception:
+            pass
         if exp_label:
             png_path = os.path.join(out_dir, f'{exp_label}_sca{sca_num:02d}.png') if out_dir else None
         else:
             png_path = os.path.join(out_dir, f'sca{sca_num:02d}.png') if out_dir else None
         tasks.append((data, dq, detector, sca_num, png_path, photcal,
-                      filter_name, start_time, pixel_area))
+                      filter_name, start_time, pixel_area, wcs_hdr))
 
     if not tasks:
         return []
@@ -1547,7 +1605,7 @@ def phot_exposure_mast(dm_dict, *, phot_kwargs=None, bkg_kwargs=None,
     results = {}
     with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as pool:
         futures = {}
-        for data, dq, detector, sca_num, png_path, photcal, filter_name, start_time, pixel_area in tasks:
+        for data, dq, detector, sca_num, png_path, photcal, filter_name, start_time, pixel_area, wcs_hdr in tasks:
             futures[pool.submit(
                 phot_one_sca_from_arrays,
                 data, dq, detector, sca_num,
@@ -1561,6 +1619,7 @@ def phot_exposure_mast(dm_dict, *, phot_kwargs=None, bkg_kwargs=None,
                 filter_name=filter_name,
                 start_time=start_time,
                 pixel_area=pixel_area,
+                wcs_hdr=wcs_hdr,
             )] = sca_num
         for fut in as_completed(futures):
             res = fut.result()
@@ -2030,7 +2089,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
         mosaic_tasks.append((make_image_mosaic_png, (sca_stamps, p(f'{exp_label}_stamp_mosaic.png')),
                              dict(title=exp_title,
                                   unit=unit,
-                                  fig_w=5.0,
+                                  dpi=75,
                                   **meta_kwargs)))
 
     if mosaic_tasks:
@@ -2496,7 +2555,7 @@ def main():
             stamps, p(f'{exp_label}_stamp_mosaic.png'),
             title=exp_title,
             unit=img_unit,
-            fig_w=5.0,
+            dpi=75,
         )
         # Create symlinks in program-level image/ and postage-stamp/ folders
         img_dir = os.path.join(program_dir, 'image')
