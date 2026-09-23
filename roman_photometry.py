@@ -44,6 +44,13 @@ from scipy.interpolate import RegularGridInterpolator
 try:
     import stpsf
     HAS_STPSF = True
+    # stpsf emits "outside the range of the reference data" via the logging
+    # module (not warnings), so warnings.filterwarnings can't silence it.
+    # Raise its logger to ERROR to suppress those chatty WARN messages at
+    # every off-grid field point.
+    import logging as _logging
+    for _name in ('stpsf', 'poppy'):
+        _logging.getLogger(_name).setLevel(_logging.ERROR)
 except ImportError:
     HAS_STPSF = False
     warnings.warn("stpsf not available; aperture correction will fall back to 1.0")
@@ -657,44 +664,36 @@ def make_aperture_correction(filter_name, detector_name, aperture_radius_pix,
     ys = np.linspace(GRID_INSET_PIX, ny - 1 - GRID_INSET_PIX, grid_size)
     ee_grid = np.zeros((grid_size, grid_size), dtype=float)
 
-    wfi = stpsf.WFI()
-    wfi.filter = filter_name.upper()
-    wfi.detector = det
-
     aperture_radius_arcsec = aperture_radius_pix * pixel_scale_arcsec
 
     print(f"[apcorr] Computing {grid_size}x{grid_size} PSF grid "
           f"for {det}/{filter_name} ...", file=sys.stderr)
 
-    # stpsf/poppy emit UserWarnings when the requested field point lands
-    # outside the reference-data range even by a fraction of a pixel. We
-    # intentionally silence those inside this loop.
-    _stpsf_clipped_pts = []
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore",
-            message=r".*outside the range of the reference data.*",
-        )
-        warnings.filterwarnings(
-            "ignore",
-            message=r".*approximating to nearest interpolated point.*",
-        )
-        for j, y in enumerate(ys):
-            for i, x in enumerate(xs):
-                wfi.detector_position = (float(x), float(y))
-                psf = wfi.calc_psf(oversample=oversample, fov_pixels=fov_pixels)
-                ee_func = stpsf.measure_ee(psf)
-                ee_val = float(ee_func(aperture_radius_arcsec))
-                if not np.isfinite(ee_val) or ee_val <= 0:
-                    ee_val = 1.0
-                ee_grid[j, i] = ee_val
-                print(f"  ({int(x)},{int(y)}) EE({aperture_radius_arcsec:.3f}\") "
-                      f"= {ee_val:.4f}", file=sys.stderr)
+    def _one_point(iy_ix):
+        j, i = iy_ix
+        x, y = float(xs[i]), float(ys[j])
+        # WFI is not thread-safe (single mutable detector_position), so build
+        # a fresh instance per task.
+        w = stpsf.WFI()
+        w.filter = filter_name.upper()
+        w.detector = det
+        w.detector_position = (x, y)
+        psf = w.calc_psf(oversample=oversample, fov_pixels=fov_pixels)
+        ee_func = stpsf.measure_ee(psf)
+        ee_val = float(ee_func(aperture_radius_arcsec))
+        if not np.isfinite(ee_val) or ee_val <= 0:
+            ee_val = 1.0
+        return j, i, x, y, ee_val
 
-    if _stpsf_clipped_pts:
-        print(f"[apcorr]   {len(_stpsf_clipped_pts)} grid points were clipped "
-              f"by stpsf to the nearest tabulated field position",
-              file=sys.stderr)
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    tasks = [(j, i) for j in range(grid_size) for i in range(grid_size)]
+    n_workers = min(len(tasks), (os.cpu_count() or 4))
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        for fut in as_completed([pool.submit(_one_point, t) for t in tasks]):
+            j, i, x, y, ee_val = fut.result()
+            ee_grid[j, i] = ee_val
+            print(f"  ({int(x)},{int(y)}) EE({aperture_radius_arcsec:.3f}\") "
+                  f"= {ee_val:.4f}", file=sys.stderr)
 
     interp = RegularGridInterpolator(
         (ys, xs), ee_grid,
