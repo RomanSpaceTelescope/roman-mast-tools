@@ -21,7 +21,11 @@ this module:
      optionally caching each pass on disk,
   3. keeps the PD samples that fall inside an exposure, and
   4. reduces them to per-(pass, step) statistics with the percent change of
-     each step relative to the same step in a reference pass (default: first).
+     each step relative to the same step in a reference pass.  RCS power
+     cycles (KNOWN_RCS_RESETS / --ice-reset-after) split the series into
+     segments, each referenced to its own first pass, and
+  5. plots one small panel per step with PD1/PD2 overlaid (journal-width,
+     vector output via .pdf/.svg).
 
 Invoked from the `roman-telem --ice-monitor` CLI flag, or from Python:
 
@@ -45,10 +49,6 @@ PD_LABELS = {
     "WFI_MCE_SRCS_PD1_V": "PD1",
     "WFI_MCE_SRCS_PD2_V": "PD2",
 }
-
-# Categorical slots 1-8 in fixed order (one per illumination step).
-_SERIES_COLORS = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100",
-                  "#e87ba4", "#008300", "#4a3aa7", "#e34948")
 
 
 # ---------------------------------------------------------------------------
@@ -290,13 +290,63 @@ def summarize_exposures(samples: pd.DataFrame,
     return pd.DataFrame(rows)
 
 
+# ---------------------------------------------------------------------------
+# RCS resets / segments
+# ---------------------------------------------------------------------------
+
+# Known RCS power cycles, keyed by the last pass *before* the reset.  Each reset
+# starts a new segment that is re-referenced to its own first pass, so the
+# reset offset isn't read as drift.  Override with --ice-reset-after.
+KNOWN_RCS_RESETS = {
+    "0103902011": "RCS power cycle between passes 11 and 13 (2026-09-13/14)",
+}
+
+
+def pass_number(pass_id: str) -> int:
+    """'0103902011' -> 11 (the AAA field of the visit_id)."""
+    return int(str(pass_id)[7:10])
+
+
+def _normalize_pass_ids(pass_ids: Sequence[str], known: Sequence[str]) -> List[str]:
+    """Accept full 10-digit pass ids or bare pass numbers ('11')."""
+    out = []
+    for p in pass_ids:
+        p = str(p).strip()
+        if len(p) == 10:
+            out.append(p)
+            continue
+        hits = [k for k in known if pass_number(k) == int(p)]
+        if not hits:
+            raise ValueError(f"pass {p!r} not found in the results")
+        out.extend(hits)
+    return out
+
+
+def missing_passes(pass_ids: Sequence[str]) -> List[int]:
+    """Pass numbers absent between the first and last pass present."""
+    nums = sorted({pass_number(p) for p in pass_ids})
+    if not nums:
+        return []
+    return sorted(set(range(nums[0], nums[-1] + 1)) - set(nums))
+
+
+# ---------------------------------------------------------------------------
+# Reduction (per step)
+# ---------------------------------------------------------------------------
+
 def summarize_steps(exp_stats: pd.DataFrame,
-                    reference_pass: Optional[str] = None) -> pd.DataFrame:
+                    reference_pass: Optional[str] = None,
+                    resets_after: Sequence[str] = ()) -> pd.DataFrame:
     """Per-(pass, step, mnemonic) statistics and percent change relative to the
-    same step in `reference_pass` (default: the earliest pass that has it).
+    same step in a reference pass.
+
+    Passes are split into segments at each RCS reset (`resets_after` = the last
+    pass before a reset).  Every segment is referenced to its own first pass,
+    except the segment containing `reference_pass`, which uses that pass.
 
     A step with several exposures uses the sample-weighted mean of their
-    medians; `std` is the in-exposure sample scatter (pooled)."""
+    medians; `std` is the in-exposure sample scatter (pooled) and `sem` its
+    standard error."""
     if exp_stats.empty:
         return pd.DataFrame()
 
@@ -304,6 +354,7 @@ def summarize_steps(exp_stats: pd.DataFrame,
     for (pid, step, mnem), g in exp_stats.groupby(["pass_id", "step", "mnemonic"],
                                                   sort=False):
         w = g["n"].to_numpy(dtype=float)
+        std = float(np.sqrt(np.nansum(g["std"] ** 2 * w) / w.sum()))
         rows.append({
             "pass_id": pid, "step": step, "mnemonic": mnem,
             "start": g["start"].min(),
@@ -311,23 +362,32 @@ def summarize_steps(exp_stats: pd.DataFrame,
             "n_exposures": len(g),
             "n_samples": int(w.sum()),
             "median": float(np.average(g["median"], weights=w)),
-            "std": float(np.sqrt(np.nansum(g["std"] ** 2 * w) / w.sum())),
+            "std": std,
+            "sem": std / np.sqrt(w.sum()),
         })
     ss = pd.DataFrame(rows)
     ss["time"] = ss["start"] + (ss["end"] - ss["start"]) / 2
     ss = ss.sort_values(["mnemonic", "step", "time"]).reset_index(drop=True)
 
-    if reference_pass is not None and reference_pass not in set(ss["pass_id"]):
-        raise ValueError(f"reference pass {reference_pass!r} not in results")
+    all_passes = sorted(set(ss["pass_id"]))
+    if reference_pass is not None:
+        reference_pass = _normalize_pass_ids([reference_pass], all_passes)[0]
+        if reference_pass not in all_passes:
+            raise ValueError(f"reference pass {reference_pass!r} not in results")
+
+    # Segment index = number of resets at or before this pass (by pass order)
+    reset_nums = sorted(pass_number(p) for p in resets_after)
+    ss["segment"] = [sum(pass_number(p) > r for r in reset_nums) for p in ss["pass_id"]]
 
     refs = []
-    for (mnem, step), sub in ss.groupby(["mnemonic", "step"]):
+    for (mnem, step, seg), sub in ss.groupby(["mnemonic", "step", "segment"]):
         hit = sub[sub["pass_id"] == reference_pass] if reference_pass else sub.iloc[:0]
         row = hit.iloc[0] if not hit.empty else sub.iloc[0]
-        refs.append({"mnemonic": mnem, "step": step,
+        refs.append({"mnemonic": mnem, "step": step, "segment": seg,
                      "ref_pass": row["pass_id"], "ref_median": row["median"]})
-    ss = ss.merge(pd.DataFrame(refs), on=["mnemonic", "step"], how="left")
+    ss = ss.merge(pd.DataFrame(refs), on=["mnemonic", "step", "segment"], how="left")
     ss["change_pct"] = 100.0 * (ss["median"] / ss["ref_median"] - 1.0)
+    ss["change_pct_sem"] = 100.0 * ss["sem"] / ss["ref_median"]
     return ss
 
 
@@ -336,101 +396,173 @@ def summarize_steps(exp_stats: pd.DataFrame,
 # ---------------------------------------------------------------------------
 
 def _step_labels(steps: Sequence[str]) -> dict:
-    """'001.003.001' -> 'obs 3' when segment/visit never vary, else full key."""
+    """'001.003.001' -> 'Step 3' when segment/visit never vary, else full key."""
     parts = [s.split(".") for s in steps]
     simple = len({p[0] for p in parts}) == 1 and len({p[2] for p in parts}) == 1
-    return {s: (f"obs {int(p[1])}" if simple else s) for s, p in zip(steps, parts)}
+    return {s: (f"Step {int(p[1])}" if simple else s) for s, p in zip(steps, parts)}
 
 
-def _label_line_ends(ax, ends, min_sep_pt: float = 9.0) -> None:
-    """Direct-label each line at its last point, nudging labels apart
-    vertically so neighbours don't overprint.  `ends` = [(y, x, text), ...]."""
-    if not ends:
-        return
-    ax.figure.canvas.draw()
-    ends = sorted(ends)
-    ys_px = [ax.transData.transform((0, y))[1] for y, _, _ in ends]
-    sep_px = min_sep_pt * ax.figure.dpi / 72.0
-    placed = []
-    for y in ys_px:
-        placed.append(max(y, placed[-1] + sep_px) if placed else y)
-    for (y, x, text), y0, y1 in zip(ends, ys_px, placed):
-        ax.annotate(text, (x, y), xytext=(6, (y1 - y0) * 72.0 / ax.figure.dpi),
-                    textcoords="offset points", va="center",
-                    fontsize=8, color="0.25", annotation_clip=False)
+# PD identity: color (categorical slots 1-2) + marker, so it survives
+# grayscale print and color-vision deficiency.
+_PD_STYLE = [
+    {"color": "#2a78d6", "marker": "o"},
+    {"color": "#eb6834", "marker": "s"},
+    {"color": "#1baf7a", "marker": "^"},
+    {"color": "#4a3aa7", "marker": "D"},
+]
+
+_PUB_RC = {
+    "font.size": 8,
+    "axes.titlesize": 8.5,
+    "axes.labelsize": 8,
+    "xtick.labelsize": 7,
+    "ytick.labelsize": 7,
+    "legend.fontsize": 7.5,
+    "axes.linewidth": 0.6,
+    "xtick.major.width": 0.6,
+    "ytick.major.width": 0.6,
+    "xtick.direction": "out",
+    "ytick.direction": "out",
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "savefig.dpi": 300,
+    "pdf.fonttype": 42,    # embed TrueType so text stays editable
+    "svg.fonttype": "none",
+}
 
 
 def plot_ice_trend(
     step_stats: pd.DataFrame,
     *,
     program: int = DEFAULT_PROGRAM,
+    resets_after: Sequence[str] = (),
+    title: bool = True,
     output: Optional[str] = None,
     show: bool = False,
-    dpi: int = 130,
 ):
-    """One panel per PD (shared axes): percent change of each illumination
-    step vs. the same step in the reference pass.  Each line is labeled at its
-    right end with the step name; the legend gives each step's reference level."""
+    """Small multiples: one panel per illumination step (shared axes), PD1 and
+    PD2 overlaid.  RCS resets are drawn as dashed lines, traces break there,
+    and each segment is referenced to its own first pass.  The spare grid slot
+    carries the key (PD legend, references, missing passes, error note).
+
+    The figure is sized for a two-column journal page (7.2 in wide); use a
+    .pdf/.svg `output` for vector graphics."""
     import matplotlib.pyplot as plt
     import matplotlib.dates as mdates
+    from matplotlib.lines import Line2D
 
     if step_stats is None or step_stats.empty:
         raise ValueError("plot_ice_trend(): no step statistics to plot.")
 
-    mnems = list(dict.fromkeys(step_stats["mnemonic"]))
+    mnems = list(dict.fromkeys(sorted(step_stats["mnemonic"])))
+    style = {m: _PD_STYLE[i % len(_PD_STYLE)] for i, m in enumerate(mnems)}
     steps = sorted(step_stats["step"].unique())
-    colors = {s: _SERIES_COLORS[i % len(_SERIES_COLORS)] for i, s in enumerate(steps)}
     labels = _step_labels(steps)
 
-    fig, axes = plt.subplots(
-        len(mnems), 1, figsize=(11, 3.6 * len(mnems) + 0.8), dpi=dpi,
-        sharex=True, sharey=True, squeeze=False, layout="constrained",
-    )
-    axes = axes[:, 0]
+    # Reset marker times: midway between the last pass before and first after
+    pass_t = step_stats.groupby("pass_id")["time"].agg(["min", "max"]).sort_index()
+    reset_times = []
+    for r in resets_after:
+        before = pass_t[pass_t.index.map(pass_number) <= pass_number(r)]
+        after = pass_t[pass_t.index.map(pass_number) > pass_number(r)]
+        if not before.empty and not after.empty:
+            t0, t1 = before["max"].iloc[-1], after["min"].iloc[0]
+            reset_times.append(t0 + (t1 - t0) / 2)
 
-    for ax, m in zip(axes, mnems):
-        sub = step_stats[step_stats["mnemonic"] == m]
-        ends = []
-        for s in steps:
-            d = sub[sub["step"] == s].sort_values("time")
-            if d.empty:
-                continue
-            lab = f"{labels[s]} ({d['ref_median'].iloc[0]:.3f} V)"
-            ax.plot(d["time"], d["change_pct"], "-o", color=colors[s],
-                    lw=2, ms=4, label=lab)
-            ends.append((d["change_pct"].iloc[-1], d["time"].iloc[-1], labels[s]))
-        _label_line_ends(ax, ends)
-        ax.axhline(0, color="0.5", lw=1, zorder=0)
-        ax.set_title(f"{PD_LABELS.get(m, m)}  ({m})", loc="left", fontsize=10)
-        ax.set_ylabel("Change vs. reference (%)")
-        ax.grid(True, linestyle=":", alpha=0.4)
-        for sp in ("top", "right"):
-            ax.spines[sp].set_visible(False)
-        ax.margins(x=0.06)
-        ax.legend(title="Step (reference level)", fontsize=8, title_fontsize=8,
-                  loc="upper left", bbox_to_anchor=(1.01, 1.0), frameon=False)
+    n = len(steps)
+    ncols = 2 if n > 1 else 1
+    nrows = int(np.ceil((n + 1) / ncols))      # +1 slot for the key
 
-    axes[-1].xaxis.set_major_locator(mdates.AutoDateLocator())
-    axes[-1].xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d\nDOY %j"))
+    with plt.rc_context(_PUB_RC):
+        fig, axes = plt.subplots(
+            nrows, ncols, figsize=(7.2, 1.5 * nrows + (0.55 if title else 0.15)),
+            sharex=True, sharey=True, squeeze=False, layout="constrained",
+        )
+        flat = list(axes.flat)
 
-    n_pass = step_stats["pass_id"].nunique()
-    t0 = step_stats["time"].min().strftime("%Y-%m-%d")
-    t1 = step_stats["time"].max().strftime("%Y-%m-%d")
-    ref = step_stats["ref_pass"].mode().iloc[0]
-    fig.suptitle(
-        f"RCS photodiode trend over ice monitor (program {program}): "
-        f"{n_pass} passes, {t0} → {t1}\n"
-        f"in-exposure median of each step vs. the same step in reference pass {ref}",
-        fontsize=11,
-    )
+        for i, s in enumerate(steps):
+            ax = flat[i]
+            sub = step_stats[step_stats["step"] == s]
+            levels = []
+            for m in mnems:
+                d = sub[sub["mnemonic"] == m].sort_values("time")
+                if d.empty:
+                    continue
+                st = style[m]
+                for _, seg in d.groupby("segment"):
+                    ax.plot(seg["time"], seg["change_pct"], color=st["color"],
+                            marker=st["marker"], ms=2.8, lw=1.1, mew=0)
+                levels.append(f"{PD_LABELS.get(m, m)} {d['median'].median():.3f} V")
+            ax.axhline(0, color="0.6", lw=0.6, zorder=0)
+            for rt in reset_times:
+                ax.axvline(rt, color="0.35", lw=0.8, ls=(0, (4, 3)), zorder=0)
+            ax.set_title(labels[s], loc="left", fontweight="bold", pad=3)
+            ax.text(1.0, 1.0, "  ·  ".join(levels), transform=ax.transAxes,
+                    ha="right", va="bottom", fontsize=6.5, color="0.35")
+            ax.grid(True, axis="y", color="0.9", lw=0.5)
+            if i % ncols == 0:
+                ax.set_ylabel("Change (%)")
 
-    if output:
-        parent = os.path.dirname(os.path.abspath(output))
-        os.makedirs(parent, exist_ok=True)
-        fig.savefig(output, dpi=dpi, bbox_inches="tight")
-        print(f"Saved plot to {output}")
-    if show:
-        plt.show()
+        # Show x tick labels on the lowest data panel of every column
+        for c in range(ncols):
+            col = [i for i in range(n) if i % ncols == c]
+            for i in col:
+                ax = flat[i]
+                ax.tick_params(axis="x", labelbottom=(i == col[-1]))
+        loc = mdates.AutoDateLocator(minticks=3, maxticks=6)
+        flat[0].xaxis.set_major_locator(loc)
+        flat[0].xaxis.set_major_formatter(mdates.ConciseDateFormatter(loc))
+
+        # Key panel(s)
+        for ax in flat[n:]:
+            ax.set_axis_off()
+        key = flat[n]
+        handles = [Line2D([], [], color=style[m]["color"], marker=style[m]["marker"],
+                          ms=4, lw=1.1, mew=0, label=f"{PD_LABELS.get(m, m)} ({m})")
+                   for m in mnems]
+        if reset_times:
+            handles.append(Line2D([], [], color="0.35", lw=0.8, ls=(0, (4, 3)),
+                                  label="RCS power cycle"))
+        key.legend(handles=handles, loc="upper left", frameon=False,
+                   borderaxespad=0, handlelength=2.2)
+
+        ref_nums = sorted({pass_number(p) for p in step_stats["ref_pass"]})
+        miss = missing_passes(step_stats["pass_id"].unique())
+        max_err = float(step_stats["change_pct_sem"].max())
+        def _passes(nums):
+            nums = [str(x) for x in nums]
+            if len(nums) == 1:
+                return f"pass {nums[0]}"
+            return f"passes {', '.join(nums[:-1])} and {nums[-1]}"
+
+        notes = [
+            "Each point: median PD voltage during the step's exposure,",
+            f"relative to the same step in {_passes(ref_nums)}"
+            + (" (first pass of each segment)." if len(ref_nums) > 1 else "."),
+        ]
+        if miss:
+            notes.append(f"No data for {_passes(miss)}.")
+        notes.append(f"Statistical errors ≤ {max_err:.1g} % (smaller than markers).")
+        key.text(0.0, 0.0, "\n".join(notes), transform=key.transAxes,
+                 ha="left", va="bottom", fontsize=6.8, color="0.25", linespacing=1.45)
+
+        if title:
+            n_pass = step_stats["pass_id"].nunique()
+            t0 = step_stats["time"].min().strftime("%Y-%m-%d")
+            t1 = step_stats["time"].max().strftime("%Y-%m-%d")
+            fig.suptitle(
+                f"RCS photodiode stability during the ice monitor "
+                f"(program {program}, {n_pass} passes, {t0} to {t1} UTC)",
+                fontsize=9.5,
+            )
+
+        if output:
+            parent = os.path.dirname(os.path.abspath(output))
+            os.makedirs(parent, exist_ok=True)
+            fig.savefig(output, bbox_inches="tight")
+            print(f"Saved plot to {output}")
+        if show:
+            plt.show()
     return fig
 
 
@@ -450,6 +582,8 @@ def run_ice_trend(
     pad_seconds: float = 60.0,
     cache_dir: Optional[str] = None,
     reference_pass: Optional[str] = None,
+    resets_after: Optional[Sequence[str]] = None,
+    title: bool = True,
     max_retries: int = 3,
     retry_delay: float = 1.0,
     output: Optional[str] = None,
@@ -460,8 +594,10 @@ def run_ice_trend(
     """Find the program's passes, pull PD telemetry per pass, reduce, and
     optionally save CSVs / plot.  Returns (exposure_stats, step_stats).
 
-    If `output` is given, step stats go to that path and exposure stats to
-    `<stem>_exposures<ext>`.
+    `resets_after` lists the last pass before each RCS reset (full pass id or
+    pass number); None uses KNOWN_RCS_RESETS for the default program, [] means
+    no resets.  If `output` is given, step stats go to that path and exposure
+    stats to `<stem>_exposures<ext>`.
     """
     passes = query_ice_passes(
         program, start, end,
@@ -480,13 +616,29 @@ def run_ice_trend(
         verbose=verbose,
     )
     exp_stats = summarize_exposures(samples, passes)
-    step_stats = summarize_steps(exp_stats, reference_pass=reference_pass)
-
-    if step_stats.empty:
+    if exp_stats.empty:
         print("No PD samples fell inside any exposure window.")
-        return exp_stats, step_stats
+        return exp_stats, pd.DataFrame()
+
+    known = sorted(exp_stats["pass_id"].unique())
+    if resets_after is None:
+        resets_after = list(KNOWN_RCS_RESETS) if program == DEFAULT_PROGRAM else []
+    else:
+        resets_after = _normalize_pass_ids(resets_after, known)
+    # Only resets inside the queried range split anything
+    lo, hi = pass_number(known[0]), pass_number(known[-1])
+    resets_after = [r for r in resets_after if lo <= pass_number(r) < hi]
+
+    step_stats = summarize_steps(exp_stats, reference_pass=reference_pass,
+                                 resets_after=resets_after)
 
     if verbose:
+        if resets_after:
+            print(f"\nRCS resets after pass(es): "
+                  f"{', '.join(str(pass_number(r)) for r in resets_after)}")
+        miss = missing_passes(known)
+        if miss:
+            print(f"Missing passes: {', '.join(map(str, miss))}")
         latest = step_stats.sort_values("time").groupby(["mnemonic", "step"]).tail(1)
         cols = ["mnemonic", "step", "ref_pass", "ref_median",
                 "pass_id", "median", "change_pct"]
@@ -503,7 +655,7 @@ def run_ice_trend(
               f"{len(exp_stats)} exposure rows to {stem}_exposures{ext}")
 
     if plot_output or show:
-        plot_ice_trend(step_stats, program=program,
-                       output=plot_output, show=show)
+        plot_ice_trend(step_stats, program=program, resets_after=resets_after,
+                       title=title, output=plot_output, show=show)
 
     return exp_stats, step_stats

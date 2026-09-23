@@ -938,6 +938,9 @@ roman-telem --plot-groups wfi_mce_srcs.yaml --select-groups pd1,pd2 \\
 roman-telem --ice-monitor --plot-output ice_pd.png --output ice_pd.csv \\
             --ice-cache-dir ~/.cache/roman_ice
 roman-telem --ice-monitor -s 2026-09-01 --show
+# Publication figure (vector, no title); RCS reset after pass 11 is the default
+roman-telem --ice-monitor --ice-cache-dir ~/.cache/roman_ice \\
+            --plot-output ice_pd.pdf --ice-no-title
 """
 
 
@@ -1108,7 +1111,15 @@ def _build_parser() -> argparse.ArgumentParser:
                           "new passes.")
     ice.add_argument("--ice-reference-pass", default=None, metavar="PASS_ID",
                      help="Pass (first 10 visit_id digits, e.g. 0103902001) to "
-                          "normalize %% change against (default: earliest).")
+                          "normalize %% change against (default: first pass of "
+                          "each segment).")
+    ice.add_argument("--ice-reset-after", nargs="+", default=None, metavar="PASS",
+                     help="Last pass before each RCS power cycle (pass number or "
+                          "full pass id). Traces break there and each segment is "
+                          "re-referenced to its first pass. Default: known resets "
+                          "for program 1039 (after pass 11); 'none' disables.")
+    ice.add_argument("--ice-no-title", action="store_true",
+                     help="Omit the figure title (for captioned publication figures).")
 
     return p
 
@@ -1253,6 +1264,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             pad_seconds=args.ice_pad_seconds,
             cache_dir=os.path.expanduser(args.ice_cache_dir) if args.ice_cache_dir else None,
             reference_pass=args.ice_reference_pass,
+            resets_after=(None if args.ice_reset_after is None
+                          else [] if [r.lower() for r in args.ice_reset_after] == ["none"]
+                          else args.ice_reset_after),
+            title=not args.ice_no_title,
             max_retries=args.max_retries,
             retry_delay=args.retry_delay,
             output=args.output,
