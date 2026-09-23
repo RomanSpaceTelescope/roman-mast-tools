@@ -17,6 +17,8 @@ Wraps `mast_eng_db_query.MASTEngDBQuery` and adds:
     * CSV/Parquet/HDF5/Pickle output via --output
     * Trending plots via --plot-output / --show, with --plot-per-mnemonic
       for one subplot per mnemonic
+    * --ice-monitor: per-visit RCS photodiode trend over the ice-monitor
+      program (APT 1039), via `roman_telem_ice`
 """
 
 from __future__ import annotations
@@ -929,6 +931,13 @@ roman-telem --plot-groups wfi_mce_srcs.yaml --list-groups
 # Use a custom groups file
 roman-telem --plot-groups wfi_mce_srcs.yaml --select-groups pd1,pd2 \\
             -s "2026-05-01" -e "2026-07-02" --plot-output pd_trending.png
+
+# RCS photodiode trend over every ice-monitor (program 1039) visit.
+# Only the visit windows are pulled from the EDB; --ice-cache-dir keeps them
+# on disk so re-runs only fetch new visits.
+roman-telem --ice-monitor --plot-output ice_pd.png --output ice_pd.csv \\
+            --ice-cache-dir ~/.cache/roman_ice
+roman-telem --ice-monitor -s 2026-09-01 --show
 """
 
 
@@ -1007,9 +1016,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("-e", "--end", default=None,
                    help="End time (e.g. '2026-07-02' or ISO datetime). "
                         "If omitted, defaults to now.")
-    p.add_argument("--days", type=float, default=1.0,
+    p.add_argument("--days", type=float, default=None,
                    help="Number of past days to retrieve when -s/--start is not "
-                        "specified (default: 1).")
+                        "specified (default: 1; with --ice-monitor, default is "
+                        "every visit of the program).")
 
     # Server / auth
     p.add_argument("--server", choices=["mast", "int"], default="mast",
@@ -1075,6 +1085,27 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Path to a CAR (Commissioning Activity Report) summary CSV. "
                         "If given (or if 'car_summary.csv' is found in the package), "
                         "CARs supersede any MAST program-span query.")
+
+    # --- Ice-monitor PD trending ---
+    ice = p.add_argument_group(
+        "ice monitor",
+        "Trend RCS photodiodes over the ice-monitor program. Queries MAST for "
+        "the program's exposures, pulls PD telemetry only inside each visit, and "
+        "reduces it to per-exposure and per-visit medians plus % change vs. a "
+        "reference visit. -m overrides the PD mnemonics; --output writes the "
+        "visit table (and <stem>_exposures.csv); --plot-output/--show plot it.")
+    ice.add_argument("--ice-monitor", action="store_true",
+                     help="Run the ice-monitor PD trend instead of a plain query.")
+    ice.add_argument("--ice-program", type=int, default=1039, metavar="PROGRAM",
+                     help="APT program of the ice monitor (default: 1039).")
+    ice.add_argument("--ice-pad-seconds", type=float, default=60.0,
+                     help="Pad each visit's EDB query window by this many seconds "
+                          "(default: 60).")
+    ice.add_argument("--ice-cache-dir", default=None,
+                     help="Cache per-visit PD telemetry here so re-runs only query "
+                          "new visits.")
+    ice.add_argument("--ice-reference-visit", default=None, metavar="VISIT_ID",
+                     help="Visit to normalize %% change against (default: earliest).")
 
     return p
 
@@ -1203,7 +1234,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         return _handle_list_groups(groups_file)
 
+    # --- Ice-monitor PD trend (own time-range defaults and outputs) ---
+    if args.ice_monitor:
+        from roman_telem_ice import DEFAULT_PD_MNEMONICS, run_ice_trend
+        start = args.start
+        if start is None and args.days is not None:
+            start = pd.Timestamp.utcnow().tz_localize(None) - pd.Timedelta(days=args.days)
+        run_ice_trend(
+            start, args.end,
+            program=args.ice_program,
+            mnemonics=args.mnemonics or DEFAULT_PD_MNEMONICS,
+            server=args.server,
+            api_token=args.api_token,
+            mast_token=args.mast_token,
+            pad_seconds=args.ice_pad_seconds,
+            cache_dir=os.path.expanduser(args.ice_cache_dir) if args.ice_cache_dir else None,
+            reference_visit=args.ice_reference_visit,
+            max_retries=args.max_retries,
+            retry_delay=args.retry_delay,
+            output=args.output,
+            plot_output=args.plot_output,
+            show=args.show,
+            verbose=verbose,
+        )
+        return 0
+
     # --- Resolve time range ---
+    if args.days is None:
+        args.days = 1.0
     from datetime import timezone
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     if not args.end:
