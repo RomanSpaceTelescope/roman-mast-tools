@@ -1125,6 +1125,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ice.add_argument("--ice-no-dark-sub", action="store_true",
                      help="Trend raw LED PD voltages instead of subtracting the "
                           "same pass's dark PD level (default: subtract).")
+    ice.add_argument("--ice-ytick-step", type=float, default=0.1, metavar="PCT",
+                     help="Y gridline spacing in percent (default: 0.1; 0 = automatic).")
     ice.add_argument("--ice-no-title", action="store_true",
                      help="Omit the figure title (for captioned publication figures).")
 
@@ -1279,6 +1281,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                            else args.ice_warmup_pass),
             dark_subtract=not args.ice_no_dark_sub,
             title=not args.ice_no_title,
+            ytick_step=args.ice_ytick_step or None,
             max_retries=args.max_retries,
             retry_delay=args.retry_delay,
             output=args.output,

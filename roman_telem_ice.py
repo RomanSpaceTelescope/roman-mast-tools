@@ -578,6 +578,7 @@ def plot_ice_trend(
     program: int = DEFAULT_PROGRAM,
     resets_after: Sequence[str] = (),
     title: bool = True,
+    ytick_step: Optional[float] = 0.1,
     output: Optional[str] = None,
     show: bool = False,
 ):
@@ -585,6 +586,9 @@ def plot_ice_trend(
     PD2 overlaid.  RCS resets are drawn as dashed lines, traces break there,
     and each segment is referenced to its own first pass.  The spare grid slot
     carries the key (PD legend, references, missing passes, error note).
+
+    Y gridlines/ticks are every `ytick_step` percent (default 0.1 %), unless
+    that would give more than 12 ticks; None uses matplotlib's automatic ticks.
 
     The figure is sized for a two-column journal page (7.2 in wide); use a
     .pdf/.svg `output` for vector graphics."""
@@ -658,6 +662,11 @@ def plot_ice_trend(
             for i in col:
                 ax = flat[i]
                 ax.tick_params(axis="x", labelbottom=(i == col[-1]))
+        if ytick_step:
+            lo, hi = flat[0].get_ylim()
+            if (hi - lo) / ytick_step <= 12:
+                from matplotlib.ticker import MultipleLocator
+                flat[0].yaxis.set_major_locator(MultipleLocator(ytick_step))
         loc = mdates.AutoDateLocator(minticks=3, maxticks=6)
         flat[0].xaxis.set_major_locator(loc)
         flat[0].xaxis.set_major_formatter(mdates.ConciseDateFormatter(loc))
@@ -754,6 +763,7 @@ def run_ice_trend(
     warmup_passes: Optional[Sequence[str]] = None,
     dark_subtract: bool = True,
     title: bool = True,
+    ytick_step: Optional[float] = 0.1,
     max_retries: int = 3,
     retry_delay: float = 1.0,
     output: Optional[str] = None,
@@ -836,6 +846,7 @@ def run_ice_trend(
 
     if plot_output or show:
         plot_ice_trend(step_stats, program=program, resets_after=resets_after,
-                       title=title, output=plot_output, show=show)
+                       title=title, ytick_step=ytick_step,
+                       output=plot_output, show=show)
 
     return exp_stats, step_stats
