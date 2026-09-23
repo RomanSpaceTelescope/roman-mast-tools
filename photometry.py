@@ -41,7 +41,7 @@ class SourcePhotometry:
         self.annulus_inner = annulus_inner_fwhm * fwhm_pix
         self.annulus_outer = annulus_outer_fwhm * fwhm_pix
 
-    def detect_sources(self, image, background_rms, background_map=None):
+    def detect_sources(self, image, background_rms, background_map=None, mask=None):
         """
         Detect point sources using DAOStarFinder.
 
@@ -71,7 +71,7 @@ class SourcePhotometry:
             roundness_range=(-1.0, 1.0)
         )
 
-        sources = finder(image)
+        sources = finder(image, mask=mask)
 
         if sources is not None:
             # Sort by flux (brightest first)
@@ -86,7 +86,7 @@ class SourcePhotometry:
         return sources
 
     def aperture_photometry_on_frame(self, image, sources, bkg_rms,
-                                     local_bkg_subtraction=True):
+                                     local_bkg_subtraction=True, mask=None):
         """
         Perform aperture photometry on detected sources.
 
@@ -121,7 +121,7 @@ class SourcePhotometry:
                                 r_out=self.annulus_outer)
 
         # Perform photometry
-        phot = aperture_photometry(image, [apertures, annuli])
+        phot = aperture_photometry(image, [apertures, annuli], mask=mask)
 
         # Local background from annulus
         annulus_area = annuli.area
@@ -129,7 +129,7 @@ class SourcePhotometry:
 
         # Sigma-clipped median in annulus for each source (vectorized)
         sigclip = SigmaClip(sigma=3.0, maxiters=10)
-        ann_stats = ApertureStats(image, annuli, sigma_clip=sigclip)
+        ann_stats = ApertureStats(image, annuli, sigma_clip=sigclip, mask=mask)
         local_bkg_per_pix = np.where(np.isfinite(ann_stats.median),
                                      ann_stats.median, 0.0)
 
@@ -745,7 +745,7 @@ def run_aperture_photometry(data, *, dq=None, fwhm_pix=1.5, detection_sigma=20.0
 
     print(f'[phot] detecting sources (FWHM={fwhm_pix}px  aper={aperture_radius_fwhm}×FWHM  '
           f'annulus={annulus_inner_fwhm}–{annulus_outer_fwhm}×FWHM) ...', file=sys.stderr)
-    sources = sp.detect_sources(data_sub, residual_rms)
+    sources = sp.detect_sources(data_sub, residual_rms, mask=mask)
     n_sources = len(sources) if sources is not None else 0
 
     def _make_stats(n_sources):
@@ -768,7 +768,7 @@ def run_aperture_photometry(data, *, dq=None, fwhm_pix=1.5, detection_sigma=20.0
         return None, None, sp, _make_stats(0)
 
     print(f'[phot] {n_sources} sources detected — running aperture photometry ...', file=sys.stderr)
-    phot_table = sp.aperture_photometry_on_frame(data_sub, sources, residual_rms)
+    phot_table = sp.aperture_photometry_on_frame(data_sub, sources, residual_rms, mask=mask)
     if phot_table is not None and 'snr' in phot_table.colnames:
         snr = phot_table['snr']
         print(f'[phot] SNR  min={float(snr.min()):.1f}  median={float(np.median(snr)):.1f}  '

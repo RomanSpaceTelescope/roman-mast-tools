@@ -63,24 +63,81 @@ _SCA_ROTATION = {n: 0 for n in range(1, 19)}
 
 
 # ---------------------------------------------------------------------------
+# Local array cache (--cache-dir)
+# ---------------------------------------------------------------------------
+
+def _cache_path(cache_dir, filename):
+    """Return .npz path for a given ASDF filename inside cache_dir."""
+    stem = os.path.splitext(os.path.basename(filename))[0]
+    return os.path.join(cache_dir, stem + '.npz')
+
+
+def _load_cache(cache_dir, filename):
+    """Return (data, detector, wcs_hdr, dq, err) from cache, or None if missing."""
+    import json
+    path = _cache_path(cache_dir, filename)
+    if not os.path.exists(path):
+        return None
+    print(f'[view_sca] loading from cache: {path}', file=sys.stderr)
+    z = np.load(path, allow_pickle=False)
+    data = z['data']
+    dq   = z['dq'] if 'dq' in z else None
+    err  = z['err'] if 'err' in z else None
+    detector = str(z['detector'])
+    # WCS header stored as a JSON string of (key, value, comment) triples
+    wcs_hdr = fits.Header()
+    for key, val, comment in json.loads(str(z['wcs_hdr_json'])):
+        wcs_hdr[key] = (val, comment)
+    return data, detector, wcs_hdr, dq, err
+
+
+def _save_cache(cache_dir, filename, data, detector, wcs_hdr, dq, err=None):
+    """Persist (data, detector, wcs_hdr, dq, err) to a .npz file in cache_dir."""
+    import json
+    os.makedirs(cache_dir, exist_ok=True)
+    path = _cache_path(cache_dir, filename)
+    cards = [(c.keyword, c.value, c.comment) for c in wcs_hdr.cards]
+    arrays = dict(
+        data=data,
+        detector=np.array(detector),
+        wcs_hdr_json=np.array(json.dumps(cards)),
+    )
+    if dq is not None:
+        arrays['dq'] = dq
+    if err is not None:
+        arrays['err'] = err
+    np.savez_compressed(path, **arrays)
+    print(f'[view_sca] cached to: {path}', file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
 # Streaming
 # ---------------------------------------------------------------------------
 
-def stream_sca(uri, filename=None, *, sip_degree=4, asdf_file=None, return_photcal=False):
-    """Open an ASDF file and return (data_f32, detector, wcs_hdr, dq).
+def stream_sca(uri, filename=None, *, sip_degree=4, asdf_file=None,
+               return_photcal=False, return_meta=False):
+    """Open an ASDF file and return (data_f32, detector, wcs_hdr, dq, err).
 
     Three input modes:
     1. Via open AsdfFile (asdf_file): datamodel already loaded, no network I/O.
     2. Via S3 URI + filename: 's3://...' → anonymous access.
     3. Via local path + filename: '/path/to/dir' + 'filename.asdf'.
 
-    Materialises ``dm.data`` and computes the SIP WCS approximation while the
-    ASDF file handle is still open (gwcs needs the live tree for to_fits_sip).
+    Materialises ``dm.data``, ``dm.dq``, ``dm.err`` and computes the SIP WCS
+    approximation while the ASDF file handle is still open (gwcs needs the live
+    tree for to_fits_sip).  ``err`` is float32 or None if not present.
 
-    When ``return_photcal=True``, returns a 5-tuple with
+    When ``return_photcal=True``, returns a 6-tuple with
     ``conversion_megajanskys`` appended (float or None if not present).
+
+    When ``return_meta=True``, returns a 7-tuple with an additional ``meta``
+    dict containing ``filter_name`` and ``start_time`` (strings).
+    Implies ``return_photcal=True``.
     """
     import roman_datamodels as rdm
+
+    if return_meta:
+        return_photcal = True
 
     def _extract(dm):
         data     = np.asarray(dm.data[...], dtype=np.float32)
@@ -89,6 +146,10 @@ def stream_sca(uri, filename=None, *, sip_degree=4, asdf_file=None, return_photc
             dq = np.asarray(dm.dq[...], dtype=np.int32)
         except AttributeError:
             dq = None
+        try:
+            err = np.asarray(dm.err[...], dtype=np.float32)
+        except AttributeError:
+            err = None
         photcal = None
         if return_photcal:
             try:
@@ -99,7 +160,32 @@ def stream_sca(uri, filename=None, *, sip_degree=4, asdf_file=None, return_photc
         gwcs    = dm.meta.wcs
         wcs_hdr = gwcs.to_fits_sip(bounding_box=gwcs.bounding_box, degree=sip_degree)
         print(f'[view_sca] {detector}  shape={data.shape}', file=sys.stderr)
-        return (data, detector, wcs_hdr, dq, photcal) if return_photcal else (data, detector, wcs_hdr, dq)
+        if return_meta:
+            filter_name = 'UNKNOWN'
+            start_time = '2027-01-01T00:00:00'
+            try:
+                filter_name = str(dm.meta.instrument.optical_element).upper()
+            except (AttributeError, KeyError):
+                pass
+            try:
+                t = dm.meta.exposure.start_time
+                start_time = t.isot if hasattr(t, 'isot') else str(t)
+            except (AttributeError, KeyError):
+                pass
+            pixel_area = None
+            try:
+                pixel_area = float(dm.meta.photometry.pixel_area)
+            except (AttributeError, KeyError, TypeError):
+                pass
+            extra = {
+                'filter_name': filter_name,
+                'start_time': start_time,
+                'pixel_area': pixel_area,
+            }
+            return data, detector, wcs_hdr, dq, err, photcal, extra
+        if return_photcal:
+            return data, detector, wcs_hdr, dq, err, photcal
+        return data, detector, wcs_hdr, dq, err
 
     if asdf_file is not None:
         # Already have an open AsdfFile (from roman_mast streaming)
@@ -683,6 +769,12 @@ def main():
                     help='Residuals plot colour stretch in units of sigma-clipped RMS '
                          '(default: 5.0; --bkg only)')
 
+    # Caching
+    ap.add_argument('--cache-dir', default=None, metavar='PATH',
+                    help='Directory to cache streamed arrays (data/dq/WCS). '
+                         'On first run the arrays are saved; subsequent runs '
+                         'load them instead of re-downloading.')
+
     # Photometry options
     ap.add_argument('--phot', action='store_true',
                     help='Enable aperture photometry analysis')
@@ -760,28 +852,41 @@ def main():
 
         sca_idx = exp.scas.index(args.sca)
         filename = exp.filenames[sca_idx]
-        print(f'[view_sca] Streaming {filename}', file=sys.stderr)
 
-        # Stream the single SCA
-        asdf_file = res.missions.read_product(filename)
-        try:
-            data, detector, wcs_hdr, dq = stream_sca(
-                None, None, asdf_file=asdf_file, sip_degree=args.sip_degree
-            )
-            title = (f'{detector} {exp.visit_id}  Exp: {exp.exposure:04d}  '
-                     f'{exp.optical_element or "?"}')
-        finally:
-            if hasattr(asdf_file, 'close'):
-                asdf_file.close()
+        # Try cache first
+        cached = _load_cache(args.cache_dir, filename) if args.cache_dir else None
+        if cached is not None:
+            data, detector, wcs_hdr, dq, err = cached
+        else:
+            print(f'[view_sca] Streaming {filename}', file=sys.stderr)
+            asdf_file = res.missions.read_product(filename)
+            try:
+                data, detector, wcs_hdr, dq, err = stream_sca(
+                    None, None, asdf_file=asdf_file, sip_degree=args.sip_degree
+                )
+            finally:
+                if hasattr(asdf_file, 'close'):
+                    asdf_file.close()
+            if args.cache_dir:
+                _save_cache(args.cache_dir, filename, data, detector, wcs_hdr, dq, err)
+
+        title = (f'{detector} {exp.visit_id}  Exp: {exp.exposure:04d}  '
+                 f'{exp.optical_element or "?"}')
     else:
         # Direct S3/local mode
         if args.uri is None or args.filename is None:
             ap.error('Either provide <uri> <filename> for direct S3/local access, '
                      'or use --program/--pass/etc. for roman_mast query mode')
 
-        data, detector, wcs_hdr, dq = stream_sca(
-            args.uri, args.filename, sip_degree=args.sip_degree
-        )
+        cached = _load_cache(args.cache_dir, args.filename) if args.cache_dir else None
+        if cached is not None:
+            data, detector, wcs_hdr, dq, err = cached
+        else:
+            data, detector, wcs_hdr, dq, err = stream_sca(
+                args.uri, args.filename, sip_degree=args.sip_degree
+            )
+            if args.cache_dir:
+                _save_cache(args.cache_dir, args.filename, data, detector, wcs_hdr, dq, err)
         meta = parse_filename(args.filename)
         title = (f'{detector} {meta["visit_id"]}  '
                  f'Exp: {meta["exposure_num"]} '
