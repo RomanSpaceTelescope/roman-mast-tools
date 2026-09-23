@@ -40,8 +40,15 @@ import argparse
 import configparser
 import os
 import sys
+import warnings
 from pathlib import Path
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+
+# astropy emits MergeConflictWarning whenever tables with slightly different
+# 'date' meta keys are stacked; happens deep in photutils/roman_datamodels.
+warnings.filterwarnings(
+    'ignore', message=r"Cannot merge meta key .*",
+)
 
 import matplotlib
 matplotlib.use('Agg')
