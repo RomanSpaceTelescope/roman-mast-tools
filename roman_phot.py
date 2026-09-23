@@ -694,6 +694,37 @@ def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
 
 
 
+def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
+                                 pitch=None, roll=None, exp_label=None, quiet=False):
+    """Write a small per-exposure metadata CSV: RA/DEC, ecliptic, galactic, time, pitch, roll."""
+    import csv
+    row = {'exp_label': exp_label,
+           'exp_start': str(exp_start).split('.')[0] if exp_start is not None else '',
+           'ra_deg': ra, 'dec_deg': dec,
+           'ecl_lon_deg': None, 'ecl_lat_deg': None,
+           'gal_l_deg': None, 'gal_b_deg': None,
+           'pitch_deg': pitch, 'roll_deg': roll}
+    if ra is not None and dec is not None:
+        try:
+            from astropy.coordinates import SkyCoord
+            import astropy.units as u
+            c = SkyCoord(ra=ra * u.deg, dec=dec * u.deg, frame='icrs')
+            ecl = c.barycentrictrueecliptic
+            gal = c.galactic
+            row['ecl_lon_deg'] = float(ecl.lon.deg)
+            row['ecl_lat_deg'] = float(ecl.lat.deg)
+            row['gal_l_deg']   = float(gal.l.deg)
+            row['gal_b_deg']   = float(gal.b.deg)
+        except Exception:
+            pass
+    with open(out_path, 'w', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=list(row.keys()))
+        w.writeheader()
+        w.writerow({k: ('' if v is None else v) for k, v in row.items()})
+    if not quiet:
+        print(f'[roman_phot] exposure metadata -> {out_path}', file=sys.stderr)
+
+
 def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None,
                           exp_start=None, pitch=None, roll=None, quiet=False,
                           unit='MJy/sr', fig_w=14.0, dpi=None):
@@ -822,15 +853,30 @@ def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None
     if ra is not None or dec is not None or exp_start is not None:
         line1_info = []
         if ra is not None:
-            line1_info.append(f'RA: {ra:.6f}°')
+            line1_info.append(f'RA: {ra:.3f}°')
         if dec is not None:
-            line1_info.append(f'DEC: {dec:.6f}°')
+            line1_info.append(f'DEC: {dec:.3f}°')
         if exp_start is not None:
             # Truncate to nearest second (remove microseconds if present)
             exp_start_str = str(exp_start).split('.')[0]
             line1_info.append(f'Start: {exp_start_str}')
         if line1_info:
             lines.append('  |  '.join(line1_info))
+
+    # Ecliptic / Galactic coords derived from RA/DEC
+    if ra is not None and dec is not None:
+        try:
+            from astropy.coordinates import SkyCoord
+            import astropy.units as u
+            c = SkyCoord(ra=ra * u.deg, dec=dec * u.deg, frame='icrs')
+            ecl = c.barycentrictrueecliptic
+            gal = c.galactic
+            lines.append(
+                f'Ecl l/b: {ecl.lon.deg:.2f}°, {ecl.lat.deg:.2f}°  |  '
+                f'Gal l/b: {gal.l.deg:.2f}°, {gal.b.deg:.2f}°'
+            )
+        except Exception:
+            pass
 
     # Second line: pitch, roll
     if pitch is not None or roll is not None:
@@ -1102,15 +1148,30 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
     if ra is not None or dec is not None or exp_start is not None:
         line1_info = []
         if ra is not None:
-            line1_info.append(f'RA: {ra:.6f}°')
+            line1_info.append(f'RA: {ra:.3f}°')
         if dec is not None:
-            line1_info.append(f'DEC: {dec:.6f}°')
+            line1_info.append(f'DEC: {dec:.3f}°')
         if exp_start is not None:
             # Truncate to nearest second (remove microseconds if present)
             exp_start_str = str(exp_start).split('.')[0]
             line1_info.append(f'Start: {exp_start_str}')
         if line1_info:
             lines.append('  |  '.join(line1_info))
+
+    # Ecliptic / Galactic coords derived from RA/DEC
+    if ra is not None and dec is not None:
+        try:
+            from astropy.coordinates import SkyCoord
+            import astropy.units as u
+            c = SkyCoord(ra=ra * u.deg, dec=dec * u.deg, frame='icrs')
+            ecl = c.barycentrictrueecliptic
+            gal = c.galactic
+            lines.append(
+                f'Ecl l/b: {ecl.lon.deg:.2f}°, {ecl.lat.deg:.2f}°  |  '
+                f'Gal l/b: {gal.l.deg:.2f}°, {gal.b.deg:.2f}°'
+            )
+        except Exception:
+            pass
 
     # Second line: pitch, roll
     if pitch is not None or roll is not None:
@@ -2044,6 +2105,12 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
         if not args.quiet:
             print(f'[roman_phot] summary ({len(summary)} SCAs) -> {p(f"{exp_label}_summary.csv")}',
                   file=sys.stderr)
+
+    _write_exposure_metadata_csv(
+        p(f'{exp_label}_metadata.csv'),
+        ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll,
+        exp_label=exp_label, quiet=args.quiet,
+    )
 
     # Metadata to pass to mosaic functions (unit excluded — not all functions accept it)
     meta_kwargs = dict(ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll, quiet=args.quiet)
