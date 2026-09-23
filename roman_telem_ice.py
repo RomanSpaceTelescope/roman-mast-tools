@@ -5,20 +5,28 @@ roman_telem_ice.py
 Trend the RCS photodiodes (PD1/PD2) across the ice-monitor program
 (APT 1039 by default).
 
+Program structure this module assumes (checked against live MAST, 2026-09):
+each *pass* of the program is one ice-monitor epoch (~15 min), made of a
+fixed sequence of observations, one per RCS illumination step, one exposure
+each.  The PD level differs a lot between steps (e.g. ~0.11 V vs ~0.40 V), so
+trending is done per step: each step is compared with the same step in a
+reference pass.
+
 Instead of pulling PD telemetry continuously over weeks and shading the
 program windows (`roman-telem rcs_pd --program-spans --program-filter 1039`),
 this module:
 
-  1. asks MAST for every exposure in the ice-monitor program,
-  2. queries the EDB *only* inside each visit's time window (plus a small pad),
+  1. asks MAST for every exposure in the program and groups them into passes,
+  2. queries the EDB *only* inside each pass window (plus a small pad),
+     optionally caching each pass on disk,
   3. keeps the PD samples that fall inside an exposure, and
-  4. reduces them to per-exposure and per-visit statistics, with the percent
-     change of each visit relative to a reference visit (default: the first).
+  4. reduces them to per-(pass, step) statistics with the percent change of
+     each step relative to the same step in a reference pass (default: first).
 
 Invoked from the `roman-telem --ice-monitor` CLI flag, or from Python:
 
     from roman_telem_ice import run_ice_trend
-    exp_stats, visit_stats = run_ice_trend(start="2026-08-01", plot_output="ice.png")
+    exp_stats, step_stats = run_ice_trend(start="2026-09-01", plot_output="ice.png")
 """
 from __future__ import annotations
 
@@ -38,26 +46,29 @@ PD_LABELS = {
     "WFI_MCE_SRCS_PD2_V": "PD2",
 }
 
-# Categorical slots 1-2 (blue, orange), assigned in fixed order per mnemonic.
-_SERIES_COLORS = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100")
+# Categorical slots 1-8 in fixed order (one per illumination step).
+_SERIES_COLORS = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100",
+                  "#e87ba4", "#008300", "#4a3aa7", "#e34948")
 
 
 # ---------------------------------------------------------------------------
-# Visit / exposure windows from MAST
+# Pass / exposure windows from MAST
 # ---------------------------------------------------------------------------
 
 @dataclass
 class IceExposure:
     visit_id: str
     exposure: int
+    step: str                      # segment/observation/visit within the pass
     optical_element: Optional[str]
     start: pd.Timestamp
     end: pd.Timestamp
 
 
 @dataclass
-class IceVisit:
-    visit_id: str
+class IcePass:
+    """One ice-monitor epoch: every exposure sharing program/plan/pass."""
+    pass_id: str                   # first 10 visit_id digits (PPPPPCCAAA)
     exposures: List[IceExposure] = field(default_factory=list)
 
     @property
@@ -69,13 +80,19 @@ class IceVisit:
         return max(e.end for e in self.exposures)
 
 
-def _naive(ts: pd.Timestamp) -> pd.Timestamp:
+def _naive(ts) -> pd.Timestamp:
     """EDB ObsTime is tz-naive UTC; normalize MAST timestamps to match."""
     ts = pd.Timestamp(ts)
     return ts.tz_convert("UTC").tz_localize(None) if ts.tz is not None else ts
 
 
-def query_ice_visits(
+def _split_visit_id(visit_id: str) -> Tuple[str, str]:
+    """PPPPPCCAAASSSOOOVVV -> (pass_id 'PPPPPCCAAA', step 'SSS.OOO.VVV')."""
+    v = str(visit_id)
+    return v[:10], f"{v[10:13]}.{v[13:16]}.{v[16:19]}"
+
+
+def query_ice_passes(
     program: int = DEFAULT_PROGRAM,
     start=None,
     end=None,
@@ -85,10 +102,10 @@ def query_ice_visits(
     token: Optional[str] = None,
     server: Optional[str] = None,
     verbose: bool = True,
-) -> List[IceVisit]:
-    """Return the program's visits (with exposure windows) overlapping [start, end].
+) -> List[IcePass]:
+    """Return the program's passes (with exposure windows) overlapping [start, end].
 
-    `start`/`end` may be None to take every visit MAST knows about.
+    `start`/`end` may be None to take every pass MAST knows about.
     """
     from roman_mast import list_data
     from roman_telem_mast import _exposure_time_window
@@ -107,7 +124,7 @@ def query_ice_visits(
     t_lo = _naive(start) if start is not None else None
     t_hi = _naive(end) if end is not None else None
 
-    visits: dict = {}
+    passes: dict = {}
     for exp in res.exposures:
         win = _exposure_time_window(exp)
         if win is None:
@@ -115,37 +132,40 @@ def query_ice_visits(
         t0, t1 = _naive(win[0]), _naive(win[1])
         if (t_lo is not None and t1 < t_lo) or (t_hi is not None and t0 > t_hi):
             continue
-        v = visits.setdefault(exp.visit_id, IceVisit(visit_id=exp.visit_id))
-        v.exposures.append(IceExposure(
-            visit_id=exp.visit_id,
+        pass_id, step = _split_visit_id(exp.visit_id)
+        p = passes.setdefault(pass_id, IcePass(pass_id=pass_id))
+        p.exposures.append(IceExposure(
+            visit_id=str(exp.visit_id),
             exposure=int(exp.exposure),
+            step=step,
             optical_element=getattr(exp, "optical_element", None),
             start=t0,
             end=t1,
         ))
 
-    out = sorted(visits.values(), key=lambda v: v.start)
-    for v in out:
-        v.exposures.sort(key=lambda e: e.start)
+    out = sorted(passes.values(), key=lambda p: p.start)
+    for p in out:
+        p.exposures.sort(key=lambda e: e.start)
 
     if verbose:
-        n_exp = sum(len(v.exposures) for v in out)
-        print(f"[roman_telem_ice] {len(out)} visit(s), {n_exp} exposure(s) in window")
-        for v in out:
-            print(f"  {v.visit_id}  {v.start} → {v.end}  ({len(v.exposures)} exp)")
+        n_exp = sum(len(p.exposures) for p in out)
+        print(f"[roman_telem_ice] {len(out)} pass(es), {n_exp} exposure(s) in window")
+        if out:
+            print(f"  first {out[0].pass_id} @ {out[0].start}, "
+                  f"last {out[-1].pass_id} @ {out[-1].start}")
     return out
 
 
 # ---------------------------------------------------------------------------
-# PD telemetry, one short EDB query per visit
+# PD telemetry, one short EDB query per pass
 # ---------------------------------------------------------------------------
 
-def _cache_path(cache_dir: str, visit_id: str, mnemonic: str) -> str:
-    return os.path.join(cache_dir, f"{visit_id}_{mnemonic}.csv")
+def _cache_path(cache_dir: str, pass_id: str, mnemonic: str) -> str:
+    return os.path.join(cache_dir, f"{pass_id}_{mnemonic}.csv")
 
 
-def fetch_visit_samples(
-    visits: Sequence[IceVisit],
+def fetch_pass_samples(
+    passes: Sequence[IcePass],
     mnemonics: Sequence[str] = DEFAULT_PD_MNEMONICS,
     *,
     querier=None,
@@ -158,12 +178,14 @@ def fetch_visit_samples(
     retry_delay: float = 1.0,
     verbose: bool = True,
 ) -> pd.DataFrame:
-    """Query each mnemonic over each visit window and return a long DataFrame
-    with columns ObsTime, EUValue, mnemonic, visit_id.
+    """Query each mnemonic over each pass window and return a long DataFrame
+    with columns ObsTime, EUValue, mnemonic, pass_id.
 
-    If `cache_dir` is given, each (visit, mnemonic) result is written there and
-    re-used on later runs, so only new visits hit the EDB.  Visits that ended
-    less than an hour ago are not cached (telemetry may still be arriving).
+    If `cache_dir` is given, each (pass, mnemonic) result is written there and
+    re-used on later runs, so only new passes hit the EDB.  Passes that ended
+    less than an hour ago are not cached (telemetry/exposures may still be
+    arriving).  A cached pass is keyed only by pass id and mnemonic; delete the
+    file if you change --ice-pad-seconds.
     """
     if querier is None:
         from roman_telem import MASTEngDBQuery
@@ -172,45 +194,52 @@ def fetch_visit_samples(
     if cache_dir:
         os.makedirs(cache_dir, exist_ok=True)
     pad = pd.Timedelta(seconds=pad_seconds)
-    cache_cutoff = pd.Timestamp.utcnow().tz_localize(None) - pd.Timedelta(hours=1)
+    cache_cutoff = pd.Timestamp.now(tz="UTC").tz_localize(None) - pd.Timedelta(hours=1)
 
-    def _one(visit: IceVisit, mnem: str) -> pd.DataFrame:
-        path = _cache_path(cache_dir, visit.visit_id, mnem) if cache_dir else None
+    def _one(p: IcePass, mnem: str) -> Tuple[pd.DataFrame, bool]:
+        path = _cache_path(cache_dir, p.pass_id, mnem) if cache_dir else None
         if path and os.path.exists(path):
             df = pd.read_csv(path, parse_dates=["ObsTime"])
+            cached = True
         else:
             df = querier._query_mnemonic_with_retries(
-                mnem, visit.start - pad, visit.end + pad, "csv",
+                mnem, p.start - pad, p.end + pad, "csv",
                 max_retries=max_retries, retry_delay=retry_delay, verbose=False,
             )
+            cached = False
             if df.empty or "ObsTime" not in df.columns:
-                return pd.DataFrame()
+                return pd.DataFrame(), cached
             df = df[["ObsTime", "EUValue"]].copy()
-            if path and visit.end < cache_cutoff:
+            if path and p.end < cache_cutoff:
                 df.to_csv(path, index=False)
         df["mnemonic"] = mnem
-        df["visit_id"] = visit.visit_id
-        return df
+        df["pass_id"] = p.pass_id
+        return df, cached
 
-    jobs = [(v, m) for v in visits for m in mnemonics]
+    jobs = [(p, m) for p in passes for m in mnemonics]
     frames = []
+    n_cached = 0
     with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
-        futs = {pool.submit(_one, v, m): (v, m) for v, m in jobs}
+        futs = {pool.submit(_one, p, m): (p, m) for p, m in jobs}
         for i, fut in enumerate(as_completed(futs), 1):
-            v, m = futs[fut]
+            p, m = futs[fut]
             try:
-                df = fut.result()
+                df, cached = fut.result()
             except Exception as e:
                 if verbose:
-                    print(f"✗ {v.visit_id} {m}: {e}")
+                    print(f"✗ {p.pass_id} {m}: {e}")
                 continue
-            if verbose:
-                print(f"  [{i}/{len(jobs)}] {v.visit_id} {m}: {len(df)} samples")
+            n_cached += cached
+            if verbose and not cached:
+                print(f"  [{i}/{len(jobs)}] {p.pass_id} {m}: {len(df)} samples")
             if not df.empty:
                 frames.append(df)
 
+    if verbose:
+        print(f"[roman_telem_ice] {len(jobs) - n_cached} EDB queries, "
+              f"{n_cached} from cache")
     if not frames:
-        return pd.DataFrame(columns=["ObsTime", "EUValue", "mnemonic", "visit_id"])
+        return pd.DataFrame(columns=["ObsTime", "EUValue", "mnemonic", "pass_id"])
     out = pd.concat(frames, ignore_index=True)
     out["ObsTime"] = pd.to_datetime(out["ObsTime"])
     out["EUValue"] = pd.to_numeric(out["EUValue"], errors="coerce")
@@ -221,133 +250,177 @@ def fetch_visit_samples(
 # Reduction
 # ---------------------------------------------------------------------------
 
+def _stats(vals: np.ndarray) -> dict:
+    return {
+        "n": vals.size,
+        "median": float(np.median(vals)),
+        "mean": float(np.mean(vals)),
+        "std": float(np.std(vals, ddof=1)) if vals.size > 1 else np.nan,
+    }
+
+
 def summarize_exposures(samples: pd.DataFrame,
-                        visits: Sequence[IceVisit]) -> pd.DataFrame:
+                        passes: Sequence[IcePass]) -> pd.DataFrame:
     """Per-(exposure, mnemonic) statistics of the PD samples inside each exposure."""
     rows = []
     if samples.empty:
         return pd.DataFrame(rows)
-    by_visit = {vid: g for vid, g in samples.groupby("visit_id")}
-    for v in visits:
-        vs = by_visit.get(v.visit_id)
-        if vs is None:
+    by_pass = {pid: g for pid, g in samples.groupby("pass_id")}
+    for p in passes:
+        ps = by_pass.get(p.pass_id)
+        if ps is None:
             continue
-        for e in v.exposures:
-            inside = vs[(vs["ObsTime"] >= e.start) & (vs["ObsTime"] <= e.end)]
+        for e in p.exposures:
+            inside = ps[(ps["ObsTime"] >= e.start) & (ps["ObsTime"] <= e.end)]
             for mnem, g in inside.groupby("mnemonic"):
                 vals = g["EUValue"].dropna().to_numpy()
                 if vals.size == 0:
                     continue
                 rows.append({
-                    "visit_id": v.visit_id,
+                    "pass_id": p.pass_id,
+                    "step": e.step,
+                    "visit_id": e.visit_id,
                     "exposure": e.exposure,
                     "optical_element": e.optical_element,
                     "start": e.start,
                     "end": e.end,
                     "mnemonic": mnem,
-                    "n": vals.size,
-                    "median": float(np.median(vals)),
-                    "mean": float(np.mean(vals)),
-                    "std": float(np.std(vals, ddof=1)) if vals.size > 1 else np.nan,
+                    **_stats(vals),
                 })
     return pd.DataFrame(rows)
 
 
-def summarize_visits(exp_stats: pd.DataFrame,
-                     reference_visit: Optional[str] = None) -> pd.DataFrame:
-    """Per-(visit, mnemonic) median of the exposure medians, spread across
-    exposures, and percent change relative to `reference_visit` (default:
-    the earliest visit)."""
+def summarize_steps(exp_stats: pd.DataFrame,
+                    reference_pass: Optional[str] = None) -> pd.DataFrame:
+    """Per-(pass, step, mnemonic) statistics and percent change relative to the
+    same step in `reference_pass` (default: the earliest pass that has it).
+
+    A step with several exposures uses the sample-weighted mean of their
+    medians; `std` is the in-exposure sample scatter (pooled)."""
     if exp_stats.empty:
         return pd.DataFrame()
-    g = exp_stats.groupby(["visit_id", "mnemonic"], sort=False)
-    vs = g.agg(
-        start=("start", "min"),
-        end=("end", "max"),
-        n_exposures=("exposure", "nunique"),
-        n_samples=("n", "sum"),
-        median=("median", "median"),
-        std=("median", "std"),
-    ).reset_index()
-    vs["time"] = vs["start"] + (vs["end"] - vs["start"]) / 2
-    vs = vs.sort_values(["mnemonic", "time"]).reset_index(drop=True)
 
-    ref_vid = reference_visit or vs.sort_values("time")["visit_id"].iloc[0]
-    refs = vs.loc[vs["visit_id"] == ref_vid].set_index("mnemonic")["median"]
-    if refs.empty:
-        raise ValueError(f"reference visit {ref_vid!r} not in results")
-    vs["ref_visit"] = ref_vid
-    vs["ref_median"] = vs["mnemonic"].map(refs)
-    vs["change_pct"] = 100.0 * (vs["median"] / vs["ref_median"] - 1.0)
-    vs["change_pct_std"] = 100.0 * vs["std"] / vs["ref_median"]
-    return vs
+    rows = []
+    for (pid, step, mnem), g in exp_stats.groupby(["pass_id", "step", "mnemonic"],
+                                                  sort=False):
+        w = g["n"].to_numpy(dtype=float)
+        rows.append({
+            "pass_id": pid, "step": step, "mnemonic": mnem,
+            "start": g["start"].min(),
+            "end": g["end"].max(),
+            "n_exposures": len(g),
+            "n_samples": int(w.sum()),
+            "median": float(np.average(g["median"], weights=w)),
+            "std": float(np.sqrt(np.nansum(g["std"] ** 2 * w) / w.sum())),
+        })
+    ss = pd.DataFrame(rows)
+    ss["time"] = ss["start"] + (ss["end"] - ss["start"]) / 2
+    ss = ss.sort_values(["mnemonic", "step", "time"]).reset_index(drop=True)
+
+    if reference_pass is not None and reference_pass not in set(ss["pass_id"]):
+        raise ValueError(f"reference pass {reference_pass!r} not in results")
+
+    refs = []
+    for (mnem, step), sub in ss.groupby(["mnemonic", "step"]):
+        hit = sub[sub["pass_id"] == reference_pass] if reference_pass else sub.iloc[:0]
+        row = hit.iloc[0] if not hit.empty else sub.iloc[0]
+        refs.append({"mnemonic": mnem, "step": step,
+                     "ref_pass": row["pass_id"], "ref_median": row["median"]})
+    ss = ss.merge(pd.DataFrame(refs), on=["mnemonic", "step"], how="left")
+    ss["change_pct"] = 100.0 * (ss["median"] / ss["ref_median"] - 1.0)
+    return ss
 
 
 # ---------------------------------------------------------------------------
 # Plot
 # ---------------------------------------------------------------------------
 
+def _step_labels(steps: Sequence[str]) -> dict:
+    """'001.003.001' -> 'obs 3' when segment/visit never vary, else full key."""
+    parts = [s.split(".") for s in steps]
+    simple = len({p[0] for p in parts}) == 1 and len({p[2] for p in parts}) == 1
+    return {s: (f"obs {int(p[1])}" if simple else s) for s, p in zip(steps, parts)}
+
+
+def _label_line_ends(ax, ends, min_sep_pt: float = 9.0) -> None:
+    """Direct-label each line at its last point, nudging labels apart
+    vertically so neighbours don't overprint.  `ends` = [(y, x, text), ...]."""
+    if not ends:
+        return
+    ax.figure.canvas.draw()
+    ends = sorted(ends)
+    ys_px = [ax.transData.transform((0, y))[1] for y, _, _ in ends]
+    sep_px = min_sep_pt * ax.figure.dpi / 72.0
+    placed = []
+    for y in ys_px:
+        placed.append(max(y, placed[-1] + sep_px) if placed else y)
+    for (y, x, text), y0, y1 in zip(ends, ys_px, placed):
+        ax.annotate(text, (x, y), xytext=(6, (y1 - y0) * 72.0 / ax.figure.dpi),
+                    textcoords="offset points", va="center",
+                    fontsize=8, color="0.25", annotation_clip=False)
+
+
 def plot_ice_trend(
-    visit_stats: pd.DataFrame,
-    exp_stats: Optional[pd.DataFrame] = None,
+    step_stats: pd.DataFrame,
     *,
     program: int = DEFAULT_PROGRAM,
     output: Optional[str] = None,
     show: bool = False,
     dpi: int = 130,
 ):
-    """Two stacked panels sharing a time axis:
-    top = PD voltage (visit median ± std across exposures, faint per-exposure dots);
-    bottom = percent change of each visit vs. the reference visit."""
+    """One panel per PD (shared axes): percent change of each illumination
+    step vs. the same step in the reference pass.  Each line is labeled at its
+    right end with the step name; the legend gives each step's reference level."""
     import matplotlib.pyplot as plt
     import matplotlib.dates as mdates
 
-    if visit_stats is None or visit_stats.empty:
-        raise ValueError("plot_ice_trend(): no visit statistics to plot.")
+    if step_stats is None or step_stats.empty:
+        raise ValueError("plot_ice_trend(): no step statistics to plot.")
 
-    mnems = list(dict.fromkeys(visit_stats["mnemonic"]))
-    colors = {m: _SERIES_COLORS[i % len(_SERIES_COLORS)] for i, m in enumerate(mnems)}
+    mnems = list(dict.fromkeys(step_stats["mnemonic"]))
+    steps = sorted(step_stats["step"].unique())
+    colors = {s: _SERIES_COLORS[i % len(_SERIES_COLORS)] for i, s in enumerate(steps)}
+    labels = _step_labels(steps)
 
-    fig, (ax_v, ax_p) = plt.subplots(
-        2, 1, figsize=(11, 6.5), dpi=dpi, sharex=True,
-        gridspec_kw={"height_ratios": [3, 2]}, layout="constrained",
+    fig, axes = plt.subplots(
+        len(mnems), 1, figsize=(11, 3.6 * len(mnems) + 0.8), dpi=dpi,
+        sharex=True, sharey=True, squeeze=False, layout="constrained",
     )
+    axes = axes[:, 0]
 
-    for m in mnems:
-        c = colors[m]
-        lab = PD_LABELS.get(m, m)
-        vs = visit_stats[visit_stats["mnemonic"] == m]
-        if exp_stats is not None and not exp_stats.empty:
-            es = exp_stats[exp_stats["mnemonic"] == m]
-            t = es["start"] + (es["end"] - es["start"]) / 2
-            ax_v.plot(t, es["median"], ".", color=c, alpha=0.25, ms=4, zorder=1)
-        ax_v.errorbar(vs["time"], vs["median"], yerr=vs["std"].fillna(0),
-                      fmt="o-", color=c, lw=2, ms=6, capsize=3, zorder=3,
-                      label=f"{lab} ({m})")
-        ax_p.errorbar(vs["time"], vs["change_pct"], yerr=vs["change_pct_std"].fillna(0),
-                      fmt="o-", color=c, lw=2, ms=6, capsize=3, label=lab)
-
-    ax_p.axhline(0, color="0.5", lw=1, zorder=0)
-
-    ax_v.set_ylabel("PD voltage (V)")
-    ax_p.set_ylabel("Change vs. reference visit (%)")
-    ax_v.legend(loc="best", fontsize=9, frameon=False)
-    ax_p.legend(loc="best", fontsize=9, frameon=False)
-    for ax in (ax_v, ax_p):
+    for ax, m in zip(axes, mnems):
+        sub = step_stats[step_stats["mnemonic"] == m]
+        ends = []
+        for s in steps:
+            d = sub[sub["step"] == s].sort_values("time")
+            if d.empty:
+                continue
+            lab = f"{labels[s]} ({d['ref_median'].iloc[0]:.3f} V)"
+            ax.plot(d["time"], d["change_pct"], "-o", color=colors[s],
+                    lw=2, ms=4, label=lab)
+            ends.append((d["change_pct"].iloc[-1], d["time"].iloc[-1], labels[s]))
+        _label_line_ends(ax, ends)
+        ax.axhline(0, color="0.5", lw=1, zorder=0)
+        ax.set_title(f"{PD_LABELS.get(m, m)}  ({m})", loc="left", fontsize=10)
+        ax.set_ylabel("Change vs. reference (%)")
         ax.grid(True, linestyle=":", alpha=0.4)
-        for s in ("top", "right"):
-            ax.spines[s].set_visible(False)
-    ax_p.xaxis.set_major_locator(mdates.AutoDateLocator())
-    ax_p.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d\nDOY %j"))
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        ax.margins(x=0.06)
+        ax.legend(title="Step (reference level)", fontsize=8, title_fontsize=8,
+                  loc="upper left", bbox_to_anchor=(1.01, 1.0), frameon=False)
 
-    n_vis = visit_stats["visit_id"].nunique()
-    t0 = visit_stats["time"].min().strftime("%Y-%m-%d")
-    t1 = visit_stats["time"].max().strftime("%Y-%m-%d")
-    ref_vid = visit_stats["ref_visit"].iloc[0]
+    axes[-1].xaxis.set_major_locator(mdates.AutoDateLocator())
+    axes[-1].xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d\nDOY %j"))
+
+    n_pass = step_stats["pass_id"].nunique()
+    t0 = step_stats["time"].min().strftime("%Y-%m-%d")
+    t1 = step_stats["time"].max().strftime("%Y-%m-%d")
+    ref = step_stats["ref_pass"].mode().iloc[0]
     fig.suptitle(
-        f"RCS photodiode trend over ice monitor (program {program})\n"
-        f"{n_vis} visit(s), {t0} → {t1}; reference visit {ref_vid}; "
-        f"error bars = std of exposure medians",
+        f"RCS photodiode trend over ice monitor (program {program}): "
+        f"{n_pass} passes, {t0} → {t1}\n"
+        f"in-exposure median of each step vs. the same step in reference pass {ref}",
         fontsize=11,
     )
 
@@ -376,7 +449,7 @@ def run_ice_trend(
     mast_token: Optional[str] = None,
     pad_seconds: float = 60.0,
     cache_dir: Optional[str] = None,
-    reference_visit: Optional[str] = None,
+    reference_pass: Optional[str] = None,
     max_retries: int = 3,
     retry_delay: float = 1.0,
     output: Optional[str] = None,
@@ -384,51 +457,53 @@ def run_ice_trend(
     show: bool = False,
     verbose: bool = True,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Find the program's visits, pull PD telemetry per visit, reduce, and
-    optionally save CSVs / plot.  Returns (exposure_stats, visit_stats).
+    """Find the program's passes, pull PD telemetry per pass, reduce, and
+    optionally save CSVs / plot.  Returns (exposure_stats, step_stats).
 
-    If `output` is given, visit stats go to that path and exposure stats to
+    If `output` is given, step stats go to that path and exposure stats to
     `<stem>_exposures<ext>`.
     """
-    visits = query_ice_visits(
+    passes = query_ice_passes(
         program, start, end,
         token=mast_token or os.environ.get("MAST_API_TOKEN"),
         verbose=verbose,
     )
-    if not visits:
-        print(f"No program {program} visits found in the requested window.")
+    if not passes:
+        print(f"No program {program} passes found in the requested window.")
         return pd.DataFrame(), pd.DataFrame()
 
-    samples = fetch_visit_samples(
-        visits, mnemonics,
+    samples = fetch_pass_samples(
+        passes, mnemonics,
         api_token=api_token, server=server,
         pad_seconds=pad_seconds, cache_dir=cache_dir,
         max_retries=max_retries, retry_delay=retry_delay,
         verbose=verbose,
     )
-    exp_stats = summarize_exposures(samples, visits)
-    visit_stats = summarize_visits(exp_stats, reference_visit=reference_visit)
+    exp_stats = summarize_exposures(samples, passes)
+    step_stats = summarize_steps(exp_stats, reference_pass=reference_pass)
 
-    if visit_stats.empty:
+    if step_stats.empty:
         print("No PD samples fell inside any exposure window.")
-        return exp_stats, visit_stats
+        return exp_stats, step_stats
 
     if verbose:
-        cols = ["visit_id", "mnemonic", "time", "n_exposures",
-                "median", "std", "change_pct"]
-        with pd.option_context("display.width", 140, "display.max_rows", 200):
-            print(visit_stats[cols].to_string(index=False, float_format="%.5g"))
+        latest = step_stats.sort_values("time").groupby(["mnemonic", "step"]).tail(1)
+        cols = ["mnemonic", "step", "ref_pass", "ref_median",
+                "pass_id", "median", "change_pct"]
+        print("\nLatest pass vs. reference, per step:")
+        print(latest[cols].sort_values(["mnemonic", "step"])
+              .to_string(index=False, float_format="%.5g"))
 
     if output:
         stem, ext = os.path.splitext(output)
         ext = ext or ".csv"
-        visit_stats.to_csv(stem + ext, index=False)
+        step_stats.to_csv(stem + ext, index=False)
         exp_stats.to_csv(f"{stem}_exposures{ext}", index=False)
-        print(f"Saved {len(visit_stats)} visit rows to {stem + ext} and "
+        print(f"Saved {len(step_stats)} step rows to {stem + ext} and "
               f"{len(exp_stats)} exposure rows to {stem}_exposures{ext}")
 
     if plot_output or show:
-        plot_ice_trend(visit_stats, exp_stats, program=program,
+        plot_ice_trend(step_stats, program=program,
                        output=plot_output, show=show)
 
-    return exp_stats, visit_stats
+    return exp_stats, step_stats

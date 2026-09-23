@@ -7,7 +7,7 @@ Only read files I specify, and if you feel you need to read another file ALWAYS 
 ## File map
 
 - `roman_telem.py` — CLI/API for querying Roman telemetry mnemonics from the MAST Engineering DB. Contains an inlined `MASTEngDBQuery` class (query + retry + save logic) plus YAML "plot groups" handling and the `roman-telem` CLI entry point.
-- `roman_telem_ice.py` — `roman-telem --ice-monitor`: RCS photodiode (PD1/PD2) trend over the ice-monitor program (APT 1039). Gets visit/exposure windows from MAST, queries the EDB only inside each visit (optional per-visit CSV cache), reduces to per-exposure/per-visit medians + % change vs. a reference visit, and plots a two-panel trend.
+- `roman_telem_ice.py` — `roman-telem --ice-monitor`: RCS photodiode (PD1/PD2) trend over the ice-monitor program (APT 1039). Groups the program's exposures into passes (visit_id digits 1-10 = one epoch; each observation = one illumination step), queries the EDB only inside each pass (optional per-pass CSV cache), and reports the in-exposure median per step + % change vs. the same step in a reference pass.
 - `roman_telem_plot.py` — plotting helpers (`plot_telemetry`, `plot_mnemonics`, `plot_grouped`) that consume long-format DataFrames (one row per mnemonic/time/value) with a `mnemonic` column.
 - `mast_eng_db_query.py` — original standalone module `roman_telem.py` was based on; largely superseded by the inlined copy but still used elsewhere (check before assuming it's dead).
 - `roman_mast.py`, `roman_fits.py`, `roman_metadata.py`, `roman_view_sca.py`, `roman_phot.py`, `photometry.py` — MAST/FITS access, metadata, SCA visualization, and photometry tools (separate CLI entry points, see `pyproject.toml`).
