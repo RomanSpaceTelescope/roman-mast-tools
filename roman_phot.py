@@ -385,8 +385,9 @@ def phot_one_sca(uri, filename, *, phot_kwargs, bkg_kwargs=None, png_path=None,
     """Stream one SCA and run point+extended photometry.
 
     Returns a dict with keys: sca, detector, point_table, ext_table, diag,
-    bkg_map, bkg_map_full, thumb, stamp, conversion_megajanskys.
-    bkg_map is None when bkg_kwargs is None; thumb is None when image_mosaic is False.
+    bkg_map_fit, bkg_map_residual, bkg_map_full_fit, bkg_map_full_residual,
+    thumb, stamp, conversion_megajanskys.
+    bkg_map_* are None when bkg_kwargs is None; thumb is None when image_mosaic is False.
     Returns None on failure (logs a warning).
     """
     import time
@@ -471,25 +472,28 @@ def phot_one_sca(uri, filename, *, phot_kwargs, bkg_kwargs=None, png_path=None,
                 file=sys.stderr,
             )
 
-        bkg_map = None
-        bkg_map_full = None
+        bkg_map_fit = None
+        bkg_map_residual = None
+        bkg_map_full_fit = None
+        bkg_map_full_residual = None
         if bkg_kwargs is not None:
             superpixel_full = bkg_kwargs.get('superpixel_full')
             bkg_kwargs_filtered = {k: v for k, v in bkg_kwargs.items() if k != 'superpixel_full'}
             try:
-                bkg_map = background_map_one_sca(data_dn, dq, quiet=quiet, **bkg_kwargs_filtered)
+                bkg_map_fit, bkg_map_residual = background_map_one_sca(data_dn, dq, quiet=quiet, **bkg_kwargs_filtered)
             except Exception as exc:
                 if not quiet:
                     print(f'[roman_phot] WARNING: background map failed for SCA {sca_num}: {exc}',
                           file=sys.stderr)
             if superpixel_full is not None:
                 try:
-                    bkg_map_full = background_map_one_sca(
+                    bkg_map_full_fit, bkg_map_full_residual = background_map_one_sca(
                         data_dn, dq,
                         superpixel=superpixel_full,
                         mask_sigma=bkg_kwargs_filtered.get('mask_sigma', 1.5),
                         dilate_radius=bkg_kwargs_filtered.get('dilate_radius', 20),
                         bkg_poly_degree=bkg_kwargs_filtered.get('bkg_poly_degree', 3),
+                        bkg_method=bkg_kwargs_filtered.get('bkg_method', 'mesh'),
                         quiet=quiet,
                     )
                 except Exception as exc:
@@ -508,8 +512,10 @@ def phot_one_sca(uri, filename, *, phot_kwargs, bkg_kwargs=None, png_path=None,
             'point_table': pts_phot,
             'ext_table': ext_phot,
             'diag': diag,
-            'bkg_map': bkg_map,
-            'bkg_map_full': bkg_map_full,
+            'bkg_map_fit': bkg_map_fit,
+            'bkg_map_residual': bkg_map_residual,
+            'bkg_map_full_fit': bkg_map_full_fit,
+            'bkg_map_full_residual': bkg_map_full_residual,
             'thumb': thumb,
             'stamp': stamp,
             'conversion_megajanskys': conversion_megajanskys,
@@ -584,7 +590,8 @@ def bin_to_superpixels(data, superpixel):
                     .reshape(n_r, sp, n_c, sp)
                     .transpose(0, 2, 1, 3)
                     .reshape(n_r, n_c, sp * sp))
-        binned[r_first:r_last, c_first:c_last] = np.nanmedian(reshaped, axis=-1)
+        with np.errstate(all='ignore'):
+            binned[r_first:r_last, c_first:c_last] = np.nanmedian(reshaped, axis=-1)
 
     # --- Handle partial edge bins with the original loop ------------------
     row_sizes = row_edges[1:] - row_edges[:-1]
@@ -606,7 +613,9 @@ def bin_to_superpixels(data, superpixel):
             if col_sizes[j] == 0:
                 continue
             c0, c1 = col_edges[j], col_edges[j + 1]
-            binned[i, j] = np.nanmedian(data[r0:r1, c0:c1])
+            patch = data[r0:r1, c0:c1]
+            if not np.all(np.isnan(patch)):
+                binned[i, j] = np.nanmedian(patch)
 
     # Interior rows × edge cols (avoid double-counting edge rows)
     interior_rows = range(r_first, r_last)
@@ -618,17 +627,22 @@ def bin_to_superpixels(data, superpixel):
             if col_sizes[j] == 0:
                 continue
             c0, c1 = col_edges[j], col_edges[j + 1]
-            binned[i, j] = np.nanmedian(data[r0:r1, c0:c1])
+            patch = data[r0:r1, c0:c1]
+            if not np.all(np.isnan(patch)):
+                binned[i, j] = np.nanmedian(patch)
 
     return binned
 
 
 def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
-                            dilate_radius=20, bkg_poly_degree=3, data_sub=None, quiet=False):
+                            dilate_radius=20, bkg_poly_degree=3,
+                            bkg_method='mesh', data_sub=None, quiet=False):
     """Compute a superpixel background map for one SCA.
 
     Steps:
-      1. Fit and subtract a 2D polynomial background (skipped if data_sub provided).
+      1. Fit and subtract a background (skipped if data_sub provided).
+         bkg_method='mesh'  — Background2D mesh fit (default); follows stray-light structure.
+         bkg_method='poly'  — global 2D polynomial fit (degree bkg_poly_degree); faster/simpler.
       2. Mask all sources (point and extended) via a segmentation map with
          binary dilation so halos are fully covered.
       3. Replace masked pixels with NaN.
@@ -644,15 +658,29 @@ def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
 
     ny, nx = data.shape
     mask = (dq != 0) if dq is not None else np.zeros_like(data, dtype=bool)
+    bkg_fit = None
 
     if data_sub is None:
-        # Mesh-based Background2D handles arbitrary large-scale structure
-        # (stray light, gradients) that a global 2D polynomial can't follow.
-        from roman_photometry import fit_background_iterative
-        bkg, _bkg_rms, _src_mask = fit_background_iterative(
-            data, bad_mask=mask, box_size=128, filter_size=5,
-        )
-        bkg_fit = np.asarray(bkg.background, dtype=float)
+        if bkg_method == 'mesh':
+            from roman_photometry import fit_background_iterative
+            bkg, _bkg_rms, _src_mask = fit_background_iterative(
+                data, bad_mask=mask, box_size=128, filter_size=5,
+            )
+            bkg_fit = np.asarray(bkg.background, dtype=float)
+        else:  # 'poly'
+            from astropy.modeling import models, fitting
+            poly_init = models.Polynomial2D(degree=bkg_poly_degree)
+            fitter = fitting.LinearLSQFitter()
+            ds = 4
+            y_ds, x_ds = np.mgrid[0:ny:ds, 0:nx:ds]
+            valid = ~mask[::ds, ::ds]
+            if np.any(valid):
+                data_ds = data[::ds, ::ds]
+                poly = fitter(poly_init, x_ds[valid], y_ds[valid], data_ds[valid])
+                y_full, x_full = np.mgrid[:ny, :nx]
+                bkg_fit = poly(x_full, y_full)
+            else:
+                bkg_fit = np.zeros_like(data, dtype=float)
         data_sub = data - bkg_fit
 
     # RMS of background residual (sigma-clipped, excluding bad pixels)
@@ -679,7 +707,8 @@ def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
     residual[mask | src_mask] = np.nan
 
     # Bin into superpixels
-    binned = bin_to_superpixels(residual, superpixel)
+    binned_residual = bin_to_superpixels(residual, superpixel)
+    binned_fit = bin_to_superpixels(bkg_fit.astype(float), superpixel) if bkg_fit is not None else None
 
     n_src = int(np.sum(src_mask))
     n_tot = src_mask.size
@@ -690,7 +719,7 @@ def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
             f'source mask={100*n_src/n_tot:.1f}%  rms={rms:.4g}',
             file=sys.stderr,
         )
-    return binned
+    return binned_fit, binned_residual
 
 
 
@@ -1504,13 +1533,15 @@ def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
                 file=sys.stderr,
             )
 
-        bkg_map = None
-        bkg_map_full = None
+        bkg_map_fit = None
+        bkg_map_residual = None
+        bkg_map_full_fit = None
+        bkg_map_full_residual = None
         if bkg_kwargs is not None:
             superpixel_full = bkg_kwargs.get('superpixel_full')
             bkg_kwargs_filtered = {k: v for k, v in bkg_kwargs.items() if k != 'superpixel_full'}
             try:
-                bkg_map = background_map_one_sca(
+                bkg_map_fit, bkg_map_residual = background_map_one_sca(
                     data_dn, dq, quiet=quiet, **bkg_kwargs_filtered
                 )
             except Exception as exc:
@@ -1519,12 +1550,13 @@ def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
                           file=sys.stderr)
             if superpixel_full is not None:
                 try:
-                    bkg_map_full = background_map_one_sca(
+                    bkg_map_full_fit, bkg_map_full_residual = background_map_one_sca(
                         data_dn, dq,
                         superpixel=superpixel_full,
                         mask_sigma=bkg_kwargs_filtered.get('mask_sigma', 1.5),
                         dilate_radius=bkg_kwargs_filtered.get('dilate_radius', 20),
                         bkg_poly_degree=bkg_kwargs_filtered.get('bkg_poly_degree', 3),
+                        bkg_method=bkg_kwargs_filtered.get('bkg_method', 'mesh'),
                         quiet=quiet,
                     )
                 except Exception as exc:
@@ -1541,8 +1573,10 @@ def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
             'point_table': pts_phot,
             'ext_table': ext_phot,
             'diag': diag,
-            'bkg_map': bkg_map,
-            'bkg_map_full': bkg_map_full,
+            'bkg_map_fit': bkg_map_fit,
+            'bkg_map_residual': bkg_map_residual,
+            'bkg_map_full_fit': bkg_map_full_fit,
+            'bkg_map_full_residual': bkg_map_full_residual,
             'thumb': thumb,
             'stamp': stamp,
             'conversion_megajanskys': conversion_megajanskys,
@@ -1819,27 +1853,22 @@ def build_summary(results):
 # Mosaic data persistence
 # ---------------------------------------------------------------------------
 
-def save_mosaic_data(sca_maps, sca_maps_full, out_path, quiet=False):
-    """Save background maps to a compressed .npz file.
-
-    Parameters
-    ----------
-    sca_maps : dict
-        SCA number → 2D coarse background array (or None).
-    sca_maps_full : dict
-        SCA number → 2D fine background array (or None).
-    out_path : str
-        Destination .npz path.
-    quiet : bool
-        Suppress output messages.
-    """
+def save_mosaic_data(sca_maps_fit, sca_maps_residual, sca_maps_full_fit, sca_maps_full_residual,
+                     out_path, quiet=False):
+    """Save background maps to a compressed .npz file."""
     arrays = {}
-    for sca_num, arr in sca_maps.items():
+    for sca_num, arr in sca_maps_fit.items():
         if arr is not None:
-            arrays[f'bkg_{sca_num:02d}'] = arr
-    for sca_num, arr in sca_maps_full.items():
+            arrays[f'bkg_fit_{sca_num:02d}'] = arr
+    for sca_num, arr in sca_maps_residual.items():
         if arr is not None:
-            arrays[f'bkg_full_{sca_num:02d}'] = arr
+            arrays[f'bkg_res_{sca_num:02d}'] = arr
+    for sca_num, arr in sca_maps_full_fit.items():
+        if arr is not None:
+            arrays[f'bkg_full_fit_{sca_num:02d}'] = arr
+    for sca_num, arr in sca_maps_full_residual.items():
+        if arr is not None:
+            arrays[f'bkg_full_res_{sca_num:02d}'] = arr
     np.savez_compressed(out_path, **arrays)
     if not quiet:
         print(f'[roman_phot] mosaic data -> {out_path}', file=sys.stderr)
@@ -1850,22 +1879,35 @@ def load_mosaic_data(path):
 
     Returns
     -------
-    sca_maps : dict
-        Coarse background maps.
-    sca_maps_full : dict
-        Fine background maps.
+    sca_maps_fit, sca_maps_residual, sca_maps_full_fit, sca_maps_full_residual : dict
+        Each maps SCA number → 2D array (or empty dict if not present in file).
     """
     data = np.load(path)
-    sca_maps = {}
-    sca_maps_full = {}
+    sca_maps_fit = {}
+    sca_maps_residual = {}
+    sca_maps_full_fit = {}
+    sca_maps_full_residual = {}
     for key in data.files:
-        if key.startswith('bkg_full_'):
-            sca_maps_full[int(key[9:])] = data[key]
+        if key.startswith('bkg_full_fit_'):
+            sca_maps_full_fit[int(key[13:])] = data[key]
+        elif key.startswith('bkg_full_res_'):
+            sca_maps_full_residual[int(key[13:])] = data[key]
+        elif key.startswith('bkg_fit_'):
+            sca_maps_fit[int(key[8:])] = data[key]
+        elif key.startswith('bkg_res_'):
+            sca_maps_residual[int(key[8:])] = data[key]
+        # legacy keys from before fit/residual split
+        elif key.startswith('bkg_full_'):
+            sca_maps_full_fit[int(key[9:])] = data[key]
         elif key.startswith('bkg_'):
-            sca_maps[int(key[4:])] = data[key]
-    print(f'[roman_phot] loaded mosaic data from {path} ({len(sca_maps)} bkg, {len(sca_maps_full)} full)',
-          file=sys.stderr)
-    return sca_maps, sca_maps_full
+            sca_maps_fit[int(key[4:])] = data[key]
+    print(
+        f'[roman_phot] loaded mosaic data from {path} '
+        f'({len(sca_maps_fit)} fit, {len(sca_maps_residual)} residual, '
+        f'{len(sca_maps_full_fit)} full-fit, {len(sca_maps_full_residual)} full-residual)',
+        file=sys.stderr,
+    )
+    return sca_maps_fit, sca_maps_residual, sca_maps_full_fit, sca_maps_full_residual
 
 
 # ---------------------------------------------------------------------------
@@ -2118,21 +2160,36 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
     mosaic_tasks = []
     sca_maps = {}
     if args.bkg_mosaic:
-        sca_maps = {r['sca']: r['bkg_map'] for r in results}
-        sca_maps_full = {r['sca']: r['bkg_map_full'] for r in results}
-        save_mosaic_data(sca_maps, sca_maps_full, p(f'{exp_label}_mosaic_data.npz'), quiet=args.quiet)
+        sca_maps_fit      = {r['sca']: r['bkg_map_fit']          for r in results}
+        sca_maps_residual = {r['sca']: r['bkg_map_residual']      for r in results}
+        sca_maps_full_fit      = {r['sca']: r['bkg_map_full_fit']      for r in results}
+        sca_maps_full_residual = {r['sca']: r['bkg_map_full_residual']  for r in results}
+        save_mosaic_data(sca_maps_fit, sca_maps_residual,
+                         sca_maps_full_fit, sca_maps_full_residual,
+                         p(f'{exp_label}_mosaic_data.npz'), quiet=args.quiet)
         # Background mosaics always in DN/s (maps computed before MJy conversion)
-        mosaic_tasks.append((make_bkg_mosaic_png, (sca_maps, p(f'{exp_label}_bkg_mosaic.png')),
+        mosaic_tasks.append((make_bkg_mosaic_png, (sca_maps_fit, p(f'{exp_label}_bkg_mosaic_fit.png')),
                              dict(superpixel=args.bkg_superpixel,
-                                  title=exp_title,
+                                  stretch_mode='percentile',
+                                  title=f'{exp_title} — fitted background',
+                                  unit='DN/s',
+                                  **meta_kwargs)))
+        mosaic_tasks.append((make_bkg_mosaic_png, (sca_maps_residual, p(f'{exp_label}_bkg_mosaic_residual.png')),
+                             dict(superpixel=args.bkg_superpixel,
+                                  title=f'{exp_title} — background residual',
                                   unit='DN/s',
                                   **meta_kwargs)))
 
-        # Full focal-plane fitted background mosaic at fine resolution
-        mosaic_tasks.append((make_bkg_mosaic_png, (sca_maps_full, p(f'{exp_label}_bkg_mosaic_full.png')),
+        # Full focal-plane mosaics at fine resolution
+        mosaic_tasks.append((make_bkg_mosaic_png, (sca_maps_full_fit, p(f'{exp_label}_bkg_mosaic_full_fit.png')),
                              dict(superpixel=args.bkg_superpixel_full,
                                   stretch_mode='percentile',
-                                  title=exp_title,
+                                  title=f'{exp_title} — fitted background (fine)',
+                                  unit='DN/s',
+                                  **meta_kwargs)))
+        mosaic_tasks.append((make_bkg_mosaic_png, (sca_maps_full_residual, p(f'{exp_label}_bkg_mosaic_full_residual.png')),
+                             dict(superpixel=args.bkg_superpixel_full,
+                                  title=f'{exp_title} — background residual (fine)',
                                   unit='DN/s',
                                   **meta_kwargs)))
 
@@ -2182,21 +2239,25 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
             bkg_dir = os.path.join(program_dir, 'background')
             os.makedirs(bkg_dir, exist_ok=True)
 
-            # bkg_mosaic.png goes in a subfolder
+            # coarse mosaics go in a subfolder
             bkg_coarse_dir = os.path.join(bkg_dir, 'coarse')
             os.makedirs(bkg_coarse_dir, exist_ok=True)
-            bkg_link = os.path.join(bkg_coarse_dir, f'{exp_label}_bkg_mosaic.png')
-            bkg_target = os.path.join('..', '..', exp_label, f'{exp_label}_bkg_mosaic.png')
-            if os.path.lexists(bkg_link):
-                os.remove(bkg_link)
-            os.symlink(bkg_target, bkg_link)
+            for suffix in ('fit', 'residual'):
+                fname = f'{exp_label}_bkg_mosaic_{suffix}.png'
+                lnk = os.path.join(bkg_coarse_dir, fname)
+                tgt = os.path.join('..', '..', exp_label, fname)
+                if os.path.lexists(lnk):
+                    os.remove(lnk)
+                os.symlink(tgt, lnk)
 
-            # bkg_mosaic_full.png goes in the root of background/
-            bkg_full_link = os.path.join(bkg_dir, f'{exp_label}_bkg_mosaic_full.png')
-            bkg_full_target = os.path.join('..', exp_label, f'{exp_label}_bkg_mosaic_full.png')
-            if os.path.lexists(bkg_full_link):
-                os.remove(bkg_full_link)
-            os.symlink(bkg_full_target, bkg_full_link)
+            # fine mosaics go in the root of background/
+            for suffix in ('full_fit', 'full_residual'):
+                fname = f'{exp_label}_bkg_mosaic_{suffix}.png'
+                lnk = os.path.join(bkg_dir, fname)
+                tgt = os.path.join('..', exp_label, fname)
+                if os.path.lexists(lnk):
+                    os.remove(lnk)
+                os.symlink(tgt, lnk)
 
         if args.image_mosaic:
             img_dir = os.path.join(program_dir, 'image')
@@ -2297,7 +2358,11 @@ def main():
                          'Produces a single source catalog; no point/extended split, no STPSF.')
     ap.add_argument('--bkg-poly',      type=int,   default=3,    metavar='N',
                     help='2D polynomial degree for old-style background (default: 3; '
-                         'not used by the iterative Background2D pipeline)')
+                         'only used when --bkg-method poly)')
+    ap.add_argument('--bkg-method', choices=['mesh', 'poly'], default='mesh',
+                    help='Background estimation method for mosaics: '
+                         '"mesh" (default) uses Background2D to follow stray-light structure; '
+                         '"poly" uses a global 2D polynomial (faster, simpler)')
 
     # Background mosaic options
     ap.add_argument('--bkg-mosaic', action='store_true', default=True,
@@ -2351,20 +2416,35 @@ def main():
 
     # --remake-mosaics: skip photometry, load saved arrays and re-render PNGs
     if args.remake_mosaics:
-        sca_maps, sca_maps_full = load_mosaic_data(args.remake_mosaics)
+        sca_maps_fit, sca_maps_residual, sca_maps_full_fit, sca_maps_full_residual = \
+            load_mosaic_data(args.remake_mosaics)
         out_dir = os.path.dirname(os.path.abspath(args.remake_mosaics))
         exp_label = os.path.basename(out_dir)
-        make_bkg_mosaic_png(
-            sca_maps, os.path.join(out_dir, f'{exp_label}_bkg_mosaic.png'),
-            superpixel=args.bkg_superpixel,
-            title=f'WFI {exp_label}',
-        )
-        if sca_maps_full:
+        if sca_maps_fit:
             make_bkg_mosaic_png(
-                sca_maps_full, os.path.join(out_dir, f'{exp_label}_bkg_mosaic_full.png'),
+                sca_maps_fit, os.path.join(out_dir, f'{exp_label}_bkg_mosaic_fit.png'),
+                superpixel=args.bkg_superpixel,
+                stretch_mode='percentile',
+                title=f'WFI {exp_label} — fitted background',
+            )
+        if sca_maps_residual:
+            make_bkg_mosaic_png(
+                sca_maps_residual, os.path.join(out_dir, f'{exp_label}_bkg_mosaic_residual.png'),
+                superpixel=args.bkg_superpixel,
+                title=f'WFI {exp_label} — background residual',
+            )
+        if sca_maps_full_fit:
+            make_bkg_mosaic_png(
+                sca_maps_full_fit, os.path.join(out_dir, f'{exp_label}_bkg_mosaic_full_fit.png'),
                 superpixel=args.bkg_superpixel_full,
                 stretch_mode='percentile',
-                title=f'WFI {exp_label}',
+                title=f'WFI {exp_label} — fitted background (fine)',
+            )
+        if sca_maps_full_residual:
+            make_bkg_mosaic_png(
+                sca_maps_full_residual, os.path.join(out_dir, f'{exp_label}_bkg_mosaic_full_residual.png'),
+                superpixel=args.bkg_superpixel_full,
+                title=f'WFI {exp_label} — background residual (fine)',
             )
         sources_csv = os.path.join(out_dir, f'{exp_label}_sources.csv')
         if os.path.exists(sources_csv):
@@ -2515,6 +2595,7 @@ def main():
                         mask_sigma=args.bkg_mask_sigma,
                         dilate_radius=args.bkg_dilate,
                         bkg_poly_degree=args.bkg_poly,
+                        bkg_method=args.bkg_method,
                     )
 
                 use_mjy = not args.DN
@@ -2662,6 +2743,7 @@ def main():
             mask_sigma=args.bkg_mask_sigma,
             dilate_radius=args.bkg_dilate,
             bkg_poly_degree=args.bkg_poly,
+            bkg_method=args.bkg_method,
         )
 
     results = phot_exposure(pairs, phot_kwargs=phot_kwargs,
