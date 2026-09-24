@@ -152,7 +152,7 @@ def _parse_dq_flags_spec(spec: str) -> list:
 # Add `err` / `var_poisson` / `var_rnoise` / `var_flat` here if a future
 # sink wants uncertainty maps — each one is another ~17-67 MB per SCA
 # (×18 SCAs), so we leave them out until something needs them.
-_MATERIALIZE_ATTRS = ('data', 'dq')
+_MATERIALIZE_ATTRS = ('data', 'dq', 'err')
 
 
 def _materialize_dm(dm) -> None:
@@ -199,6 +199,13 @@ def _stream_one_sca(sca: int, filename: str, missions):
         af = missions.read_product(filename)
         dm = rdm.open(af)
         _materialize_dm(dm)
+        # Compute SIP WCS while the ASDF file is still open — gwcs.to_fits_sip
+        # needs the live tree and will fail silently once the pre-signed URL expires.
+        try:
+            from roman_view_sca import _compute_sip_wcs
+            dm._sip_wcs_hdr = _compute_sip_wcs(dm)
+        except Exception:
+            dm._sip_wcs_hdr = None
         return sca, dm
     except Exception as e:
         _log(f"ERROR streaming SCA {sca:02d} ({filename}): "
