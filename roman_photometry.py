@@ -125,6 +125,96 @@ def _deblend_sources(data, segm, npixels, nlevels=32, contrast=0.001, **kw):
 def _seg_nlabels(segm):
     return getattr(segm, 'n_labels', getattr(segm, 'nlabels', 0))
 
+
+# ApertureStats materializes every cutout (plus sigma-clip copies) for all
+# apertures at once — ~80 KB per 15–22 px annulus. Crowded Roman SCAs carry
+# 40k+ sources, so a single call needs several GB and gets workers OOM-killed.
+# Chunking over sources gives identical per-source results in bounded memory.
+APERTURE_STATS_CHUNK = int(os.environ.get('ROMAN_APSTATS_CHUNK', '2000'))
+
+# Escape hatch back to photutils' per-source ApertureStats clipping.
+VECTORIZED_ANNULUS = os.environ.get('ROMAN_VECTORIZED_ANNULUS', '1') != '0'
+
+
+def aperture_stats_chunked(data, make_aperture, positions, attrs,
+                           chunk=None, **kwargs):
+    """Run ApertureStats over `positions` in chunks; return {attr: ndarray}.
+
+    `make_aperture(pos_chunk)` builds the aperture for one chunk. `attrs` are
+    ApertureStats attribute names; Quantity results are stripped to values.
+    """
+    positions = np.atleast_2d(positions)
+    chunk = chunk or APERTURE_STATS_CHUNK
+    parts = {a: [] for a in attrs}
+    for i in range(0, len(positions), chunk):
+        st = ApertureStats(data, make_aperture(positions[i:i + chunk]), **kwargs)
+        for a in attrs:
+            v = getattr(st, a)
+            parts[a].append(np.atleast_1d(np.asarray(getattr(v, 'value', v), dtype=float)))
+    return {a: (np.concatenate(p) if p else np.array([], dtype=float))
+            for a, p in parts.items()}
+
+
+def annulus_sigclip_stats(data, positions, r_in, r_out, mask=None,
+                          sigma=3.0, maxiters=5, chunk=None):
+    """Sigma-clipped median/std/npix per annulus, vectorized across sources.
+
+    Reproduces ApertureStats(data, CircularAnnulus, sigma_clip=SigmaClip(
+    sigma, maxiters)).median / .std / .center_aper_area: same 'center'-method
+    pixel selection (photutils' own to_mask), same clip loop (median ± sigma*std
+    on the survivors, stop when nothing changes or at maxiters). ApertureStats
+    clips each source in a Python loop — ~75% of point-photometry time on a
+    crowded SCA; here each clip iteration is one nanmedian/nanstd over a
+    (sources × annulus-pixels) block. Results agree to float round-off.
+    """
+    positions = np.atleast_2d(positions)
+    chunk = chunk or APERTURE_STATS_CHUNK
+    ny, nx = data.shape
+    med_out, std_out, npix_out = [], [], []
+    for i0 in range(0, len(positions), chunk):
+        apmasks = CircularAnnulus(positions[i0:i0 + chunk], r_in=r_in,
+                                  r_out=r_out).to_mask(method='center')
+        rows = []
+        for am in apmasks:
+            slc_large, slc_small = am.get_overlap_slices((ny, nx))
+            if slc_large is None:
+                rows.append(np.empty(0))
+                continue
+            sel = am.data[slc_small] > 0
+            vals = data[slc_large][sel]
+            ok = np.isfinite(vals)
+            if mask is not None:
+                ok &= ~mask[slc_large][sel]
+            rows.append(vals[ok])
+        width = max((len(r) for r in rows), default=0)
+        v = np.full((len(rows), max(width, 1)), np.nan)
+        for j, r in enumerate(rows):
+            v[j, :len(r)] = r
+        with warnings.catch_warnings(), np.errstate(invalid='ignore'):
+            warnings.simplefilter('ignore', RuntimeWarning)
+            active = np.ones(len(rows), dtype=bool)
+            for _ in range(maxiters):
+                if not active.any():
+                    break
+                va = v[active]
+                cen = np.nanmedian(va, axis=1)
+                std = np.nanstd(va, axis=1)
+                lo = (cen - sigma * std)[:, None]
+                hi = (cen + sigma * std)[:, None]
+                clip = (va < lo) | (va > hi)
+                nchanged = clip.sum(axis=1)
+                va[clip] = np.nan
+                v[active] = va
+                idx = np.flatnonzero(active)
+                active[idx[nchanged == 0]] = False
+            med_out.append(np.nanmedian(v, axis=1))
+            std_out.append(np.nanstd(v, axis=1))
+        npix_out.append(np.isfinite(v).sum(axis=1))
+    if not med_out:
+        return np.array([]), np.array([]), np.array([], dtype=int)
+    return (np.concatenate(med_out), np.concatenate(std_out),
+            np.concatenate(npix_out))
+
 def _make_source_catalog(data, segm, error=None, mask=None,
                           kron_factor=2.5, kron_min_radius=1.5):
     """
@@ -402,7 +492,12 @@ def detect_sources_segmentation(data_sub, bkg_rms, bad_mask=None,
     except Exception:
         pass
 
-    tbl = cat.to_table()
+    # Skip the Kron columns: nothing downstream of detection reads them
+    # (_snr_column resolves on segment_flux/_err first), and Kron apertures
+    # were ~half the detection-stage time on a crowded SCA.
+    columns = [c for c in getattr(cat, 'default_columns', [])
+               if not c.startswith('kron_')] or None
+    tbl = cat.to_table(columns=columns)
 
     if 'xcentroid' in tbl.colnames:
         tbl.rename_column('xcentroid', 'x_centroid')
@@ -521,16 +616,14 @@ def aperture_photometry_robust(data_sub, err, positions, source_ids,
     if n == 0:
         return Table()
 
-    apertures = CircularAperture(positions, r=r_aperture)
-    ap_area = apertures.area
+    ap_area = CircularAperture(positions[:1], r=r_aperture).area
 
-    ap_stats = ApertureStats(
-        data_sub, apertures,
-        error=err,
-        mask=bad_mask,
+    ap_stats = aperture_stats_chunked(
+        data_sub, lambda p: CircularAperture(p, r=r_aperture), positions,
+        ('sum', 'sum_err'), error=err, mask=bad_mask,
     )
-    ap_sum = np.asarray(ap_stats.sum)
-    ap_sum_err = np.asarray(ap_stats.sum_err)
+    ap_sum = ap_stats['sum']
+    ap_sum_err = ap_stats['sum_err']
 
     sigclip = SigmaClip(sigma=sigma_clip_sigma, maxiters=sigma_clip_maxiters)
 
@@ -545,16 +638,27 @@ def aperture_photometry_robust(data_sub, err, positions, source_ids,
     else:
         shared_ann_mask = bad_mask
 
-    annuli = CircularAnnulus(positions, r_in=r_annulus_in, r_out=r_annulus_out)
-    try:
-        ann_stats = ApertureStats(data_sub, annuli, sigma_clip=sigclip, mask=shared_ann_mask)
-        local_bkg = np.asarray(ann_stats.median, dtype=float)
-        local_bkg_rms = np.asarray(ann_stats.std, dtype=float)
-        npix_ann = np.asarray(ann_stats.npixels, dtype=int)
-    except Exception:
-        local_bkg = np.zeros(n, dtype=float)
-        local_bkg_rms = np.zeros(n, dtype=float)
-        npix_ann = np.zeros(n, dtype=int)
+    # Don't swallow exceptions here: on photutils 3.x (which removed
+    # ApertureStats.npixels) the old `except Exception` silently zeroed every
+    # source's local background.
+    if VECTORIZED_ANNULUS:
+        local_bkg, local_bkg_rms, npix_ann = annulus_sigclip_stats(
+            data_sub, positions, r_annulus_in, r_annulus_out,
+            mask=shared_ann_mask, sigma=sigma_clip_sigma,
+            maxiters=sigma_clip_maxiters,
+        )
+    else:
+        # `center_aper_area` is the post-clip unmasked-pixel count (the old
+        # `npixels`).
+        ann_stats = aperture_stats_chunked(
+            data_sub,
+            lambda p: CircularAnnulus(p, r_in=r_annulus_in, r_out=r_annulus_out),
+            positions, ('median', 'std', 'center_aper_area'),
+            sigma_clip=sigclip, mask=shared_ann_mask,
+        )
+        local_bkg = ann_stats['median']
+        local_bkg_rms = ann_stats['std']
+        npix_ann = np.nan_to_num(ann_stats['center_aper_area']).astype(int)
 
     # Replace any NaN backgrounds (empty annuli) with zero
     bad_bkg = ~np.isfinite(local_bkg)
@@ -779,7 +883,7 @@ def make_aperture_correction(filter_name, detector_name, aperture_radius_pix,
 
 def apply_pam_and_get_zeropoint(data, err, detector_name, filter_name,
                                  start_time, pixel_area=None,
-                                 apply_pam=True):
+                                 apply_pam=True, need_arrays=True):
     """
     Apply CRDS pixel-area-map correction and compute AB zeropoint.
 
@@ -795,6 +899,9 @@ def apply_pam_and_get_zeropoint(data, err, detector_name, filter_name,
         Pixel area in steradians. If None, computed from ROMAN_PIXEL_SCALE_ARCSEC.
     apply_pam : bool
         If False, PAM is skipped but zeropoint still computed.
+    need_arrays : bool
+        If False, only the zeropoint is wanted: skip the data/err copies and
+        the ~67 MB area-reference read, and return None for both arrays.
 
     Returns
     -------
@@ -809,8 +916,11 @@ def apply_pam_and_get_zeropoint(data, err, detector_name, filter_name,
         import roman_datamodels as rdm
     except ImportError as e:
         warnings.warn(f"CRDS/roman_datamodels unavailable: {e}")
+        if not need_arrays:
+            return None, None, np.nan, {'error': str(e)}
         return data.copy(), err.copy(), np.nan, {'error': str(e)}
 
+    reftypes = ['area', 'photom'] if (apply_pam and need_arrays) else ['photom']
     crds_dict = {
         'ROMAN.META.INSTRUMENT.DETECTOR': detector_name,
         'ROMAN.META.INSTRUMENT.NAME': 'WFI',
@@ -820,17 +930,19 @@ def apply_pam_and_get_zeropoint(data, err, detector_name, filter_name,
     try:
         ref = crds.getreferences(
             crds_dict, observatory='roman',
-            reftypes=['area', 'photom'], ignore_cache=False,
+            reftypes=reftypes, ignore_cache=False,
         )
     except Exception as e:
         warnings.warn(f"CRDS getreferences failed: {e}")
+        if not need_arrays:
+            return None, None, np.nan, {'error': str(e)}
         return data.copy(), err.copy(), np.nan, {'error': str(e)}
 
-    data_corr = data.copy()
-    err_corr = err.copy()
+    data_corr = data.copy() if need_arrays else None
+    err_corr = err.copy() if need_arrays else None
     pam_applied = False
 
-    if apply_pam and 'area' in ref:
+    if apply_pam and need_arrays and 'area' in ref:
         try:
             with rdm.open(ref['area']) as pam:
                 pam_data = np.asarray(pam.data)

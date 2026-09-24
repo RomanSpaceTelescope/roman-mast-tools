@@ -62,20 +62,28 @@ from roman_mast import Exposure, _log, close_streams
 _SIP_WCS_STORE: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
 
+def _sip_key(dm):
+    # ImageModel uses __slots__ without __weakref__, so it can't be a weak
+    # key itself (the store silently held nothing and MAST-mode catalogs
+    # lost ra/dec). Key on the AsdfFile it wraps: same lifetime as the dm.
+    return getattr(dm, '_asdf', None) or dm
+
+
 def attach_sip_wcs(dm, header):
     """Record a pre-computed SIP header for ``dm`` (retrievable via get_sip_wcs)."""
     try:
-        _SIP_WCS_STORE[dm] = header
+        _SIP_WCS_STORE[_sip_key(dm)] = header
     except TypeError:
-        # DataModel isn't weakref-able for some reason — silently skip.
-        # Callers fall back to recomputing (which will race with URL expiry
-        # but at least won't crash).
-        pass
+        _log(f"WARNING: cannot attach SIP WCS to {type(dm).__name__} "
+             "(not weak-referenceable); ra/dec will be missing")
 
 
 def get_sip_wcs(dm):
     """Return the SIP header previously attached with attach_sip_wcs, or None."""
-    return _SIP_WCS_STORE.get(dm)
+    try:
+        return _SIP_WCS_STORE.get(_sip_key(dm))
+    except TypeError:
+        return None
 
 
 def _write_hdulist(hdul: fits.HDUList, path: str, *, overwrite: bool = True) -> None:
@@ -213,16 +221,24 @@ def _materialize_dm(dm) -> None:
             pass
 
 
-def _stream_one_sca(sca: int, filename: str, missions):
+def _stream_one_sca(sca: int, filename: str, missions, timings=None):
     """Worker: open one SCA, wrap it, materialize its arrays. Thread-safe.
 
     Returns (sca, dm) on success, (sca, None) on failure. Failures are
-    logged here so the pool doesn't swallow them silently.
+    logged here so the pool doesn't swallow them silently. If `timings` is a
+    dict, per-step wall seconds (read_product/open/materialize/sip) land in it.
     """
+    import time
+    t = {} if timings is None else timings
     try:
+        t0 = time.perf_counter()
         af = missions.read_product(filename)
+        t1 = time.perf_counter()
         dm = rdm.open(af)
+        t2 = time.perf_counter()
         _materialize_dm(dm)
+        t3 = time.perf_counter()
+        t.update(read_product=t1 - t0, open=t2 - t1, materialize=t3 - t2)
         # Compute SIP WCS while the ASDF file is still open — gwcs.to_fits_sip
         # needs the live tree and will fail silently once the pre-signed URL
         # expires. roman_datamodels blocks setattr on private attrs, so stash
@@ -230,8 +246,10 @@ def _stream_one_sca(sca: int, filename: str, missions):
         try:
             from roman_view_sca import _compute_sip_wcs
             attach_sip_wcs(dm, _compute_sip_wcs(dm))
-        except Exception:
+        except Exception as e:
+            _log(f"WARNING: SIP WCS failed for SCA {sca:02d}: {type(e).__name__}: {e}")
             attach_sip_wcs(dm, None)
+        t['sip'] = time.perf_counter() - t3
         return sca, dm
     except Exception as e:
         _log(f"ERROR streaming SCA {sca:02d} ({filename}): "
@@ -240,7 +258,8 @@ def _stream_one_sca(sca: int, filename: str, missions):
 
 
 def stream_materialized(exposure: Exposure, missions, *, scas=None,
-                        show_progress=True, max_workers: int = 8) -> dict:
+                        show_progress=True, max_workers: int = 8,
+                        timings: Optional[dict] = None) -> dict:
     """Stream every SCA of `exposure` in parallel and pre-load arrays inline.
 
     Like `roman_mast.stream_exposure`, but (a) interleaves the S3 open with
@@ -259,6 +278,10 @@ def stream_materialized(exposure: Exposure, missions, *, scas=None,
         S3 request throttling. Set to 1 to force sequential fetching if a
         machine is bandwidth-shared or you want deterministic ordering in
         logs.
+
+    timings : dict, optional
+        If given, filled with {sca: {read_product, open, materialize, sip}}
+        wall seconds.
 
     Returns
     -------
@@ -291,19 +314,25 @@ def stream_materialized(exposure: Exposure, missions, *, scas=None,
          f"{workers} workers, materializing inline)")
 
     dm_dict: dict = {}
+    if timings is not None:
+        for sca, _ in pairs:
+            timings[sca] = {}
+
+    def _t(sca):
+        return None if timings is None else timings[sca]
 
     if workers == 1:
         # Preserve the sequential codepath verbatim — one less thing to
         # debug when a machine misbehaves under threading.
         iterator = tqdm(pairs, desc="Streaming SCAs", disable=not show_progress)
         for sca, filename in iterator:
-            _, dm = _stream_one_sca(sca, filename, missions)
+            _, dm = _stream_one_sca(sca, filename, missions, _t(sca))
             dm_dict[sca] = dm
         return dm_dict
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [
-            pool.submit(_stream_one_sca, sca, filename, missions)
+            pool.submit(_stream_one_sca, sca, filename, missions, _t(sca))
             for sca, filename in pairs
         ]
         iterator = tqdm(

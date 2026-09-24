@@ -114,6 +114,16 @@ def _save_cache(cache_dir, filename, data, detector, wcs_hdr, dq, err=None):
 # Streaming
 # ---------------------------------------------------------------------------
 
+def _compute_sip_wcs(dm, degree=4):
+    """FITS SIP approximation of a datamodel's gwcs (needs the live ASDF tree).
+
+    roman_fits._stream_one_sca imports this; without it the MAST path had no
+    WCS and roman_phot silently dropped the ra/dec columns.
+    """
+    gwcs = dm.meta.wcs
+    return gwcs.to_fits_sip(bounding_box=gwcs.bounding_box, degree=degree)
+
+
 def stream_sca(uri, filename=None, *, sip_degree=4, asdf_file=None,
                return_photcal=False, return_meta=False):
     """Open an ASDF file and return (data_f32, detector, wcs_hdr, dq, err).
@@ -157,8 +167,7 @@ def stream_sca(uri, filename=None, *, sip_degree=4, asdf_file=None,
             except (AttributeError, KeyError, TypeError):
                 pass
         print(f'[view_sca] computing SIP WCS (degree={sip_degree}) ...', file=sys.stderr)
-        gwcs    = dm.meta.wcs
-        wcs_hdr = gwcs.to_fits_sip(bounding_box=gwcs.bounding_box, degree=sip_degree)
+        wcs_hdr = _compute_sip_wcs(dm, degree=sip_degree)
         print(f'[view_sca] {detector}  shape={data.shape}', file=sys.stderr)
         if return_meta:
             filter_name = 'UNKNOWN'
