@@ -276,12 +276,19 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
 
     diag = {'detector': detector, 'filter': filter_name}
 
-    # Zeropoint (CRDS; falls back to NaN gracefully)
-    _, _, zp_ab, zp_info = apply_pam_and_get_zeropoint(
-        data, err if err is not None else _np.ones_like(data),
-        detector, filter_name, start_time,
-        pixel_area=pixel_area, apply_pam=apply_pam,
-    )
+    # Zeropoint (CRDS; falls back to NaN gracefully). If CRDS raises for any
+    # reason — unit-conversion quirks, missing refs, network — proceed with
+    # the fallback zp so a broken zeropoint doesn't discard the whole SCA.
+    try:
+        _, _, zp_ab, zp_info = apply_pam_and_get_zeropoint(
+            data, err if err is not None else _np.ones_like(data),
+            detector, filter_name, start_time,
+            pixel_area=pixel_area, apply_pam=apply_pam,
+        )
+    except Exception as _zp_exc:
+        warnings.warn(f"Zeropoint retrieval failed for {detector}/{filter_name}: {_zp_exc}")
+        zp_ab = float('nan')
+        zp_info = {'error': str(_zp_exc)}
     if not _np.isfinite(zp_ab):
         zp_ab = 27.5
     diag['zeropoint'] = zp_info
@@ -479,8 +486,16 @@ def phot_one_sca(uri, filename, *, phot_kwargs, bkg_kwargs=None, png_path=None,
         if bkg_kwargs is not None:
             superpixel_full = bkg_kwargs.get('superpixel_full')
             bkg_kwargs_filtered = {k: v for k, v in bkg_kwargs.items() if k != 'superpixel_full'}
+            _bkg_fit_full = None
             try:
-                bkg_map_fit, bkg_map_residual = background_map_one_sca(data_dn, dq, quiet=quiet, **bkg_kwargs_filtered)
+                _res = background_map_one_sca(
+                    data_dn, dq, quiet=quiet, return_full=(superpixel_full is not None),
+                    **bkg_kwargs_filtered,
+                )
+                if superpixel_full is not None:
+                    bkg_map_fit, bkg_map_residual, _bkg_fit_full, _ = _res
+                else:
+                    bkg_map_fit, bkg_map_residual = _res
             except Exception as exc:
                 if not quiet:
                     print(f'[roman_phot] WARNING: background map failed for SCA {sca_num}: {exc}',
@@ -494,6 +509,7 @@ def phot_one_sca(uri, filename, *, phot_kwargs, bkg_kwargs=None, png_path=None,
                         dilate_radius=bkg_kwargs_filtered.get('dilate_radius', 20),
                         bkg_poly_degree=bkg_kwargs_filtered.get('bkg_poly_degree', 3),
                         bkg_method=bkg_kwargs_filtered.get('bkg_method', 'mesh'),
+                        bkg_fit=_bkg_fit_full,
                         quiet=quiet,
                     )
                 except Exception as exc:
@@ -636,7 +652,8 @@ def bin_to_superpixels(data, superpixel):
 
 def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
                             dilate_radius=20, bkg_poly_degree=3,
-                            bkg_method='mesh', data_sub=None, quiet=False):
+                            bkg_method='mesh', data_sub=None, quiet=False,
+                            return_full=False, bkg_fit=None):
     """Compute a superpixel background map for one SCA.
 
     Steps:
@@ -658,8 +675,11 @@ def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
 
     ny, nx = data.shape
     mask = (dq != 0) if dq is not None else np.zeros_like(data, dtype=bool)
-    bkg_fit = None
+    # bkg_fit may be supplied by the caller to skip re-fitting when binning
+    # the same image at a second (finer) superpixel scale.
 
+    if data_sub is None and bkg_fit is not None:
+        data_sub = data - bkg_fit
     if data_sub is None:
         if bkg_method == 'mesh':
             from roman_photometry import fit_background_iterative
@@ -719,6 +739,10 @@ def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
             f'source mask={100*n_src/n_tot:.1f}%  rms={rms:.4g}',
             file=sys.stderr,
         )
+    if return_full:
+        # Return unbinned bkg_fit + data_sub so a caller can bin at another
+        # superpixel size without re-fitting.
+        return binned_fit, binned_residual, bkg_fit, data_sub
     return binned_fit, binned_residual
 
 
@@ -1387,13 +1411,33 @@ def make_source_dot_mosaic_png(sources_csv_path, out_path, *, title=None,
 # Parallel fan-out
 # ---------------------------------------------------------------------------
 
+def _write_failures_json(failures, out_dir, exp_label=None, quiet=False):
+    """Write per-SCA failure records to errors.json in the output directory.
+
+    Each entry: {'sca': int, 'filename': str, 'stage': str, 'error': str}.
+    """
+    if not out_dir or not failures:
+        return
+    import json
+    name = f'{exp_label}_errors.json' if exp_label else 'errors.json'
+    path = os.path.join(out_dir, name)
+    try:
+        with open(path, 'w') as f:
+            json.dump(failures, f, indent=2, default=str)
+        if not quiet:
+            print(f'[roman_phot] {len(failures)} SCA failure(s) -> {path}', file=sys.stderr)
+    except Exception as exc:
+        print(f'[roman_phot] WARNING: could not write {path}: {exc}', file=sys.stderr)
+
+
 def phot_exposure(uri_filename_pairs, *, phot_kwargs=None, bkg_kwargs=None,
                   out_dir=None, max_workers=8, image_mosaic=False, quiet=False, exp_label=None,
                   use_mjy=True):
     """Run photometry on a list of (uri, filename) pairs in parallel.
 
     Returns a list of result dicts (sorted by SCA number), with None entries
-    removed.
+    removed. Per-SCA failures are collected and written to errors.json in
+    out_dir so missing SCAs are always accounted for.
     """
     if phot_kwargs is None:
         phot_kwargs = {}
@@ -1413,6 +1457,7 @@ def phot_exposure(uri_filename_pairs, *, phot_kwargs=None, bkg_kwargs=None,
     ctx = multiprocessing.get_context('spawn')
 
     results = {}
+    failures = []
 
     # Progress bar setup
     pbar = None
@@ -1435,16 +1480,37 @@ def phot_exposure(uri_filename_pairs, *, phot_kwargs=None, bkg_kwargs=None,
             futures[pool.submit(phot_one_sca, uri, fn,
                                 phot_kwargs=phot_kwargs, bkg_kwargs=bkg_kwargs,
                                 png_path=png_path, image_mosaic=image_mosaic,
-                                quiet=quiet, use_mjy=use_mjy)] = fn
+                                quiet=quiet, use_mjy=use_mjy)] = (fn, sca_num)
         for fut in as_completed(futures):
-            res = fut.result()
+            fn, sca_num = futures[fut]
+            try:
+                res = fut.result()
+            except Exception as exc:
+                import traceback as _tb
+                failures.append({
+                    'sca': sca_num, 'filename': fn, 'stage': 'worker',
+                    'error': f'{type(exc).__name__}: {exc}',
+                    'traceback': _tb.format_exc(),
+                })
+                print(f'[roman_phot] WARNING: SCA {sca_num:02d} worker raised: {exc}',
+                      file=sys.stderr)
+                res = None
             if res is not None:
                 results[res['sca']] = res
+            else:
+                # Worker returned None (logged its own warning). Record it.
+                if not any(f['sca'] == sca_num for f in failures):
+                    failures.append({
+                        'sca': sca_num, 'filename': fn, 'stage': 'phot_one_sca',
+                        'error': 'worker returned None (see stderr for details)',
+                    })
             if pbar:
                 pbar.update(1)
 
     if pbar:
         pbar.close()
+
+    _write_failures_json(failures, out_dir, exp_label=exp_label, quiet=quiet)
 
     return [results[k] for k in sorted(results)]
 
@@ -1540,10 +1606,16 @@ def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
         if bkg_kwargs is not None:
             superpixel_full = bkg_kwargs.get('superpixel_full')
             bkg_kwargs_filtered = {k: v for k, v in bkg_kwargs.items() if k != 'superpixel_full'}
+            _bkg_fit_full = None
             try:
-                bkg_map_fit, bkg_map_residual = background_map_one_sca(
-                    data_dn, dq, quiet=quiet, **bkg_kwargs_filtered
+                _res = background_map_one_sca(
+                    data_dn, dq, quiet=quiet, return_full=(superpixel_full is not None),
+                    **bkg_kwargs_filtered,
                 )
+                if superpixel_full is not None:
+                    bkg_map_fit, bkg_map_residual, _bkg_fit_full, _ = _res
+                else:
+                    bkg_map_fit, bkg_map_residual = _res
             except Exception as exc:
                 if not quiet:
                     print(f'[roman_phot] WARNING: background map failed for SCA {sca_num}: {exc}',
@@ -1557,6 +1629,7 @@ def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
                         dilate_radius=bkg_kwargs_filtered.get('dilate_radius', 20),
                         bkg_poly_degree=bkg_kwargs_filtered.get('bkg_poly_degree', 3),
                         bkg_method=bkg_kwargs_filtered.get('bkg_method', 'mesh'),
+                        bkg_fit=_bkg_fit_full,
                         quiet=quiet,
                     )
                 except Exception as exc:
@@ -1627,14 +1700,19 @@ def phot_exposure_mast(dm_dict, *, phot_kwargs=None, bkg_kwargs=None,
     # Extract arrays from DataModels here, before the fork. Plain numpy
     # arrays pickle cleanly; roman_datamodels DataModels may not.
     tasks = []
+    pre_fail = []
     for sca_num, dm in dm_dict.items():
         if dm is None:
+            pre_fail.append({'sca': sca_num, 'stage': 'stream',
+                              'error': 'DataModel is None (streaming failed upstream)'})
             print(f'[roman_phot] WARNING: SCA {sca_num:02d} has no data; skipping',
                   file=sys.stderr)
             continue
         try:
             data = np.asarray(dm.data[...]).astype(np.float32)
         except Exception as exc:
+            pre_fail.append({'sca': sca_num, 'stage': 'stream_read',
+                              'error': f'{type(exc).__name__}: {exc}'})
             print(f'[roman_phot] WARNING: cannot read data for SCA {sca_num}: {exc}',
                   file=sys.stderr)
             continue
@@ -1679,6 +1757,7 @@ def phot_exposure_mast(dm_dict, *, phot_kwargs=None, bkg_kwargs=None,
                       filter_name, start_time, pixel_area, wcs_hdr))
 
     if not tasks:
+        _write_failures_json(pre_fail, out_dir, exp_label=exp_label, quiet=quiet)
         return []
 
     n_workers = min(max_workers, len(tasks), os.cpu_count() or max_workers)
@@ -1695,6 +1774,7 @@ def phot_exposure_mast(dm_dict, *, phot_kwargs=None, bkg_kwargs=None,
             pass
 
     results = {}
+    failures = list(pre_fail)
     with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as pool:
         futures = {}
         for data, dq, detector, sca_num, png_path, photcal, filter_name, start_time, pixel_area, wcs_hdr in tasks:
@@ -1714,14 +1794,34 @@ def phot_exposure_mast(dm_dict, *, phot_kwargs=None, bkg_kwargs=None,
                 wcs_hdr=wcs_hdr,
             )] = sca_num
         for fut in as_completed(futures):
-            res = fut.result()
+            sca_num = futures[fut]
+            try:
+                res = fut.result()
+            except Exception as exc:
+                import traceback as _tb
+                failures.append({
+                    'sca': sca_num, 'stage': 'worker',
+                    'error': f'{type(exc).__name__}: {exc}',
+                    'traceback': _tb.format_exc(),
+                })
+                print(f'[roman_phot] WARNING: SCA {sca_num:02d} worker raised: {exc}',
+                      file=sys.stderr)
+                res = None
             if res is not None:
                 results[res['sca']] = res
+            else:
+                if not any(f['sca'] == sca_num for f in failures):
+                    failures.append({
+                        'sca': sca_num, 'stage': 'phot_one_sca_from_arrays',
+                        'error': 'worker returned None (see stderr for details)',
+                    })
             if pbar:
                 pbar.update(1)
 
     if pbar:
         pbar.close()
+
+    _write_failures_json(failures, out_dir, exp_label=exp_label, quiet=quiet)
 
     return [results[k] for k in sorted(results)]
 

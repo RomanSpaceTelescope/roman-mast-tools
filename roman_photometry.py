@@ -534,31 +534,27 @@ def aperture_photometry_robust(data_sub, err, positions, source_ids,
 
     sigclip = SigmaClip(sigma=sigma_clip_sigma, maxiters=sigma_clip_maxiters)
 
-    local_bkg = np.full(n, np.nan)
-    local_bkg_rms = np.full(n, np.nan)
-    npix_ann = np.zeros(n, dtype=int)
+    # Vectorized annulus stats: build one shared mask covering bad pixels and
+    # all detected sources (including this source's own footprint). At the
+    # default annulus radii (10-15 × FWHM), the annulus is well outside any
+    # source's segment, so masking "own segment" too changes essentially no
+    # annulus pixels vs. the per-source mask — but lets ApertureStats process
+    # all N annuli in a single call instead of an N-iteration Python loop.
+    if global_source_mask is not None:
+        shared_ann_mask = (bad_mask | global_source_mask) if bad_mask is not None else global_source_mask
+    else:
+        shared_ann_mask = bad_mask
 
-    _no_mask = np.zeros(data_sub.shape, dtype=bool)
-
-    for i in range(n):
-        if global_source_mask is not None and segm is not None:
-            ann_mask = build_annulus_mask(
-                bad_mask if bad_mask is not None else _no_mask,
-                global_source_mask, segm, int(source_ids[i]),
-            )
-        else:
-            ann_mask = bad_mask
-
-        single_ann = CircularAnnulus(positions[i], r_in=r_annulus_in, r_out=r_annulus_out)
-        try:
-            s = ApertureStats(data_sub, single_ann, sigma_clip=sigclip, mask=ann_mask)
-            local_bkg[i] = float(s.median)
-            local_bkg_rms[i] = float(s.std)
-            npix_ann[i] = int(np.atleast_1d(s.npixels)[0])
-        except Exception:
-            local_bkg[i] = 0.0
-            local_bkg_rms[i] = 0.0
-            npix_ann[i] = 0
+    annuli = CircularAnnulus(positions, r_in=r_annulus_in, r_out=r_annulus_out)
+    try:
+        ann_stats = ApertureStats(data_sub, annuli, sigma_clip=sigclip, mask=shared_ann_mask)
+        local_bkg = np.asarray(ann_stats.median, dtype=float)
+        local_bkg_rms = np.asarray(ann_stats.std, dtype=float)
+        npix_ann = np.asarray(ann_stats.npixels, dtype=int)
+    except Exception:
+        local_bkg = np.zeros(n, dtype=float)
+        local_bkg_rms = np.zeros(n, dtype=float)
+        npix_ann = np.zeros(n, dtype=int)
 
     # Replace any NaN backgrounds (empty annuli) with zero
     bad_bkg = ~np.isfinite(local_bkg)
@@ -603,11 +599,30 @@ def aperture_photometry_robust(data_sub, err, positions, source_ids,
 _AP_CORR_CACHE = {}
 
 
+def _apcorr_disk_cache_path(key):
+    """Path to the on-disk EE grid file for a given cache key.
+
+    Location:
+      $ROMAN_APCORR_CACHE_DIR (if set), else ~/.cache/roman-mast-tools/apcorr/
+    Filename encodes the key so grids computed once can be reused across
+    exposures and processes.
+    """
+    filt, det, r_pix, grid_size, image_shape, oversample, fov_pixels = key
+    ny, nx = image_shape
+    base = os.environ.get('ROMAN_APCORR_CACHE_DIR')
+    if not base:
+        base = os.path.join(os.path.expanduser('~'), '.cache',
+                            'roman-mast-tools', 'apcorr')
+    fname = (f'{filt}_{det}_r{r_pix:.3f}_g{grid_size}_'
+             f's{ny}x{nx}_o{oversample}_f{fov_pixels}.npz')
+    return os.path.join(base, fname)
+
+
 def make_aperture_correction(filter_name, detector_name, aperture_radius_pix,
                               grid_size=3, image_shape=(4088, 4088),
                               oversample=4, fov_pixels=101,
                               pixel_scale_arcsec=ROMAN_PIXEL_SCALE_ARCSEC,
-                              use_cache=True):
+                              use_cache=True, use_disk_cache=True):
     """
     Build a position-dependent aperture correction function for a WFI SCA.
 
@@ -647,12 +662,6 @@ def make_aperture_correction(filter_name, detector_name, aperture_radius_pix,
     if use_cache and key in _AP_CORR_CACHE:
         return _AP_CORR_CACHE[key]
 
-    if not HAS_STPSF:
-        warnings.warn("stpsf unavailable; aperture correction = 1.0")
-        def _flat(x, y):
-            return np.ones_like(np.atleast_1d(x), dtype=float)
-        return _flat
-
     ny, nx = image_shape
 
     # STPSF's field-dependent aberration table is defined on an interior
@@ -663,6 +672,41 @@ def make_aperture_correction(filter_name, detector_name, aperture_radius_pix,
     xs = np.linspace(GRID_INSET_PIX, nx - 1 - GRID_INSET_PIX, grid_size)
     ys = np.linspace(GRID_INSET_PIX, ny - 1 - GRID_INSET_PIX, grid_size)
     ee_grid = np.zeros((grid_size, grid_size), dtype=float)
+
+    disk_path = _apcorr_disk_cache_path(key) if use_disk_cache else None
+    if disk_path and os.path.exists(disk_path):
+        try:
+            with np.load(disk_path) as z:
+                loaded_xs = z['xs']; loaded_ys = z['ys']; loaded_ee = z['ee']
+            if (loaded_xs.shape == xs.shape and loaded_ys.shape == ys.shape
+                    and loaded_ee.shape == (grid_size, grid_size)
+                    and np.allclose(loaded_xs, xs) and np.allclose(loaded_ys, ys)
+                    and np.all(np.isfinite(loaded_ee)) and np.all(loaded_ee > 0)):
+                ee_grid = loaded_ee
+                print(f"[apcorr] loaded cached EE grid for {det}/{filter_name.upper()} "
+                      f"from {disk_path}", file=sys.stderr)
+                interp = RegularGridInterpolator(
+                    (ys, xs), ee_grid,
+                    bounds_error=False, fill_value=None, method='linear',
+                )
+                def ap_corr_func(x, y):
+                    x = np.atleast_1d(x).astype(float)
+                    y = np.atleast_1d(y).astype(float)
+                    pts = np.column_stack([np.clip(y, ys[0], ys[-1]),
+                                           np.clip(x, xs[0], xs[-1])])
+                    ee = interp(pts)
+                    return 1.0 / np.clip(ee, 1e-6, None)
+                if use_cache:
+                    _AP_CORR_CACHE[key] = ap_corr_func
+                return ap_corr_func
+        except Exception as exc:
+            warnings.warn(f"apcorr disk cache read failed ({disk_path}): {exc}")
+
+    if not HAS_STPSF:
+        warnings.warn("stpsf unavailable; aperture correction = 1.0")
+        def _flat(x, y):
+            return np.ones_like(np.atleast_1d(x), dtype=float)
+        return _flat
 
     aperture_radius_arcsec = aperture_radius_pix * pixel_scale_arcsec
 
@@ -699,6 +743,16 @@ def make_aperture_correction(filter_name, detector_name, aperture_radius_pix,
             ee_grid[j, i] = ee_val
             print(f"  ({int(x)},{int(y)}) EE({aperture_radius_arcsec:.3f}\") "
                   f"= {ee_val:.4f}", file=sys.stderr)
+
+    if disk_path is not None:
+        try:
+            os.makedirs(os.path.dirname(disk_path), exist_ok=True)
+            tmp = disk_path + '.tmp'
+            np.savez_compressed(tmp, xs=xs, ys=ys, ee=ee_grid)
+            os.replace(tmp, disk_path)
+            print(f"[apcorr] cached EE grid -> {disk_path}", file=sys.stderr)
+        except Exception as exc:
+            warnings.warn(f"apcorr disk cache write failed ({disk_path}): {exc}")
 
     interp = RegularGridInterpolator(
         (ys, xs), ee_grid,
@@ -790,8 +844,16 @@ def apply_pam_and_get_zeropoint(data, err, detector_name, filter_name,
     try:
         with rdm.open(ref['photom']) as photom_model:
             phot_table = photom_model.phot_table
-            entry = phot_table[filter_name.upper()]
-            photmjsr = float(entry['photmjsr'])
+            # Enable the spectral equivalency for the duration of the lookup:
+            # some rad schemas carry a wavelength column in Å, and column
+            # access can trigger an Å↔Hz conversion that fails without it.
+            with u.set_enabled_equivalencies(u.spectral()):
+                entry = phot_table[filter_name.upper()]
+                raw = entry['photmjsr']
+            # Strip units defensively — photmjsr is MJy/sr by definition; if
+            # the schema wraps it in a Quantity, .value is enough. If unit
+            # coercion still fails, fall through to the outer except.
+            photmjsr = float(getattr(raw, 'value', raw))
     except Exception as e:
         warnings.warn(f"Failed to read photmjsr from photom ref: {e}")
 
@@ -1058,19 +1120,23 @@ def gaia_positions_on_image(wcs, gaia_cat, image_shape, bad_mask=None,
     y_cen = y_cat.copy()
     if image_data is not None:
         idxs = np.where(on_det)[0]
-        for k in idxs:
+        if len(idxs) > 0:
             try:
-                xc, yc = centroid_sources(
+                xc_all, yc_all = centroid_sources(
                     image_data,
-                    [float(x_cat[k])], [float(y_cat[k])],
+                    x_cat[idxs].astype(float),
+                    y_cat[idxs].astype(float),
                     box_size=centroid_box,
                     centroid_func=centroid_com,
                     mask=bad_mask,
                 )
-                if np.isfinite(xc[0]) and np.isfinite(yc[0]):
-                    x_cen[k] = float(xc[0])
-                    y_cen[k] = float(yc[0])
+                xc_all = np.asarray(xc_all, dtype=float)
+                yc_all = np.asarray(yc_all, dtype=float)
+                good = np.isfinite(xc_all) & np.isfinite(yc_all)
+                x_cen[idxs[good]] = xc_all[good]
+                y_cen[idxs[good]] = yc_all[good]
             except Exception:
+                # Fall back to nominal positions if the vectorized call fails.
                 pass
 
     return Table({
