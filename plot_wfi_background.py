@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Plot mean background level vs pitch angle for Roman WFI observations.
 
-This script loads background measurements from programs 01020 and 01022,
-aggregates them into a long-format DataFrame, and produces a three-panel
-visualization with roll-angle encoding:
+This script loads background measurements from specified programs (default:
+01020, 01022, 01043), aggregates them into a long-format DataFrame, and produces
+a three-panel visualization with roll-angle encoding:
 
   - Main panel: mean_bkg vs pitch, colored by roll (diverging from -15 to +15°)
   - Right panel: mean_bkg vs roll, one series per filter
@@ -20,6 +20,9 @@ Key assumptions:
   - NPZ files contain 'bkg_fit_NN' arrays for SCA indices 1..18
   - All roll values (-15° to +15°) are retained; no filtering at load time
   - Programs are specified via CLI; base path configurable
+
+NOTE: When adding a new program, pass --refresh on the first run to rebuild
+the cache with data from the new program.
 """
 
 import argparse
@@ -54,11 +57,28 @@ ROMAN_FILTER_ORDER = [
     "f158", "f184", "f213", "grism", "prism"
 ]
 
-# Program metadata: edge color for marker edges (program identity)
-PROGRAM_COLORS = {
-    "01022": {"edge": "#1a4f7a"},
-    "01020": {"edge": "#5a005a"},
+# Wavelength-ordered qualitative palette for filter colors.
+# Violet (short λ) → Red (long λ) for imaging filters; brown/black for dispersive.
+FILTER_COLORS = {
+    "f062":  "#8B008B",  # dark magenta   (0.62 μm, UV-adjacent)
+    "f087":  "#0000CD",  # medium blue    (0.87 μm)
+    "f106":  "#1E90FF",  # dodger blue    (1.06 μm)
+    "f129":  "#00CED1",  # dark turquoise (1.29 μm)
+    "f146":  "#228B22",  # forest green   (1.46 μm, wide)
+    "f158":  "#7FFF00",  # chartreuse     (1.58 μm)
+    "f184":  "#FF8C00",  # dark orange    (1.84 μm)
+    "f213":  "#DC143C",  # crimson        (2.13 μm)
+    "grism": "#B8860B",  # dark goldenrod (dispersed)
+    "prism": "#000000",  # black          (dispersed, UV-visible)
 }
+
+# Marker pool for program identity (auto-assigned in sorted order)
+_MARKER_POOL = ["s", "o", "D", "^", "v", "P", "X", "*"]
+
+def assign_program_markers(programs: list[str]) -> dict[str, str]:
+    """Assign a unique marker to each program, in sorted order."""
+    return {p: _MARKER_POOL[i % len(_MARKER_POOL)]
+            for i, p in enumerate(sorted(programs))}
 
 # ────────────────────────────────────────────────────────────────────────────
 # Logging setup
@@ -239,37 +259,25 @@ def deduplicate_pointings(
 # Visualization Helpers
 # ────────────────────────────────────────────────────────────────────────────
 
-def roll_marker(roll: float, deadband: float) -> str:
-    """Return marker shape encoding roll sign with given deadband around zero.
+def program_marker(program: str, marker_map: dict[str, str]) -> str:
+    """Return marker shape for program from the provided map."""
+    return marker_map.get(program, "D")
 
-    Returns "v" (down triangle) for roll < -deadband, "^" (up triangle) for
-    roll > +deadband, "o" (circle) for |roll| <= deadband.
+
+def filter_to_color(filter_name: str) -> tuple[float, float, float, float]:
+    """Return RGBA color for a filter from the hand-picked palette.
+
+    Uses FILTER_COLORS dict; unknown filters return gray.
     """
-    if roll < -deadband:
-        return "v"
-    elif roll > deadband:
-        return "^"
+    if filter_name in FILTER_COLORS:
+        hex_color = FILTER_COLORS[filter_name]
+        # Convert hex to RGBA
+        hex_color = hex_color.lstrip("#")
+        r, g, b = tuple(int(hex_color[i:i+2], 16) / 255.0 for i in (0, 2, 4))
+        return (r, g, b, 1.0)
     else:
-        return "o"
-
-
-def filter_to_color(
-    filter_name: str,
-    filter_order: list[str],
-    cmap_name: str = "turbo"
-) -> tuple[float, float, float, float]:
-    """Map filter name to RGBA color based on position in filter_order.
-
-    Filters not in the order list are appended at the end (gray).
-    """
-    cmap = plt.get_cmap(cmap_name)
-    try:
-        idx = filter_order.index(filter_name)
-        normalized_idx = idx / max(len(filter_order) - 1, 1)
-        return cmap(normalized_idx)
-    except ValueError:
-        warnings.warn(f"Filter {filter_name} not in canonical order")
-        return (0.5, 0.5, 0.5, 1.0)  # gray
+        warnings.warn(f"Filter {filter_name} not in palette; using gray")
+        return (0.5, 0.5, 0.5, 1.0)
 
 
 def style_axes(ax: plt.Axes) -> None:
@@ -316,46 +324,44 @@ def make_marker_legend(
 def plot_pitch_scatter(
     df: pd.DataFrame,
     ax: plt.Axes,
-    roll_norm: TwoSlopeNorm,
-    roll_cmap: str = "coolwarm",
-    roll_deadband: float = 5.0,
+    marker_map: dict[str, str],
+    filter_order: list[str] = ROMAN_FILTER_ORDER,
     log_y: bool = False,
 ) -> None:
-    """Plot mean_bkg vs pitch, colored by roll, shaped by roll sign.
+    """Plot mean_bkg vs pitch, colored by filter, shaped by program.
 
-    Also overlay filter-identity rings using different marker sizes.
+    Simplifies encoding: each point conveys pitch (x), bkg (y), filter
+    (color), and program (shape). No roll encoding here.
     """
     if df.empty:
         return
 
-    cmap = plt.get_cmap(roll_cmap)
+    filters_in_data = df["filter"].unique()
+    filters_in_data = [
+        f for f in filter_order if f in filters_in_data
+    ] + [f for f in filters_in_data if f not in filter_order]
 
-    # Layer 1: all observations colored by roll
-    markers_for_plot = df["roll_deg"].apply(
-        lambda r: roll_marker(r, roll_deadband)
-    )
+    for filt in filters_in_data:
+        for prog in sorted(df["program"].unique()):
+            sub = df[(df["filter"] == filt) & (df["program"] == prog)]
+            if sub.empty:
+                continue
 
-    for marker_val in ["o", "^", "v"]:
-        mask = markers_for_plot == marker_val
-        sub = df[mask]
-        if sub.empty:
-            continue
+            color = filter_to_color(filt)
+            marker = program_marker(prog, marker_map)
 
-        scatter = ax.scatter(
-            sub["pitch_deg"],
-            sub["mean_bkg"],
-            c=sub["roll_deg"],
-            cmap=cmap,
-            norm=roll_norm,
-            s=60,
-            marker=marker_val,
-            edgecolors="k",
-            linewidths=0.5,
-            alpha=0.8,
-            zorder=3,
-        )
+            ax.scatter(
+                sub["pitch_deg"],
+                sub["mean_bkg"],
+                c=[color],
+                s=80,
+                marker=marker,
+                edgecolors="k",
+                linewidths=0.6,
+                alpha=0.85,
+                zorder=3,
+            )
 
-    ax.set_xlabel("Pitch angle (deg)", fontsize=12)
     ax.set_ylabel("Mean background (DN/s/pix)", fontsize=11)
     ax.set_title(
         "Background vs. pitch angle — programs 01020 & 01022",
@@ -366,30 +372,19 @@ def plot_pitch_scatter(
     if log_y:
         ax.set_yscale("log")
 
-    # Roll direction legend
-    roll_entries = [
-        {"label": "Roll < −5°", "marker": "v", "color": "gray"},
-        {"label": "|Roll| ≤ 5°", "marker": "o", "color": "gray"},
-        {"label": "Roll > +5°", "marker": "^", "color": "gray"},
-    ]
-    roll_leg = ax.legend(
-        handles=make_marker_legend(roll_entries),
-        title="Roll",
-        fontsize=8,
-        title_fontsize=9,
-        loc="upper left",
-        framealpha=0.9,
-    )
-    ax.add_artist(roll_leg)
-
 
 def plot_roll_diagnostic(
     df: pd.DataFrame,
     ax: plt.Axes,
+    marker_map: dict[str, str],
     filter_order: list[str] = ROMAN_FILTER_ORDER,
     log_y: bool = False,
 ) -> None:
-    """Plot mean_bkg vs roll_deg, one color per filter."""
+    """Plot mean_bkg vs roll_deg with tie-lines showing roll dependence.
+
+    Points colored by filter, shaped by program. Tie-lines connect points
+    with the same (program, filter, pitch) triplet to show roll sensitivity.
+    """
     if df.empty:
         return
 
@@ -398,24 +393,51 @@ def plot_roll_diagnostic(
         f for f in filter_order if f in filters_in_data
     ] + [f for f in filters_in_data if f not in filter_order]
 
-    for filt in filters_in_data:
-        sub = df[df["filter"] == filt]
-        if sub.empty:
-            continue
+    # Draw tie-lines for same (program, filter, pitch) at different rolls
+    for prog in sorted(df["program"].unique()):
+        for filt in filters_in_data:
+            for pitch in df["pitch_deg"].unique():
+                group = df[
+                    (df["program"] == prog)
+                    & (df["filter"] == filt)
+                    & (df["pitch_deg"] == pitch)
+                ]
+                if len(group) > 1:
+                    group_sorted = group.sort_values("roll_deg")
+                    color = filter_to_color(filt)
+                    ax.plot(
+                        group_sorted["roll_deg"],
+                        group_sorted["mean_bkg"],
+                        color=color,
+                        linewidth=0.5,
+                        alpha=0.3,
+                        zorder=1,
+                    )
 
-        color = filter_to_color(filt, filter_order)
-        ax.scatter(
-            sub["roll_deg"],
-            sub["mean_bkg"],
-            c=[color],
-            s=50,
-            marker="o",
-            alpha=0.7,
-            edgecolors="k",
-            linewidths=0.4,
-            label=filt.upper(),
-            zorder=3,
-        )
+    # Draw points on top
+    for filt in filters_in_data:
+        for prog in sorted(df["program"].unique()):
+            sub = df[(df["filter"] == filt) & (df["program"] == prog)]
+            if sub.empty:
+                continue
+
+            color = filter_to_color(filt)
+            marker = program_marker(prog, marker_map)
+
+            ax.scatter(
+                sub["roll_deg"],
+                sub["mean_bkg"],
+                c=[color],
+                s=60,
+                marker=marker,
+                edgecolors="k",
+                linewidths=0.5,
+                alpha=0.8,
+                zorder=3,
+            )
+
+    # Vertical line at roll = 0
+    ax.axvline(0, color="gray", linestyle=":", linewidth=1, alpha=0.5, zorder=0)
 
     ax.set_xlabel("Roll angle (deg)", fontsize=11)
     ax.set_ylabel("Mean background (DN/s/pix)", fontsize=11)
@@ -423,52 +445,86 @@ def plot_roll_diagnostic(
     if log_y:
         ax.set_yscale("log")
 
-    ax.legend(fontsize=8, loc="best", framealpha=0.9)
 
-
-def plot_per_sca(
+def plot_sca_spread(
     df: pd.DataFrame,
     ax: plt.Axes,
-    roll_norm: TwoSlopeNorm,
-    roll_cmap: str = "coolwarm",
-    roll_deadband: float = 5.0,
+    marker_map: dict[str, str],
+    filter_order: list[str] = ROMAN_FILTER_ORDER,
     log_y: bool = False,
 ) -> None:
-    """Plot per-SCA bkg vs pitch, colored by roll, shaped by roll sign."""
+    """Plot per-SCA background spread as error bars, one per (program, filter, pitch, roll).
+
+    For each group, draw a vertical line from min-SCA to max-SCA background,
+    with a dot at the median. This shows SCA-to-SCA scatter without 18 separate
+    colors.
+    """
     if df.empty:
         return
 
-    # Filter to rows with valid SCA (exclude exposure-level rows if present)
+    # Filter to rows with valid SCA
     df_sca = df[(df["sca"] >= 1) & (df["sca"] <= N_SCA)].copy()
 
     if df_sca.empty:
         return
 
-    cmap = plt.get_cmap(roll_cmap)
+    filters_in_data = df_sca["filter"].unique()
+    filters_in_data = [
+        f for f in filter_order if f in filters_in_data
+    ] + [f for f in filters_in_data if f not in filter_order]
 
-    # Layer 1: all SCA measurements colored by roll
-    markers_for_plot = df_sca["roll_deg"].apply(
-        lambda r: roll_marker(r, roll_deadband)
-    )
+    # Group by (program, filter, pitch, roll) and plot spread
+    for prog in sorted(df_sca["program"].unique()):
+        for filt in filters_in_data:
+            for pitch in df_sca["pitch_deg"].unique():
+                for roll in df_sca["roll_deg"].unique():
+                    group = df_sca[
+                        (df_sca["program"] == prog)
+                        & (df_sca["filter"] == filt)
+                        & (df_sca["pitch_deg"] == pitch)
+                        & (df_sca["roll_deg"] == roll)
+                    ]
 
-    for marker_val in ["o", "^", "v"]:
-        mask = markers_for_plot == marker_val
-        sub = df_sca[mask]
-        if sub.empty:
-            continue
+                    if group.empty or group["bkg"].isna().all():
+                        continue
 
-        scatter = ax.scatter(
-            sub["pitch_deg"],
-            sub["bkg"],
-            c=sub["roll_deg"],
-            cmap=cmap,
-            norm=roll_norm,
-            s=25,
-            marker=marker_val,
-            alpha=0.7,
-            edgecolors="none",
-            zorder=3,
-        )
+                    bkg_min = group["bkg"].min()
+                    bkg_max = group["bkg"].max()
+                    bkg_med = group["bkg"].median()
+                    spread = bkg_max - bkg_min
+                    frac = spread / bkg_med if bkg_med > 0 else 0
+
+                    color = filter_to_color(filt)
+
+                    logger.debug(
+                        f"{prog}/{filt}/{pitch:.1f}/{roll:.1f}: "
+                        f"spread={spread:.4f} ({frac:.1%}), "
+                        f"min={bkg_min:.4f}, max={bkg_max:.4f}, med={bkg_med:.4f}"
+                    )
+
+                    # Vertical error bar (thin line from min to max)
+                    ax.plot(
+                        [pitch, pitch],
+                        [bkg_min, bkg_max],
+                        color=color,
+                        linewidth=1.5,
+                        alpha=0.5,
+                        zorder=2,
+                    )
+
+                    # Median dot
+                    marker = program_marker(prog, marker_map)
+                    ax.scatter(
+                        pitch,
+                        bkg_med,
+                        c=[color],
+                        s=50,
+                        marker=marker,
+                        edgecolors="k",
+                        linewidths=0.4,
+                        alpha=0.8,
+                        zorder=3,
+                    )
 
     ax.set_xlabel("Pitch angle (deg)", fontsize=12)
     ax.set_ylabel("Per-SCA background (DN/s/pix)", fontsize=11)
@@ -480,29 +536,33 @@ def plot_per_sca(
 def build_figure(
     df: pd.DataFrame,
     outpath: Path,
+    programs: list[str],
+    filter_order: list[str] = ROMAN_FILTER_ORDER,
     log_y: bool = False,
-    roll_max: float = 15.0,
-    roll_deadband: float = 5.0,
 ) -> None:
-    """Build and save the three-panel figure."""
+    """Build and save the three-panel figure.
+
+    Layout: main scatter | roll diagnostic
+            SCA spread (spans width)
+
+    Encoding: filter → color, program → shape. Roll shown only in right panel.
+    """
     if df.empty:
         logger.warning("Empty DataFrame; skipping figure generation")
         return
 
-    # Prepare roll normalization
-    roll_norm = TwoSlopeNorm(vmin=-roll_max, vcenter=0.0, vmax=roll_max)
-    roll_cmap = "coolwarm"
+    marker_map = assign_program_markers(programs)
 
     # Create gridspec: main | roll_diag
-    #                  per_sca
+    #                  sca_spread (full width)
     fig = plt.figure(figsize=(14, 10))
     fig.patch.set_facecolor("#f8f8f8")
 
     gs = fig.add_gridspec(
         2, 2,
-        width_ratios=[3, 1],
+        width_ratios=[2.5, 1.3],
         height_ratios=[1, 1],
-        hspace=0.10,
+        hspace=0.28,
         wspace=0.05
     )
 
@@ -515,27 +575,95 @@ def build_figure(
         style_axes(ax)
 
     # Plot data
-    plot_pitch_scatter(
-        df, ax_main, roll_norm, roll_cmap, roll_deadband, log_y
+    plot_pitch_scatter(df, ax_main, marker_map, filter_order, log_y)
+    plot_roll_diagnostic(df, ax_roll, marker_map, filter_order, log_y)
+    plot_sca_spread(df, ax_sca, marker_map, filter_order, log_y)
+
+    # Add program-agnostic title
+    ax_main.set_title(
+        f"Background vs. pitch angle — programs {', '.join(sorted(programs))}",
+        fontsize=13,
+        pad=10
     )
-    plot_roll_diagnostic(df, ax_roll, log_y=log_y)
-    plot_per_sca(df, ax_sca, roll_norm, roll_cmap, roll_deadband, log_y)
 
     # Suppress y-labels on roll diagnostic to avoid duplication
     ax_roll.set_ylabel("")
     ax_roll.yaxis.set_visible(False)
 
-    # Shared colorbar for roll across top two panels
-    sm = plt.cm.ScalarMappable(cmap=roll_cmap, norm=roll_norm)
-    sm.set_array([])
-    cbar = fig.colorbar(
-        sm,
-        ax=[ax_main, ax_roll, ax_sca],
-        orientation="vertical",
-        pad=0.02,
-        shrink=0.6,
-        label="Roll angle (deg)",
+    # Suppress x-labels on main to avoid collision
+    ax_main.tick_params(labelbottom=False)
+
+    # Add x-label only to bottom panel
+    ax_sca.set_xlabel("Pitch angle (deg)", fontsize=12)
+
+    # Build legend entries
+    filter_handles = []
+    for filt in filter_order:
+        if filt in df["filter"].values:
+            color = filter_to_color(filt)
+            h = mlines.Line2D(
+                [], [],
+                marker="o",
+                linestyle="None",
+                markersize=7,
+                color=color,
+                markeredgecolor="k",
+                markeredgewidth=0.5,
+                label=filt.upper(),
+            )
+            filter_handles.append(h)
+
+    program_handles = []
+    for prog in sorted(programs):
+        if prog in df["program"].values:
+            marker = program_marker(prog, marker_map)
+            h = mlines.Line2D(
+                [], [],
+                marker=marker,
+                linestyle="None",
+                markersize=7,
+                color="gray",
+                markeredgecolor="k",
+                markeredgewidth=0.5,
+                label=f"Program {prog}",
+            )
+            program_handles.append(h)
+
+    # Place legends in right margin (adjusted for 3+ programs)
+    fig.legend(
+        handles=program_handles,
+        loc="upper right",
+        bbox_to_anchor=(0.99, 0.94),
+        title="Program",
+        fontsize=9,
+        title_fontsize=10,
+        frameon=True,
+        framealpha=0.95,
     )
+
+    fig.legend(
+        handles=filter_handles,
+        loc="center right",
+        bbox_to_anchor=(0.99, 0.50),
+        title="Filter",
+        fontsize=9,
+        title_fontsize=10,
+        frameon=True,
+        framealpha=0.95,
+    )
+
+    # Add annotation for SCA spread panel
+    ax_sca.text(
+        0.01,
+        0.97,
+        "Vertical lines: min–max SCA background; dots: median",
+        transform=ax_sca.transAxes,
+        fontsize=8,
+        verticalalignment="top",
+        bbox=dict(boxstyle="round", facecolor="white", alpha=0.7),
+    )
+
+    fig.subplots_adjust(right=0.86)
 
     # Save
     outpath.parent.mkdir(parents=True, exist_ok=True)
@@ -557,8 +685,8 @@ def main() -> None:
     parser.add_argument(
         "--programs",
         nargs="+",
-        default=["01020", "01022"],
-        help="Program IDs to load (default: 01020 01022)",
+        default=["01020", "01022", "01043"],
+        help="Program IDs to load (default: 01020 01022 01043)",
     )
     parser.add_argument(
         "--base-path",
@@ -586,21 +714,9 @@ def main() -> None:
         help="Force reload from disk, ignore cache",
     )
     parser.add_argument(
-        "--log-y",
+        "--linear-y",
         action="store_true",
-        help="Use log scale for background axis",
-    )
-    parser.add_argument(
-        "--roll-max",
-        type=float,
-        default=15.0,
-        help="Colorbar limit for roll angle (deg)",
-    )
-    parser.add_argument(
-        "--roll-deadband",
-        type=float,
-        default=5.0,
-        help="±deg dead-band for 'near-zero' roll marker",
+        help="Use linear scale for background axis (default: log)",
     )
 
     args = parser.parse_args()
@@ -621,17 +737,23 @@ def main() -> None:
         df = deduplicate_pointings(df, policy="last")
         logger.info(f"After deduplication: {len(df)} rows")
 
+        # Per-program summary
+        for prog in sorted(df["program"].unique()):
+            n_exp = df[df["program"] == prog]["label"].nunique()
+            n_filt = df[df["program"] == prog]["filter"].nunique()
+            logger.info(f"Program {prog}: {n_exp} exposures across {n_filt} filters")
+
         # Save to cache
         df.to_parquet(args.cache)
         logger.info(f"Cached to: {args.cache}")
 
-    # Build figure
+    # Build figure (log-y by default)
     build_figure(
         df,
         args.output,
-        log_y=args.log_y,
-        roll_max=args.roll_max,
-        roll_deadband=args.roll_deadband,
+        programs=args.programs,
+        filter_order=ROMAN_FILTER_ORDER,
+        log_y=not args.linear_y,
     )
 
     print(
