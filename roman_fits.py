@@ -1971,6 +1971,23 @@ Examples:
         args.kinds = 'coadd'
         args.sca_only = False
 
+    # If --kinds specifies only coadd-family kinds, auto-route through the
+    # coadd flow — --coadd flag is optional in that case.
+    from roman_mast import _resolve_kinds, is_coadd_only
+    kinds_arg = getattr(args, 'kinds', None)
+    if kinds_arg:
+        raw = str(kinds_arg).strip()
+        kinds_list = raw if raw.lower() in ('all', '*') else [
+            k.strip() for k in raw.split(',') if k.strip()
+        ]
+        try:
+            _resolved = _resolve_kinds(kinds_list, None)
+            if is_coadd_only(_resolved):
+                args.coadd = True
+                args.sca_only = False
+        except ValueError:
+            pass
+
     res = list_data_from_args(args)
 
     if args.list:
