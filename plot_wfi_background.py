@@ -99,7 +99,8 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
     # Extract label and filter from directory structure
     # e.g., /path/to/LABEL_FILTER/LABEL_metadata.csv
     dirpath = meta_path.parent
-    label = meta_path.stem.replace(METADATA_SUFFIX, "")
+    # Remove "_metadata.csv" suffix properly
+    label = meta_path.name.replace("_metadata.csv", "")
     filter_dir = dirpath.name
     filter_name = filter_dir.rsplit("_", 1)[-1]
 
@@ -117,8 +118,8 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
         exposure_idx = 0
         pointing_key = label
 
-    # Load NPZ
-    npz_path = dirpath / label / f"{label}{MOSAIC_SUFFIX}"
+    # Load NPZ (same directory as metadata)
+    npz_path = dirpath / f"{label}{MOSAIC_SUFFIX}"
     try:
         npz = np.load(npz_path)
     except Exception as e:
@@ -535,8 +536,6 @@ def build_figure(
         shrink=0.6,
         label="Roll angle (deg)",
     )
-
-    fig.tight_layout()
 
     # Save
     outpath.parent.mkdir(parents=True, exist_ok=True)
