@@ -402,6 +402,7 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     apply_pam       = bool(phot_kwargs.get('apply_pam', False))
     max_ellipticity = float(phot_kwargs.get('max_ellipticity', 0.30))
     deblend_nlevels = phot_kwargs.get('deblend_nlevels')
+    deblend_max_area = phot_kwargs.get('deblend_max_area')
 
     diag = {'detector': detector, 'filter': filter_name}
 
@@ -447,15 +448,19 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     # module constants)
     _orig_det_pt = _rpd.DET_NSIGMA_POINT
     _orig_nlev = getattr(_rpd, 'DEBLEND_NLEVELS', 32)
+    _orig_max_area = getattr(_rpd, 'DEBLEND_MAX_AREA', None)
     _rpd.DET_NSIGMA_POINT = det_nsigma_pt
     if deblend_nlevels is not None:
         _rpd.DEBLEND_NLEVELS = int(deblend_nlevels)
+    if deblend_max_area is not None:
+        _rpd.DEBLEND_MAX_AREA = int(deblend_max_area)
     try:
         with _stage(timer, 'detect'):
             src_p, segm_p, src_e, segm_e = two_pass_detection(bkgd, err)
     finally:
         _rpd.DET_NSIGMA_POINT = _orig_det_pt
         _rpd.DEBLEND_NLEVELS = _orig_nlev
+        _rpd.DEBLEND_MAX_AREA = _orig_max_area
     diag['n_detected_point_pass']    = len(src_p)
     diag['n_detected_extended_pass'] = len(src_e)
 
@@ -1804,8 +1809,21 @@ def _import_photutils_fast():
         _im.packages_distributions = _orig_pd
 
 
+def _enable_stack_dump():
+    """`kill -USR1 <pid>` prints every thread's Python stack to stderr.
+
+    For diagnosing a hung worker without py-spy, which needs ptrace
+    (root or ptrace_scope=0) to attach to a running process.
+    """
+    import faulthandler
+    import signal
+    if hasattr(signal, 'SIGUSR1'):  # not on Windows
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
+
+
 def _worker_init():
     """Per-worker warm-up: pay the heavy imports once, not once per exposure."""
+    _enable_stack_dump()
     warnings.filterwarnings('ignore', message=r"Cannot merge meta key .*")
     _import_photutils_fast()
     import roman_photometry  # noqa: F401
@@ -2717,6 +2735,10 @@ def build_parser():
     ap.add_argument('--deblend-nlevels', type=int, default=None, metavar='N',
                     help='deblend_sources multi-threshold levels for the point pass '
                          '(default: 32). Fewer is faster; changes the catalog.')
+    ap.add_argument('--deblend-max-area', type=int, default=None, metavar='PX',
+                    help='point-pass segments larger than PX pixels are not deblended '
+                         '(default: 100000; 0 = deblend everything, can take hours on '
+                         'crowded fields / bright-star halos)')
     ap.add_argument('--profile', metavar='DIR', default=os.environ.get('ROMAN_PHOT_PROFILE'),
                     help='cProfile the main process and every SCA worker into DIR '
                          '({exp_label}_main.prof, {exp_label}_scaNN.prof). View with '
@@ -2795,6 +2817,7 @@ def phot_kwargs_from_args(args):
         use_legacy=args.legacy_phot,
         synth_err=args.synth_err,
         deblend_nlevels=args.deblend_nlevels,
+        deblend_max_area=args.deblend_max_area,
     )
 
 
@@ -3117,6 +3140,7 @@ def _remake_mosaics(args):
 def main(argv=None):
     args = build_parser().parse_args(argv)
     _setup_quiet(args)
+    _enable_stack_dump()
 
     # --remake-mosaics: skip photometry, load saved arrays and re-render PNGs
     if args.remake_mosaics:

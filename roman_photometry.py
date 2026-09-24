@@ -126,6 +126,53 @@ def _seg_nlabels(segm):
     return getattr(segm, 'n_labels', getattr(segm, 'nlabels', 0))
 
 
+# photutils' deblender builds watershed markers level by level; for every
+# label at the lower level, make_marker_segment re-scans the whole source
+# cutout (`segment_lower == label`), i.e. O(n_labels x n_pixels) per level.
+# A single huge segment (crowded field, bright-star halo) with thousands of
+# sub-labels turns that quadratic and pins one worker for tens of minutes
+# while the other SCAs sit idle. This replacement finds the lower labels
+# that split into >=2 upper labels in one pass over the (lower, upper) label
+# pairs; the returned markers are identical to photutils' (tested).
+def _fast_make_marker_segment(self, segment_lower, segment_upper):
+    if segment_lower is None:
+        return segment_upper
+
+    lower = segment_lower.ravel()
+    upper = segment_upper.ravel()
+    both = (lower > 0) & (upper > 0)
+    if not both.any():
+        return segment_lower
+    lo = lower[both].astype(np.int64)
+    up = upper[both].astype(np.int64)
+    pairs = np.unique(lo * (int(up.max()) + 1) + up) // (int(up.max()) + 1)
+    parents, n_children = np.unique(pairs, return_counts=True)
+    split = parents[n_children >= 2]
+    if split.size == 0:
+        return segment_lower
+
+    from scipy.ndimage import label as ndi_label
+    markers = segment_lower.astype(bool)
+    in_split = np.isin(segment_lower, split)
+    markers[in_split] = segment_upper[in_split].astype(bool)
+    return ndi_label(markers, structure=self.footprint)[0]
+
+
+def _install_fast_deblend_markers():
+    try:
+        from photutils.segmentation import deblend as _deblend_mod
+        cls = _deblend_mod._SingleSourceDeblender
+    except (ImportError, AttributeError):
+        return False  # older/newer photutils layout: keep the stock method
+    if not hasattr(cls, 'make_marker_segment'):
+        return False
+    cls.make_marker_segment = _fast_make_marker_segment
+    return True
+
+
+_FAST_DEBLEND_MARKERS = _install_fast_deblend_markers()
+
+
 # ApertureStats materializes every cutout (plus sigma-clip copies) for all
 # apertures at once — ~80 KB per 15–22 px annulus. Crowded Roman SCAs carry
 # 40k+ sources, so a single call needs several GB and gets workers OOM-killed.
@@ -387,7 +434,8 @@ def detect_sources_segmentation(data_sub, bkg_rms, bad_mask=None,
                                   deblend=True, deblend_nlevels=32,
                                   deblend_contrast=0.001,
                                   kernel_fwhm=1.5,
-                                  error=None):
+                                  error=None,
+                                  deblend_max_area=None):
     """
     Detect and deblend sources using photutils.segmentation.
 
@@ -413,6 +461,10 @@ def detect_sources_segmentation(data_sub, bkg_rms, bad_mask=None,
         FWHM (pixels) of the Gaussian kernel used to smooth before detection.
     error : np.ndarray, optional
         Per-pixel error array for SourceCatalog SNR estimation.
+    deblend_max_area : int, optional
+        Segments larger than this many pixels are left un-deblended (the
+        deblender's cost grows quadratically with segment size). None or 0
+        deblends everything.
 
     Returns
     -------
@@ -464,6 +516,24 @@ def detect_sources_segmentation(data_sub, bkg_rms, bad_mask=None,
     if segm is None or _seg_nlabels(segm) == 0:
         return Table(), None
 
+    deblend_labels = None
+    if deblend and deblend_max_area:
+        # photutils' watershed step drops sub-sources below `contrast` one at
+        # a time, re-running the watershed over the whole segment each time:
+        # O(n_markers x area). A crowded-field or bright-halo segment of a
+        # few 1e5 px takes minutes-to-hours and stalls the whole exposure.
+        # Leave such segments un-deblended (the extended pass covers them).
+        areas = np.bincount(segm.data.ravel())
+        labels = np.asarray(segm.labels)
+        too_big = areas[labels] > deblend_max_area
+        if too_big.any():
+            warnings.warn(
+                f"Not deblending {int(too_big.sum())} segment(s) larger than "
+                f"{int(deblend_max_area)} px (largest {int(areas[labels].max())} px)")
+            deblend_labels = labels[~too_big]
+            if deblend_labels.size == 0:
+                deblend = False
+
     if deblend:
         try:
             segm = _deblend_sources(
@@ -471,6 +541,7 @@ def detect_sources_segmentation(data_sub, bkg_rms, bad_mask=None,
                 npixels=npixels,
                 nlevels=deblend_nlevels,
                 contrast=deblend_contrast,
+                labels=deblend_labels,
                 progress_bar=False,
             )
         except Exception as e:

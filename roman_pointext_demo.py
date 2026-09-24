@@ -110,6 +110,9 @@ DET_NSIGMA_EXTENDED = 3.0     # Lower threshold for low-surface-brightness
 NPIX_MIN_POINT      = 5
 NPIX_MIN_EXTENDED   = 15      # Extended sources should cover more pixels
 DEBLEND_NLEVELS     = 32      # deblend_sources multi-threshold levels (pass 1)
+DEBLEND_MAX_AREA    = 100_000 # px; larger pass-1 segments are not deblended
+                              # (crowded blends / bright halos: deblend cost
+                              # is quadratic in area). 0 = no cap.
 
 # Aperture photometry (point sources)
 AP_RADIUS_FWHM      = 2.5
@@ -380,6 +383,7 @@ def two_pass_detection(bkgd, err):
         detection_nsigma=DET_NSIGMA_POINT,
         npixels=NPIX_MIN_POINT,
         deblend=True, deblend_nlevels=DEBLEND_NLEVELS, deblend_contrast=0.001,
+        deblend_max_area=DEBLEND_MAX_AREA,
         kernel_fwhm=FWHM_POINT_PIX,
         error=err,
     )
