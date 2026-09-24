@@ -818,7 +818,7 @@ def apply_pam_and_get_zeropoint(data, err, detector_name, filter_name,
 # ---------------------------------------------------------------------------
 
 def build_saturation_mask(dq, data, bkg_rms_scalar,
-                           sat_dilate=8, flux_ceil_sigma=100.0):
+                           sat_dilate=8, flux_ceil_sigma=1000.0):
     """
     Build a mask for saturated pixels and their immediate halos.
 
@@ -1127,7 +1127,7 @@ class PhotometryConfig:
 
     # Saturation
     sat_dilate: int = 8
-    flux_ceil_sigma: float = 100.0
+    flux_ceil_sigma: float = 1000.0
 
     # Post-detection filtering
     snr_threshold: float = 5.0
