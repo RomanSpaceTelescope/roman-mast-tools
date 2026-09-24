@@ -68,6 +68,12 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_compl
 warnings.filterwarnings(
     'ignore', message=r"Cannot merge meta key .*",
 )
+# numpy emits this when nanmedian/nanmean encounters a fully-masked superpixel
+# (expected for heavily bad-pixel-masked edge tiles in background estimation).
+warnings.filterwarnings(
+    'ignore', message=r"All-NaN slice encountered",
+    category=RuntimeWarning, module=r"numpy",
+)
 
 import matplotlib
 matplotlib.use('Agg')
@@ -560,9 +566,13 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
     if _is_spectroscopic and not quiet:
         print(f'[roman_phot] SCA {sca_num:02d}: {filter_name} is spectroscopic — '
               f'skipping photometry, running background only', file=sys.stderr)
+    _bkg_only = phot_kwargs.get('bkg_only', False)
+    if _bkg_only and not quiet:
+        print(f'[roman_phot] SCA {sca_num:02d}: --bkg-only — skipping photometry',
+              file=sys.stderr)
 
     bkg_model = None
-    if _is_spectroscopic:
+    if _is_spectroscopic or _bkg_only:
         from astropy.table import Table
         pts_phot = Table()
         ext_phot = Table()
@@ -592,7 +602,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
         _add_radec(pts_phot, wcs_hdr)
         _add_radec(ext_phot, wcs_hdr)
 
-    if not quiet and not _is_spectroscopic:
+    if not quiet and not _is_spectroscopic and not _bkg_only:
         print(
             f'[roman_phot] SCA {sca_num:02d} ({detector}): '
             f'bkg={diag["bkg_level"]:.3g}  rms={diag["bkg_rms_median"]:.3g}  '
@@ -651,6 +661,12 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                     if not quiet:
                         print(f'[roman_phot] WARNING: full background map failed for '
                               f'SCA {sca_num}: {exc}', file=sys.stderr)
+        if _bkg_only and bkg_map_fit is not None:
+            finite = bkg_map_fit[np.isfinite(bkg_map_fit)]
+            diag['bkg_level'] = float(np.median(finite)) if len(finite) > 0 else float('nan')
+            if bkg_map_residual is not None:
+                res_finite = bkg_map_residual[np.isfinite(bkg_map_residual)]
+                diag['bkg_rms_median'] = float(np.median(np.abs(res_finite))) if len(res_finite) > 0 else float('nan')
 
     thumb = data[::2, ::2].astype(np.float32) if image_mosaic else None
     stamp = data[::4, ::4].astype(np.float32) if image_mosaic else None
@@ -668,6 +684,8 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
         'thumb': thumb,
         'stamp': stamp,
         'conversion_megajanskys': conversion_megajanskys,
+        'wcs_hdr': wcs_hdr,
+        'start_time': start_time,
     }
 
 
@@ -1295,9 +1313,130 @@ def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None
         print(f'[roman_phot] image mosaic -> {out_path}', file=sys.stderr)
 
 
+_GAIA_COLS = [
+    'source_id', 'ra', 'dec', 'pmra', 'pmdec', 'ref_epoch',
+    'phot_g_mean_mag', 'phot_rp_mean_mag',
+]
+_GAIA_PAGE_SIZE = 5000
+
+
+def fetch_gaia_for_sca(wcs_hdr, image_shape, *, g_limit=21.0, cache_path=None,
+                       start_time=None, quiet=False):
+    """Fetch Gaia DR3 sources for a single SCA footprint via MAST.
+
+    Returns an (N, 2) float32 array of (x, y) pixel positions on the SCA,
+    or None if the query fails or WCS is unavailable.
+
+    Parameters
+    ----------
+    wcs_hdr : FITS header or None
+        SIP WCS header from `get_sip_wcs`.
+    image_shape : (ny, nx)
+    g_limit : float
+        Faint magnitude cut in Gaia G band.
+    cache_path : str or None
+        If given, load from / save to this ECSV file.
+    start_time : str or None
+        ISO exposure start time for proper-motion propagation.
+        If None, positions are used as-is (epoch ~J2016).
+    """
+    from astropy.wcs import WCS
+    from astropy.coordinates import SkyCoord
+    from astropy.time import Time
+    from astropy.table import Table, vstack
+    import astropy.units as u
+    from astroquery.mast import Catalogs
+
+    if wcs_hdr is None:
+        return None
+
+    wcs = WCS(wcs_hdr)
+    ny, nx = image_shape
+
+    # SCA footprint: corners -> bounding circle radius around center.
+    corners_xy = np.array([[0, 0], [nx - 1, 0], [nx - 1, ny - 1], [0, ny - 1]])
+    corners_sky = wcs.pixel_to_world(corners_xy[:, 0], corners_xy[:, 1])
+    center_sky  = wcs.pixel_to_world((nx - 1) / 2, (ny - 1) / 2)
+    radius_deg  = float(max(center_sky.separation(c).deg for c in corners_sky)) + 0.02
+
+    if cache_path and os.path.exists(cache_path):
+        try:
+            gcat = Table.read(cache_path)
+            if not quiet:
+                print(f'[roman_phot] Gaia: loaded {len(gcat)} sources from cache {cache_path}',
+                      file=sys.stderr)
+        except Exception as exc:
+            if not quiet:
+                print(f'[roman_phot] WARNING: could not read Gaia cache {cache_path}: {exc}',
+                      file=sys.stderr)
+            gcat = None
+    else:
+        gcat = None
+
+    if gcat is None:
+        try:
+            coords = SkyCoord(ra=center_sky.ra.deg, dec=center_sky.dec.deg, unit='deg')
+            pages = []
+            offset = 0
+            while True:
+                page = Catalogs.query_region(
+                    coords, radius=radius_deg * u.deg, collection='gaiadr3',
+                    select_cols=_GAIA_COLS, limit=_GAIA_PAGE_SIZE, offset=offset,
+                    phot_g_mean_mag=f'<{g_limit}',
+                )
+                if len(page) == 0:
+                    break
+                pages.append(page)
+                if len(page) < _GAIA_PAGE_SIZE:
+                    break
+                offset += _GAIA_PAGE_SIZE
+            gcat = vstack(pages) if pages else Table(names=_GAIA_COLS)
+            # Drop rows missing proper-motion data (needed for epoch propagation).
+            pm_ok = (np.isfinite(np.asarray(gcat['pmra'],  dtype=float)) &
+                     np.isfinite(np.asarray(gcat['pmdec'], dtype=float)))
+            gcat = gcat[pm_ok]
+            if cache_path:
+                gcat.write(cache_path, overwrite=True)
+            if not quiet:
+                print(f'[roman_phot] Gaia: queried {len(gcat)} sources '
+                      f'(r={radius_deg:.3f} deg, G<{g_limit})', file=sys.stderr)
+        except Exception as exc:
+            if not quiet:
+                print(f'[roman_phot] WARNING: Gaia query failed ({type(exc).__name__}: {exc})',
+                      file=sys.stderr)
+            return None
+
+    if gcat is None or len(gcat) == 0:
+        return None
+
+    try:
+        sky_coords = SkyCoord(
+            ra=gcat['ra'], dec=gcat['dec'],
+            pm_ra_cosdec=gcat['pmra'], pm_dec=gcat['pmdec'],
+            obstime=Time(np.asarray(gcat['ref_epoch'], dtype=float), format='jyear'),
+        )
+        if start_time is not None:
+            sky_coords = sky_coords.apply_space_motion(new_obstime=Time(start_time))
+        gx, gy = wcs.world_to_pixel_values(
+            np.asarray(sky_coords.ra.deg), np.asarray(sky_coords.dec.deg)
+        )
+    except Exception as exc:
+        if not quiet:
+            print(f'[roman_phot] WARNING: Gaia projection failed ({exc})', file=sys.stderr)
+        return None
+
+    on = (np.isfinite(gx) & np.isfinite(gy) &
+          (gx >= 0) & (gx < nx) & (gy >= 0) & (gy < ny))
+    if not on.any():
+        return None
+    if not quiet:
+        print(f'[roman_phot] Gaia: {int(on.sum())} sources on SCA', file=sys.stderr)
+    return np.column_stack([gx[on], gy[on]]).astype(np.float32)
+
+
 def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
                          sca_num=None, detector=None, title=None, unit='MJy/sr',
-                         decimation=2, quiet=False):
+                         decimation=2, quiet=False, gaia_xy=None):
     """Render a single-SCA image with detected sources overlaid and save to PNG.
 
     Parameters
@@ -1354,8 +1493,14 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
     _scatter(point_table,  '#00ffcc', 'o', f'Point ({len(point_table) if point_table else 0})', 30)
     _scatter(ext_table,    '#ff9900', 's', f'Extended ({len(ext_table) if ext_table else 0})', 50)
 
+    if gaia_xy is not None and len(gaia_xy) > 0:
+        ax.scatter(gaia_xy[:, 0] / decimation, gaia_xy[:, 1] / decimation,
+                   s=45, marker='o', facecolors='none', edgecolors='#ffdd88',
+                   linewidths=0.5, alpha=0.7, label=f'Gaia DR3 ({len(gaia_xy)})')
+
     if (point_table is not None and len(point_table) > 0) or \
-       (ext_table   is not None and len(ext_table)   > 0):
+       (ext_table   is not None and len(ext_table)   > 0) or \
+       (gaia_xy is not None and len(gaia_xy) > 0):
         leg = ax.legend(fontsize=7, loc='upper right',
                         facecolor='#333333', edgecolor='#555555', labelcolor='white',
                         framealpha=0.8)
@@ -1828,6 +1973,8 @@ def _worker_init():
     """Per-worker warm-up: pay the heavy imports once, not once per exposure."""
     _enable_stack_dump()
     warnings.filterwarnings('ignore', message=r"Cannot merge meta key .*")
+    warnings.filterwarnings('ignore', message=r"All-NaN slice encountered",
+                            category=RuntimeWarning, module=r"numpy")
     _import_photutils_fast()
     import roman_photometry  # noqa: F401
     import roman_pointext_demo  # noqa: F401
@@ -2363,6 +2510,16 @@ def _timed_task(name, fn, *args, **kwargs):
     return {'task': name, 'wall_s': round(time.perf_counter() - t0, 3), 'pid': os.getpid()}
 
 
+def _render_sca_overlay(thumb, pt, ext, out_path, *, gaia=None, quiet=False, **kw):
+    """Overlay render task; with ``gaia`` (fetch_gaia_for_sca kwargs) the Gaia
+    query runs here too, in the pool, rather than serially in the main process."""
+    gaia_xy = None
+    if gaia is not None:
+        _ny, _nx = thumb.shape[0] * 2, thumb.shape[1] * 2
+        gaia_xy = fetch_gaia_for_sca(image_shape=(_ny, _nx), quiet=quiet, **gaia)
+    make_sca_overlay_png(thumb, pt, ext, out_path, quiet=quiet, gaia_xy=gaia_xy, **kw)
+
+
 def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                       ra=None, dec=None, exp_start=None, pitch=None, roll=None,
                       program_dir=None, unit='MJy/sr', pool=None, timer=None):
@@ -2474,6 +2631,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
 
     # Per-SCA source overlay PNGs (always written when image_mosaic is enabled)
     if args.image_mosaic:
+        _gaia_cache_dir = getattr(args, 'gaia_cache_dir', None) or out_dir
         for r in results:
             sca_id = r['sca']
             thumb = r.get('thumb')
@@ -2481,9 +2639,18 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                 continue
             pt  = r.get('point_table') if _new_style else r.get('table')
             ext = r.get('ext_table')   if _new_style else None
-            render_tasks.append((f'overlay_sca{sca_id:02d}', make_sca_overlay_png,
+            gaia = None
+            if getattr(args, 'gaia', False):
+                gaia = dict(
+                    wcs_hdr=r.get('wcs_hdr'),
+                    g_limit=getattr(args, 'gaia_g_limit', 21.0),
+                    cache_path=os.path.join(
+                        _gaia_cache_dir, f'{exp_label}_sca{sca_id:02d}_gaia_dr3.ecsv'),
+                    start_time=r.get('start_time'),
+                )
+            render_tasks.append((f'overlay_sca{sca_id:02d}', _render_sca_overlay,
                                  (thumb, pt, ext, p(f'{exp_label}_sca{sca_id:02d}_overlay.png')),
-                                 dict(sca_num=sca_id, detector=r.get('detector'),
+                                 dict(gaia=gaia, sca_num=sca_id, detector=r.get('detector'),
                                       title=exp_title, unit=unit,
                                       decimation=2, quiet=args.quiet)))
 
@@ -2689,6 +2856,9 @@ def build_parser():
                          '"poly" uses a global 2D polynomial (faster, simpler)')
 
     # Background mosaic options
+    ap.add_argument('--bkg-only', action='store_true',
+                    help='Skip source detection/photometry; compute and save background maps only. '
+                         'Implies --bkg-mosaic.')
     ap.add_argument('--bkg-mosaic', action='store_true', default=True,
                     help='Produce background + source-density mosaic PNGs and save mosaic_data.npz (default: enabled)')
     ap.add_argument('--no-bkg-mosaic', dest='bkg_mosaic', action='store_false',
@@ -2707,6 +2877,14 @@ def build_parser():
                     help='Source detection threshold for masking, in σ (default: 1.5)')
     ap.add_argument('--bkg-dilate', type=int, default=20, metavar='N',
                     help='Source mask dilation radius in pixels (default: 20)')
+
+    # Gaia overlay
+    ap.add_argument('--gaia', action='store_true',
+                    help='Overlay Gaia DR3 positions on per-SCA overlay PNGs (requires --image-mosaic)')
+    ap.add_argument('--gaia-g-limit', type=float, default=21.0, metavar='MAG',
+                    help='Faint magnitude cut for Gaia DR3 query in G band (default: 21.0)')
+    ap.add_argument('--gaia-cache-dir', metavar='DIR', default=None,
+                    help='Directory to cache per-SCA Gaia ECSV files (default: output directory)')
 
     # Histogram generation
     ap.add_argument('--no-hist', action='store_true',
@@ -2821,11 +2999,12 @@ def phot_kwargs_from_args(args):
         synth_err=args.synth_err,
         deblend_nlevels=args.deblend_nlevels,
         deblend_max_area=args.deblend_max_area,
+        bkg_only=args.bkg_only,
     )
 
 
 def bkg_kwargs_from_args(args):
-    if not args.bkg_mosaic:
+    if not (args.bkg_mosaic or args.bkg_only):
         return None
     return dict(
         superpixel=args.bkg_superpixel,
