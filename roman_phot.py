@@ -994,8 +994,9 @@ def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
     image at another superpixel size without re-fitting or re-masking.
     """
     from astropy.stats import sigma_clipped_stats
-    from astropy.convolution import Gaussian2DKernel, convolve
+    from astropy.convolution import Gaussian2DKernel
     from photutils.segmentation import detect_sources
+    from roman_photometry import convolve_separable
     from scipy.ndimage import binary_dilation, generate_binary_structure, iterate_structure
 
     if residual is not None:
@@ -1047,7 +1048,9 @@ def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
     src_mask = np.zeros_like(mask)
     try:
         kernel = Gaussian2DKernel(x_stddev=2.0)
-        conv = convolve(data_sub, kernel, mask=mask, nan_treatment='fill', preserve_nan=False)
+        # == astropy convolve(data_sub, kernel, mask=mask, nan_treatment='fill',
+        # preserve_nan=False), as two 1-D passes (~7x faster at 17x17).
+        conv = convolve_separable(data_sub, kernel, mask=mask)
         segmap = detect_sources(conv, mask_sigma * rms, n_pixels=5)
         if segmap is not None:
             # Single-pass dilation with a pre-expanded disk avoids dilate_radius

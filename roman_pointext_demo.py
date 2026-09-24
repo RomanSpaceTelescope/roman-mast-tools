@@ -351,7 +351,8 @@ def build_masks_and_background(img):
         box_size=128, filter_size=5, n_iterations=2,
         bkg_estimator='sextractor',
     )
-    data_sub = img['data'] - bkg.background
+    bkg_map = bkg.background  # photutils re-interpolates on every access
+    data_sub = img['data'] - bkg_map
     rms_med = float(np.median(bkg_rms))
 
     sat_mask, sat_info = build_saturation_mask(
@@ -362,7 +363,7 @@ def build_masks_and_background(img):
     return {
         'data_sub': data_sub, 'bkg_rms': bkg_rms, 'rms_med': rms_med,
         'bad_mask': bad_mask, 'sat_mask': sat_mask, 'full_bad': full_bad,
-        'bkg_level_med': float(np.median(bkg.background)),
+        'bkg_level_med': float(np.median(bkg_map)),
         'sat_info': sat_info,
     }
 

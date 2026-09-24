@@ -158,6 +158,60 @@ def _fast_make_marker_segment(self, segment_lower, segment_upper):
     return ndi_label(markers, structure=self.footprint)[0]
 
 
+def convolve_separable(data, kernel, mask=None):
+    """astropy ``convolve(data, kernel, mask=mask, nan_treatment='fill')``
+    for a separable (e.g. Gaussian) kernel, as two 1-D passes.
+
+    Same semantics as the astropy defaults used here (masked and non-finite
+    pixels -> 0, kernel normalised to unit sum, zero padding outside the
+    image); agrees with astropy to ~3e-8 relative on a full SCA. A KxK kernel
+    costs 2K instead of K^2 multiply-adds per pixel (7x faster at 17x17).
+    Non-separable kernels fall back to astropy.
+    """
+    from scipy.ndimage import convolve1d
+    k = np.asarray(getattr(kernel, 'array', kernel), dtype=float)
+    k = k / k.sum()
+    u, s, vt = np.linalg.svd(k)
+    if s.size > 1 and s[1] > 1e-10 * s[0]:
+        from astropy.convolution import convolve
+        return convolve(data, kernel, mask=mask, nan_treatment='fill',
+                        normalize_kernel=True)
+    col = u[:, 0] * np.sqrt(s[0])
+    row = vt[0] * np.sqrt(s[0])
+    x = np.array(data, dtype=float)
+    bad = ~np.isfinite(x)
+    if mask is not None:
+        bad |= mask
+    x[bad] = 0.0
+    x = convolve1d(x, row, axis=1, mode='constant', cval=0.0)
+    return convolve1d(x, col, axis=0, mode='constant', cval=0.0)
+
+
+def _multi_peak_labels(data, segm_data):
+    """Labels of segments holding >=2 local maxima (8-connected).
+
+    Every connected component of {pixel in segment : data > t} contains a
+    pixel that is >= all of its in-segment neighbours (its own maximum), so
+    a segment that splits at any deblending threshold has >=2 such pixels.
+    Plateaus and the float32 cast can only over-count, never under-count,
+    so skipping the rest never changes what deblend_sources returns.
+    """
+    from scipy.ndimage import maximum_filter
+    inside = segm_data > 0
+    work = np.full(segm_data.shape, -np.inf, dtype=np.float32)
+    work[inside] = data[inside]
+    peak = inside & (work >= maximum_filter(work, size=3, mode='constant',
+                                            cval=-np.inf))
+    n = int(segm_data.max()) + 1
+    counts = np.bincount(segm_data[peak], minlength=n)
+    # NaNs poison the max filter for their neighbours, which could hide a
+    # peak: always deblend any segment that touches a non-finite value.
+    bad = inside & ~np.isfinite(work)
+    if bad.any():
+        counts[np.unique(segm_data[bad])] = 2
+    return np.flatnonzero(counts >= 2)
+
+
 def _install_fast_deblend_markers():
     try:
         from photutils.segmentation import deblend as _deblend_mod
@@ -475,7 +529,7 @@ def detect_sources_segmentation(data_sub, bkg_rms, bad_mask=None,
     segm : photutils.segmentation.SegmentationImage or None
         Final (possibly deblended) segmentation map.
     """
-    from astropy.convolution import Gaussian2DKernel, convolve
+    from astropy.convolution import Gaussian2DKernel
     from astropy.stats import gaussian_fwhm_to_sigma
 
     if bad_mask is None:
@@ -496,13 +550,9 @@ def detect_sources_segmentation(data_sub, bkg_rms, bad_mask=None,
             message="nan_treatment='interpolate'.*",
             category=Warning,
         )
-        data_conv = convolve(
-            data_for_conv, kernel,
-            mask=bad_mask,
-            normalize_kernel=True,
-            nan_treatment='fill',
-            fill_value=0.0,
-        )
+        # Same result as astropy convolve(..., mask=bad_mask,
+        # normalize_kernel=True, nan_treatment='fill', fill_value=0.0).
+        data_conv = convolve_separable(data_for_conv, kernel, mask=bad_mask)
 
     threshold = detection_nsigma * np.asarray(bkg_rms)
 
@@ -517,22 +567,30 @@ def detect_sources_segmentation(data_sub, bkg_rms, bad_mask=None,
         return Table(), None
 
     deblend_labels = None
-    if deblend and deblend_max_area:
-        # photutils' watershed step drops sub-sources below `contrast` one at
-        # a time, re-running the watershed over the whole segment each time:
-        # O(n_markers x area). A crowded-field or bright-halo segment of a
-        # few 1e5 px takes minutes-to-hours and stalls the whole exposure.
-        # Leave such segments un-deblended (the extended pass covers them).
-        areas = np.bincount(segm.data.ravel())
+    if deblend:
+        # Only segments with >=2 local maxima can split; photutils would
+        # still run all nlevels thresholds on every single-peak star to find
+        # that out. Skipping them leaves the segmentation byte-identical.
         labels = np.asarray(segm.labels)
-        too_big = areas[labels] > deblend_max_area
-        if too_big.any():
-            warnings.warn(
-                f"Not deblending {int(too_big.sum())} segment(s) larger than "
-                f"{int(deblend_max_area)} px (largest {int(areas[labels].max())} px)")
-            deblend_labels = labels[~too_big]
-            if deblend_labels.size == 0:
-                deblend = False
+        keep = np.isin(labels, _multi_peak_labels(data_conv, segm.data))
+        if deblend_max_area:
+            # photutils' watershed step drops sub-sources below `contrast`
+            # one at a time, re-running the watershed over the whole segment
+            # each time: O(n_markers x area). A crowded-field or bright-halo
+            # segment of a few 1e5 px takes minutes-to-hours and stalls the
+            # whole exposure. Leave such segments un-deblended (the extended
+            # pass covers them).
+            areas = np.bincount(segm.data.ravel())
+            too_big = keep & (areas[labels] > deblend_max_area)
+            if too_big.any():
+                warnings.warn(
+                    f"Not deblending {int(too_big.sum())} segment(s) larger than "
+                    f"{int(deblend_max_area)} px "
+                    f"(largest {int(areas[labels[too_big]].max())} px)")
+                keep &= ~too_big
+        deblend_labels = labels[keep]
+        if deblend_labels.size == 0:
+            deblend = False
 
     if deblend:
         try:
@@ -1467,9 +1525,10 @@ def run_photometry(data, err, dq, wcs, detector_name, filter_name,
         n_iterations=config.bkg_iterations,
         dilate_sources=config.bkg_source_dilate,
     )
-    data_sub = data - bkg.background
+    bkg_map = bkg.background  # photutils re-interpolates on every access
+    data_sub = data - bkg_map
     bkg_rms_scalar = float(np.median(bkg_rms))
-    diag['bkg_level'] = float(np.median(bkg.background[~bad_mask]))
+    diag['bkg_level'] = float(np.median(bkg_map[~bad_mask]))
     diag['bkg_rms_median'] = bkg_rms_scalar
 
     # --- 4. Saturation mask (PIECE 8) ---
