@@ -49,6 +49,12 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_compl
 warnings.filterwarnings(
     'ignore', message=r"Cannot merge meta key .*",
 )
+# numpy emits this when nanmedian/nanmean encounters a fully-masked superpixel
+# (expected for heavily bad-pixel-masked edge tiles in background estimation).
+warnings.filterwarnings(
+    'ignore', message=r"All-NaN slice encountered",
+    category=RuntimeWarning, module=r"numpy",
+)
 
 import matplotlib
 matplotlib.use('Agg')
