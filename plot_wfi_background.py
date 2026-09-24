@@ -34,6 +34,7 @@ import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
 import matplotlib.lines as mlines
 from matplotlib.colors import TwoSlopeNorm
+from matplotlib.legend import Legend
 
 # ────────────────────────────────────────────────────────────────────────────
 # Constants
@@ -285,7 +286,7 @@ def style_axes(ax: plt.Axes) -> None:
 def make_marker_legend(
     entries: list[dict],
     title: Optional[str] = None
-) -> mlines.Legend:
+) -> list[mlines.Line2D]:
     """Create a legend from a list of entry dicts.
 
     Each entry should have 'label', and any of: 'color', 'marker', 'edgecolor'.
