@@ -747,7 +747,7 @@ def make_aperture_correction(filter_name, detector_name, aperture_radius_pix,
     if disk_path is not None:
         try:
             os.makedirs(os.path.dirname(disk_path), exist_ok=True)
-            tmp = disk_path + '.tmp'
+            tmp = disk_path + '.tmp.npz'
             np.savez_compressed(tmp, xs=xs, ys=ys, ee=ee_grid)
             os.replace(tmp, disk_path)
             print(f"[apcorr] cached EE grid -> {disk_path}", file=sys.stderr)

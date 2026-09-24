@@ -56,26 +56,43 @@ from roman_mast import Exposure, _log, close_streams
 
 
 # Side-channel storage for pre-computed SIP WCS headers. roman_datamodels
-# now blocks setattr for private attributes other than _data/_read_tag, so
-# we can't stash the header on the DataModel itself. A WeakKeyDictionary
-# auto-cleans when the DataModel is garbage-collected.
-_SIP_WCS_STORE: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+# now blocks setattr for private attributes other than _data/_read_tag, AND
+# its DataModel classes don't support weak references (no __weakref__ slot),
+# so neither dm._sip_wcs_hdr = ... nor a WeakKeyDictionary works. Store by
+# id(dm) instead and register a weakref.finalize on any weakref-able attr of
+# the DataModel to auto-clean when it's garbage-collected. If nothing on the
+# model is weakref-able either, fall back to leaking entries (small: one
+# header per DataModel per session).
+_SIP_WCS_STORE: dict = {}
+
+
+def _register_sip_cleanup(dm):
+    """Register a finalize callback that removes the store entry when dm dies."""
+    key = id(dm)
+    def _cleanup(_key=key):
+        _SIP_WCS_STORE.pop(_key, None)
+    # Try a few candidates that are likely weakref-able (numpy arrays, dicts).
+    for attr in ('_data', '_instance', '_asdf', 'meta'):
+        anchor = getattr(dm, attr, None)
+        if anchor is None:
+            continue
+        try:
+            weakref.finalize(anchor, _cleanup)
+            return
+        except TypeError:
+            continue
+    # Nothing on the model is weakref-able — the entry will leak. Not fatal.
 
 
 def attach_sip_wcs(dm, header):
     """Record a pre-computed SIP header for ``dm`` (retrievable via get_sip_wcs)."""
-    try:
-        _SIP_WCS_STORE[dm] = header
-    except TypeError:
-        # DataModel isn't weakref-able for some reason — silently skip.
-        # Callers fall back to recomputing (which will race with URL expiry
-        # but at least won't crash).
-        pass
+    _SIP_WCS_STORE[id(dm)] = header
+    _register_sip_cleanup(dm)
 
 
 def get_sip_wcs(dm):
     """Return the SIP header previously attached with attach_sip_wcs, or None."""
-    return _SIP_WCS_STORE.get(dm)
+    return _SIP_WCS_STORE.get(id(dm))
 
 
 def _write_hdulist(hdul: fits.HDUList, path: str, *, overwrite: bool = True) -> None:

@@ -24,6 +24,7 @@ dependencies = [
     "reproject",
     "scikit-image",
     "astroalign",
+    "astroquery @ git+https://github.com/snbianco/astroquery.git@mast-beta-release",
 ]
 
 [project.optional-dependencies]
