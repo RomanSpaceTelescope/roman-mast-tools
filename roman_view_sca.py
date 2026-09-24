@@ -114,6 +114,19 @@ def _save_cache(cache_dir, filename, data, detector, wcs_hdr, dq, err=None):
 # Streaming
 # ---------------------------------------------------------------------------
 
+def _compute_sip_wcs(dm, sip_degree=4):
+    """Compute a SIP WCS FITS header from an open roman_datamodels DataModel.
+
+    The DataModel must still be open (gwcs needs the live tree).
+    Returns an astropy FITS Header, or None on failure.
+    """
+    try:
+        gwcs = dm.meta.wcs
+        return gwcs.to_fits_sip(bounding_box=gwcs.bounding_box, degree=sip_degree)
+    except Exception:
+        return None
+
+
 def stream_sca(uri, filename=None, *, sip_degree=4, asdf_file=None,
                return_photcal=False, return_meta=False):
     """Open an ASDF file and return (data_f32, detector, wcs_hdr, dq, err).

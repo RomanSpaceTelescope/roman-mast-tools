@@ -19,6 +19,6 @@ dependencies:
       - romancal>=1.0.1
       - roman_datamodels>=1.0.0
       - rad>=1.0.0
-      - git+https://github.com/snbianco/astroquery.git@2026.2
+      - git+https://github.com/snbianco/astroquery.git@mast-beta-release
       - fsspec[s3]
       - -e .
