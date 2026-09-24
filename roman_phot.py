@@ -1748,7 +1748,11 @@ def phot_exposure_mast(dm_dict, *, phot_kwargs=None, bkg_kwargs=None,
             pass
         # SIP WCS was pre-computed by _stream_one_sca while the ASDF file was
         # still open; recomputing here would race against the 60 s URL expiry.
-        wcs_hdr = getattr(dm, '_sip_wcs_hdr', None)
+        try:
+            from roman_fits import get_sip_wcs
+            wcs_hdr = get_sip_wcs(dm)
+        except Exception:
+            wcs_hdr = None
         if exp_label:
             png_path = os.path.join(out_dir, f'{exp_label}_sca{sca_num:02d}.png') if out_dir else None
         else:

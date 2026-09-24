@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import io
 import os
+import weakref
 from typing import Any, Optional
 
 import numpy as np
@@ -52,6 +53,29 @@ from astropy.io import fits
 import roman_datamodels as rdm
 
 from roman_mast import Exposure, _log, close_streams
+
+
+# Side-channel storage for pre-computed SIP WCS headers. roman_datamodels
+# now blocks setattr for private attributes other than _data/_read_tag, so
+# we can't stash the header on the DataModel itself. A WeakKeyDictionary
+# auto-cleans when the DataModel is garbage-collected.
+_SIP_WCS_STORE: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def attach_sip_wcs(dm, header):
+    """Record a pre-computed SIP header for ``dm`` (retrievable via get_sip_wcs)."""
+    try:
+        _SIP_WCS_STORE[dm] = header
+    except TypeError:
+        # DataModel isn't weakref-able for some reason — silently skip.
+        # Callers fall back to recomputing (which will race with URL expiry
+        # but at least won't crash).
+        pass
+
+
+def get_sip_wcs(dm):
+    """Return the SIP header previously attached with attach_sip_wcs, or None."""
+    return _SIP_WCS_STORE.get(dm)
 
 
 def _write_hdulist(hdul: fits.HDUList, path: str, *, overwrite: bool = True) -> None:
@@ -200,12 +224,14 @@ def _stream_one_sca(sca: int, filename: str, missions):
         dm = rdm.open(af)
         _materialize_dm(dm)
         # Compute SIP WCS while the ASDF file is still open — gwcs.to_fits_sip
-        # needs the live tree and will fail silently once the pre-signed URL expires.
+        # needs the live tree and will fail silently once the pre-signed URL
+        # expires. roman_datamodels blocks setattr on private attrs, so stash
+        # the header in a WeakKeyDictionary side-channel instead.
         try:
             from roman_view_sca import _compute_sip_wcs
-            dm._sip_wcs_hdr = _compute_sip_wcs(dm)
+            attach_sip_wcs(dm, _compute_sip_wcs(dm))
         except Exception:
-            dm._sip_wcs_hdr = None
+            attach_sip_wcs(dm, None)
         return sca, dm
     except Exception as e:
         _log(f"ERROR streaming SCA {sca:02d} ({filename}): "
