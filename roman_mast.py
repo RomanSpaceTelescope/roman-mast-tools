@@ -200,6 +200,19 @@ def _resolve_kinds(kinds, data_level):
     )
 
 
+def _kinds_product_types(kind_names):
+    """Return the set of `product_type` families spanned by these kinds.
+
+    e.g. ['coadd', 'segm'] → {'p_visit_coadd'};  ['cal', 'coadd'] → both.
+    """
+    return {PRODUCT_KINDS[k]['product_type'] for k in kind_names}
+
+
+def is_coadd_only(kind_names):
+    """True if every kind in the list is a coadd/mosaic-family kind."""
+    return _kinds_product_types(kind_names) == {'p_visit_coadd'}
+
+
 # ---------------------------------------------------------------------------
 # Auth
 # ---------------------------------------------------------------------------
@@ -323,6 +336,13 @@ _FILESET_RE = re.compile(
     r'r(?P<visit_id>\d{19})_(?P<exposure>\d{4})_wfi(?P<sca>\d{2})_(?P<filter>\w+)'
 )
 
+# Coadd fileSetName is r{PROGRAM:05}_p_v{VISIT14}_{SKYCELL}_{FILTER}
+# where VISIT14 = the 19-digit visit_id minus the leading 5-digit program.
+# Skycell block is e.g. `082m68x28y45` (projection cell + tile x/y).
+_COADD_FILESET_RE = re.compile(
+    r'r(?P<program>\d{5})_p_v(?P<visit14>\d{14})_(?P<skycell>[^_]+)_(?P<filter>\w+)'
+)
+
 # Roman visit_id = PPPPPCCAAASSSOOOVVV (19 digits)
 #   PPPPP program (5)   CC execution plan (2)   AAA pass (3)
 #   SSS segment (3)     OOO observation (3)     VVV visit (3)
@@ -430,6 +450,7 @@ class DataResults:
     products: Any                   # unique product list (None if empty)
     filtered: Any                   # suffix-filtered products (or products if data_level=None)
     missions: Any = field(repr=False)   # authenticated MastMissions
+    kind_names: Any = field(default=None)  # resolved list of kinds (e.g. ['coadd'])
     _exposures_cache: Any = field(default=None, repr=False)
 
     @property
@@ -934,6 +955,37 @@ def list_data(
             )
         product_type = 'l2'
 
+    kind_names = _resolve_kinds(kinds, data_level)
+
+    # MAST does not honor `visit_id` as a server-side filter for coadd rows
+    # (their visit_id column is empty/masked). If the user asks for coadd
+    # kinds and passed a visit_id, decode its components and use those as the
+    # server-side filter, then keep a copy for client-side fileSetName filter.
+    visit14_filter = None
+    if visit_id is not None and is_coadd_only(kind_names):
+        try:
+            parts = parse_visit_id(visit_id)
+        except ValueError:
+            parts = None
+        if parts is not None:
+            # Build a 14-digit "visit14" for client-side fileSetName match:
+            # coadd fileSetName encodes the visit_id minus the program prefix.
+            visit14_filter = str(visit_id)[5:]  # PPPPPCCAAASSSOOOVVV → CCAAASSSOOOVVV
+            # Only fill server-side components the user didn't already pass.
+            _log(f"Coadd-only kinds + visit_id={visit_id!r}: MAST ignores "
+                 f"visit_id for coadd rows; decoding into components "
+                 f"(and client-side filter on visit14={visit14_filter!r}).")
+            if program is None:         program = parts['program']
+            if execution_plan is None:  execution_plan = parts['execution_plan']
+            if pass_ is None:           pass_ = parts['pass']
+            if segment is None:         segment = parts['segment']
+            if observation is None:     observation = parts['observation']
+            if visit is None:           visit = parts['visit']
+            visit_id = None
+        # If product_type wasn't pinned, pin it now for a smaller server response.
+        if product_type is None:
+            product_type = 'p_visit_coadd'
+
     # Build the ">= YYYY-MM-DDTHH:MM:SS" range string MAST accepts for datetime fields.
     est_filter = None
     if days is not None or start_date is not None:
@@ -953,20 +1005,38 @@ def list_data(
         _log("WARNING: no filters set — this may return a huge result set "
              "and take a very long time.")
 
-    kind_names = _resolve_kinds(kinds, data_level)
     _log(f"Product kinds requested: {kind_names}")
+
+    # When kinds were explicitly requested, data_level is not the right label
+    # (it defaults to 2 even for coadd-only queries). Clear it so print_summary
+    # shows kinds instead of a misleading "Data level: 2 (suffix: _cal)".
+    if kinds is not None:
+        data_level = None
 
     with _timed("query_criteria (metadata search)"):
         results = missions.query_criteria(
             **search, select_cols=columns or DEFAULT_COLUMNS,
         )
+
+    # Client-side filter: keep only coadd fileSetNames matching the requested
+    # visit14. Applied here so both fast-path and enumerate paths inherit it.
+    if visit14_filter is not None and len(results) > 0 and 'fileSetName' in results.colnames:
+        import numpy as _np
+        keep = _np.array([
+            _COADD_FILESET_RE.match(str(fsn)) is not None
+            and _COADD_FILESET_RE.match(str(fsn)).group('visit14') == visit14_filter
+            for fsn in results['fileSetName']
+        ])
+        n_before = len(results)
+        results = results[keep]
+        _log(f"visit14 client-side filter: kept {len(results)} of {n_before} rows")
     _log(f"query_criteria returned {len(results)} rows")
 
     if len(results) == 0:
         return DataResults(
             search=search, data_level=data_level,
             results=results, products=None, filtered=results,
-            missions=missions,
+            missions=missions, kind_names=kind_names,
         )
 
     if enumerate_products:
@@ -983,10 +1053,25 @@ def list_data(
             filtered = missions.filter_products(products, file_suffix=suffixes)
         _log(f"filter_products kept {len(filtered)} of {len(products)} products")
 
+        # filter_products matches the file_suffix column exactly; for coadd
+        # products that column may be absent or unpopulated on MAST's side.
+        # Fall back to matching the suffix against the filename directly.
+        if len(filtered) == 0 and len(products) > 0:
+            _log("filter_products returned 0 — falling back to filename-suffix match")
+            import numpy as _np
+            mask = _np.array([
+                any(str(fn).endswith(f"{s}{e}")
+                    for k in kind_names
+                    for s, e in [(PRODUCT_KINDS[k]['suffix'], PRODUCT_KINDS[k]['ext'])])
+                for fn in products['filename']
+            ])
+            filtered = products[mask]
+            _log(f"filename-suffix fallback kept {len(filtered)} of {len(products)} products")
+
         return DataResults(
             search=search, data_level=data_level,
             results=results, products=products, filtered=filtered,
-            missions=missions,
+            missions=missions, kind_names=kind_names,
         )
 
     # Fast path: derive filenames locally from fileSetName. No second MAST call.
@@ -999,7 +1084,7 @@ def list_data(
     return DataResults(
         search=search, data_level=data_level,
         results=results, products=None, filtered=filtered,
-        missions=missions,
+        missions=missions, kind_names=kind_names,
     )
 
 
@@ -1282,8 +1367,11 @@ def print_summary(res: DataResults, max_rows: int = 50, show_files: bool = False
     print("Roman MAST — list_data")
     print("=" * 70)
     print(f"  Criteria      : {res.search or '(none — matching everything)'}")
-    print(f"  Data level    : {res.data_level!r}  "
-          f"(suffix filter: {DATA_LEVEL_SUFFIX.get(res.data_level, 'none')})")
+    if res.kind_names is not None:
+        print(f"  Kinds         : {', '.join(res.kind_names)}")
+    else:
+        print(f"  Data level    : {res.data_level!r}  "
+              f"(suffix filter: {DATA_LEVEL_SUFFIX.get(res.data_level, 'none')})")
     fast_path = res.products is None and res.n_results > 0
     print(f"  Result rows   : {res.n_results}"
           + ("  (files inferred — add --enumerate-products to verify)" if fast_path else ""))
@@ -1292,13 +1380,16 @@ def print_summary(res: DataResults, max_rows: int = 50, show_files: bool = False
 
     if res.n_products == 0:
         if res.n_results > 0:
-            suffix = DATA_LEVEL_SUFFIX.get(res.data_level, '')
-            hint = (f" (data_level={res.data_level!r} → suffix {suffix!r})"
-                    if res.data_level is not None else '')
+            if res.kind_names is not None:
+                hint = f" (kinds: {', '.join(res.kind_names)})"
+            else:
+                suffix = DATA_LEVEL_SUFFIX.get(res.data_level, '')
+                hint = (f" (data_level={res.data_level!r} → suffix {suffix!r})"
+                        if res.data_level is not None else '')
             print(f"\n  {res.n_results} row(s) returned by MAST but none have "
-                  f"a matching L2 file{hint}.\n"
+                  f"a matching file{hint}.\n"
                   f"  The observation may not have been processed yet, or the "
-                  f"files may be under a different data level.")
+                  f"files may be under a different kind or data level.")
         else:
             print("\n  (no products match)")
         return
