@@ -388,7 +388,9 @@ def build_bad_pixel_mask(dq, bad_bits=DEFAULT_BAD_BITS, extra_bits=0, data=None)
 def fit_background_iterative(data, bad_mask=None, box_size=128, filter_size=5,
                               sigma=3.0, exclude_percentile=50.0,
                               n_iterations=2, detect_nsigma=2.0,
-                              dilate_sources=3, bkg_estimator='sextractor'):
+                              dilate_sources=3, bkg_estimator='sextractor',
+                              min_box_coverage=0.5,
+                              relaxed_exclude_percentiles=(80.0, 90.0)):
     """
     Fit a smooth 2D background, iteratively masking sources.
 
@@ -414,6 +416,12 @@ def fit_background_iterative(data, bad_mask=None, box_size=128, filter_size=5,
         Binary-dilation iterations to grow the source mask (catches PSF wings).
     bkg_estimator : str
         'median', 'mmm', or 'sextractor'.
+    min_box_coverage : float
+        Minimum fraction of mesh boxes a refinement pass must be able to use.
+        Below it, `relaxed_exclude_percentiles` are tried in turn, then the
+        previous pass is kept.
+    relaxed_exclude_percentiles : sequence of float
+        Fallback exclude_percentile values for crowded fields.
 
     Returns
     -------
@@ -440,19 +448,61 @@ def fit_background_iterative(data, bad_mask=None, box_size=128, filter_size=5,
     sigma_clip = SigmaClip(sigma=sigma, maxiters=5)
 
     source_mask = np.zeros(data.shape, dtype=bool)
+    box_npix = float(np.prod(np.broadcast_to(box_size, 2)))
 
-    for it in range(n_iterations + 1):
-        combined_mask = bad_mask | source_mask
-
-        bkg = Background2D(
+    def _fit(mask, excl):
+        """Background2D plus the fraction of mesh boxes it could use."""
+        b = Background2D(
             data,
             box_size=box_size,
             filter_size=filter_size,
             sigma_clip=sigma_clip,
             bkg_estimator=estimator,
-            mask=combined_mask,
-            exclude_percentile=exclude_percentile,
+            mask=mask,
+            exclude_percentile=excl,
         )
+        used = np.asarray(b.npixels_mesh) > box_npix * (1.0 - excl / 100.0)
+        return b, float(np.mean(used))
+
+    bkg = None
+    for it in range(n_iterations + 1):
+        combined_mask = bad_mask | source_mask
+
+        # Crowded fields (e.g. the LMC): each refinement pass lowers the RMS,
+        # so the 2-sigma dilated source mask grows until most boxes are more
+        # than exclude_percentile masked. photutils then drops those boxes
+        # and interpolates over them (1 box left = a flat map), or raises if
+        # none are left. If fewer than min_box_coverage of the boxes survive,
+        # let a box count with fewer unmasked pixels (at 90 %, a 128 px box
+        # still has >= 1638 px); if even that doesn't cover the SCA, keep the
+        # previous pass. Sparse fields keep ~100 % coverage at the default and
+        # are unchanged.
+        fitted = None
+        for excl in (exclude_percentile, *relaxed_exclude_percentiles):
+            if excl < exclude_percentile:
+                continue
+            try:
+                b, coverage = _fit(combined_mask, excl)
+            except ValueError:
+                continue
+            if coverage >= min_box_coverage or (bkg is None and excl == exclude_percentile):
+                fitted = b
+                if excl != exclude_percentile:
+                    warnings.warn(f"Background pass {it}: {combined_mask.mean():.0%} of "
+                                  f"pixels masked; exclude_percentile raised "
+                                  f"{exclude_percentile:g} -> {excl:g} "
+                                  f"({coverage:.0%} of boxes used)")
+                break
+        if fitted is None:
+            if bkg is None:
+                # First pass (no source mask yet): nothing to fall back to.
+                fitted, _ = _fit(combined_mask, exclude_percentile)
+            else:
+                warnings.warn(f"Background pass {it}: {combined_mask.mean():.0%} of "
+                              f"pixels masked, too few usable boxes; keeping "
+                              f"pass {it - 1}")
+                break
+        bkg = fitted
 
         if it == n_iterations:
             break
