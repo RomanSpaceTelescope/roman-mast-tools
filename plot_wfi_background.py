@@ -10,7 +10,7 @@ location, and produces a two-panel figure:
 
 Background aggregation:
   - Per-SCA: biweight_location (robust, ~95% efficient vs mean)
-  - Exposure-level: median across 18 SCAs
+  - Plotted value: median across 18 SCAs per exposure
   - Per-SCA scatter: biweight_scale (available in cache for diagnostics)
 
 Input directory layout:
@@ -539,7 +539,7 @@ def build_figure(
 
     # Set axis labels
     ax_main.set_xlabel("Pitch angle (deg)", fontsize=12)
-    ax_main.set_ylabel("Background per SCA (DN/s/pix)", fontsize=12)
+    ax_main.set_ylabel("Median background across SCAs (DN/s/pix)", fontsize=12)
 
     ax_roll.set_xlabel("Roll angle (deg)", fontsize=12)
     ax_roll.set_ylabel("")  # no duplicate y-label; share via sharey
