@@ -379,6 +379,54 @@ def _run_legacy_photometry(data, dq, phot_kwargs):
     return phot_table, None, diag
 
 
+# Default point/extended processing parameters: Maxime Rizzo's notebook
+# settings (2026-09-25). The CLI defaults below are taken from this dict, so
+# roman-phot, roman-phot-batch and the SLURM scripts all process with them
+# unless a flag overrides one.
+DEFAULT_PHOT_PARAMS = dict(
+    fwhm_pix=1.5,                  # PSF FWHM in pixels
+    detection_sigma=10.0,          # detection threshold for point sources (sigma)
+    detection_sigma_extended=3.0,  # detection threshold for extended sources (sigma)
+    max_ellipticity=0.30,          # max ellipticity to classify as point source
+    aperture_radius_fwhm=2.5,      # aperture radius in units of FWHM
+    annulus_inner_fwhm=10.0,       # sky annulus inner radius (x FWHM)
+    annulus_outer_fwhm=15.0,       # sky annulus outer radius (x FWHM)
+    snr_threshold=5.0,             # minimum SNR to keep a point source (0 = off)
+)
+
+
+def _apply_pointext_params(phot_kwargs):
+    """Set roman_pointext_demo's module-level tunables from phot_kwargs.
+
+    Returns a callable that restores the previous values.
+    """
+    import roman_pointext_demo as _rpd
+    d = DEFAULT_PHOT_PARAMS
+    new = {
+        'FWHM_POINT_PIX':      float(phot_kwargs.get('fwhm_pix', d['fwhm_pix'])),
+        'DET_NSIGMA_POINT':    float(phot_kwargs.get('detection_sigma', d['detection_sigma'])),
+        'DET_NSIGMA_EXTENDED': float(phot_kwargs.get('detection_sigma_extended',
+                                                     d['detection_sigma_extended'])),
+        'MAX_ELLIP_POINT':     float(phot_kwargs.get('max_ellipticity', d['max_ellipticity'])),
+        'AP_RADIUS_FWHM':      float(phot_kwargs.get('aperture_radius_fwhm',
+                                                     d['aperture_radius_fwhm'])),
+        'ANN_INNER_FWHM':      float(phot_kwargs.get('annulus_inner_fwhm', d['annulus_inner_fwhm'])),
+        'ANN_OUTER_FWHM':      float(phot_kwargs.get('annulus_outer_fwhm', d['annulus_outer_fwhm'])),
+    }
+    if phot_kwargs.get('deblend_nlevels') is not None:
+        new['DEBLEND_NLEVELS'] = int(phot_kwargs['deblend_nlevels'])
+    if phot_kwargs.get('deblend_max_area') is not None:
+        new['DEBLEND_MAX_AREA'] = int(phot_kwargs['deblend_max_area'])
+    old = {k: getattr(_rpd, k) for k in new}
+    for k, v in new.items():
+        setattr(_rpd, k, v)
+
+    def undo():
+        for k, v in old.items():
+            setattr(_rpd, k, v)
+    return undo
+
+
 def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
                               pixel_area, phot_kwargs, timer=None):
     """Run the two-pass point+extended photometry pipeline on one SCA.
@@ -402,14 +450,10 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     import roman_pointext_demo as _rpd
     import numpy as _np
 
-    fwhm_pix        = float(phot_kwargs.get('fwhm_pix', 1.5))
-    det_nsigma_pt   = float(phot_kwargs.get('detection_sigma', 5.0))
-    snr_threshold   = float(phot_kwargs.get('snr_threshold', 5.0))
+    fwhm_pix        = float(phot_kwargs.get('fwhm_pix', DEFAULT_PHOT_PARAMS['fwhm_pix']))
+    snr_threshold   = float(phot_kwargs.get('snr_threshold', DEFAULT_PHOT_PARAMS['snr_threshold']))
     apply_stpsf     = bool(phot_kwargs.get('apply_stpsf', True))
     apply_pam       = bool(phot_kwargs.get('apply_pam', False))
-    max_ellipticity = float(phot_kwargs.get('max_ellipticity', 0.30))
-    deblend_nlevels = phot_kwargs.get('deblend_nlevels')
-    deblend_max_area = phot_kwargs.get('deblend_max_area')
 
     diag = {'detector': detector, 'filter': filter_name}
 
@@ -451,73 +495,49 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     diag['bkg_level'] = bkgd['bkg_level_med']
     diag['bkg_rms_median'] = bkgd['rms_med']
 
-    # Two-pass detection (thread det_nsigma_pt / deblend levels through
-    # module constants)
-    _orig_det_pt = _rpd.DET_NSIGMA_POINT
-    _orig_nlev = getattr(_rpd, 'DEBLEND_NLEVELS', 32)
-    _orig_max_area = getattr(_rpd, 'DEBLEND_MAX_AREA', None)
-    _rpd.DET_NSIGMA_POINT = det_nsigma_pt
-    if deblend_nlevels is not None:
-        _rpd.DEBLEND_NLEVELS = int(deblend_nlevels)
-    if deblend_max_area is not None:
-        _rpd.DEBLEND_MAX_AREA = int(deblend_max_area)
+    # roman_pointext_demo reads its tunables (detection thresholds, FWHM,
+    # ellipticity cut, aperture/annulus radii, deblending) from module
+    # constants at call time. Hold the overrides from detection through point
+    # photometry: the aperture/annulus radii used to be restored right after
+    # classify, so --aper/--annulus-* never reached photometer_points.
+    undo_params = _apply_pointext_params(phot_kwargs)
     try:
         with _stage(timer, 'detect'):
             src_p, segm_p, src_e, segm_e = two_pass_detection(bkgd, err)
-    finally:
-        _rpd.DET_NSIGMA_POINT = _orig_det_pt
-        _rpd.DEBLEND_NLEVELS = _orig_nlev
-        _rpd.DEBLEND_MAX_AREA = _orig_max_area
-    diag['n_detected_point_pass']    = len(src_p)
-    diag['n_detected_extended_pass'] = len(src_e)
+        diag['n_detected_point_pass']    = len(src_p)
+        diag['n_detected_extended_pass'] = len(src_e)
 
-    # Merge, morphology, classify; thread aperture/ellipticity params through module constants
-    ap_radius_fwhm  = float(phot_kwargs.get('aperture_radius_fwhm', 2.5))
-    ann_inner_fwhm  = float(phot_kwargs.get('annulus_inner_fwhm', 10.0))
-    ann_outer_fwhm  = float(phot_kwargs.get('annulus_outer_fwhm', 15.0))
-    _orig_ellip     = _rpd.MAX_ELLIP_POINT
-    _orig_ap        = _rpd.AP_RADIUS_FWHM
-    _orig_ann_in    = _rpd.ANN_INNER_FWHM
-    _orig_ann_out   = _rpd.ANN_OUTER_FWHM
-    _rpd.MAX_ELLIP_POINT = max_ellipticity
-    _rpd.AP_RADIUS_FWHM  = ap_radius_fwhm
-    _rpd.ANN_INNER_FWHM  = ann_inner_fwhm
-    _rpd.ANN_OUTER_FWHM  = ann_outer_fwhm
-    try:
         with _stage(timer, 'merge'):
             merged = merge_passes(src_p, src_e)
         with _stage(timer, 'morphology'):
             merged = compute_morphology(merged, bkgd['data_sub'], bkgd['full_bad'], fwhm_pix=fwhm_pix)
         with _stage(timer, 'classify'):
             merged = classify(merged)
-    finally:
-        _rpd.MAX_ELLIP_POINT = _orig_ellip
-        _rpd.AP_RADIUS_FWHM  = _orig_ap
-        _rpd.ANN_INNER_FWHM  = _orig_ann_in
-        _rpd.ANN_OUTER_FWHM  = _orig_ann_out
 
-    pts_tbl = merged[merged['is_point']]
-    ext_tbl = merged[~merged['is_point']]
-    diag['n_point']    = int(len(pts_tbl))
-    diag['n_extended'] = int(len(ext_tbl))
+        pts_tbl = merged[merged['is_point']]
+        ext_tbl = merged[~merged['is_point']]
+        diag['n_point']    = int(len(pts_tbl))
+        diag['n_extended'] = int(len(ext_tbl))
 
-    # Aperture photometry on point sources (with position-dependent EE correction).
-    # Patch the name photometer_points actually resolves: roman_pointext_demo
-    # imported make_aperture_correction by value, so patching roman_photometry
-    # alone left --no-stpsf silently computing the full STPSF grid.
-    if not apply_stpsf:
-        _orig_ap_corr = _rpd.make_aperture_correction
-        _rpd.make_aperture_correction = lambda *a, **kw: (lambda x, y: _np.ones_like(
-            _np.atleast_1d(x), dtype=float))
-    try:
-        with _stage(timer, 'phot_points'):
-            pts_phot = photometer_points(
-                pts_tbl, bkgd['data_sub'], err, bkgd,
-                segm_p, detector, filter_name, zp_ab,
-            )
-    finally:
+        # Aperture photometry on point sources (with position-dependent EE correction).
+        # Patch the name photometer_points actually resolves: roman_pointext_demo
+        # imported make_aperture_correction by value, so patching roman_photometry
+        # alone left --no-stpsf silently computing the full STPSF grid.
         if not apply_stpsf:
-            _rpd.make_aperture_correction = _orig_ap_corr
+            _orig_ap_corr = _rpd.make_aperture_correction
+            _rpd.make_aperture_correction = lambda *a, **kw: (lambda x, y: _np.ones_like(
+                _np.atleast_1d(x), dtype=float))
+        try:
+            with _stage(timer, 'phot_points'):
+                pts_phot = photometer_points(
+                    pts_tbl, bkgd['data_sub'], err, bkgd,
+                    segm_p, detector, filter_name, zp_ab,
+                )
+        finally:
+            if not apply_stpsf:
+                _rpd.make_aperture_correction = _orig_ap_corr
+    finally:
+        undo_params()
 
     # SNR cut on point sources
     if len(pts_phot) > 0:
@@ -2872,24 +2892,28 @@ def build_parser():
 
 
     # Photometry tuning
-    ap.add_argument('--fwhm',          type=float, default=1.5,  metavar='N',
-                    help='Point-source PSF FWHM in pixels (default: 1.5)')
-    ap.add_argument('--det-sigma',     type=float, default=5.0,  metavar='N',
-                    help='Point-source detection threshold in σ (default: 5.0)')
-    ap.add_argument('--aper',          type=float, default=2.5,  metavar='N',
-                    help='Aperture radius as multiple of FWHM (default: 2.5)')
-    ap.add_argument('--annulus-inner', type=float, default=10.0, metavar='N',
-                    help='Inner annulus radius as multiple of FWHM (default: 10.0)')
-    ap.add_argument('--annulus-outer', type=float, default=15.0, metavar='N',
-                    help='Outer annulus radius as multiple of FWHM (default: 15.0)')
-    ap.add_argument('--snr-threshold', type=float, default=5.0,  metavar='N',
-                    help='Minimum SNR to keep a point source (default: 5.0)')
+    # Defaults = DEFAULT_PHOT_PARAMS (Maxime's notebook settings).
+    ap.add_argument('--fwhm',          type=float, default=DEFAULT_PHOT_PARAMS['fwhm_pix'], metavar='N',
+                    help='Point-source PSF FWHM in pixels (default: %(default)s)')
+    ap.add_argument('--det-sigma',     type=float, default=DEFAULT_PHOT_PARAMS['detection_sigma'], metavar='N',
+                    help='Point-source detection threshold in σ (default: %(default)s)')
+    ap.add_argument('--det-sigma-extended', type=float,
+                    default=DEFAULT_PHOT_PARAMS['detection_sigma_extended'], metavar='N',
+                    help='Extended-source detection threshold in σ (default: %(default)s)')
+    ap.add_argument('--aper',          type=float, default=DEFAULT_PHOT_PARAMS['aperture_radius_fwhm'], metavar='N',
+                    help='Aperture radius as multiple of FWHM (default: %(default)s)')
+    ap.add_argument('--annulus-inner', type=float, default=DEFAULT_PHOT_PARAMS['annulus_inner_fwhm'], metavar='N',
+                    help='Inner annulus radius as multiple of FWHM (default: %(default)s)')
+    ap.add_argument('--annulus-outer', type=float, default=DEFAULT_PHOT_PARAMS['annulus_outer_fwhm'], metavar='N',
+                    help='Outer annulus radius as multiple of FWHM (default: %(default)s)')
+    ap.add_argument('--snr-threshold', type=float, default=DEFAULT_PHOT_PARAMS['snr_threshold'], metavar='N',
+                    help='Minimum SNR to keep a point source; 0 = off (default: %(default)s)')
     ap.add_argument('--no-stpsf', action='store_true',
                     help='Disable STPSF aperture correction (apply flat correction = 1.0)')
     ap.add_argument('--no-pam', action='store_true',
                     help='Disable CRDS PAM correction (zeropoint is still computed)')
-    ap.add_argument('--max-ellipticity', type=float, default=0.30, metavar='N',
-                    help='Maximum ellipticity for point-source classification (default: 0.30)')
+    ap.add_argument('--max-ellipticity', type=float, default=DEFAULT_PHOT_PARAMS['max_ellipticity'], metavar='N',
+                    help='Maximum ellipticity for point-source classification (default: %(default)s)')
     ap.add_argument('--legacy-phot', action='store_true',
                     help='Use the old DAOStarFinder + polynomial background pipeline '
                          '(photometry.py) instead of the two-pass segmentation pipeline. '
@@ -3035,6 +3059,7 @@ def phot_kwargs_from_args(args):
     return dict(
         fwhm_pix=args.fwhm,
         detection_sigma=args.det_sigma,
+        detection_sigma_extended=args.det_sigma_extended,
         aperture_radius_fwhm=args.aper,
         annulus_inner_fwhm=args.annulus_inner,
         annulus_outer_fwhm=args.annulus_outer,
