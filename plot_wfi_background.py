@@ -38,6 +38,7 @@ import matplotlib.ticker as ticker
 import matplotlib.lines as mlines
 from matplotlib.colors import TwoSlopeNorm
 from matplotlib.legend import Legend
+from astropy.stats import biweight_location, biweight_scale
 
 # ────────────────────────────────────────────────────────────────────────────
 # Constants
@@ -47,6 +48,7 @@ N_SCA = 18
 NPZ_BKG_PREFIX = "bkg_fit_"
 METADATA_SUFFIX = "_metadata.csv"
 MOSAIC_SUFFIX = "_mosaic_data.npz"
+CACHE_SCHEMA_VERSION = 2
 
 # Suffixes that are NOT science filters (prism is now a filter, so removed)
 NON_SCIENCE_SUFFIXES = frozenset({"background", "image", "postage-stamp"})
@@ -146,24 +148,50 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
         warnings.warn(f"Failed to load NPZ {npz_path}: {e}")
         return None
 
-    # Extract per-SCA backgrounds
+    # Extract per-SCA backgrounds using biweight location (robust estimator)
     bkg_arrays = [npz[k] for k in npz.keys()
                   if k.startswith(NPZ_BKG_PREFIX)]
     if not bkg_arrays:
         warnings.warn(f"No background arrays in {npz_path}")
         return None
 
-    mean_bkg = float(
-        np.nanmean(np.concatenate([a.ravel() for a in bkg_arrays]))
-    )
-
+    # Compute exposure-level background as median of per-SCA biweights
+    sca_biweights = []
     rows = []
+
     for sca_idx in range(1, n_sca + 1):
         key = f"{NPZ_BKG_PREFIX}{sca_idx:02d}"
-        if key in npz:
-            sca_mean = float(np.nanmean(npz[key]))
+        if key not in npz:
+            rows.append({
+                "program": str(meta_path.parent.parent.name),
+                "label": label,
+                "filter": filter_name,
+                "pitch_deg": pitch,
+                "roll_deg": roll,
+                "exposure_idx": exposure_idx,
+                "pointing_key": pointing_key,
+                "sca": sca_idx,
+                "bkg": np.nan,
+                "bkg_scale": np.nan,
+                "bkg_location": np.nan,
+            })
+            continue
+
+        pixels = npz[key].ravel()
+        pixels = pixels[np.isfinite(pixels)]
+
+        if pixels.size == 0:
+            sca_value = np.nan
+            sca_scatter = np.nan
         else:
-            sca_mean = np.nan
+            try:
+                sca_value = float(biweight_location(pixels))
+                sca_scatter = float(biweight_scale(pixels))
+                sca_biweights.append(sca_value)
+            except Exception as e:
+                warnings.warn(f"Biweight failed for {label} SCA {sca_idx}: {e}")
+                sca_value = np.nan
+                sca_scatter = np.nan
 
         rows.append({
             "program": str(meta_path.parent.parent.name),
@@ -174,8 +202,9 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
             "exposure_idx": exposure_idx,
             "pointing_key": pointing_key,
             "sca": sca_idx,
-            "bkg": sca_mean,
-            "mean_bkg": mean_bkg,
+            "bkg": sca_value,
+            "bkg_scale": sca_scatter,
+            "bkg_location": np.nanmedian(sca_biweights) if sca_biweights else np.nan,
         })
 
     return rows
@@ -189,9 +218,13 @@ def load_all_observations(
     """Load all observations across programs into a single long-format
     DataFrame.
 
+    Per-SCA backgrounds use biweight location (robust estimator).
+    Exposure-level background is median across 18 SCAs.
+
     Columns:
         program, label, filter, pitch_deg, roll_deg, exposure_idx,
-        pointing_key, sca, bkg, mean_bkg
+        pointing_key, sca, bkg (per-SCA biweight), bkg_scale (per-SCA scatter),
+        bkg_location (exposure-level median)
     """
     all_rows = []
     for prog_id in programs:
@@ -352,7 +385,7 @@ def plot_pitch_scatter(
 
             ax.scatter(
                 sub["pitch_deg"],
-                sub["mean_bkg"],
+                sub["bkg_location"],
                 c=[color],
                 s=80,
                 marker=marker,
@@ -362,7 +395,7 @@ def plot_pitch_scatter(
                 zorder=3,
             )
 
-    ax.set_ylabel("Mean background (DN/s/pix)", fontsize=11)
+    ax.set_ylabel("Background (DN/s/pix)", fontsize=11)
     ax.set_title(
         "Background vs. pitch angle — programs 01020 & 01022",
         fontsize=13,
@@ -407,7 +440,7 @@ def plot_roll_diagnostic(
                     color = filter_to_color(filt)
                     ax.plot(
                         group_sorted["roll_deg"],
-                        group_sorted["mean_bkg"],
+                        group_sorted["bkg_location"],
                         color=color,
                         linewidth=0.5,
                         alpha=0.3,
@@ -426,7 +459,7 @@ def plot_roll_diagnostic(
 
             ax.scatter(
                 sub["roll_deg"],
-                sub["mean_bkg"],
+                sub["bkg_location"],
                 c=[color],
                 s=60,
                 marker=marker,
@@ -440,7 +473,7 @@ def plot_roll_diagnostic(
     ax.axvline(0, color="gray", linestyle=":", linewidth=1, alpha=0.5, zorder=0)
 
     ax.set_xlabel("Roll angle (deg)", fontsize=11)
-    ax.set_ylabel("Mean background (DN/s/pix)", fontsize=11)
+    ax.set_ylabel("Background (DN/s/pix)", fontsize=11)
 
     if log_y:
         ax.set_yscale("log")
@@ -453,11 +486,11 @@ def plot_sca_spread(
     filter_order: list[str] = ROMAN_FILTER_ORDER,
     log_y: bool = False,
 ) -> None:
-    """Plot per-SCA background spread as error bars, one per (program, filter, pitch, roll).
+    """Plot per-SCA background with biweight scale as error bars.
 
-    For each group, draw a vertical line from min-SCA to max-SCA background,
-    with a dot at the median. This shows SCA-to-SCA scatter without 18 separate
-    colors.
+    For each (program, filter, pitch, roll), show the per-SCA biweight
+    location with ±1 biweight scale error bars. This is more statistically
+    meaningful than min-max and always renders visible.
     """
     if df.empty:
         return
@@ -473,7 +506,7 @@ def plot_sca_spread(
         f for f in filter_order if f in filters_in_data
     ] + [f for f in filters_in_data if f not in filter_order]
 
-    # Group by (program, filter, pitch, roll) and plot spread
+    # Group by (program, filter, pitch, roll) and plot with error bars
     for prog in sorted(df_sca["program"].unique()):
         for filt in filters_in_data:
             for pitch in df_sca["pitch_deg"].unique():
@@ -488,42 +521,38 @@ def plot_sca_spread(
                     if group.empty or group["bkg"].isna().all():
                         continue
 
-                    bkg_min = group["bkg"].min()
-                    bkg_max = group["bkg"].max()
-                    bkg_med = group["bkg"].median()
-                    spread = bkg_max - bkg_min
-                    frac = spread / bkg_med if bkg_med > 0 else 0
+                    # Use biweight-based values
+                    bkg_vals = group["bkg"].dropna()
+                    bkg_scales = group["bkg_scale"].dropna()
+
+                    if bkg_vals.empty:
+                        continue
+
+                    bkg_med = bkg_vals.median()
+                    bkg_scale_med = bkg_scales.median() if not bkg_scales.empty else 0
 
                     color = filter_to_color(filt)
+                    marker = program_marker(prog, marker_map)
+
+                    # Plot with error bars (±1 biweight scale)
+                    ax.errorbar(
+                        pitch,
+                        bkg_med,
+                        yerr=bkg_scale_med,
+                        fmt=marker,
+                        color=color,
+                        markeredgecolor="k",
+                        markeredgewidth=0.4,
+                        markersize=6,
+                        linewidth=1.2,
+                        capsize=2,
+                        alpha=0.8,
+                        zorder=3,
+                    )
 
                     logger.debug(
                         f"{prog}/{filt}/{pitch:.1f}/{roll:.1f}: "
-                        f"spread={spread:.4f} ({frac:.1%}), "
-                        f"min={bkg_min:.4f}, max={bkg_max:.4f}, med={bkg_med:.4f}"
-                    )
-
-                    # Vertical error bar (thin line from min to max)
-                    ax.plot(
-                        [pitch, pitch],
-                        [bkg_min, bkg_max],
-                        color=color,
-                        linewidth=1.5,
-                        alpha=0.5,
-                        zorder=2,
-                    )
-
-                    # Median dot
-                    marker = program_marker(prog, marker_map)
-                    ax.scatter(
-                        pitch,
-                        bkg_med,
-                        c=[color],
-                        s=50,
-                        marker=marker,
-                        edgecolors="k",
-                        linewidths=0.4,
-                        alpha=0.8,
-                        zorder=3,
+                        f"bkg={bkg_med:.4f} ± {bkg_scale_med:.4f}"
                     )
 
     ax.set_xlabel("Pitch angle (deg)", fontsize=12)
@@ -652,15 +681,24 @@ def build_figure(
         framealpha=0.95,
     )
 
-    # Add annotation for SCA spread panel
+    # Add annotations
     ax_sca.text(
         0.01,
         0.97,
-        "Vertical lines: min–max SCA background; dots: median",
+        "Error bars: ±1 biweight scale per SCA",
         transform=ax_sca.transAxes,
         fontsize=8,
         verticalalignment="top",
         bbox=dict(boxstyle="round", facecolor="white", alpha=0.7),
+    )
+
+    ax_main.text(
+        0.02,
+        0.02,
+        "Background: biweight location (per SCA), median (across SCAs)",
+        transform=ax_main.transAxes,
+        fontsize=7,
+        alpha=0.6,
     )
 
     fig.subplots_adjust(right=0.86)
@@ -726,6 +764,15 @@ def main() -> None:
         logger.info(f"Loading from cache: {args.cache}")
         try:
             df = pd.read_parquet(args.cache)
+            # Check schema version
+            cached_schema = df.attrs.get("schema_version", 1)
+            if cached_schema != CACHE_SCHEMA_VERSION:
+                logger.warning(
+                    f"Cache schema version mismatch "
+                    f"(cached: {cached_schema}, current: {CACHE_SCHEMA_VERSION}); "
+                    f"reloading from disk"
+                )
+                df = load_all_observations(args.programs, args.base_path)
         except Exception as e:
             logger.warning(f"Cache read failed: {e}; reloading from disk")
             df = load_all_observations(args.programs, args.base_path)
@@ -743,7 +790,8 @@ def main() -> None:
             n_filt = df[df["program"] == prog]["filter"].nunique()
             logger.info(f"Program {prog}: {n_exp} exposures across {n_filt} filters")
 
-        # Save to cache
+        # Save to cache with schema version
+        df.attrs["schema_version"] = CACHE_SCHEMA_VERSION
         df.to_parquet(args.cache)
         logger.info(f"Cached to: {args.cache}")
 
