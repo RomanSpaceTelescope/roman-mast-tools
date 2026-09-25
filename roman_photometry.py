@@ -125,6 +125,197 @@ def _deblend_sources(data, segm, npixels, nlevels=32, contrast=0.001, **kw):
 def _seg_nlabels(segm):
     return getattr(segm, 'n_labels', getattr(segm, 'nlabels', 0))
 
+
+# photutils' deblender builds watershed markers level by level; for every
+# label at the lower level, make_marker_segment re-scans the whole source
+# cutout (`segment_lower == label`), i.e. O(n_labels x n_pixels) per level.
+# A single huge segment (crowded field, bright-star halo) with thousands of
+# sub-labels turns that quadratic and pins one worker for tens of minutes
+# while the other SCAs sit idle. This replacement finds the lower labels
+# that split into >=2 upper labels in one pass over the (lower, upper) label
+# pairs; the returned markers are identical to photutils' (tested).
+def _fast_make_marker_segment(self, segment_lower, segment_upper):
+    if segment_lower is None:
+        return segment_upper
+
+    lower = segment_lower.ravel()
+    upper = segment_upper.ravel()
+    both = (lower > 0) & (upper > 0)
+    if not both.any():
+        return segment_lower
+    lo = lower[both].astype(np.int64)
+    up = upper[both].astype(np.int64)
+    pairs = np.unique(lo * (int(up.max()) + 1) + up) // (int(up.max()) + 1)
+    parents, n_children = np.unique(pairs, return_counts=True)
+    split = parents[n_children >= 2]
+    if split.size == 0:
+        return segment_lower
+
+    from scipy.ndimage import label as ndi_label
+    markers = segment_lower.astype(bool)
+    in_split = np.isin(segment_lower, split)
+    markers[in_split] = segment_upper[in_split].astype(bool)
+    return ndi_label(markers, structure=self.footprint)[0]
+
+
+def convolve_separable(data, kernel, mask=None):
+    """astropy ``convolve(data, kernel, mask=mask, nan_treatment='fill')``
+    for a separable (e.g. Gaussian) kernel, as two 1-D passes.
+
+    Same semantics as the astropy defaults used here (masked and non-finite
+    pixels -> 0, kernel normalised to unit sum, zero padding outside the
+    image); agrees with astropy to ~3e-8 relative on a full SCA. A KxK kernel
+    costs 2K instead of K^2 multiply-adds per pixel (7x faster at 17x17).
+    Non-separable kernels fall back to astropy.
+    """
+    from scipy.ndimage import convolve1d
+    k = np.asarray(getattr(kernel, 'array', kernel), dtype=float)
+    k = k / k.sum()
+    u, s, vt = np.linalg.svd(k)
+    if s.size > 1 and s[1] > 1e-10 * s[0]:
+        from astropy.convolution import convolve
+        return convolve(data, kernel, mask=mask, nan_treatment='fill',
+                        normalize_kernel=True)
+    col = u[:, 0] * np.sqrt(s[0])
+    row = vt[0] * np.sqrt(s[0])
+    x = np.array(data, dtype=float)
+    bad = ~np.isfinite(x)
+    if mask is not None:
+        bad |= mask
+    x[bad] = 0.0
+    x = convolve1d(x, row, axis=1, mode='constant', cval=0.0)
+    return convolve1d(x, col, axis=0, mode='constant', cval=0.0)
+
+
+def _multi_peak_labels(data, segm_data):
+    """Labels of segments holding >=2 local maxima (8-connected).
+
+    Every connected component of {pixel in segment : data > t} contains a
+    pixel that is >= all of its in-segment neighbours (its own maximum), so
+    a segment that splits at any deblending threshold has >=2 such pixels.
+    Plateaus and the float32 cast can only over-count, never under-count,
+    so skipping the rest never changes what deblend_sources returns.
+    """
+    from scipy.ndimage import maximum_filter
+    inside = segm_data > 0
+    work = np.full(segm_data.shape, -np.inf, dtype=np.float32)
+    work[inside] = data[inside]
+    peak = inside & (work >= maximum_filter(work, size=3, mode='constant',
+                                            cval=-np.inf))
+    n = int(segm_data.max()) + 1
+    counts = np.bincount(segm_data[peak], minlength=n)
+    # NaNs poison the max filter for their neighbours, which could hide a
+    # peak: always deblend any segment that touches a non-finite value.
+    bad = inside & ~np.isfinite(work)
+    if bad.any():
+        counts[np.unique(segm_data[bad])] = 2
+    return np.flatnonzero(counts >= 2)
+
+
+def _install_fast_deblend_markers():
+    try:
+        from photutils.segmentation import deblend as _deblend_mod
+        cls = _deblend_mod._SingleSourceDeblender
+    except (ImportError, AttributeError):
+        return False  # older/newer photutils layout: keep the stock method
+    if not hasattr(cls, 'make_marker_segment'):
+        return False
+    cls.make_marker_segment = _fast_make_marker_segment
+    return True
+
+
+_FAST_DEBLEND_MARKERS = _install_fast_deblend_markers()
+
+
+# ApertureStats materializes every cutout (plus sigma-clip copies) for all
+# apertures at once — ~80 KB per 15–22 px annulus. Crowded Roman SCAs carry
+# 40k+ sources, so a single call needs several GB and gets workers OOM-killed.
+# Chunking over sources gives identical per-source results in bounded memory.
+APERTURE_STATS_CHUNK = int(os.environ.get('ROMAN_APSTATS_CHUNK', '2000'))
+
+# Escape hatch back to photutils' per-source ApertureStats clipping.
+VECTORIZED_ANNULUS = os.environ.get('ROMAN_VECTORIZED_ANNULUS', '1') != '0'
+
+
+def aperture_stats_chunked(data, make_aperture, positions, attrs,
+                           chunk=None, **kwargs):
+    """Run ApertureStats over `positions` in chunks; return {attr: ndarray}.
+
+    `make_aperture(pos_chunk)` builds the aperture for one chunk. `attrs` are
+    ApertureStats attribute names; Quantity results are stripped to values.
+    """
+    positions = np.atleast_2d(positions)
+    chunk = chunk or APERTURE_STATS_CHUNK
+    parts = {a: [] for a in attrs}
+    for i in range(0, len(positions), chunk):
+        st = ApertureStats(data, make_aperture(positions[i:i + chunk]), **kwargs)
+        for a in attrs:
+            v = getattr(st, a)
+            parts[a].append(np.atleast_1d(np.asarray(getattr(v, 'value', v), dtype=float)))
+    return {a: (np.concatenate(p) if p else np.array([], dtype=float))
+            for a, p in parts.items()}
+
+
+def annulus_sigclip_stats(data, positions, r_in, r_out, mask=None,
+                          sigma=3.0, maxiters=5, chunk=None):
+    """Sigma-clipped median/std/npix per annulus, vectorized across sources.
+
+    Reproduces ApertureStats(data, CircularAnnulus, sigma_clip=SigmaClip(
+    sigma, maxiters)).median / .std / .center_aper_area: same 'center'-method
+    pixel selection (photutils' own to_mask), same clip loop (median ± sigma*std
+    on the survivors, stop when nothing changes or at maxiters). ApertureStats
+    clips each source in a Python loop — ~75% of point-photometry time on a
+    crowded SCA; here each clip iteration is one nanmedian/nanstd over a
+    (sources × annulus-pixels) block. Results agree to float round-off.
+    """
+    positions = np.atleast_2d(positions)
+    chunk = chunk or APERTURE_STATS_CHUNK
+    ny, nx = data.shape
+    med_out, std_out, npix_out = [], [], []
+    for i0 in range(0, len(positions), chunk):
+        apmasks = CircularAnnulus(positions[i0:i0 + chunk], r_in=r_in,
+                                  r_out=r_out).to_mask(method='center')
+        rows = []
+        for am in apmasks:
+            slc_large, slc_small = am.get_overlap_slices((ny, nx))
+            if slc_large is None:
+                rows.append(np.empty(0))
+                continue
+            sel = am.data[slc_small] > 0
+            vals = data[slc_large][sel]
+            ok = np.isfinite(vals)
+            if mask is not None:
+                ok &= ~mask[slc_large][sel]
+            rows.append(vals[ok])
+        width = max((len(r) for r in rows), default=0)
+        v = np.full((len(rows), max(width, 1)), np.nan)
+        for j, r in enumerate(rows):
+            v[j, :len(r)] = r
+        with warnings.catch_warnings(), np.errstate(invalid='ignore'):
+            warnings.simplefilter('ignore', RuntimeWarning)
+            active = np.ones(len(rows), dtype=bool)
+            for _ in range(maxiters):
+                if not active.any():
+                    break
+                va = v[active]
+                cen = np.nanmedian(va, axis=1)
+                std = np.nanstd(va, axis=1)
+                lo = (cen - sigma * std)[:, None]
+                hi = (cen + sigma * std)[:, None]
+                clip = (va < lo) | (va > hi)
+                nchanged = clip.sum(axis=1)
+                va[clip] = np.nan
+                v[active] = va
+                idx = np.flatnonzero(active)
+                active[idx[nchanged == 0]] = False
+            med_out.append(np.nanmedian(v, axis=1))
+            std_out.append(np.nanstd(v, axis=1))
+        npix_out.append(np.isfinite(v).sum(axis=1))
+    if not med_out:
+        return np.array([]), np.array([]), np.array([], dtype=int)
+    return (np.concatenate(med_out), np.concatenate(std_out),
+            np.concatenate(npix_out))
+
 def _make_source_catalog(data, segm, error=None, mask=None,
                           kron_factor=2.5, kron_min_radius=1.5):
     """
@@ -297,7 +488,8 @@ def detect_sources_segmentation(data_sub, bkg_rms, bad_mask=None,
                                   deblend=True, deblend_nlevels=32,
                                   deblend_contrast=0.001,
                                   kernel_fwhm=1.5,
-                                  error=None):
+                                  error=None,
+                                  deblend_max_area=None):
     """
     Detect and deblend sources using photutils.segmentation.
 
@@ -323,6 +515,10 @@ def detect_sources_segmentation(data_sub, bkg_rms, bad_mask=None,
         FWHM (pixels) of the Gaussian kernel used to smooth before detection.
     error : np.ndarray, optional
         Per-pixel error array for SourceCatalog SNR estimation.
+    deblend_max_area : int, optional
+        Segments larger than this many pixels are left un-deblended (the
+        deblender's cost grows quadratically with segment size). None or 0
+        deblends everything.
 
     Returns
     -------
@@ -333,7 +529,7 @@ def detect_sources_segmentation(data_sub, bkg_rms, bad_mask=None,
     segm : photutils.segmentation.SegmentationImage or None
         Final (possibly deblended) segmentation map.
     """
-    from astropy.convolution import Gaussian2DKernel, convolve
+    from astropy.convolution import Gaussian2DKernel
     from astropy.stats import gaussian_fwhm_to_sigma
 
     if bad_mask is None:
@@ -354,13 +550,9 @@ def detect_sources_segmentation(data_sub, bkg_rms, bad_mask=None,
             message="nan_treatment='interpolate'.*",
             category=Warning,
         )
-        data_conv = convolve(
-            data_for_conv, kernel,
-            mask=bad_mask,
-            normalize_kernel=True,
-            nan_treatment='fill',
-            fill_value=0.0,
-        )
+        # Same result as astropy convolve(..., mask=bad_mask,
+        # normalize_kernel=True, nan_treatment='fill', fill_value=0.0).
+        data_conv = convolve_separable(data_for_conv, kernel, mask=bad_mask)
 
     threshold = detection_nsigma * np.asarray(bkg_rms)
 
@@ -374,6 +566,32 @@ def detect_sources_segmentation(data_sub, bkg_rms, bad_mask=None,
     if segm is None or _seg_nlabels(segm) == 0:
         return Table(), None
 
+    deblend_labels = None
+    if deblend:
+        # Only segments with >=2 local maxima can split; photutils would
+        # still run all nlevels thresholds on every single-peak star to find
+        # that out. Skipping them leaves the segmentation byte-identical.
+        labels = np.asarray(segm.labels)
+        keep = np.isin(labels, _multi_peak_labels(data_conv, segm.data))
+        if deblend_max_area:
+            # photutils' watershed step drops sub-sources below `contrast`
+            # one at a time, re-running the watershed over the whole segment
+            # each time: O(n_markers x area). A crowded-field or bright-halo
+            # segment of a few 1e5 px takes minutes-to-hours and stalls the
+            # whole exposure. Leave such segments un-deblended (the extended
+            # pass covers them).
+            areas = np.bincount(segm.data.ravel())
+            too_big = keep & (areas[labels] > deblend_max_area)
+            if too_big.any():
+                warnings.warn(
+                    f"Not deblending {int(too_big.sum())} segment(s) larger than "
+                    f"{int(deblend_max_area)} px "
+                    f"(largest {int(areas[labels[too_big]].max())} px)")
+                keep &= ~too_big
+        deblend_labels = labels[keep]
+        if deblend_labels.size == 0:
+            deblend = False
+
     if deblend:
         try:
             segm = _deblend_sources(
@@ -381,6 +599,7 @@ def detect_sources_segmentation(data_sub, bkg_rms, bad_mask=None,
                 npixels=npixels,
                 nlevels=deblend_nlevels,
                 contrast=deblend_contrast,
+                labels=deblend_labels,
                 progress_bar=False,
             )
         except Exception as e:
@@ -402,7 +621,12 @@ def detect_sources_segmentation(data_sub, bkg_rms, bad_mask=None,
     except Exception:
         pass
 
-    tbl = cat.to_table()
+    # Skip the Kron columns: nothing downstream of detection reads them
+    # (_snr_column resolves on segment_flux/_err first), and Kron apertures
+    # were ~half the detection-stage time on a crowded SCA.
+    columns = [c for c in getattr(cat, 'default_columns', [])
+               if not c.startswith('kron_')] or None
+    tbl = cat.to_table(columns=columns)
 
     if 'xcentroid' in tbl.colnames:
         tbl.rename_column('xcentroid', 'x_centroid')
@@ -521,16 +745,14 @@ def aperture_photometry_robust(data_sub, err, positions, source_ids,
     if n == 0:
         return Table()
 
-    apertures = CircularAperture(positions, r=r_aperture)
-    ap_area = apertures.area
+    ap_area = CircularAperture(positions[:1], r=r_aperture).area
 
-    ap_stats = ApertureStats(
-        data_sub, apertures,
-        error=err,
-        mask=bad_mask,
+    ap_stats = aperture_stats_chunked(
+        data_sub, lambda p: CircularAperture(p, r=r_aperture), positions,
+        ('sum', 'sum_err'), error=err, mask=bad_mask,
     )
-    ap_sum = np.asarray(ap_stats.sum)
-    ap_sum_err = np.asarray(ap_stats.sum_err)
+    ap_sum = ap_stats['sum']
+    ap_sum_err = ap_stats['sum_err']
 
     sigclip = SigmaClip(sigma=sigma_clip_sigma, maxiters=sigma_clip_maxiters)
 
@@ -545,16 +767,27 @@ def aperture_photometry_robust(data_sub, err, positions, source_ids,
     else:
         shared_ann_mask = bad_mask
 
-    annuli = CircularAnnulus(positions, r_in=r_annulus_in, r_out=r_annulus_out)
-    try:
-        ann_stats = ApertureStats(data_sub, annuli, sigma_clip=sigclip, mask=shared_ann_mask)
-        local_bkg = np.asarray(ann_stats.median, dtype=float)
-        local_bkg_rms = np.asarray(ann_stats.std, dtype=float)
-        npix_ann = np.asarray(ann_stats.npixels, dtype=int)
-    except Exception:
-        local_bkg = np.zeros(n, dtype=float)
-        local_bkg_rms = np.zeros(n, dtype=float)
-        npix_ann = np.zeros(n, dtype=int)
+    # Don't swallow exceptions here: on photutils 3.x (which removed
+    # ApertureStats.npixels) the old `except Exception` silently zeroed every
+    # source's local background.
+    if VECTORIZED_ANNULUS:
+        local_bkg, local_bkg_rms, npix_ann = annulus_sigclip_stats(
+            data_sub, positions, r_annulus_in, r_annulus_out,
+            mask=shared_ann_mask, sigma=sigma_clip_sigma,
+            maxiters=sigma_clip_maxiters,
+        )
+    else:
+        # `center_aper_area` is the post-clip unmasked-pixel count (the old
+        # `npixels`).
+        ann_stats = aperture_stats_chunked(
+            data_sub,
+            lambda p: CircularAnnulus(p, r_in=r_annulus_in, r_out=r_annulus_out),
+            positions, ('median', 'std', 'center_aper_area'),
+            sigma_clip=sigclip, mask=shared_ann_mask,
+        )
+        local_bkg = ann_stats['median']
+        local_bkg_rms = ann_stats['std']
+        npix_ann = np.nan_to_num(ann_stats['center_aper_area']).astype(int)
 
     # Replace any NaN backgrounds (empty annuli) with zero
     bad_bkg = ~np.isfinite(local_bkg)
@@ -747,7 +980,7 @@ def make_aperture_correction(filter_name, detector_name, aperture_radius_pix,
     if disk_path is not None:
         try:
             os.makedirs(os.path.dirname(disk_path), exist_ok=True)
-            tmp = disk_path + '.tmp.npz'
+            tmp = f'{disk_path}.{os.getpid()}.tmp.npz'  # unique: array tasks share the cache dir
             np.savez_compressed(tmp, xs=xs, ys=ys, ee=ee_grid)
             os.replace(tmp, disk_path)
             print(f"[apcorr] cached EE grid -> {disk_path}", file=sys.stderr)
@@ -779,7 +1012,7 @@ def make_aperture_correction(filter_name, detector_name, aperture_radius_pix,
 
 def apply_pam_and_get_zeropoint(data, err, detector_name, filter_name,
                                  start_time, pixel_area=None,
-                                 apply_pam=True):
+                                 apply_pam=True, need_arrays=True):
     """
     Apply CRDS pixel-area-map correction and compute AB zeropoint.
 
@@ -795,6 +1028,9 @@ def apply_pam_and_get_zeropoint(data, err, detector_name, filter_name,
         Pixel area in steradians. If None, computed from ROMAN_PIXEL_SCALE_ARCSEC.
     apply_pam : bool
         If False, PAM is skipped but zeropoint still computed.
+    need_arrays : bool
+        If False, only the zeropoint is wanted: skip the data/err copies and
+        the ~67 MB area-reference read, and return None for both arrays.
 
     Returns
     -------
@@ -809,8 +1045,11 @@ def apply_pam_and_get_zeropoint(data, err, detector_name, filter_name,
         import roman_datamodels as rdm
     except ImportError as e:
         warnings.warn(f"CRDS/roman_datamodels unavailable: {e}")
+        if not need_arrays:
+            return None, None, np.nan, {'error': str(e)}
         return data.copy(), err.copy(), np.nan, {'error': str(e)}
 
+    reftypes = ['area', 'photom'] if (apply_pam and need_arrays) else ['photom']
     crds_dict = {
         'ROMAN.META.INSTRUMENT.DETECTOR': detector_name,
         'ROMAN.META.INSTRUMENT.NAME': 'WFI',
@@ -820,17 +1059,19 @@ def apply_pam_and_get_zeropoint(data, err, detector_name, filter_name,
     try:
         ref = crds.getreferences(
             crds_dict, observatory='roman',
-            reftypes=['area', 'photom'], ignore_cache=False,
+            reftypes=reftypes, ignore_cache=False,
         )
     except Exception as e:
         warnings.warn(f"CRDS getreferences failed: {e}")
+        if not need_arrays:
+            return None, None, np.nan, {'error': str(e)}
         return data.copy(), err.copy(), np.nan, {'error': str(e)}
 
-    data_corr = data.copy()
-    err_corr = err.copy()
+    data_corr = data.copy() if need_arrays else None
+    err_corr = err.copy() if need_arrays else None
     pam_applied = False
 
-    if apply_pam and 'area' in ref:
+    if apply_pam and need_arrays and 'area' in ref:
         try:
             with rdm.open(ref['area']) as pam:
                 pam_data = np.asarray(pam.data)
@@ -1284,9 +1525,10 @@ def run_photometry(data, err, dq, wcs, detector_name, filter_name,
         n_iterations=config.bkg_iterations,
         dilate_sources=config.bkg_source_dilate,
     )
-    data_sub = data - bkg.background
+    bkg_map = bkg.background  # photutils re-interpolates on every access
+    data_sub = data - bkg_map
     bkg_rms_scalar = float(np.median(bkg_rms))
-    diag['bkg_level'] = float(np.median(bkg.background[~bad_mask]))
+    diag['bkg_level'] = float(np.median(bkg_map[~bad_mask]))
     diag['bkg_rms_median'] = bkg_rms_scalar
 
     # --- 4. Saturation mask (PIECE 8) ---

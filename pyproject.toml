@@ -32,6 +32,12 @@ dev = [
     "jupyter>=1.0",
     "pytest>=6.0",
 ]
+# Profilers for roman-phot (--profile writes cProfile .prof files; py-spy
+# samples across spawn workers with no code changes).
+profile = [
+    "py-spy",
+    "snakeviz",
+]
 
 [project.scripts]
 roman-mast     = "roman_mast:main"
@@ -39,10 +45,11 @@ roman-fits     = "roman_fits:main"
 roman-metadata = "roman_metadata:main"
 roman-view-sca = "roman_view_sca:main"
 roman-phot     = "roman_phot:main"
+roman-phot-batch = "roman_phot_batch:main"
 roman-telem = "roman_telem:main"
 roman-color = "roman_color:main"
 
 
 
 [tool.setuptools]
-py-modules = ["roman_mast", "roman_fits", "roman_metadata", "roman_view_sca", "roman_phot", "roman_telem", "roman_telem_plot", "roman_telem_mast", "roman_telem_cars", "roman_telem_ice", "photometry", "roman_color", "roman_photometry", "roman_pointext_demo"]
+py-modules = ["roman_mast", "roman_fits", "roman_metadata", "roman_view_sca", "roman_phot", "roman_telem", "roman_telem_plot", "roman_telem_mast", "roman_telem_cars", "roman_telem_ice", "photometry", "roman_color", "roman_photometry", "roman_pointext_demo", "roman_phot_batch"]

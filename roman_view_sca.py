@@ -115,16 +115,13 @@ def _save_cache(cache_dir, filename, data, detector, wcs_hdr, dq, err=None):
 # ---------------------------------------------------------------------------
 
 def _compute_sip_wcs(dm, sip_degree=4):
-    """Compute a SIP WCS FITS header from an open roman_datamodels DataModel.
+    """FITS SIP approximation of a datamodel's gwcs (needs the live ASDF tree).
 
-    The DataModel must still be open (gwcs needs the live tree).
-    Returns an astropy FITS Header, or None on failure.
+    Raises on failure so callers can log it: roman_fits._stream_one_sca
+    imports this, and a silent None there means catalogs without ra/dec.
     """
-    try:
-        gwcs = dm.meta.wcs
-        return gwcs.to_fits_sip(bounding_box=gwcs.bounding_box, degree=sip_degree)
-    except Exception:
-        return None
+    gwcs = dm.meta.wcs
+    return gwcs.to_fits_sip(bounding_box=gwcs.bounding_box, degree=sip_degree)
 
 
 def stream_sca(uri, filename=None, *, sip_degree=4, asdf_file=None,
@@ -170,8 +167,7 @@ def stream_sca(uri, filename=None, *, sip_degree=4, asdf_file=None,
             except (AttributeError, KeyError, TypeError):
                 pass
         print(f'[view_sca] computing SIP WCS (degree={sip_degree}) ...', file=sys.stderr)
-        gwcs    = dm.meta.wcs
-        wcs_hdr = gwcs.to_fits_sip(bounding_box=gwcs.bounding_box, degree=sip_degree)
+        wcs_hdr = _compute_sip_wcs(dm, sip_degree=sip_degree)
         print(f'[view_sca] {detector}  shape={data.shape}', file=sys.stderr)
         if return_meta:
             filter_name = 'UNKNOWN'
