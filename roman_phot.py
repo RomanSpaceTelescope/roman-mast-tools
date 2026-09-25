@@ -274,7 +274,7 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     import numpy as _np
 
     fwhm_pix        = float(phot_kwargs.get('fwhm_pix', 1.5))
-    det_nsigma_pt   = float(phot_kwargs.get('detection_sigma', 5.0))
+    det_nsigma_pt   = float(phot_kwargs.get('detection_sigma', 10.0))
     snr_threshold   = float(phot_kwargs.get('snr_threshold', 5.0))
     apply_stpsf     = bool(phot_kwargs.get('apply_stpsf', True))
     apply_pam       = bool(phot_kwargs.get('apply_pam', False))
@@ -2636,8 +2636,8 @@ def main():
     # Photometry tuning
     ap.add_argument('--fwhm',          type=float, default=1.5,  metavar='N',
                     help='Point-source PSF FWHM in pixels (default: 1.5)')
-    ap.add_argument('--det-sigma',     type=float, default=5.0,  metavar='N',
-                    help='Point-source detection threshold in σ (default: 5.0)')
+    ap.add_argument('--det-sigma',     type=float, default=10.0, metavar='N',
+                    help='Point-source detection threshold in σ (default: 10.0)')
     ap.add_argument('--aper',          type=float, default=2.5,  metavar='N',
                     help='Aperture radius as multiple of FWHM (default: 2.5)')
     ap.add_argument('--annulus-inner', type=float, default=10.0, metavar='N',
