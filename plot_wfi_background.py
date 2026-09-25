@@ -479,89 +479,6 @@ def plot_roll_diagnostic(
         ax.set_yscale("log")
 
 
-def plot_sca_spread(
-    df: pd.DataFrame,
-    ax: plt.Axes,
-    marker_map: dict[str, str],
-    filter_order: list[str] = ROMAN_FILTER_ORDER,
-    log_y: bool = False,
-) -> None:
-    """Plot per-SCA background with biweight scale as error bars.
-
-    For each (program, filter, pitch, roll), show the per-SCA biweight
-    location with ±1 biweight scale error bars. This is more statistically
-    meaningful than min-max and always renders visible.
-    """
-    if df.empty:
-        return
-
-    # Filter to rows with valid SCA
-    df_sca = df[(df["sca"] >= 1) & (df["sca"] <= N_SCA)].copy()
-
-    if df_sca.empty:
-        return
-
-    filters_in_data = df_sca["filter"].unique()
-    filters_in_data = [
-        f for f in filter_order if f in filters_in_data
-    ] + [f for f in filters_in_data if f not in filter_order]
-
-    # Group by (program, filter, pitch, roll) and plot with error bars
-    for prog in sorted(df_sca["program"].unique()):
-        for filt in filters_in_data:
-            for pitch in df_sca["pitch_deg"].unique():
-                for roll in df_sca["roll_deg"].unique():
-                    group = df_sca[
-                        (df_sca["program"] == prog)
-                        & (df_sca["filter"] == filt)
-                        & (df_sca["pitch_deg"] == pitch)
-                        & (df_sca["roll_deg"] == roll)
-                    ]
-
-                    if group.empty or group["bkg"].isna().all():
-                        continue
-
-                    # Use biweight-based values
-                    bkg_vals = group["bkg"].dropna()
-                    bkg_scales = group["bkg_scale"].dropna()
-
-                    if bkg_vals.empty:
-                        continue
-
-                    bkg_med = bkg_vals.median()
-                    bkg_scale_med = bkg_scales.median() if not bkg_scales.empty else 0
-
-                    color = filter_to_color(filt)
-                    marker = program_marker(prog, marker_map)
-
-                    # Plot with error bars (±1 biweight scale)
-                    ax.errorbar(
-                        pitch,
-                        bkg_med,
-                        yerr=bkg_scale_med,
-                        fmt=marker,
-                        color=color,
-                        markeredgecolor="k",
-                        markeredgewidth=0.4,
-                        markersize=6,
-                        linewidth=1.2,
-                        capsize=2,
-                        alpha=0.8,
-                        zorder=3,
-                    )
-
-                    logger.debug(
-                        f"{prog}/{filt}/{pitch:.1f}/{roll:.1f}: "
-                        f"bkg={bkg_med:.4f} ± {bkg_scale_med:.4f}"
-                    )
-
-    ax.set_xlabel("Pitch angle (deg)", fontsize=12)
-    ax.set_ylabel("Per-SCA background (DN/s/pix)", fontsize=11)
-
-    if log_y:
-        ax.set_yscale("log")
-
-
 def build_figure(
     df: pd.DataFrame,
     outpath: Path,
@@ -569,12 +486,12 @@ def build_figure(
     filter_order: list[str] = ROMAN_FILTER_ORDER,
     log_y: bool = False,
 ) -> None:
-    """Build and save the three-panel figure.
+    """Build and save the two-panel figure.
 
     Layout: main scatter | roll diagnostic
-            SCA spread (spans width)
 
     Encoding: filter → color, program → shape. Roll shown only in right panel.
+    Per-SCA aggregation is performed at load time using biweight location.
     """
     if df.empty:
         logger.warning("Empty DataFrame; skipping figure generation")
@@ -582,48 +499,41 @@ def build_figure(
 
     marker_map = assign_program_markers(programs)
 
-    # Create gridspec: main | roll_diag
-    #                  sca_spread (full width)
-    fig = plt.figure(figsize=(14, 10))
+    # Create gridspec: main | roll_diag (simplified 1×2 layout)
+    fig = plt.figure(figsize=(14, 6))
     fig.patch.set_facecolor("#f8f8f8")
 
     gs = fig.add_gridspec(
-        2, 2,
+        1, 2,
         width_ratios=[2.5, 1.3],
-        height_ratios=[1, 1],
-        hspace=0.28,
         wspace=0.05
     )
 
     ax_main = fig.add_subplot(gs[0, 0])
     ax_roll = fig.add_subplot(gs[0, 1], sharey=ax_main)
-    ax_sca = fig.add_subplot(gs[1, :], sharex=ax_main)
 
     # Style all axes
-    for ax in [ax_main, ax_roll, ax_sca]:
+    for ax in [ax_main, ax_roll]:
         style_axes(ax)
 
     # Plot data
     plot_pitch_scatter(df, ax_main, marker_map, filter_order, log_y)
     plot_roll_diagnostic(df, ax_roll, marker_map, filter_order, log_y)
-    plot_sca_spread(df, ax_sca, marker_map, filter_order, log_y)
 
     # Add program-agnostic title
     ax_main.set_title(
         f"Background vs. pitch angle — programs {', '.join(sorted(programs))}",
         fontsize=13,
-        pad=10
+        pad=6
     )
 
-    # Suppress y-labels on roll diagnostic to avoid duplication
+    # Set axis labels and suppress duplicates
+    ax_main.set_xlabel("Pitch angle (deg)", fontsize=12)
+    ax_main.set_ylabel("Background per SCA (DN/s/pix)", fontsize=12)
+
+    ax_roll.set_xlabel("Roll angle (deg)", fontsize=12)
     ax_roll.set_ylabel("")
-    ax_roll.yaxis.set_visible(False)
-
-    # Suppress x-labels on main to avoid collision
-    ax_main.tick_params(labelbottom=False)
-
-    # Add x-label only to bottom panel
-    ax_sca.set_xlabel("Pitch angle (deg)", fontsize=12)
+    ax_roll.tick_params(labelleft=False)
 
     # Build legend entries
     filter_handles = []
@@ -658,11 +568,11 @@ def build_figure(
             )
             program_handles.append(h)
 
-    # Place legends in right margin (adjusted for 3+ programs)
+    # Place legends in right margin
     fig.legend(
         handles=program_handles,
         loc="upper right",
-        bbox_to_anchor=(0.99, 0.94),
+        bbox_to_anchor=(0.99, 0.95),
         title="Program",
         fontsize=9,
         title_fontsize=10,
@@ -672,8 +582,8 @@ def build_figure(
 
     fig.legend(
         handles=filter_handles,
-        loc="center right",
-        bbox_to_anchor=(0.99, 0.50),
+        loc="upper right",
+        bbox_to_anchor=(0.99, 0.58),
         title="Filter",
         fontsize=9,
         title_fontsize=10,
@@ -681,24 +591,17 @@ def build_figure(
         framealpha=0.95,
     )
 
-    # Add annotations
-    ax_sca.text(
-        0.01,
-        0.97,
-        "Error bars: ±1 biweight scale per SCA",
-        transform=ax_sca.transAxes,
-        fontsize=8,
-        verticalalignment="top",
-        bbox=dict(boxstyle="round", facecolor="white", alpha=0.7),
-    )
-
+    # Add brief annotation about estimators
     ax_main.text(
-        0.02,
-        0.02,
-        "Background: biweight location (per SCA), median (across SCAs)",
+        0.99,
+        0.01,
+        "biweight location per SCA · median across SCAs",
         transform=ax_main.transAxes,
         fontsize=7,
-        alpha=0.6,
+        alpha=0.5,
+        ha="right",
+        va="bottom",
+        style="italic",
     )
 
     fig.subplots_adjust(right=0.86)
