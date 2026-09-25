@@ -1350,7 +1350,7 @@ _HEADER_COLORS = {
 }
 
 
-def print_summary(res: DataResults, max_rows: int = 50, show_files: bool = False,
+def print_summary(res: DataResults, max_rows: int = 100, show_files: bool = False,
                   show_proposal: bool = True, pi_width: int = PI_COL_WIDTH,
                   title_width: int = TITLE_COL_WIDTH):
     """Print a compact, human-readable summary of a DataResults.
@@ -1723,6 +1723,29 @@ def _parse_data_level(s):
     return int(s)
 
 
+def _export_csv(res: DataResults, path: str, *, pitch_roll: bool = False) -> None:
+    """Write one row per exposure to a CSV file."""
+    import csv
+    fields = [
+        'visit_id', 'exposure', 'program', 'execution_plan', 'pass_',
+        'segment', 'observation', 'visit', 'optical_element',
+        'exposure_start_time', 'exposure_end_time', 'exposure_time',
+        'ra', 'dec', 'ra_v1', 'dec_v1', 'pa_v3',
+        'n_scas', 'pi', 'program_title', 'filenames',
+    ]
+    if pitch_roll:
+        fields = fields[:-1] + ['pitch', 'roll'] + [fields[-1]]
+    with open(path, 'w', newline='') as fh:
+        w = csv.DictWriter(fh, fieldnames=fields)
+        w.writeheader()
+        for exp in res.exposures:
+            row = {f: getattr(exp, f, None) for f in fields}
+            row['n_scas'] = exp.n_scas
+            row['filenames'] = ' '.join(exp.filenames)
+            w.writerow(row)
+    _log(f"wrote {res.n_exposures} exposure(s) to {path}")
+
+
 def _cli():
     import argparse
 
@@ -1751,8 +1774,10 @@ Examples:
 """,
     )
     add_list_data_args(p)
-    p.add_argument('--max-rows',        type=int, default=50,
-                   help='Max exposures/filenames to print (default 50)')
+    p.add_argument('--max-rows',        type=int, default=100,
+                   help='Max exposures/filenames to print (default 100)')
+    p.add_argument('--csv',             metavar='PATH',
+                   help='Export results to CSV (one row per exposure)')
     p.add_argument('--show-files',      action='store_true',
                    help='Also print the flat filename list after the '
                         'per-exposure summary')
@@ -1786,6 +1811,9 @@ Examples:
                   show_proposal=args.show_proposal,
                   pi_width=args.pi_width,
                   title_width=args.title_width)
+
+    if args.csv:
+        _export_csv(res, args.csv, pitch_roll=getattr(args, 'pitch_roll', False))
 
 
 main = _cli

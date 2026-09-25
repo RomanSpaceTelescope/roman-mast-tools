@@ -17,6 +17,8 @@ Wraps `mast_eng_db_query.MASTEngDBQuery` and adds:
     * CSV/Parquet/HDF5/Pickle output via --output
     * Trending plots via --plot-output / --show, with --plot-per-mnemonic
       for one subplot per mnemonic
+    * --ice-monitor: per-step RCS photodiode trend over the ice-monitor
+      program (APT 1039), via `roman_telem_ice`
 """
 
 from __future__ import annotations
@@ -929,6 +931,16 @@ roman-telem --plot-groups wfi_mce_srcs.yaml --list-groups
 # Use a custom groups file
 roman-telem --plot-groups wfi_mce_srcs.yaml --select-groups pd1,pd2 \\
             -s "2026-05-01" -e "2026-07-02" --plot-output pd_trending.png
+
+# RCS photodiode trend over every ice-monitor (program 1039) pass.
+# Only the pass windows are pulled from the EDB; --ice-cache-dir keeps them
+# on disk so re-runs only fetch new passes.
+roman-telem --ice-monitor --plot-output ice_pd.png --output ice_pd.csv \\
+            --ice-cache-dir ~/.cache/roman_ice
+roman-telem --ice-monitor -s 2026-09-01 --show
+# Publication figure (vector, no title); RCS reset after pass 11 is the default
+roman-telem --ice-monitor --ice-cache-dir ~/.cache/roman_ice \\
+            --plot-output ice_pd.pdf --ice-no-title
 """
 
 
@@ -1007,9 +1019,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("-e", "--end", default=None,
                    help="End time (e.g. '2026-07-02' or ISO datetime). "
                         "If omitted, defaults to now.")
-    p.add_argument("--days", type=float, default=1.0,
+    p.add_argument("--days", type=float, default=None,
                    help="Number of past days to retrieve when -s/--start is not "
-                        "specified (default: 1).")
+                        "specified (default: 1; with --ice-monitor, default is "
+                        "every pass of the program).")
 
     # Server / auth
     p.add_argument("--server", choices=["mast", "int"], default="mast",
@@ -1075,6 +1088,47 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Path to a CAR (Commissioning Activity Report) summary CSV. "
                         "If given (or if 'car_summary.csv' is found in the package), "
                         "CARs supersede any MAST program-span query.")
+
+    # --- Ice-monitor PD trending ---
+    ice = p.add_argument_group(
+        "ice monitor",
+        "Trend RCS photodiodes over the ice-monitor program. Queries MAST for "
+        "the program's exposures, groups them into passes (epochs), pulls PD "
+        "telemetry only inside each pass, and reduces it to the in-exposure "
+        "median of every illumination step (observation) plus % change vs. the "
+        "same step in a reference pass. -m overrides the PD mnemonics; --output "
+        "writes the per-step table (and <stem>_exposures.csv); "
+        "--plot-output/--show plot it.")
+    ice.add_argument("--ice-monitor", action="store_true",
+                     help="Run the ice-monitor PD trend instead of a plain query.")
+    ice.add_argument("--ice-program", type=int, default=1039, metavar="PROGRAM",
+                     help="APT program of the ice monitor (default: 1039).")
+    ice.add_argument("--ice-pad-seconds", type=float, default=60.0,
+                     help="Pad each pass's EDB query window by this many seconds "
+                          "(default: 60).")
+    ice.add_argument("--ice-cache-dir", default=None,
+                     help="Cache per-pass PD telemetry here so re-runs only query "
+                          "new passes.")
+    ice.add_argument("--ice-reference-pass", default=None, metavar="PASS_ID",
+                     help="Pass (first 10 visit_id digits, e.g. 0103902001) to "
+                          "normalize %% change against (default: first non-warm-up "
+                          "pass of each segment).")
+    ice.add_argument("--ice-reset-after", nargs="+", default=None, metavar="PASS",
+                     help="Last pass before each RCS power cycle (pass number or "
+                          "full pass id). Traces break there and each segment is "
+                          "re-referenced to its first pass. Default: known resets "
+                          "for program 1039 (after pass 11); 'none' disables.")
+    ice.add_argument("--ice-warmup-pass", nargs="+", default=None, metavar="PASS",
+                     help="Passes to plot (hollow markers) but never use as a "
+                          "reference. Default: known warm-up passes for program "
+                          "1039 (pass 1); 'none' disables.")
+    ice.add_argument("--ice-no-dark-sub", action="store_true",
+                     help="Trend raw LED PD voltages instead of subtracting the "
+                          "same pass's dark PD level (default: subtract).")
+    ice.add_argument("--ice-ytick-step", type=float, default=0.1, metavar="PCT",
+                     help="Y gridline spacing in percent (default: 0.1; 0 = automatic).")
+    ice.add_argument("--ice-no-title", action="store_true",
+                     help="Omit the figure title (for captioned publication figures).")
 
     return p
 
@@ -1203,7 +1257,43 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         return _handle_list_groups(groups_file)
 
+    # --- Ice-monitor PD trend (own time-range defaults and outputs) ---
+    if args.ice_monitor:
+        from roman_telem_ice import DEFAULT_PD_MNEMONICS, run_ice_trend
+        start = args.start
+        if start is None and args.days is not None:
+            start = pd.Timestamp.now(tz="UTC").tz_localize(None) - pd.Timedelta(days=args.days)
+        run_ice_trend(
+            start, args.end,
+            program=args.ice_program,
+            mnemonics=args.mnemonics or DEFAULT_PD_MNEMONICS,
+            server=args.server,
+            api_token=args.api_token,
+            mast_token=args.mast_token,
+            pad_seconds=args.ice_pad_seconds,
+            cache_dir=os.path.expanduser(args.ice_cache_dir) if args.ice_cache_dir else None,
+            reference_pass=args.ice_reference_pass,
+            resets_after=(None if args.ice_reset_after is None
+                          else [] if [r.lower() for r in args.ice_reset_after] == ["none"]
+                          else args.ice_reset_after),
+            warmup_passes=(None if args.ice_warmup_pass is None
+                           else [] if [w.lower() for w in args.ice_warmup_pass] == ["none"]
+                           else args.ice_warmup_pass),
+            dark_subtract=not args.ice_no_dark_sub,
+            title=not args.ice_no_title,
+            ytick_step=args.ice_ytick_step or None,
+            max_retries=args.max_retries,
+            retry_delay=args.retry_delay,
+            output=args.output,
+            plot_output=args.plot_output,
+            show=args.show,
+            verbose=verbose,
+        )
+        return 0
+
     # --- Resolve time range ---
+    if args.days is None:
+        args.days = 1.0
     from datetime import timezone
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     if not args.end:
