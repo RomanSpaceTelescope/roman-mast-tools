@@ -62,6 +62,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 
 # astropy emits MergeConflictWarning whenever tables with slightly different
 # 'date' meta keys are stacked; happens deep in photutils/roman_datamodels.
@@ -1996,6 +1997,52 @@ def make_worker_pool(n_workers):
                                initializer=_worker_init)
 
 
+def _worker_ready(_):
+    time.sleep(0.5)  # hold the worker so the other tasks land on other workers
+    return os.getpid()
+
+
+def _pool_is_broken(pool):
+    return bool(getattr(pool, '_broken', False))
+
+
+def start_worker_pool(n_workers, attempts=4, quiet=False):
+    """make_worker_pool + confirm every worker actually came up.
+
+    A spawn worker reopens the pool's queue locks by name from /dev/shm as
+    it starts. On some cluster nodes those names are deleted within seconds
+    of creation (systemd-logind RemoveIPC / job prolog cleanup, triggered by
+    another job of the same user starting on the node), and the workers die
+    with SemLock FileNotFoundError before doing any work. Once every worker
+    has started, deleting the names is harmless (already-open semaphores
+    keep working), so: wait until all n workers have answered, and rebuild
+    with backoff if the pool broke on the way.
+    """
+    delays = (3, 10, 30)
+    for attempt in range(1, attempts + 1):
+        pool = make_worker_pool(n_workers)
+        try:
+            pids = set()
+            for _ in range(5):
+                pids |= set(pool.map(_worker_ready, range(n_workers)))
+                if len(pids) >= n_workers:
+                    return pool
+            return pool  # all alive, just not every one sampled; fine
+        except BrokenProcessPool as exc:
+            pool.shutdown(wait=False, cancel_futures=True)
+            if attempt == attempts:
+                raise RuntimeError(
+                    f'worker pool failed to start {attempts} times ({exc}); on a '
+                    'cluster node this usually means /dev/shm is being cleaned '
+                    'under running jobs (check RemoveIPC in logind.conf)') from exc
+            delay = delays[min(attempt - 1, len(delays) - 1)]
+            if not quiet:
+                print(f'[roman_phot] WARNING: worker pool died during startup '
+                      f'(attempt {attempt}/{attempts}: {exc}); retrying in {delay}s',
+                      file=sys.stderr)
+            time.sleep(delay)
+
+
 def _write_failures_json(failures, out_dir, exp_label=None, quiet=False):
     """Write per-SCA failure records to errors.json in the output directory.
 
@@ -2077,7 +2124,7 @@ class _TemporaryPool:
     def __enter__(self):
         if self._given is not None:
             return self._given
-        self._own = make_worker_pool(self._n)
+        self._own = start_worker_pool(self._n)
         return self._own
 
     def __exit__(self, *exc):
@@ -3188,29 +3235,72 @@ def run_exposures(args, jobs, *, output_root=None, missions=None):
 
     failed = []
     pending = None
-    with make_worker_pool(n_workers) as pool:
-        for job in jobs:
-            label = _exposure_names(job)[0]
+    labels = [_exposure_names(job)[0] for job in jobs]
+    try:
+        pool = start_worker_pool(n_workers, quiet=args.quiet)
+    except RuntimeError as exc:
+        print(f'[roman_phot] ERROR: {exc}', file=sys.stderr)
+        return labels
+
+    # A dead worker (OOM kill, /dev/shm wiped) breaks the whole pool; without
+    # a rebuild every later exposure in this task fails instantly. Rebuild
+    # (at most 3 times per run) and give the exposure one retry.
+    rebuilds_left = 3
+
+    def rebuild(pool):
+        nonlocal rebuilds_left
+        pool.shutdown(wait=False, cancel_futures=True)
+        if rebuilds_left <= 0:
+            return None
+        rebuilds_left -= 1
+        try:
+            return start_worker_pool(n_workers, quiet=args.quiet)
+        except RuntimeError as exc:
+            print(f'[roman_phot] ERROR: {exc}', file=sys.stderr)
+            return None
+
+    try:
+        for i, (job, label) in enumerate(zip(jobs, labels)):
             current = None
-            try:
-                current = process_exposure(
-                    args, job, pool=pool, n_workers=n_workers, output_root=output_root,
-                    phot_kwargs=phot_kwargs, bkg_kwargs=bkg_kwargs, missions=missions,
-                )
-            except NoResultsError as exc:
-                print(f'[roman_phot] ERROR: {label}: {exc}', file=sys.stderr)
-                failed.append(label)
-            except Exception as exc:
-                import traceback
-                traceback.print_exc()
-                print(f'[roman_phot] ERROR: {label}: {type(exc).__name__}: {exc}',
-                      file=sys.stderr)
-                failed.append(label)
+            for attempt in (1, 2):
+                try:
+                    current = process_exposure(
+                        args, job, pool=pool, n_workers=n_workers, output_root=output_root,
+                        phot_kwargs=phot_kwargs, bkg_kwargs=bkg_kwargs, missions=missions,
+                    )
+                    break
+                except NoResultsError as exc:
+                    err = str(exc)
+                except Exception as exc:
+                    import traceback
+                    traceback.print_exc()
+                    err = f'{type(exc).__name__}: {exc}'
+                if not _pool_is_broken(pool):
+                    print(f'[roman_phot] ERROR: {label}: {err}', file=sys.stderr)
+                    failed.append(label)
+                    break
+                print(f'[roman_phot] WARNING: {label}: worker pool broke ({err}); '
+                      f'rebuilding', file=sys.stderr)
+                pool = rebuild(pool)
+                if pool is None:
+                    break
+                if attempt == 2:
+                    print(f'[roman_phot] ERROR: {label}: {err}', file=sys.stderr)
+                    failed.append(label)
+            if pool is None:
+                rest = labels[i:]
+                print(f'[roman_phot] ERROR: worker pool unusable; giving up on '
+                      f'{len(rest)} remaining exposure(s)', file=sys.stderr)
+                failed.extend(rest)
+                break
             if pending is not None:
                 pending.finish()
             pending = current
         if pending is not None:
             pending.finish()
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
     return failed
 
 
