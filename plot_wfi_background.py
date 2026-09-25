@@ -506,7 +506,7 @@ def build_figure(
     gs = fig.add_gridspec(
         1, 2,
         width_ratios=[2.5, 1.3],
-        wspace=0.05
+        wspace=0.04
     )
 
     ax_main = fig.add_subplot(gs[0, 0])
@@ -527,13 +527,12 @@ def build_figure(
         pad=6
     )
 
-    # Set axis labels and suppress duplicates
+    # Set axis labels and suppress duplicates on right panel
     ax_main.set_xlabel("Pitch angle (deg)", fontsize=12)
     ax_main.set_ylabel("Background per SCA (DN/s/pix)", fontsize=12)
 
     ax_roll.set_xlabel("Roll angle (deg)", fontsize=12)
-    ax_roll.set_ylabel("")
-    ax_roll.tick_params(labelleft=False)
+    ax_roll.tick_params(labelleft=False)  # suppress duplicate y-tick labels
 
     # Build legend entries
     filter_handles = []
