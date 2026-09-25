@@ -42,6 +42,7 @@ import matplotlib.ticker as ticker
 import matplotlib.lines as mlines
 from matplotlib.colors import TwoSlopeNorm
 from matplotlib.legend import Legend
+from matplotlib.ticker import ScalarFormatter
 from astropy.stats import biweight_location, biweight_scale
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -523,6 +524,11 @@ def build_figure(
     # Plot data
     plot_pitch_scatter(df, ax_main, marker_map, filter_order, log_y)
     plot_roll_diagnostic(df, ax_roll, marker_map, filter_order, log_y)
+
+    # Format y-axis: use decimal notation instead of scientific (especially for log scale)
+    for ax in [ax_main, ax_roll]:
+        ax.yaxis.set_major_formatter(ScalarFormatter())
+        ax.yaxis.set_minor_formatter(ScalarFormatter())
 
     # Add program-agnostic title
     ax_main.set_title(
