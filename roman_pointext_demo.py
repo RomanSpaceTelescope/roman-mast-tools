@@ -750,9 +750,27 @@ def photometer_points(points_tbl, data_sub, err, bkgd, segm,
 
 # %%
 def photometer_extended(ext_tbl, data_sub, err, segm, bad_mask,
-                         detector, filter_name, zp_ab):
+                         detector, filter_name, zp_ab, segm_p=None):
+    """Kron photometry of the extended rows.
+
+    `ext_tbl` mixes rows from both detection passes, and each row's 'label'
+    belongs to its own pass's segmentation: 'pt' rows index `segm_p`, 'ext'
+    rows index `segm` (the pass-2 map). Pass `segm_p` so every row is
+    measured on the map its label came from; without it all labels are
+    looked up in `segm`, which silently photometers a different object for
+    every pass-1 row whose label number happens to exist in pass 2.
+    """
     if len(ext_tbl) == 0:
         return ext_tbl
+    if segm_p is not None and 'detected_in' in ext_tbl.colnames:
+        from_p = np.asarray(ext_tbl['detected_in']) == 'pt'
+        parts = [photometer_extended(ext_tbl[sel], data_sub, err, sg, bad_mask,
+                                     detector, filter_name, zp_ab)
+                 for sel, sg in ((from_p, segm_p), (~from_p, segm)) if sel.any()]
+        parts = [p for p in parts if len(p) > 0]
+        if not parts:
+            return Table()
+        return vstack(parts, metadata_conflicts='silent')
 
     from photutils.segmentation import SourceCatalog
 
@@ -1123,6 +1141,7 @@ def main(filepath=None, img=None):
         ext_tbl, bkgd['data_sub'], img['err'],
         segm_e if segm_e is not None else segm_p,
         bkgd['full_bad'], img['detector'], img['filter'], zp_ab,
+        segm_p=segm_p,
     )
 
     # 9. Curve of growth diagnostic (only worthwhile on point sources)
