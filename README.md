@@ -385,6 +385,23 @@ roman-phot --uri-file my_exposure.txt --bkg-mosaic --image-mosaic
 roman-phot --remake-mosaics r0103900004001001007_0001/mosaic_data.npz
 ```
 
+### Processing parameters
+
+The defaults are Maxime Rizzo's notebook settings (`DEFAULT_PHOT_PARAMS` in
+`roman_phot.py`). `roman-phot-batch` and the `slurm/` scripts use the same
+parser, so batch runs get these unless you pass a flag.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--fwhm N` | 1.5 | PSF FWHM in pixels |
+| `--det-sigma N` | 10.0 | Detection threshold for point sources (σ) |
+| `--det-sigma-extended N` | 3.0 | Detection threshold for extended sources (σ) |
+| `--max-ellipticity N` | 0.30 | Max ellipticity to classify as a point source |
+| `--aper N` | 2.5 | Aperture radius (× FWHM) |
+| `--annulus-inner N` | 10.0 | Sky annulus inner radius (× FWHM) |
+| `--annulus-outer N` | 15.0 | Sky annulus outer radius (× FWHM) |
+| `--snr-threshold N` | 5.0 | Minimum SNR to keep a point source (0 = off) |
+
 ### Outputs
 
 All outputs land in `{visit_id}_{exposure_num}/`:

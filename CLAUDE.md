@@ -11,6 +11,7 @@ Only read files I specify, and if you feel you need to read another file ALWAYS 
 - `roman_telem_plot.py` — plotting helpers (`plot_telemetry`, `plot_mnemonics`, `plot_grouped`) that consume long-format DataFrames (one row per mnemonic/time/value) with a `mnemonic` column.
 - `mast_eng_db_query.py` — original standalone module `roman_telem.py` was based on; largely superseded by the inlined copy but still used elsewhere (check before assuming it's dead).
 - `roman_mast.py`, `roman_fits.py`, `roman_metadata.py`, `roman_view_sca.py`, `roman_phot.py`, `photometry.py` — MAST/FITS access, metadata, SCA visualization, and photometry tools (separate CLI entry points, see `pyproject.toml`).
+- `roman_phot_batch.py` + `slurm/` — runs `roman-phot` over many exposures as a SLURM job array (`plan` → `run` → `report`, plus `warm-cache`); `slurm/README.md` covers setup, sizing and profiling. Per-exposure timing lands in `{exp_label}_timing.json`; `roman-phot --profile DIR` writes cProfile files per SCA.
 - `*.yaml` (e.g. `tlm_groups.yaml`) — telemetry "plot groups" config files (see schema below).
 
 ## Telemetry plot-groups YAML schema

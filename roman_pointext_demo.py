@@ -109,6 +109,10 @@ DET_NSIGMA_POINT    = 5.0
 DET_NSIGMA_EXTENDED = 3.0     # Lower threshold for low-surface-brightness
 NPIX_MIN_POINT      = 5
 NPIX_MIN_EXTENDED   = 15      # Extended sources should cover more pixels
+DEBLEND_NLEVELS     = 32      # deblend_sources multi-threshold levels (pass 1)
+DEBLEND_MAX_AREA    = 100_000 # px; larger pass-1 segments are not deblended
+                              # (crowded blends / bright halos: deblend cost
+                              # is quadratic in area). 0 = no cap.
 
 # Aperture photometry (point sources)
 AP_RADIUS_FWHM      = 2.5
@@ -137,8 +141,8 @@ MATCH_RADIUS_PIX    = 2.0
 _INTERACTIVE = False
 
 # Output
-OUTPUT_DIR = Path("pointext_outputs")
-OUTPUT_DIR.mkdir(exist_ok=True)
+OUTPUT_DIR = Path("pointext_outputs")   # created by main(), not at import:
+                                        # roman_phot workers import this module
 
 # %% [markdown]
 # ## Load a Roman L2 image
@@ -347,7 +351,8 @@ def build_masks_and_background(img):
         box_size=128, filter_size=5, n_iterations=2,
         bkg_estimator='sextractor',
     )
-    data_sub = img['data'] - bkg.background
+    bkg_map = bkg.background  # photutils re-interpolates on every access
+    data_sub = img['data'] - bkg_map
     rms_med = float(np.median(bkg_rms))
 
     sat_mask, sat_info = build_saturation_mask(
@@ -358,7 +363,7 @@ def build_masks_and_background(img):
     return {
         'data_sub': data_sub, 'bkg_rms': bkg_rms, 'rms_med': rms_med,
         'bad_mask': bad_mask, 'sat_mask': sat_mask, 'full_bad': full_bad,
-        'bkg_level_med': float(np.median(bkg.background)),
+        'bkg_level_med': float(np.median(bkg_map)),
         'sat_info': sat_info,
     }
 
@@ -378,7 +383,8 @@ def two_pass_detection(bkgd, err):
         bad_mask=bkgd['full_bad'],
         detection_nsigma=DET_NSIGMA_POINT,
         npixels=NPIX_MIN_POINT,
-        deblend=True, deblend_nlevels=32, deblend_contrast=0.001,
+        deblend=True, deblend_nlevels=DEBLEND_NLEVELS, deblend_contrast=0.001,
+        deblend_max_area=DEBLEND_MAX_AREA,
         kernel_fwhm=FWHM_POINT_PIX,
         error=err,
     )
@@ -420,12 +426,20 @@ def merge_passes(src_p, src_e, match_radius=MATCH_RADIUS_PIX):
     xe = np.asarray(src_e['x_centroid'])
     ye = np.asarray(src_e['y_centroid'])
 
-    # For each ext source, find nearest pt source
+    # For each ext source, find nearest pt source. KD-tree instead of an
+    # O(Np*Ne) Python loop (seconds at 40k x 20k); the nearest candidate's
+    # squared distance is recomputed with the original formula, so the
+    # match decisions are unchanged.
+    from scipy.spatial import cKDTree
     matched_ext = np.zeros(len(src_e), dtype=bool)
-    for j in range(len(src_e)):
-        d2 = (xp - xe[j])**2 + (yp - ye[j])**2
-        if d2.min() <= match_radius**2:
-            matched_ext[j] = True
+    ok_p = np.isfinite(xp) & np.isfinite(yp)
+    ok_e = np.isfinite(xe) & np.isfinite(ye)
+    if ok_p.any() and ok_e.any():
+        xpf, ypf = xp[ok_p], yp[ok_p]
+        _, nn = cKDTree(np.column_stack([xpf, ypf])).query(
+            np.column_stack([xe[ok_e], ye[ok_e]]), k=1)
+        d2 = (xpf[nn] - xe[ok_e])**2 + (ypf[nn] - ye[ok_e])**2
+        matched_ext[ok_e] = d2 <= match_radius**2
 
     # Start with all point-pass sources
     merged = src_p.copy()
@@ -531,12 +545,13 @@ def compute_morphology(merged, data_sub, bad_mask, fwhm_pix=FWHM_POINT_PIX):
     ann_in = max(ann_in, core_r + 0.5)
     ann_out = max(ann_out, ann_in + 2.0)
 
-    ap_core = CircularAperture(positions, r=core_r)
-    ap_ring = CircularAnnulus(positions, r_in=ann_in, r_out=ann_out)
-    stat_core = ApertureStats(data_sub, ap_core, mask=bad_mask)
-    stat_ring = ApertureStats(data_sub, ap_ring, mask=bad_mask)
-    mean_core = np.asarray(stat_core.mean).astype(float)
-    mean_ring = np.asarray(stat_ring.mean).astype(float)
+    # Chunked: one ApertureStats over 30k+ sources holds every cutout at once.
+    mean_core = rp.aperture_stats_chunked(
+        data_sub, lambda p: CircularAperture(p, r=core_r), positions,
+        ('mean',), mask=bad_mask)['mean']
+    mean_ring = rp.aperture_stats_chunked(
+        data_sub, lambda p: CircularAnnulus(p, r_in=ann_in, r_out=ann_out), positions,
+        ('mean',), mask=bad_mask)['mean']
     # Concentration = log10(mean_core / mean_ring). For a Roman/WFI point
     # source this is ~0.5-1.0; for a smooth extended source it is ~0-0.2.
     with np.errstate(divide='ignore', invalid='ignore'):
@@ -750,7 +765,16 @@ def photometer_extended(ext_tbl, data_sub, err, segm, bad_mask,
     cat = _make_source_catalog(
         data_sub, segm, error=err, mask=bad_mask,
     )
-    tbl = cat.to_table()
+    # Subset before to_table so Kron photometry runs only on the extended
+    # labels, not every segment in the map. Same rows and columns as
+    # filtering the full table afterwards.
+    _select = getattr(cat, 'select_labels', None) or getattr(cat, 'get_labels', None)
+    if labels is not None and _select is not None:
+        present = np.intersect1d(labels, np.asarray(cat.labels))
+        cat = _select(present) if len(present) else None
+    tbl = cat.to_table() if cat is not None else Table()
+    if len(tbl) == 0:
+        return tbl
     if 'xcentroid' in tbl.colnames:
         tbl.rename_column('xcentroid', 'x_centroid')
     if 'ycentroid' in tbl.colnames:
@@ -1048,6 +1072,7 @@ def main(filepath=None, img=None):
         Pre-loaded image dict (from load_roman_l2 or user code). Use this
         to inject overrides for detector/filter/start_time.
     """
+    OUTPUT_DIR.mkdir(exist_ok=True)
     if img is None:
         img = load_roman_l2(filepath)
     print(f"[main] {img['source']}  {img['detector']}/{img['filter']}  "

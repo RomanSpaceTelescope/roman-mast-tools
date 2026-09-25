@@ -15,7 +15,7 @@ The user rewrote the stack **from scratch** on top of three clean modules plus o
 - **`roman_fits.py`** — output layer. Streams into local FITS files or into a running DS9 as a WCS mosaic. Imports from `roman_mast` and lazily from `roman_metadata`.
 - **`roman_metadata.py`** — metadata layer. Flattens datamodel `meta` trees to CSV; own CLI for bulk export. Imports `stream_materialized` from `roman_fits`. Public surface: `flatten_metadata`, `extract_row`, `extract_rows`, `write_csv`, `write_metadata_csv`, `export_csv`.
 - **`roman_view_sca.py`** — single-SCA viewer CLI. Streams one ASDF file from anonymous S3, displays in DS9 or matplotlib with H4RG channel grid and DQ overlay. Optionally fits + subtracts a 2D polynomial background and plots full-scale residuals. See dedicated section below.
-- **`roman_phot.py`** — exposure-level aperture photometry. Fans out over all 18 SCAs in parallel via `ThreadPoolExecutor`. Writes per-SCA and combined source CSV, per-SCA summary CSV, optional background mosaic PNG. Imports `stream_sca`, `run_aperture_photometry`, `parse_filename` from `roman_view_sca`. See dedicated section below.
+- **`roman_phot.py`** — exposure-level point+extended photometry. Fans SCAs out over a reusable process pool (workers stream their own SCA). Writes source/summary CSVs, mosaic PNGs, and `{exp_label}_timing.json`. `roman_phot_batch.py` runs it as a SLURM array. See the dedicated section below.
 
 If you extend metadata extraction, edit `roman_metadata.py`. Do NOT copy its helpers elsewhere.
 
@@ -328,26 +328,29 @@ Matplotlib: creates axes with WCS projection so ticks show RA/Dec. DQ overlaid a
 
 ## `roman_phot.py` — exposure-wide aperture photometry
 
-Fans out `run_aperture_photometry` over all SCAs of an exposure in parallel. Input is a plain-text file of S3 URIs (one full path per line, blank/`#` lines ignored).
+Fans the point+extended pipeline (`roman_pointext_demo` + `roman_photometry`) out over the SCAs of one or more exposures through **one long-lived spawn `ProcessPoolExecutor`** (`make_worker_pool`), reused across exposures. Worker count = `--workers`, else `SLURM_CPUS_PER_TASK` / CPU affinity, capped by `--mem-per-worker` under SLURM and at 18. BLAS/OpenMP threads are pinned to 1 per worker.
 
-**Key functions:**
+Three input paths share one per-SCA core (`_phot_sca_core`), so they produce identical catalogs:
 
-- `phot_one_sca(uri, filename, *, phot_kwargs, bkg_kwargs=None, _SourcePhotometry=None)` -- stream one SCA, run photometry, optionally compute background map. Returns a dict: `{sca, detector, table, stats, sp, bkg_map}`.
-- `background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5, dilate_radius=20, bkg_poly_degree=3, data_sub=None)` -- source-masked superpixel background map. If `data_sub` is supplied (from `stats['data_sub']`), skips the polynomial refit. Source mask built via `photutils.segmentation.detect_sources` + `scipy.ndimage.binary_dilation`.
-- `phot_exposure(uri_filename_pairs, *, phot_kwargs, bkg_kwargs, max_workers=8)` -- parallel fan-out. Loads `roman_lolo.SourcePhotometry` once and shares it across workers. Returns sorted-by-SCA list of result dicts.
-- `build_summary(results)` -- per-SCA summary Table (bkg stats + SNR range + aperture params).
-- `make_bkg_mosaic_png(sca_maps, out_path, ...)` -- renders the 18-SCA background residual map in focal-plane mm coordinates (from `_WFI_SCA_LAYOUT`). Diverging RdBu_r colormap, dark background, SCA labels.
+- `--uri-file` (S3/local) → `phot_one_sca` streams in the worker via `roman_view_sca.stream_sca`.
+- MAST (default) → `phot_one_sca_mast`: **each worker streams its own SCA** with its own `MastMissions` (`roman_mast.connect()`, token from env), with retry/backoff on the opaque fsspec `FileNotFoundError`. There are no arrays in the main process and no 60 s URL race.
+- MAST `--prefetch` → the old flow: `stream_materialized` in the main process, then `phot_one_sca_from_arrays`.
 
-**CLI usage:**
-```bash
-python roman_phot.py --uri-file my_exposure.txt
-python roman_phot.py --uri-file my_exposure.txt \
-    --out sources.csv --summary-out summary.csv \
-    --fwhm 1.5 --det-sigma 10 --snr-threshold 5
-python roman_phot.py --uri-file my_exposure.txt --bkg-mosaic
-```
+Outputs are unchanged, plus `{exp_label}_timing.json` (per-SCA stage wall/CPU/peak RSS, written last, so it doubles as the "done" marker). PNG renders (overlays, mosaics, histograms) run as pool tasks and overlap with the next exposure. `--profile DIR` writes one cProfile `.prof` per SCA and one for the main process.
 
-**Focal-plane layout:** `_WFI_SCA_LAYOUT = {sca: (x_mm, y_mm, rot_deg)}` — 18-SCA focal-plane positions in mm. `rot_deg=180` means the SCA is flipped relative to focal-plane axes (same convention as `_SCA_ROTATION` in `roman_view_sca`). Used for the background mosaic PNG.
+Many exposures / SLURM: `roman_phot_batch.py` (`plan` / `run` / `report` / `warm-cache`) plus `slurm/` scripts. See `slurm/README.md`.
+
+Traps found while profiling (2026-09):
+
+- **photutils 3.0 removed `ApertureStats.npixels`.** The annulus-background code swallowed the AttributeError and zeroed every local background. Use `center_aper_area`.
+- **`ApertureStats` is memory-bound.** With `sigma_clip` it materializes every cutout for all sources at once (~80 KB per annulus). A crowded SCA (40k+ sources) OOMs. Use `roman_photometry.annulus_sigclip_stats` (vectorized, chunked, identical results) or `aperture_stats_chunked`.
+- **roman_datamodels `ImageModel` can't be weak-referenced.** `roman_fits.attach_sip_wcs` keys its WeakKeyDictionary on `dm._asdf` instead.
+- **`roman_pointext_demo` imports `roman_photometry` names by value.** Monkeypatches must target `roman_pointext_demo.<name>` (this is how `--no-stpsf` was silently ignored).
+- **Units:** the L2 `err` array is DN/s like `data`. When data are converted to MJy/sr, `err` must be scaled by the same factor.
+
+Knobs that change results (opt-in): `--share-bkg` (reuse the photometry background for the mosaics), `--deblend-nlevels` (fewer is faster), `--synth-err` (the old MAST-path error model).
+
+**Focal-plane layout:** `_WFI_SCA_LAYOUT = {sca: (x_mm, y_mm, rot_deg)}` — 18-SCA focal-plane positions in mm, used for the mosaic PNGs.
 
 ## What's deliberately deferred
 
