@@ -553,6 +553,7 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
             ext_tbl, bkgd['data_sub'], err,
             segm_e if segm_e is not None else segm_p,
             bkgd['full_bad'], detector, filter_name, zp_ab,
+            segm_p=segm_p,
         )
 
     diag['n_point_final']    = len(pts_phot)
