@@ -572,7 +572,11 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
     """Photometry + background maps on one SCA's arrays (any input path).
 
     Shared by the S3/local, pre-fetched-array and in-worker MAST paths so they
-    can't drift apart. Returns the per-SCA result dict, or None on failure.
+    can't drift apart. Returns the per-SCA result dict.
+
+    Photometry, the background maps and the image thumbnails are independent:
+    if one fails the others are still returned, and the failure is recorded in
+    the result's 'stage_errors' list (written to errors.json by the caller).
     """
     data_dn = data  # keep DN/s copy for background maps
     if use_mjy and conversion_megajanskys is not None:
@@ -593,13 +597,29 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
         print(f'[roman_phot] SCA {sca_num:02d}: --bkg-only — skipping photometry',
               file=sys.stderr)
 
-    bkg_model = None
-    if _is_spectroscopic or _bkg_only:
+    def _no_phot():
         from astropy.table import Table
-        pts_phot = Table()
-        ext_phot = Table()
-        diag = {'bkg_level': float('nan'), 'bkg_rms_median': float('nan'),
-                'n_point_final': 0, 'n_extended_final': 0, 'zp_ab_used': float('nan')}
+        return Table(), Table(), {
+            'bkg_level': float('nan'), 'bkg_rms_median': float('nan'),
+            'n_point_final': 0, 'n_extended_final': 0, 'zp_ab_used': float('nan')}
+
+    # Failures of the photometry / background-map stages. They no longer drop
+    # the SCA: --quiet sends worker stderr to /dev/null, so the caller writes
+    # these to errors.json instead.
+    stage_errors = []
+
+    def _record(stage, exc, label):
+        import traceback as _tb
+        stage_errors.append({'stage': stage,
+                             'error': f'{type(exc).__name__}: {exc}',
+                             'traceback': _tb.format_exc()})
+        print(f'[roman_phot] WARNING: {label} failed for SCA {sca_num}: {exc}',
+              file=sys.stderr)
+
+    bkg_model = None
+    phot_failed = False
+    if _is_spectroscopic or _bkg_only:
+        pts_phot, ext_phot, diag = _no_phot()
     else:
         try:
             if phot_kwargs.get('use_legacy'):
@@ -612,9 +632,11 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                 )
                 bkg_model = diag.pop('bkg_model', None)
         except Exception as exc:
-            print(f'[roman_phot] WARNING: photometry failed for SCA {sca_num}: {exc}',
-                  file=sys.stderr)
-            return None
+            # Keep going: the background maps and image thumbnails don't
+            # depend on the photometry, so the SCA still shows in the mosaics.
+            _record('photometry', exc, 'photometry')
+            phot_failed = True
+            pts_phot, ext_phot, diag = _no_phot()
 
     for tbl in (pts_phot, ext_phot):
         if tbl is not None and len(tbl) > 0:
@@ -624,7 +646,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
         _add_radec(pts_phot, wcs_hdr)
         _add_radec(ext_phot, wcs_hdr)
 
-    if not quiet and not _is_spectroscopic and not _bkg_only:
+    if not quiet and not _is_spectroscopic and not _bkg_only and not phot_failed:
         print(
             f'[roman_phot] SCA {sca_num:02d} ({detector}): '
             f'bkg={diag["bkg_level"]:.3g}  rms={diag["bkg_rms_median"]:.3g}  '
@@ -662,9 +684,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                 else:
                     bkg_map_fit, bkg_map_residual = _res
             except Exception as exc:
-                if not quiet:
-                    print(f'[roman_phot] WARNING: background map failed for SCA {sca_num}: {exc}',
-                          file=sys.stderr)
+                _record('bkg_map', exc, 'background map')
         if superpixel_full is not None:
             with _stage(timer, 'bkg_map_fine'):
                 try:
@@ -680,10 +700,8 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                         quiet=quiet,
                     )
                 except Exception as exc:
-                    if not quiet:
-                        print(f'[roman_phot] WARNING: full background map failed for '
-                              f'SCA {sca_num}: {exc}', file=sys.stderr)
-        if _bkg_only and bkg_map_fit is not None:
+                    _record('bkg_map_fine', exc, 'full background map')
+        if (_bkg_only or phot_failed) and bkg_map_fit is not None:
             finite = bkg_map_fit[np.isfinite(bkg_map_fit)]
             diag['bkg_level'] = float(np.median(finite)) if len(finite) > 0 else float('nan')
             if bkg_map_residual is not None:
@@ -708,6 +726,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
         'conversion_megajanskys': conversion_megajanskys,
         'wcs_hdr': wcs_hdr,
         'start_time': start_time,
+        'stage_errors': stage_errors,
     }
 
 
@@ -2078,7 +2097,7 @@ def _write_failures_json(failures, out_dir, exp_label=None, quiet=False):
         with open(path, 'w') as f:
             json.dump(failures, f, indent=2, default=str)
         if not quiet:
-            print(f'[roman_phot] {len(failures)} SCA failure(s) -> {path}', file=sys.stderr)
+            print(f'[roman_phot] {len(failures)} failure record(s) -> {path}', file=sys.stderr)
     except Exception as exc:
         print(f'[roman_phot] WARNING: could not write {path}: {exc}', file=sys.stderr)
 
@@ -2120,6 +2139,10 @@ def _run_sca_tasks(pool, tasks, *, out_dir, exp_label, quiet, pre_fail=(),
             res = None
         if res is not None:
             results[res['sca']] = res
+            # Partial failures (photometry or a background map): the SCA
+            # still goes into the mosaics, but errors.json says what's missing.
+            for err_rec in res.get('stage_errors') or ():
+                failures.append({**rec, **err_rec})
         elif not any(f['sca'] == sca_num for f in failures):
             # Worker returned None (logged its own warning). Record it.
             failures.append({**rec, 'stage': stage_name,
