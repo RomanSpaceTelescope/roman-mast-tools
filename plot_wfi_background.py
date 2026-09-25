@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""Plot mean background level vs pitch angle for Roman WFI observations.
+"""Plot background vs pitch and roll for Roman WFI observations.
 
 This script loads background measurements from specified programs (default:
-01020, 01022, 01043), aggregates them into a long-format DataFrame, and produces
-a three-panel visualization with roll-angle encoding:
+01020, 01022, 01043), computes robust statistics per SCA using biweight
+location, and produces a two-panel figure:
 
-  - Main panel: mean_bkg vs pitch, colored by roll (diverging from -15 to +15°)
-  - Right panel: mean_bkg vs roll, one series per filter
-  - Bottom panel: per-SCA bkg vs pitch, same roll encoding as main
+  - Left panel: background vs pitch (colored by filter, shaped by program)
+  - Right panel: background vs roll (same encoding; shows roll dependence)
+
+Background aggregation:
+  - Per-SCA: biweight_location (robust, ~95% efficient vs mean)
+  - Exposure-level: median across 18 SCAs
+  - Per-SCA scatter: biweight_scale (available in cache for diagnostics)
 
 Input directory layout:
   /path/to/program/LABEL_FILTER/LABEL_metadata.csv
   /path/to/program/LABEL_FILTER/LABEL_mosaic_data.npz
 
-Output: PNG file with three-panel gridspec figure.
+Output: PNG file with two-panel figure (14×6, log-y by default).
 
 Key assumptions:
   - Metadata CSV contains 'pitch_deg' and 'roll_deg' columns (first row used)
@@ -591,18 +595,6 @@ def build_figure(
         framealpha=0.95,
     )
 
-    # Add brief annotation about estimators
-    ax_main.text(
-        0.99,
-        0.01,
-        "biweight location per SCA · median across SCAs",
-        transform=ax_main.transAxes,
-        fontsize=7,
-        alpha=0.5,
-        ha="right",
-        va="bottom",
-        style="italic",
-    )
 
     fig.subplots_adjust(right=0.86)
 
