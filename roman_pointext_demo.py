@@ -105,7 +105,7 @@ def _make_source_catalog(data, segm, error=None, mask=None,
 # Detection
 FWHM_POINT_PIX      = 1.5     # Roman WFI PSF FWHM (pixels)
 FWHM_EXTENDED_PIX   = 4.5     # Smoothing kernel for extended pass (3x point)
-DET_NSIGMA_POINT    = 5.0
+DET_NSIGMA_POINT    = 10.0
 DET_NSIGMA_EXTENDED = 3.0     # Lower threshold for low-surface-brightness
 NPIX_MIN_POINT      = 5
 NPIX_MIN_EXTENDED   = 15      # Extended sources should cover more pixels
