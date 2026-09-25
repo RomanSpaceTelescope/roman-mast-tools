@@ -1,0 +1,570 @@
+#!/usr/bin/env python
+"""Run roman-phot over many exposures as a SLURM job array.
+
+Four subcommands, built for a plan → array → report cycle that can run
+unattended (see slurm/submit.sh):
+
+    # 1. Plan: find exposures (MAST query, URI list, or S3 prefix), drop the
+    #    ones already done or claimed by an unfinished run, write a manifest.
+    roman-phot-batch plan --manifest runs/X/manifest.jsonl --chunk 2 \\
+        --program 340 --days 2 -- --no-stpsf --bkg-superpixel 512
+
+    # 2. Run: one array task processes exposures [I*chunk, (I+1)*chunk).
+    roman-phot-batch run --manifest runs/X/manifest.jsonl --index $SLURM_ARRAY_TASK_ID
+
+    # 3. Report: aggregate every {exp_label}_timing.json into stage stats and
+    #    a run-level index (per-exposure outputs are untouched).
+    roman-phot-batch report --manifest runs/X/manifest.jsonl
+
+    # 4. Warm the shared STPSF aperture-correction cache once, up front.
+    roman-phot-batch warm-cache --filters F062,F087,F106,F129,F158,F184,F213,F146
+
+An exposure counts as done when its {exp_label}_timing.json exists (written
+after every output, so a killed task leaves it absent and the exposure is
+re-planned next cycle). With --no-timing, {exp_label}_summary.csv is used.
+"""
+
+import argparse
+import dataclasses
+import glob
+import json
+import math
+import os
+import sys
+import time
+
+import numpy as np
+
+import roman_phot
+
+
+# ---------------------------------------------------------------------------
+# Manifest I/O
+# ---------------------------------------------------------------------------
+
+def _jsonable(v):
+    if v is None or isinstance(v, (str, bool, int)):
+        return v
+    if isinstance(v, float):
+        return v if math.isfinite(v) else None
+    if isinstance(v, (np.integer,)):
+        return int(v)
+    if isinstance(v, (np.floating,)):
+        return _jsonable(float(v))
+    if isinstance(v, (list, tuple)):
+        return [_jsonable(x) for x in v]
+    if getattr(v, 'mask', False) is True:     # masked MAST cell
+        return None
+    try:
+        return _jsonable(float(v))
+    except (TypeError, ValueError):
+        return str(v)
+
+
+def _exposure_to_dict(exp):
+    return {k: _jsonable(v) for k, v in dataclasses.asdict(exp).items()}
+
+
+def _exposure_from_dict(d):
+    from roman_mast import Exposure
+    fields = {f.name for f in dataclasses.fields(Exposure)}
+    return Exposure(**{k: v for k, v in d.items() if k in fields})
+
+
+def write_manifest(path, header, items):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        f.write(json.dumps({'type': 'header', **header}) + '\n')
+        for it in items:
+            f.write(json.dumps({'type': 'exposure', **it}) + '\n')
+    os.replace(tmp, path)
+
+
+def read_manifest(path):
+    header, items = None, []
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            if rec.pop('type') == 'header':
+                header = rec
+            else:
+                items.append(rec)
+    if header is None:
+        raise ValueError(f'{path}: no header line')
+    return header, items
+
+
+def _job_from_item(item):
+    if 'mast' in item:
+        return roman_phot.ExposureJob(exp=_exposure_from_dict(item['mast']))
+    return roman_phot.ExposureJob(pairs=[tuple(p) for p in item['uri_pairs']])
+
+
+def _done_marker(out_dir, exp_label, timing=True):
+    name = f'{exp_label}_timing.json' if timing else f'{exp_label}_summary.csv'
+    return os.path.join(out_dir, name)
+
+
+def is_done(job, output_root, timing=True):
+    out_dir, exp_label = roman_phot.exposure_output_dir(job, output_root)
+    return os.path.exists(_done_marker(out_dir, exp_label, timing))
+
+
+# ---------------------------------------------------------------------------
+# plan
+# ---------------------------------------------------------------------------
+
+def _group_uri_pairs(pairs):
+    """Group (uri, filename) pairs into exposures by (visit_id, exposure_num)."""
+    groups = {}
+    for uri, fn in pairs:
+        try:
+            meta = roman_phot.parse_filename(fn)
+        except (IndexError, ValueError):
+            print(f'[batch] WARNING: skipping unparseable filename {fn!r}', file=sys.stderr)
+            continue
+        groups.setdefault((meta['visit_id'], meta['exposure_num']), []).append((uri, fn))
+    return [sorted(v, key=lambda p: roman_phot.parse_filename(p[1])['sca_num'])
+            for _, v in sorted(groups.items())]
+
+
+def _list_s3_prefix(prefix, pattern='*_cal.asdf'):
+    import s3fs
+    fs = s3fs.S3FileSystem(anon=True)
+    base = prefix.rstrip('/')
+    paths = fs.glob(f'{base.replace("s3://", "")}/{pattern}')
+    pairs = []
+    for p in sorted(paths):
+        d, fn = p.rsplit('/', 1)
+        pairs.append((f's3://{d}', fn))
+    return pairs
+
+
+def _claimed_labels(runs_root, this_manifest, stale_hours):
+    """exp_labels in manifests of runs that haven't finished (no report.done).
+
+    Keeps overlapping cron cycles from double-submitting exposures that are
+    still queued or running. Claims older than `stale_hours` are ignored so a
+    run that died without reporting doesn't block its exposures forever.
+    """
+    claimed = set()
+    if not runs_root or not os.path.isdir(runs_root):
+        return claimed
+    now = time.time()
+    for m in glob.glob(os.path.join(runs_root, '*', 'manifest.jsonl')):
+        if os.path.abspath(m) == os.path.abspath(this_manifest):
+            continue
+        run_dir = os.path.dirname(m)
+        if os.path.exists(os.path.join(run_dir, 'report.done')):
+            continue
+        if stale_hours and now - os.path.getmtime(m) > stale_hours * 3600:
+            continue
+        try:
+            _, items = read_manifest(m)
+        except (OSError, ValueError):
+            continue
+        claimed.update(it['exp_label'] for it in items)
+    return claimed
+
+
+def cmd_plan(argv):
+    from roman_mast import add_list_data_args
+
+    if '--' in argv:
+        i = argv.index('--')
+        argv, phot_args = argv[:i], argv[i + 1:]
+    else:
+        phot_args = []
+
+    ap = argparse.ArgumentParser(
+        prog='roman-phot-batch plan',
+        description='Write a manifest of exposures still to process. roman-phot '
+                    'options (tuning, --no-stpsf, ...) go after "--".')
+    add_list_data_args(ap)
+    ap.add_argument('--exposures', default=None, metavar='SPEC',
+                    help='Filename exposure numbers to keep (MAST mode), e.g. 1-4.')
+    src = ap.add_argument_group('non-MAST inputs')
+    src.add_argument('--uri-list', metavar='FILE',
+                     help='Text file of S3/local URIs for many exposures (one per line).')
+    src.add_argument('--s3-prefix', metavar='S3URI',
+                     help='List *_cal.asdf under this anonymous S3 prefix.')
+    ap.add_argument('--manifest', required=True, help='Output manifest (.jsonl).')
+    ap.add_argument('--output-root', default=None,
+                    help='Where roman-phot writes outputs (default: from --config / '
+                         '~/config.ini / ./config.ini, as roman-phot does).')
+    ap.add_argument('--chunk', type=int, default=1,
+                    help='Exposures per array task (default 1). Larger chunks '
+                         'amortize worker start-up + auth; aim for 10-60 min tasks.')
+    ap.add_argument('--include-done', action='store_true',
+                    help='Re-plan exposures whose outputs are already complete.')
+    ap.add_argument('--runs-root', default=None,
+                    help='Skip exposures claimed by unfinished runs under this dir '
+                         '(default: parent of the manifest\'s run dir).')
+    ap.add_argument('--stale-hours', type=float, default=24.0,
+                    help='Ignore claims from unfinished runs older than this (default 24).')
+    ap.add_argument('--limit', type=int, default=None,
+                    help='Plan at most this many exposures (oldest first).')
+    args = ap.parse_args(argv)
+
+    # Validate the roman-phot options now, not inside 500 array tasks.
+    phot_ns = roman_phot.build_parser().parse_args(phot_args)
+    phot_ns.quiet = getattr(phot_ns, 'quiet', False)
+    if args.output_root:
+        output_root = os.path.abspath(os.path.expandvars(os.path.expanduser(args.output_root)))
+    else:
+        output_root = roman_phot._resolve_output_root(phot_ns)
+    timing = not phot_ns.no_timing
+
+    if args.uri_list or args.s3_prefix:
+        mode = 'uri'
+        pairs = (roman_phot.load_uri_file(args.uri_list) if args.uri_list
+                 else _list_s3_prefix(args.s3_prefix))
+        if phot_ns.scas:
+            # MAST jobs apply --scas in the worker; URI jobs carry explicit
+            # pairs, so filter them here.
+            from roman_mast import parse_int_spec
+            wanted = set(parse_int_spec(phot_ns.scas))
+            pairs = [(u, f) for u, f in pairs
+                     if roman_phot.parse_filename(f)['sca_num'] in wanted]
+        jobs = [roman_phot.ExposureJob(pairs=g) for g in _group_uri_pairs(pairs)]
+    else:
+        if not roman_phot.has_mast_filter(args) and args.days is None and args.start_date is None:
+            sys.exit('[batch] ERROR: give MAST filters (--program/--days/...), '
+                     '--uri-list, or --s3-prefix')
+        from roman_mast import list_data_from_args
+        mode = 'mast'
+        args.sca_only = True
+        res = list_data_from_args(args)
+        jobs = [roman_phot.ExposureJob(exp=e) for e in roman_phot.select_exposures(res, args)]
+
+    runs_root = args.runs_root or os.path.dirname(os.path.dirname(os.path.abspath(args.manifest)))
+    claimed = _claimed_labels(runs_root, args.manifest, args.stale_hours)
+
+    items, n_done, n_claimed = [], 0, 0
+    for job in jobs:
+        _, exp_label = roman_phot.exposure_output_dir(job, output_root)
+        if not args.include_done and is_done(job, output_root, timing):
+            n_done += 1
+            continue
+        if exp_label in claimed:
+            n_claimed += 1
+            continue
+        item = {'exp_label': exp_label}
+        if job.exp is not None:
+            item['mast'] = _exposure_to_dict(job.exp)
+        else:
+            item['uri_pairs'] = [list(p) for p in job.pairs]
+        items.append(item)
+        if args.limit and len(items) >= args.limit:
+            break
+
+    n_tasks = math.ceil(len(items) / max(1, args.chunk)) if items else 0
+    header = {
+        'created_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        'mode': mode,
+        'output_root': output_root,
+        'server': getattr(args, 'server', None),
+        'chunk': max(1, args.chunk),
+        'n_tasks': n_tasks,
+        'phot_args': phot_args,
+    }
+    write_manifest(args.manifest, header, items)
+    print(f'[batch] {len(jobs)} exposure(s) found: {len(items)} to run, {n_done} already '
+          f'done, {n_claimed} claimed by unfinished runs -> {args.manifest}', file=sys.stderr)
+    if n_tasks:
+        print(f'[batch] submit with: --array=0-{n_tasks - 1}  (chunk={header["chunk"]})',
+              file=sys.stderr)
+    # Last stdout line is machine-readable for submit.sh.
+    print(n_tasks)
+
+
+# ---------------------------------------------------------------------------
+# run
+# ---------------------------------------------------------------------------
+
+def cmd_run(argv):
+    ap = argparse.ArgumentParser(prog='roman-phot-batch run',
+                                 description='Process one array task\'s slice of a manifest.')
+    ap.add_argument('--manifest', required=True)
+    ap.add_argument('--index', type=int,
+                    default=int(os.environ.get('SLURM_ARRAY_TASK_ID', '0')),
+                    help='Array task index (default: $SLURM_ARRAY_TASK_ID).')
+    ap.add_argument('--chunk', type=int, default=None,
+                    help='Override the manifest\'s exposures-per-task.')
+    ap.add_argument('--force', action='store_true',
+                    help='Re-run exposures even if their outputs are complete.')
+    args = ap.parse_args(argv)
+
+    header, items = read_manifest(args.manifest)
+    chunk = args.chunk or header.get('chunk', 1)
+    mine = items[args.index * chunk:(args.index + 1) * chunk]
+    phot_args = roman_phot.build_parser().parse_args(header.get('phot_args', []))
+    roman_phot._setup_quiet(phot_args)
+    if header.get('server') and not getattr(phot_args, 'server', None):
+        phot_args.server = header['server']
+    output_root = header['output_root']
+    timing = not phot_args.no_timing
+
+    jobs, skipped = [], []
+    for it in mine:
+        job = _job_from_item(it)
+        if not args.force and is_done(job, output_root, timing):
+            skipped.append(it['exp_label'])
+        else:
+            jobs.append((it['exp_label'], job))
+
+    t0 = time.time()
+    failed = []
+    if jobs:
+        missions = None
+        if phot_args.prefetch and header.get('mode') == 'mast':
+            from roman_mast import connect
+            missions = connect(server=phot_args.server)
+        failed = roman_phot.run_exposures(phot_args, [j for _, j in jobs],
+                                          output_root=output_root, missions=missions)
+    status = {
+        'index': args.index,
+        'finished_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        'wall_s': round(time.time() - t0, 1),
+        'host': roman_phot._host_info(roman_phot.resolve_workers(phot_args.workers,
+                                                                 phot_args.mem_per_worker)),
+        'done': [label for label, _ in jobs if label not in failed],
+        'failed': failed,
+        'skipped_already_done': skipped,
+    }
+    status_dir = os.path.join(os.path.dirname(os.path.abspath(args.manifest)), 'status')
+    os.makedirs(status_dir, exist_ok=True)
+    with open(os.path.join(status_dir, f'task_{args.index:05d}.json'), 'w') as f:
+        json.dump(status, f, indent=1)
+    print(f'[batch] task {args.index}: {len(status["done"])} done, {len(failed)} failed, '
+          f'{len(skipped)} skipped in {status["wall_s"]}s', file=sys.stderr)
+    if failed:
+        sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# report
+# ---------------------------------------------------------------------------
+
+def _percentiles(vals):
+    a = np.asarray(vals, dtype=float)
+    return {'n': int(a.size), 'total_s': round(float(a.sum()), 1),
+            'p50_s': round(float(np.percentile(a, 50)), 2),
+            'p90_s': round(float(np.percentile(a, 90)), 2),
+            'max_s': round(float(a.max()), 2)}
+
+
+def _write_csv(path, rows):
+    import csv
+    if not rows:
+        return
+    cols = list(dict.fromkeys(k for r in rows for k in r))
+    with open(path, 'w', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: ('' if r.get(k) is None else r.get(k)) for k in cols})
+
+
+def build_report(timing_paths):
+    """Aggregate timing JSONs → (stage_rows, exposure_rows, text summary)."""
+    sca_stage, main_stage, render = {}, {}, {}
+    exp_rows = []
+    sca_total, main_total = [], []
+    for path in timing_paths:
+        try:
+            with open(path) as f:
+                d = json.load(f)
+        except (OSError, ValueError) as exc:
+            print(f'[batch] WARNING: skipping {path}: {exc}', file=sys.stderr)
+            continue
+        scas = d.get('scas', [])
+        for s in scas:
+            sca_total.append(s['total_wall_s'])
+            for st in s['stages']:
+                sca_stage.setdefault(st['stage'], []).append(st['wall_s'])
+        for st in d['main']['stages']:
+            main_stage.setdefault(st['stage'], []).append(st['wall_s'])
+        for r in d.get('renders', []):
+            render.setdefault(r['task'].split('_sca')[0], []).append(r['wall_s'])
+        main_total.append(d['main']['total_wall_s'])
+        host = d.get('host', {})
+        exp_rows.append({
+            'exp_label': d['exp_label'],
+            'written_utc': d.get('written_utc'),
+            'wall_s': d['main']['total_wall_s'],
+            'n_scas': len(scas),
+            'sca_wall_sum_s': round(sum(s['total_wall_s'] for s in scas), 1),
+            'sca_wall_max_s': max((s['total_wall_s'] for s in scas), default=None),
+            'peak_rss_mb_max': max((s.get('peak_rss_mb', 0) for s in scas), default=None),
+            'n_point': sum(s.get('n_point', 0) for s in scas),
+            'n_extended': sum(s.get('n_extended', 0) for s in scas),
+            'workers': host.get('workers'),
+            'hostname': host.get('hostname'),
+            'slurm_job_id': host.get('slurm_job_id'),
+            'slurm_array_task_id': host.get('slurm_array_task_id'),
+            'render_errors': len(d.get('render_errors', [])),
+        })
+
+    stage_rows = []
+    sca_sum = sum(sca_total) or 1.0
+    for level, table in (('sca', sca_stage), ('exposure', main_stage), ('render', render)):
+        for name, vals in sorted(table.items(), key=lambda kv: -sum(kv[1])):
+            row = {'level': level, 'stage': name, **_percentiles(vals)}
+            if level == 'sca' and not name.startswith('stream.'):
+                row['share_of_sca_time'] = round(sum(vals) / sca_sum, 3)
+            stage_rows.append(row)
+
+    lines = []
+    if exp_rows:
+        n_sca = sum(r['n_scas'] for r in exp_rows)
+        lines.append(f'{len(exp_rows)} exposure(s), {n_sca} SCA(s)')
+        lines.append(f'exposure wall   p50={np.median(main_total):.1f}s  '
+                     f'max={max(main_total):.1f}s')
+        if sca_total:
+            lines.append(f'SCA wall        p50={np.median(sca_total):.1f}s  '
+                         f'p90={np.percentile(sca_total, 90):.1f}s  max={max(sca_total):.1f}s  '
+                         f'-> {3600.0 / np.median(sca_total):.0f} SCA/hour/worker')
+        lines.append('')
+        lines.append(f'{"per-SCA stage":24s} {"share":>6s} {"p50":>8s} {"p90":>8s} {"max":>8s}')
+        for r in stage_rows:
+            if r['level'] == 'sca':
+                share = f'{100 * r["share_of_sca_time"]:5.1f}%' if 'share_of_sca_time' in r else '     -'
+                lines.append(f'{r["stage"]:24s} {share:>6s} {r["p50_s"]:8.2f} '
+                             f'{r["p90_s"]:8.2f} {r["max_s"]:8.2f}')
+    return stage_rows, exp_rows, '\n'.join(lines)
+
+
+def _run_index(labels, output_root):
+    """Concatenate per-exposure summary + metadata CSVs into one index."""
+    import csv
+    rows = []
+    for label in labels:
+        matches = glob.glob(os.path.join(output_root, '*', label, f'{label}_summary.csv'))
+        if not matches:
+            continue
+        d = os.path.dirname(matches[0])
+        meta = {}
+        mpath = os.path.join(d, f'{label}_metadata.csv')
+        if os.path.exists(mpath):
+            with open(mpath) as f:
+                meta = next(csv.DictReader(f), {}) or {}
+        with open(matches[0]) as f:
+            for r in csv.DictReader(f):
+                rows.append({'exp_label': label, **r,
+                             **{k: v for k, v in meta.items() if k != 'exp_label'}})
+    return rows
+
+
+def cmd_report(argv):
+    ap = argparse.ArgumentParser(prog='roman-phot-batch report',
+                                 description='Aggregate timing JSONs into stage statistics.')
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument('--manifest', help='Report on this run\'s exposures; writes into its dir '
+                                      'and marks the run finished (report.done).')
+    g.add_argument('--output-root', help='Report on every *_timing.json under this dir.')
+    ap.add_argument('--out-dir', default=None, help='Where to write the report CSVs.')
+    args = ap.parse_args(argv)
+
+    if args.manifest:
+        header, items = read_manifest(args.manifest)
+        output_root = header['output_root']
+        labels = [it['exp_label'] for it in items]
+        paths = []
+        for label in labels:
+            paths += glob.glob(os.path.join(output_root, '*', label, f'{label}_timing.json'))
+        out_dir = args.out_dir or os.path.dirname(os.path.abspath(args.manifest))
+    else:
+        output_root = args.output_root
+        paths = sorted(glob.glob(os.path.join(output_root, '*', '*', '*_timing.json')))
+        labels = [os.path.basename(p)[:-len('_timing.json')] for p in paths]
+        out_dir = args.out_dir or output_root
+
+    stage_rows, exp_rows, text = build_report(paths)
+    os.makedirs(out_dir, exist_ok=True)
+    _write_csv(os.path.join(out_dir, 'timing_stages.csv'), stage_rows)
+    _write_csv(os.path.join(out_dir, 'timing_exposures.csv'), exp_rows)
+    _write_csv(os.path.join(out_dir, 'run_summary.csv'), _run_index(labels, output_root))
+
+    if args.manifest:
+        statuses = []
+        for p in sorted(glob.glob(os.path.join(out_dir, 'status', 'task_*.json'))):
+            with open(p) as f:
+                statuses.append(json.load(f))
+        failed = sorted({l for s in statuses for l in s.get('failed', [])})
+        missing = sorted(set(labels) - {r['exp_label'] for r in exp_rows})
+        text += (f'\n\nmanifest: {len(labels)} exposure(s); {len(exp_rows)} with timing; '
+                 f'{len(failed)} failed; {len(missing)} missing (killed/never ran)')
+        if missing:
+            text += '\n  missing: ' + ', '.join(missing[:20]) + (' ...' if len(missing) > 20 else '')
+        with open(os.path.join(out_dir, 'report.done'), 'w') as f:
+            f.write(time.strftime('%Y-%m-%dT%H:%M:%SZ\n', time.gmtime()))
+
+    with open(os.path.join(out_dir, 'timing_report.txt'), 'w') as f:
+        f.write(text + '\n')
+    print(text)
+
+
+# ---------------------------------------------------------------------------
+# warm-cache
+# ---------------------------------------------------------------------------
+
+def _warm_one(filt, sca, r_ap):
+    import roman_photometry as rp
+    t0 = time.perf_counter()
+    rp.make_aperture_correction(filt, f'WFI{sca:02d}', r_ap, grid_size=3,
+                                image_shape=(4088, 4088))
+    return filt, sca, time.perf_counter() - t0
+
+
+def cmd_warm_cache(argv):
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+    import multiprocessing
+    from roman_mast import parse_int_spec
+
+    ap = argparse.ArgumentParser(
+        prog='roman-phot-batch warm-cache',
+        description='Precompute STPSF aperture-correction grids into '
+                    '$ROMAN_APCORR_CACHE_DIR so array tasks never compute PSFs.')
+    ap.add_argument('--filters', required=True, help='Comma-separated, e.g. F062,F087,F106')
+    ap.add_argument('--scas', default='1-18')
+    ap.add_argument('--aper', type=float, default=2.5,
+                    help='Aperture radius in FWHM units, as roman-phot --aper (default 2.5).')
+    ap.add_argument('--workers', type=int, default=None)
+    args = ap.parse_args(argv)
+
+    if not os.environ.get('ROMAN_APCORR_CACHE_DIR'):
+        print('[batch] WARNING: ROMAN_APCORR_CACHE_DIR is not set; warming '
+              '~/.cache/roman-mast-tools/apcorr on this node only', file=sys.stderr)
+    import roman_pointext_demo as rpd
+    # photometer_points uses AP_RADIUS_FWHM (= --aper) x FWHM_POINT_PIX
+    r_ap = args.aper * rpd.FWHM_POINT_PIX
+    tasks = [(f.strip().upper(), s, r_ap) for f in args.filters.split(',') if f.strip()
+             for s in parse_int_spec(args.scas)]
+    n = roman_phot.resolve_workers(args.workers, None)
+    with ProcessPoolExecutor(max_workers=n, mp_context=multiprocessing.get_context('spawn')) as pool:
+        for fut in as_completed([pool.submit(_warm_one, *t) for t in tasks]):
+            filt, sca, dt = fut.result()
+            print(f'[batch] apcorr {filt}/WFI{sca:02d} ready ({dt:.1f}s)', file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
+
+COMMANDS = {'plan': cmd_plan, 'run': cmd_run, 'report': cmd_report,
+            'warm-cache': cmd_warm_cache}
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv or argv[0] not in COMMANDS:
+        print(__doc__, file=sys.stderr)
+        sys.exit(f'usage: roman-phot-batch {{{",".join(COMMANDS)}}} ...')
+    COMMANDS[argv[0]](argv[1:])
+
+
+if __name__ == '__main__':
+    main()

@@ -127,11 +127,15 @@ class SourcePhotometry:
         annulus_area = annuli.area
         aperture_area = apertures.area
 
-        # Sigma-clipped median in annulus for each source (vectorized)
-        sigclip = SigmaClip(sigma=3.0, maxiters=10)
-        ann_stats = ApertureStats(image, annuli, sigma_clip=sigclip, mask=mask)
-        local_bkg_per_pix = np.where(np.isfinite(ann_stats.median),
-                                     ann_stats.median, 0.0)
+        # Sigma-clipped median in annulus for each source. Same numbers as
+        # ApertureStats(sigma_clip=SigmaClip(3, maxiters=10)).median, but
+        # vectorized and chunked: one ApertureStats call over 50k+ sources
+        # needs several GB and gets workers OOM-killed.
+        from roman_photometry import annulus_sigclip_stats
+        ann_median, _, _ = annulus_sigclip_stats(
+            image, positions, self.annulus_inner, self.annulus_outer,
+            mask=mask, sigma=3.0, maxiters=10)
+        local_bkg_per_pix = np.where(np.isfinite(ann_median), ann_median, 0.0)
 
         phot['local_bkg_per_pix'] = local_bkg_per_pix
         phot['local_bkg_total'] = local_bkg_per_pix * aperture_area
