@@ -677,6 +677,7 @@ def to_ds9_coadd(
     dq_overlay: bool = True,
     dq_flags: Optional[list] = None,
     ds9_target: Optional[str] = None,
+    ds9_frame: Optional[int] = None,
 ):
     """Pipe coadd mosaic tiles into DS9 as a WCS mosaic via XPA.
 
@@ -755,8 +756,11 @@ def to_ds9_coadd(
     data_bytes = data_buf.getvalue()
 
     _log(f"Piping {len(data_bytes)/1e6:.0f} MB coadd MEF into DS9 as WCS mosaic")
-    d.set('frame delete all')
-    d.set('frame new')
+    if ds9_frame is not None:
+        d.set(f'frame {ds9_frame}')
+    else:
+        d.set('frame delete all')
+        d.set('frame new')
     d.set('fits mosaicimage wcs', data_bytes)
 
     if not dq_flags:
@@ -1207,6 +1211,7 @@ def to_ds9(
     catalog_label_mode: str = 'full',
     catalog_show_labels: bool = False,
     ds9_target: Optional[str] = None,
+    ds9_frame: Optional[int] = None,
 ):
     """Stream every SCA into a single DS9 WCS mosaic frame via XPA.
 
@@ -1254,6 +1259,11 @@ def to_ds9(
     ds9_target : str, optional
         Name of an existing DS9 XPA target. If None, connects to the default
         DS9 instance (starting one if pyds9 does that on your setup).
+    ds9_frame : int, optional
+        DS9 frame number to load into. If provided, selects (creating if needed)
+        that frame without touching other frames — useful for blinking between
+        exposures loaded in successive calls. If None (default), deletes all
+        frames and creates a fresh one.
 
     Returns
     -------
@@ -1317,8 +1327,11 @@ def to_ds9(
     data_bytes = data_buf.getvalue()
 
     _log(f"Piping {len(data_bytes)/1e6:.0f} MB data MEF into DS9 as WCS mosaic")
-    d.set('frame delete all')
-    d.set('frame new')
+    if ds9_frame is not None:
+        d.set(f'frame {ds9_frame}')
+    else:
+        d.set('frame delete all')
+        d.set('frame new')
     d.set('fits mosaicimage wcs', data_bytes)
 
     if not dq_flags:
@@ -1989,6 +2002,11 @@ Examples:
                         'file DS9 loads.')
     p.add_argument('--ds9-target', default=None,
                    help='DS9 XPA target name (ds9 mode). Default: first DS9 found.')
+    p.add_argument('--ds9-frame', type=int, default=None,
+                   help='DS9 frame number to load into (ds9 mode). Selects or '
+                        'creates that frame without touching others — run once '
+                        'per frame to set up a blink sequence. Default: delete '
+                        'all frames and create a new one.')
     p.add_argument('--workers', type=int, default=8,
                    help='Concurrent SCA streams (default 8). Set to 1 for '
                         'the old sequential path.')
@@ -2074,6 +2092,7 @@ Examples:
                     dq_overlay=not args.no_dq_overlay,
                     dq_flags=dq_flags_parsed,
                     ds9_target=args.ds9_target,
+                    ds9_frame=args.ds9_frame,
                 )
         finally:
             close_streams(dm_dict)
@@ -2208,6 +2227,7 @@ Examples:
                     catalog_label_mode=args.catalog_label,
                     catalog_show_labels=args.catalog_show_labels,
                     ds9_target=args.ds9_target,
+                    ds9_frame=args.ds9_frame,
                 )
         finally:
             close_streams(dm_dict)
