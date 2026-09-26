@@ -392,6 +392,13 @@ DEFAULT_PHOT_PARAMS = dict(
     annulus_inner_fwhm=10.0,       # sky annulus inner radius (x FWHM)
     annulus_outer_fwhm=15.0,       # sky annulus outer radius (x FWHM)
     snr_threshold=5.0,             # minimum SNR to keep a point source (0 = off)
+    # Bright-star / classification fixes A-D from
+    # notebooks/bright_stars_extended_sources.ipynb (roman_pointext_demo).
+    sat_dilate=8,                  # px grown around DQ SATURATED pixels
+    hot_pixel_mask=True,           # A: mask single hot pixels, not everything > 100 sigma
+    bright_stars=True,             # B: bright-star ring/spike fragments -> artifact table
+    windowed_size=True,            # C: fwhm_win_pix column (not used to classify)
+    measure_fwhm=True,             # D: measure the PSF FWHM, classify by width vs PSF
 )
 
 
@@ -440,20 +447,19 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     from roman_photometry import apply_pam_and_get_zeropoint
     from roman_pointext_demo import (
         build_masks_and_background,
-        two_pass_detection,
-        merge_passes,
-        compute_morphology,
-        classify,
+        detect_and_classify,
         photometer_points,
         photometer_extended,
     )
     import roman_pointext_demo as _rpd
     import numpy as _np
 
-    fwhm_pix        = float(phot_kwargs.get('fwhm_pix', DEFAULT_PHOT_PARAMS['fwhm_pix']))
-    snr_threshold   = float(phot_kwargs.get('snr_threshold', DEFAULT_PHOT_PARAMS['snr_threshold']))
+    d = DEFAULT_PHOT_PARAMS
+    snr_threshold   = float(phot_kwargs.get('snr_threshold', d['snr_threshold']))
     apply_stpsf     = bool(phot_kwargs.get('apply_stpsf', True))
     apply_pam       = bool(phot_kwargs.get('apply_pam', False))
+    fixes = {k: bool(phot_kwargs.get(k, d[k]))
+             for k in ('hot_pixel_mask', 'bright_stars', 'windowed_size', 'measure_fwhm')}
 
     diag = {'detector': detector, 'filter': filter_name}
 
@@ -491,9 +497,12 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
         'start_time': start_time, 'pixel_area': pixel_area,
     }
     with _stage(timer, 'background'):
-        bkgd = build_masks_and_background(img)
+        bkgd = build_masks_and_background(
+            img, sat_dilate=int(phot_kwargs.get('sat_dilate', d['sat_dilate'])),
+            hot_pixels=fixes['hot_pixel_mask'])
     diag['bkg_level'] = bkgd['bkg_level_med']
     diag['bkg_rms_median'] = bkgd['rms_med']
+    diag['n_hot_pixels_masked'] = bkgd['sat_info'].get('hot_pixels_masked', 0)
 
     # roman_pointext_demo reads its tunables (detection thresholds, FWHM,
     # ellipticity cut, aperture/annulus radii, deblending) from module
@@ -502,22 +511,29 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     # classify, so --aper/--annulus-* never reached photometer_points.
     undo_params = _apply_pointext_params(phot_kwargs)
     try:
-        with _stage(timer, 'detect'):
-            src_p, segm_p, src_e, segm_e = two_pass_detection(bkgd, err)
-        diag['n_detected_point_pass']    = len(src_p)
-        diag['n_detected_extended_pass'] = len(src_e)
+        # Detection + classification. With measure_fwhm, pass 1 is re-run at
+        # the measured PSF width; apertures keep the configured --fwhm.
+        res = detect_and_classify(
+            bkgd, err, dq, bright_stars=fixes['bright_stars'],
+            measure_fwhm=fixes['measure_fwhm'], windowed=fixes['windowed_size'],
+            stage=lambda name: _stage(timer, name))
+        merged, segm_p, segm_e = res['merged'], res['segm_p'], res['segm_e']
+        diag['n_detected_point_pass']    = res['n_p']
+        diag['n_detected_extended_pass'] = res['n_e']
+        diag['n_bright_stars'] = len(res['stars']) if res['stars'] is not None else 0
+        for k in ('fwhm_psf', 'fwhm_psf_scatter', 'n_psf_stars', 'fwhm_iterations',
+                  'fwhm_detect'):
+            diag[k] = res[k]
 
-        with _stage(timer, 'merge'):
-            merged = merge_passes(src_p, src_e)
-        with _stage(timer, 'morphology'):
-            merged = compute_morphology(merged, bkgd['data_sub'], bkgd['full_bad'], fwhm_pix=fwhm_pix)
-        with _stage(timer, 'classify'):
-            merged = classify(merged)
-
-        pts_tbl = merged[merged['is_point']]
-        ext_tbl = merged[~merged['is_point']]
+        cls = _np.asarray(merged['class'])
+        pts_tbl = merged[cls == 'point']
+        ext_tbl = merged[cls == 'extended']
+        # Bright-star fragments (Fix B) and sharper-than-PSF events (Fix D):
+        # kept out of both catalogs, written to their own table.
+        art_tbl = merged[cls == 'artifact']
         diag['n_point']    = int(len(pts_tbl))
         diag['n_extended'] = int(len(ext_tbl))
+        diag['n_artifact_final'] = int(len(art_tbl))
 
         # Aperture photometry on point sources (with position-dependent EE correction).
         # Patch the name photometer_points actually resolves: roman_pointext_demo
@@ -562,8 +578,17 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     # Store slim background info for build_summary compatibility
     diag['n_sources'] = len(pts_phot) + len(ext_phot)
     diag['bkg_model'] = data - bkgd['data_sub']
+    # Popped by _phot_sca_core, like bkg_model.
+    diag['artifact_table'] = art_tbl[[c for c in _ARTIFACT_COLS if c in art_tbl.colnames]]
 
     return pts_phot, ext_phot, diag
+
+
+# Columns written to the artifact table (not photometered).
+_ARTIFACT_COLS = ('label', 'x_centroid', 'y_centroid', 'detected_in', 'class',
+                  'bs_flag', 'bright_star_id', 'psf_flag', 'fwhm_fit', 'fwhm_fit_err',
+                  'fwhm_win_pix', 'flux', 'snr_est', 'ellipticity', 'compactness',
+                  'concentration')
 
 
 def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
@@ -617,6 +642,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
               file=sys.stderr)
 
     bkg_model = None
+    art_phot = None
     phot_failed = False
     if _is_spectroscopic or _bkg_only:
         pts_phot, ext_phot, diag = _no_phot()
@@ -631,6 +657,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                     phot_kwargs, timer=timer,
                 )
                 bkg_model = diag.pop('bkg_model', None)
+                art_phot = diag.pop('artifact_table', None)
         except Exception as exc:
             # Keep going: the background maps and image thumbnails don't
             # depend on the photometry, so the SCA still shows in the mosaics.
@@ -638,13 +665,14 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
             phot_failed = True
             pts_phot, ext_phot, diag = _no_phot()
 
-    for tbl in (pts_phot, ext_phot):
+    for tbl in (pts_phot, ext_phot, art_phot):
         if tbl is not None and len(tbl) > 0:
             tbl['sca'] = sca_num
             tbl['detector'] = detector
     with _stage(timer, 'radec'):
         _add_radec(pts_phot, wcs_hdr)
         _add_radec(ext_phot, wcs_hdr)
+        _add_radec(art_phot, wcs_hdr)
 
     if not quiet and not _is_spectroscopic and not _bkg_only and not phot_failed:
         print(
@@ -716,6 +744,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
         'detector': detector,
         'point_table': pts_phot,
         'ext_table': ext_phot,
+        'artifact_table': art_phot,
         'diag': diag,
         'bkg_map_fit': bkg_map_fit,
         'bkg_map_residual': bkg_map_residual,
@@ -737,6 +766,9 @@ def _finish_timing(res, timer, sca_num):
         d = res.get('diag') or {}
         t['n_point'] = int(d.get('n_point_final', 0))
         t['n_extended'] = int(d.get('n_extended_final', 0))
+        t['n_artifact'] = int(d.get('n_artifact_final', 0))
+        fw = d.get('fwhm_psf')
+        t['fwhm_psf'] = float(fw) if fw is not None and np.isfinite(fw) else None  # valid JSON
         t['n_detected_point_pass'] = int(d.get('n_detected_point_pass', 0))
         t['n_detected_extended_pass'] = int(d.get('n_detected_extended_pass', 0))
         res['timing'] = t
@@ -2403,10 +2435,16 @@ def build_summary(results):
                 'n_sources':   n_sources,
                 'n_point':     n_point,
                 'n_extended':  n_ext,
+                'n_artifact':  int(diag.get('n_artifact_final', 0)),
+                'n_bright_stars': int(diag.get('n_bright_stars', 0)),
                 'snr_min':     snr_min,
                 'snr_median':  snr_median,
                 'snr_max':     snr_max,
                 'zp_ab':       float(diag.get('zp_ab_used', float('nan'))),
+                # Measured PSF FWHM (Fix D; NaN if off or too few stars): a free
+                # per-SCA image-quality monitor.
+                'fwhm_psf':    float(diag.get('fwhm_psf', float('nan'))),
+                'n_psf_stars': int(diag.get('n_psf_stars', 0)),
             })
         else:
             # Legacy structure (old photometry.run_aperture_photometry path)
@@ -2680,7 +2718,8 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
             for r in results:
                 sca_id = r['sca']
                 if _new_style:
-                    for kind, key in (('point', 'point_table'), ('ext', 'ext_table')):
+                    for kind, key in (('point', 'point_table'), ('ext', 'ext_table'),
+                                      ('artifact', 'artifact_table')):
                         tbl = r.get(key)
                         if tbl is not None and len(tbl) > 0:
                             path = p(f'{exp_label}_sca{sca_id:02d}_{kind}.csv')
@@ -2716,6 +2755,17 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                 if not args.quiet:
                     print(f'[roman_phot] extended sources ({len(ext_combined)} rows) -> '
                           f'{p(f"{exp_label}_extended_sources.csv")}', file=sys.stderr)
+            # Artifacts (bright-star fragments, sharper-than-PSF events): their
+            # own table, not in the combined catalog, so the cuts stay auditable.
+            art_tables = [r['artifact_table'] for r in results
+                          if r.get('artifact_table') is not None and len(r['artifact_table']) > 0]
+            if art_tables:
+                art_combined = vstack(art_tables, metadata_conflicts='silent')
+                art_combined.write(p(f'{exp_label}_artifacts.csv'),
+                                   format='ascii.csv', overwrite=True)
+                if not args.quiet:
+                    print(f'[roman_phot] artifacts ({len(art_combined)} rows) -> '
+                          f'{p(f"{exp_label}_artifacts.csv")}', file=sys.stderr)
             # Combined catalog (common columns only) — mirrors roman_pointext_demo
             all_tables = pt_tables + ext_tables
             if all_tables:
@@ -2999,6 +3049,21 @@ def build_parser():
                     help='Disable CRDS PAM correction (zeropoint is still computed)')
     ap.add_argument('--max-ellipticity', type=float, default=DEFAULT_PHOT_PARAMS['max_ellipticity'], metavar='N',
                     help='Maximum ellipticity for point-source classification (default: %(default)s)')
+    # Bright-star / classification fixes A-D (notebooks/bright_stars_extended_sources.ipynb).
+    ap.add_argument('--sat-dilate', type=int, default=DEFAULT_PHOT_PARAMS['sat_dilate'], metavar='PX',
+                    help='Pixels grown around DQ SATURATED pixels before masking (default: %(default)s)')
+    ap.add_argument('--no-hotpix-mask', action='store_true',
+                    help='Fix A off: mask every pixel above 100x sky rms (the old flux ceiling, '
+                         'which also masks bright-star cores) instead of single hot pixels only.')
+    ap.add_argument('--no-bright-stars', action='store_true',
+                    help='Fix B off: do not relabel the ring/spike fragments around bright '
+                         'stars as artifacts.')
+    ap.add_argument('--no-measure-fwhm', action='store_true',
+                    help='Fix D off: detect with --fwhm and classify on the stellar locus '
+                         'instead of measuring the PSF width and classifying by width vs PSF.')
+    ap.add_argument('--legacy-classify', action='store_true',
+                    help='All bright-star/classification fixes off (A-D): the pre-2026-09 '
+                         'catalogs, with no artifact table.')
     ap.add_argument('--legacy-phot', action='store_true',
                     help='Use the old DAOStarFinder + polynomial background pipeline '
                          '(photometry.py) instead of the two-pass segmentation pipeline. '
@@ -3161,6 +3226,11 @@ def phot_kwargs_from_args(args):
         deblend_nlevels=args.deblend_nlevels,
         deblend_max_area=args.deblend_max_area,
         bkg_only=args.bkg_only,
+        sat_dilate=args.sat_dilate,
+        hot_pixel_mask=not (args.no_hotpix_mask or args.legacy_classify),
+        bright_stars=not (args.no_bright_stars or args.legacy_classify),
+        windowed_size=not args.legacy_classify,
+        measure_fwhm=not (args.no_measure_fwhm or args.legacy_classify),
     )
 
 
