@@ -386,7 +386,7 @@ def _run_legacy_photometry(data, dq, phot_kwargs):
 DEFAULT_PHOT_PARAMS = dict(
     fwhm_pix=1.5,                  # PSF FWHM in pixels
     detection_sigma=10.0,          # detection threshold for point sources (sigma)
-    detection_sigma_extended=3.0,  # detection threshold for extended sources (sigma)
+    detection_sigma_extended=10.0,  # detection threshold for extended sources (sigma)
     max_ellipticity=0.30,          # max ellipticity to classify as point source
     aperture_radius_fwhm=2.5,      # aperture radius in units of FWHM
     annulus_inner_fwhm=10.0,       # sky annulus inner radius (x FWHM)
@@ -1475,9 +1475,30 @@ def fetch_gaia_for_sca(wcs_hdr, image_shape, *, g_limit=21.0, cache_path=None,
     return np.column_stack([gx[on], gy[on]]).astype(np.float32)
 
 
+def _brightest(tbl, n):
+    """Return up to the n brightest rows of tbl, sorted by SNR/flux descending.
+
+    NaN-valued rows sort last so they are only included when there are fewer
+    than n finite-SNR sources.
+    """
+    if tbl is None or len(tbl) == 0 or n is None or len(tbl) <= n:
+        return tbl
+    col = next((c for c in ('flux_corrected', 'kron_flux', 'flux_kron', 'segment_flux')
+                if c in tbl.colnames), None)
+    if col:
+        vals = np.asarray(tbl[col], dtype=float)
+        finite_idx = np.flatnonzero(np.isfinite(vals))
+        nan_idx    = np.flatnonzero(~np.isfinite(vals))
+        sorted_finite = finite_idx[np.argsort(vals[finite_idx])[::-1]]
+        order = np.concatenate([sorted_finite, nan_idx])
+        return tbl[order[:n]]
+    return tbl[:n]
+
+
 def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
                          sca_num=None, detector=None, title=None, unit='MJy/sr',
-                         decimation=2, quiet=False, gaia_xy=None):
+                         decimation=2, quiet=False, gaia_xy=None,
+                         max_point=None, max_extended=None):
     """Render a single-SCA image with detected sources overlaid and save to PNG.
 
     Parameters
@@ -1531,8 +1552,25 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
         ax.scatter(x, y, s=size, marker=marker, facecolors='none',
                    edgecolors=color, linewidths=0.6, label=label, alpha=0.8)
 
-    _scatter(point_table,  '#00ffcc', 'o', f'Point ({len(point_table) if point_table else 0})', 30)
-    _scatter(ext_table,    '#ff9900', 's', f'Extended ({len(ext_table) if ext_table else 0})', 50)
+    n_pt_total  = len(point_table)  if point_table  is not None else 0
+    n_ext_total = len(ext_table)    if ext_table    is not None else 0
+    pt_plot  = _brightest(point_table,  max_point)
+    ext_plot = _brightest(ext_table,    max_extended)
+    n_pt_plot  = len(pt_plot)  if pt_plot  is not None else 0
+    n_ext_plot = len(ext_plot) if ext_plot is not None else 0
+
+    def _pt_label():
+        return (f'Point ({n_pt_plot}/{n_pt_total} brightest)'
+                if max_point is not None and n_pt_total > n_pt_plot
+                else f'Point ({n_pt_total})')
+
+    def _ext_label():
+        return (f'Extended ({n_ext_plot}/{n_ext_total} brightest)'
+                if max_extended is not None and n_ext_total > n_ext_plot
+                else f'Extended ({n_ext_total})')
+
+    _scatter(pt_plot,  '#00ffcc', 'o', _pt_label(),  30)
+    _scatter(ext_plot, '#ff9900', 's', _ext_label(), 50)
 
     if gaia_xy is not None and len(gaia_xy) > 0:
         ax.scatter(gaia_xy[:, 0] / decimation, gaia_xy[:, 1] / decimation,
@@ -2601,14 +2639,16 @@ def _timed_task(name, fn, *args, **kwargs):
     return {'task': name, 'wall_s': round(time.perf_counter() - t0, 3), 'pid': os.getpid()}
 
 
-def _render_sca_overlay(thumb, pt, ext, out_path, *, gaia=None, quiet=False, **kw):
+def _render_sca_overlay(thumb, pt, ext, out_path, *, gaia=None, quiet=False,
+                        max_point=800, max_extended=300, **kw):
     """Overlay render task; with ``gaia`` (fetch_gaia_for_sca kwargs) the Gaia
     query runs here too, in the pool, rather than serially in the main process."""
     gaia_xy = None
     if gaia is not None:
         _ny, _nx = thumb.shape[0] * 2, thumb.shape[1] * 2
         gaia_xy = fetch_gaia_for_sca(image_shape=(_ny, _nx), quiet=quiet, **gaia)
-    make_sca_overlay_png(thumb, pt, ext, out_path, quiet=quiet, gaia_xy=gaia_xy, **kw)
+    make_sca_overlay_png(thumb, pt, ext, out_path, quiet=quiet, gaia_xy=gaia_xy,
+                         max_point=max_point, max_extended=max_extended, **kw)
 
 
 def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
@@ -2739,11 +2779,13 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                         _gaia_cache_dir, f'{exp_label}_sca{sca_id:02d}_gaia_dr3.ecsv'),
                     start_time=r.get('start_time'),
                 )
+            plot_all = getattr(args, 'plot_all_sources', False)
             render_tasks.append((f'overlay_sca{sca_id:02d}', _render_sca_overlay,
                                  (thumb, pt, ext, p(f'{exp_label}_sca{sca_id:02d}_overlay.png')),
                                  dict(gaia=gaia, sca_num=sca_id, detector=r.get('detector'),
-                                      title=exp_title, unit=unit,
-                                      decimation=2, quiet=args.quiet)))
+                                      title=exp_title, unit=unit, decimation=2, quiet=args.quiet,
+                                      max_point=None if plot_all else 800,
+                                      max_extended=None if plot_all else 300)))
 
     # Metadata to pass to mosaic functions (unit excluded — not all functions accept it)
     meta_kwargs = dict(ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll, quiet=args.quiet)
@@ -2809,6 +2851,11 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                              dict(columns=['flux_corrected', 'snr'] if _new_style
                                   else ['aperture_sum_0', 'snr'],
                                   table=hist_tbl)))
+        # Magnitude histogram — only when mag_ab was computed (new-style point catalog)
+        if _new_style and pt_combined is not None and 'mag_ab' in pt_combined.colnames:
+            render_tasks.append(('magnitudes', make_histograms_from_csv,
+                                 (None, p(f'{exp_label}_magnitudes.png')),
+                                 dict(columns=['mag_ab'], table=pt_combined)))
 
     # Create symlinks in program-level background/ and image/ folders. Links
     # may briefly dangle until the renders above land; that's fine.
@@ -2835,27 +2882,41 @@ def _relink(link, target):
 
 
 def _link_program_views(args, exp_label, program_dir):
-    """Program-level background/, image/, postage-stamp/ symlink views."""
+    """Program-level background/, image/, image/postage-stamp/ symlink views."""
     if not program_dir or not (args.bkg_mosaic or args.image_mosaic):
         return
     if args.bkg_mosaic:
         bkg_dir = os.path.join(program_dir, 'background')
-        # coarse mosaics go in a subfolder, postage stamps in another,
-        # fine mosaics in the root of background/
-        for sub, kind, suffixes, up in (('coarse', 'bkg_mosaic', ('fit', 'residual'), 2),
-                                        ('postage-stamp', 'bkg_stamp', ('fit', 'residual'), 2),
-                                        (None, 'bkg_mosaic', ('full_fit', 'full_residual'), 1)):
-            d = os.path.join(bkg_dir, sub) if sub else bkg_dir
+        # (subfolder-relative-to-bkg_dir, kind, suffixes)
+        # Depths: coarse/        = 3 levels up to program_dir, then exposures/{exp}
+        #         postage-stamp/stamp_fit/   = 4 levels up
+        #         postage-stamp/stamp_residual/ = 4 levels up
+        #         full_fit/      = 3 levels up
+        #         full_residual/ = 3 levels up
+        bkg_specs = [
+            (os.path.join('coarse'),                           'bkg_mosaic', ('fit', 'residual'),    3),
+            (os.path.join('postage-stamp', 'stamp_fit'),       'bkg_stamp',  ('fit',),               4),
+            (os.path.join('postage-stamp', 'stamp_residual'),  'bkg_stamp',  ('residual',),           4),
+            (os.path.join('full_fit'),                         'bkg_mosaic', ('full_fit',),           3),
+            (os.path.join('full_residual'),                    'bkg_mosaic', ('full_residual',),      3),
+        ]
+        for sub, kind, suffixes, up in bkg_specs:
+            d = os.path.join(bkg_dir, sub)
             os.makedirs(d, exist_ok=True)
             for suffix in suffixes:
                 fname = f'{exp_label}_{kind}_{suffix}.png'
-                _relink(os.path.join(d, fname), os.path.join(*(['..'] * up), exp_label, fname))
+                _relink(os.path.join(d, fname),
+                        os.path.join(*(['..'] * up), 'exposures', exp_label, fname))
     if args.image_mosaic:
-        for sub, kind in (('image', 'image_mosaic'), ('postage-stamp', 'stamp_mosaic')):
+        for sub, kind in (('image', 'image_mosaic'),
+                          (os.path.join('image', 'postage-stamp'), 'stamp_mosaic')):
             d = os.path.join(program_dir, sub)
             os.makedirs(d, exist_ok=True)
             fname = f'{exp_label}_{kind}.png'
-            _relink(os.path.join(d, fname), os.path.join('..', exp_label, fname))
+            # image/ is 2 levels from program_dir; image/postage-stamp/ is 3
+            up = 2 if sub == 'image' else 3
+            _relink(os.path.join(d, fname),
+                    os.path.join(*(['..'] * up), 'exposures', exp_label, fname))
 
 
 def build_parser():
@@ -2984,6 +3045,10 @@ def build_parser():
     # Histogram generation
     ap.add_argument('--no-hist', action='store_true',
                     help='Skip histogram generation at the end')
+    ap.add_argument('--plot-all-sources', action='store_true',
+                    help='Overlay every detected source on the SCA PNGs. '
+                         'By default only the 800 brightest point sources and '
+                         '300 brightest extended sources are plotted.')
 
     ap.add_argument(
         '--DN', action='store_true',
@@ -3076,7 +3141,7 @@ def _exposure_names(job):
 
 def exposure_output_dir(job, output_root):
     exp_label, _, program = _exposure_names(job)
-    return os.path.join(output_root, program, exp_label), exp_label
+    return os.path.join(output_root, program, 'exposures', exp_label), exp_label
 
 
 def phot_kwargs_from_args(args):
@@ -3179,7 +3244,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
     """
     exp_label, exp_title, program = _exposure_names(job)
     program_dir = os.path.join(output_root, program)
-    out_dir = os.path.join(program_dir, exp_label)
+    out_dir = os.path.join(program_dir, 'exposures', exp_label)
     os.makedirs(out_dir, exist_ok=True)
     if not args.quiet:
         print(f'[roman_phot] output directory: {out_dir}/', file=sys.stderr)
@@ -3541,7 +3606,7 @@ def _image_mosaic_only(args, pairs):
     job = ExposureJob(pairs=pairs)
     exp_label, exp_title, program = _exposure_names(job)
     program_dir = os.path.join(_resolve_output_root(args), program)
-    out_dir = os.path.join(program_dir, exp_label)
+    out_dir = os.path.join(program_dir, 'exposures', exp_label)
     os.makedirs(out_dir, exist_ok=True)
     use_mjy = not args.DN
     thumbs = stream_image_mosaic(pairs, max_workers=args.stream_threads, use_mjy=use_mjy)
@@ -3558,12 +3623,14 @@ def _image_mosaic_only(args, pairs):
         unit=img_unit,
         dpi=75,
     )
-    # Create symlinks in program-level image/ and postage-stamp/ folders
-    for sub, kind in (('image', 'image_mosaic'), ('postage-stamp', 'stamp_mosaic')):
+    # Create symlinks in program-level image/ and image/postage-stamp/ folders
+    for sub, kind in (('image', 'image_mosaic'), (os.path.join('image', 'postage-stamp'), 'stamp_mosaic')):
         d = os.path.join(program_dir, sub)
         os.makedirs(d, exist_ok=True)
         fname = f'{exp_label}_{kind}.png'
-        _relink(os.path.join(d, fname), os.path.join('..', exp_label, fname))
+        up = 2 if sub == 'image' else 3
+        _relink(os.path.join(d, fname),
+                os.path.join(*(['..'] * up), 'exposures', exp_label, fname))
 
 
 def _register_as_importable():
