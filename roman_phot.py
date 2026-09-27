@@ -2655,14 +2655,12 @@ def make_histograms_from_csv(csv_path, output_path, columns=None, bins=30, outli
             ax.set_title(colname)
             continue
 
-        # Reject outliers; for magnitude columns (smaller = brighter) don't clip
-        # the bright end — that would drop real bright stars.
+        # Reject outliers; magnitude columns are SNR-gated at detection time so
+        # show the full range — no IQR clipping on either end.
         plot_data = valid_data
         n_rejected = 0
-        if outlier_method == 'iqr':
-            is_mag = 'mag' in colname.lower()
-            plot_data, n_rejected = reject_outliers(valid_data, method='iqr',
-                                                    clip_lo=not is_mag)
+        if outlier_method == 'iqr' and 'mag' not in colname.lower():
+            plot_data, n_rejected = reject_outliers(valid_data, method='iqr')
 
         if len(plot_data) == 0:
             ax.text(0.5, 0.5, f'No data left after outlier rejection',
