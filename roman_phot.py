@@ -518,6 +518,9 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
             measure_fwhm=fixes['measure_fwhm'], windowed=fixes['windowed_size'],
             stage=lambda name: _stage(timer, name))
         merged, segm_p, segm_e = res['merged'], res['segm_p'], res['segm_e']
+        # STEP 0b diagnostics
+        from roman_pointext_demo import diagnose_misclassified
+        diagnose_misclassified(merged, snr_min=30.0)
         diag['n_detected_point_pass']    = res['n_p']
         diag['n_detected_extended_pass'] = res['n_e']
         diag['n_bright_stars'] = len(res['stars']) if res['stars'] is not None else 0
@@ -3014,12 +3017,16 @@ def _link_program_views(args, exp_label, program_dir):
         #         postage-stamp/stamp_residual/ = 4 levels up
         #         full_fit/      = 3 levels up
         #         full_residual/ = 3 levels up
+        # up = levels from link dir to program_dir; target = exposures/{exp}/{fname}
+        # background/coarse/              -> ../..          (2)
+        # background/postage-stamp/*/     -> ../../..       (3)
+        # background/full_{fit,residual}/ -> ../..          (2)
         bkg_specs = [
-            (os.path.join('coarse'),                           'bkg_mosaic', ('fit', 'residual'),    3),
-            (os.path.join('postage-stamp', 'stamp_fit'),       'bkg_stamp',  ('fit',),               4),
-            (os.path.join('postage-stamp', 'stamp_residual'),  'bkg_stamp',  ('residual',),           4),
-            (os.path.join('full_fit'),                         'bkg_mosaic', ('full_fit',),           3),
-            (os.path.join('full_residual'),                    'bkg_mosaic', ('full_residual',),      3),
+            (os.path.join('coarse'),                           'bkg_mosaic', ('fit', 'residual'),    2),
+            (os.path.join('postage-stamp', 'stamp_fit'),       'bkg_stamp',  ('fit',),               3),
+            (os.path.join('postage-stamp', 'stamp_residual'),  'bkg_stamp',  ('residual',),           3),
+            (os.path.join('full_fit'),                         'bkg_mosaic', ('full_fit',),           2),
+            (os.path.join('full_residual'),                    'bkg_mosaic', ('full_residual',),      2),
         ]
         for sub, kind, suffixes, up in bkg_specs:
             d = os.path.join(bkg_dir, sub)
@@ -3034,8 +3041,8 @@ def _link_program_views(args, exp_label, program_dir):
             d = os.path.join(program_dir, sub)
             os.makedirs(d, exist_ok=True)
             fname = f'{exp_label}_{kind}.png'
-            # image/ is 2 levels from program_dir; image/postage-stamp/ is 3
-            up = 2 if sub == 'image' else 3
+            # image/ -> ..  (1); image/postage-stamp/ -> ../..  (2)
+            up = 1 if sub == 'image' else 2
             _relink(os.path.join(d, fname),
                     os.path.join(*(['..'] * up), 'exposures', exp_label, fname))
 
@@ -3770,7 +3777,7 @@ def _image_mosaic_only(args, pairs):
         d = os.path.join(program_dir, sub)
         os.makedirs(d, exist_ok=True)
         fname = f'{exp_label}_{kind}.png'
-        up = 2 if sub == 'image' else 3
+        up = 1 if sub == 'image' else 2
         _relink(os.path.join(d, fname),
                 os.path.join(*(['..'] * up), 'exposures', exp_label, fname))
 
