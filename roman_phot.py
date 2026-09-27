@@ -86,6 +86,8 @@ import numpy as np
 # ---------------------------------------------------------------------------
 
 # Roman WFI detector constants
+_PHOT_VERSION = '0.8'
+
 _ROMAN_PIXEL_SCALE_MM = 0.01      # mm per pixel (focal-plane scale)
 _ROMAN_SCA_FULL_SIZE  = 4096      # full detector size before reference-pixel removal
 _ROMAN_REF_PIX        = 4         # reference pixels removed from each edge
@@ -588,6 +590,16 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
 
 
 # Columns written to the artifact table (not photometered).
+def _add_watermark(fig, dark=True):
+    """Stamp creation date and version in the bottom-right corner of fig."""
+    import datetime
+    date_str = datetime.date.today().isoformat()
+    color = '#888888' if dark else '#aaaaaa'
+    fig.text(0.99, 0.005, f'{date_str}  roman-phot v{_PHOT_VERSION}',
+             ha='right', va='bottom', fontsize=5, color=color,
+             transform=fig.transFigure, family='monospace')
+
+
 _ARTIFACT_COLS = ('label', 'x_centroid', 'y_centroid', 'detected_in', 'class',
                   'bs_flag', 'bright_star_id', 'psf_flag', 'fwhm_fit', 'fwhm_fit_err',
                   'fwhm_win_pix', 'flux', 'snr_est', 'ellipticity', 'compactness',
@@ -1387,6 +1399,7 @@ def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None
 
     ax.axis('off')
     fig.tight_layout()
+    _add_watermark(fig)
     fig.savefig(out_path, dpi=fig_dpi, facecolor=fig.get_facecolor())
     plt.close(fig)
     if not quiet:
@@ -1665,6 +1678,7 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
 
     ax.axis('off')
     fig.subplots_adjust(left=0.01, right=0.99, bottom=0.01, top=0.99)
+    _add_watermark(fig)
     fig.savefig(out_path, dpi=fig_dpi, facecolor=fig.get_facecolor(),
                 bbox_inches='tight', pad_inches=0.05)
     plt.close(fig)
@@ -1881,6 +1895,7 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
 
     ax.axis('off')
     fig.tight_layout()
+    _add_watermark(fig)
     fig.savefig(out_path, dpi=fig_dpi, facecolor=fig.get_facecolor())
     plt.close(fig)
     if not quiet:
@@ -2036,6 +2051,7 @@ def make_source_dot_mosaic_png(sources_csv_path, out_path, *, title=None,
     ax.set_title(title_text, color='white', fontsize=12, pad=10, family='serif')
     ax.axis('off')
     fig.tight_layout()
+    _add_watermark(fig)
     fig.savefig(out_path, dpi=300, facecolor=fig.get_facecolor())
     plt.close(fig)
     if not quiet:
@@ -2715,6 +2731,7 @@ def make_histograms_from_csv(csv_path, output_path, columns=None, bins=30, outli
 
     fig.suptitle(f'Histograms: {", ".join(columns)}', fontsize=14, fontweight='bold')
     fig.tight_layout()
+    _add_watermark(fig, dark=False)
 
     try:
         fig.savefig(output_path, dpi=300)
