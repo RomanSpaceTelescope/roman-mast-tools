@@ -2574,7 +2574,7 @@ def load_mosaic_data(path):
 # Histogram generation
 # ---------------------------------------------------------------------------
 
-def reject_outliers(data, method='iqr', iqr_mult=1.5):
+def reject_outliers(data, method='iqr', iqr_mult=1.5, clip_lo=True, clip_hi=True):
     """Reject outliers using IQR or sigma clipping."""
     if method == 'iqr':
         q1 = np.percentile(data, 25)
@@ -2582,7 +2582,11 @@ def reject_outliers(data, method='iqr', iqr_mult=1.5):
         iqr = q3 - q1
         lower = q1 - iqr_mult * iqr
         upper = q3 + iqr_mult * iqr
-        mask = (data >= lower) & (data <= upper)
+        mask = np.ones(len(data), dtype=bool)
+        if clip_lo:
+            mask &= data >= lower
+        if clip_hi:
+            mask &= data <= upper
     else:
         raise ValueError(f'Unknown outlier method: {method}')
 
@@ -2651,11 +2655,14 @@ def make_histograms_from_csv(csv_path, output_path, columns=None, bins=30, outli
             ax.set_title(colname)
             continue
 
-        # Reject outliers
+        # Reject outliers; for magnitude columns (smaller = brighter) don't clip
+        # the bright end — that would drop real bright stars.
         plot_data = valid_data
         n_rejected = 0
         if outlier_method == 'iqr':
-            plot_data, n_rejected = reject_outliers(valid_data, method='iqr')
+            is_mag = 'mag' in colname.lower()
+            plot_data, n_rejected = reject_outliers(valid_data, method='iqr',
+                                                    clip_lo=not is_mag)
 
         if len(plot_data) == 0:
             ax.text(0.5, 0.5, f'No data left after outlier rejection',
