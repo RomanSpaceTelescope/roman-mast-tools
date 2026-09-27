@@ -1570,18 +1570,24 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
 
     norm = simple_norm(thumb, 'asinh', vmin=vmin, vmax=vmax)
 
+    # Orient to match the focal-plane mosaic: flip up/down so that north is up.
+    display = np.flipud(thumb)
+    _ny, _nx = display.shape
+
     # Size the figure so each image pixel maps to at least one output pixel
     # at fig_dpi below (no forced decimation of the display).
     fig_dpi = 150
-    _ny, _nx = thumb.shape
     _fig_in = max(7.0, _nx / fig_dpi)
     fig, ax = plt.subplots(figsize=(_fig_in, _fig_in * _ny / _nx),
                            facecolor='#1a1a1a')
     ax.set_facecolor('#1a1a1a')
-    ax.imshow(thumb, origin='upper', cmap='viridis', norm=norm,
+    ax.imshow(display, origin='upper', cmap='viridis', norm=norm,
               interpolation='nearest', aspect='equal')
     ax.set_xticks([])
     ax.set_yticks([])
+
+    # Full-resolution row count (before decimation) for the y-flip below.
+    _ny_full = _ny * decimation
 
     def _scatter(tbl, color, marker, label, size):
         if tbl is None or len(tbl) == 0:
@@ -1591,7 +1597,8 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
         if xcol not in tbl.colnames:
             return
         x = np.asarray(tbl[xcol], dtype=float) / decimation
-        y = np.asarray(tbl[ycol], dtype=float) / decimation
+        # Mirror y to match the flipud applied to the image.
+        y = (_ny_full - 1 - np.asarray(tbl[ycol], dtype=float)) / decimation
         ax.scatter(x, y, s=size, marker=marker, facecolors='none',
                    edgecolors=color, linewidths=0.6, label=label, alpha=0.8)
 
@@ -1630,7 +1637,8 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
     _scatter(bs_tbl,    '#ff2222', 'o', f'Bright star ({n_bs_total})', 36)
 
     if gaia_xy is not None and len(gaia_xy) > 0:
-        ax.scatter(gaia_xy[:, 0] / decimation, gaia_xy[:, 1] / decimation,
+        gaia_y_flip = (_ny_full - 1 - gaia_xy[:, 1]) / decimation
+        ax.scatter(gaia_xy[:, 0] / decimation, gaia_y_flip,
                    s=45, marker='o', facecolors='none', edgecolors='#ffdd88',
                    linewidths=0.5, alpha=0.7, label=f'Gaia DR3 ({len(gaia_xy)})')
 
