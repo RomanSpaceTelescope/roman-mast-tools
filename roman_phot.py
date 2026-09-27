@@ -1564,6 +1564,8 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
         Extended-source catalog; same column convention.
     out_path : str
         Destination PNG.
+    art_table : astropy Table or None
+        Artifact catalog (bright-star halos, spikes, etc.); drawn in magenta with 'x' marker.
     decimation : int
         Factor by which thumb was downsampled relative to the full image.
     """
@@ -1605,7 +1607,8 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
     # Full-resolution row count (before decimation) for the y-flip below.
     _ny_full = _ny * decimation
 
-    def _scatter(tbl, color, marker, label, size):
+    def _scatter(tbl, color, marker, label, size, lw=0.6):
+        from matplotlib.markers import MarkerStyle
         if tbl is None or len(tbl) == 0:
             return
         xcol = 'x_centroid' if 'x_centroid' in tbl.colnames else 'x'
@@ -1613,10 +1616,16 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
         if xcol not in tbl.colnames:
             return
         x = np.asarray(tbl[xcol], dtype=float) / decimation
-        # Mirror y to match the flipud applied to the image.
-        y = (_ny_full - 1 - np.asarray(tbl[ycol], dtype=float)) / decimation
-        ax.scatter(x, y, s=size, marker=marker, facecolors='none',
-                   edgecolors=color, linewidths=0.6, label=label, alpha=0.8)
+        y = ((_ny_full - decimation) / decimation
+             - np.asarray(tbl[ycol], dtype=float) / decimation)
+        kw = dict(s=size, marker=marker, linewidths=lw, alpha=0.9, label=label)
+        if MarkerStyle(marker).is_filled():
+            # Outline-only for filled marker shapes.
+            kw.update(facecolors='none', edgecolors=color)
+        else:
+            # 'x', '+', '|', '_' are stroke-only: facecolors='none' hides them.
+            kw.update(color=color)
+        ax.scatter(x, y, **kw)
 
     # Split bright stars out of the point table so they're not lost in the
     # crowd. bs_flag='bright_star' rows are the star cores; the ring/spike
@@ -1649,8 +1658,10 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
 
     _scatter(pt_plot,  '#00ffcc', 'o', _pt_label(),  30)
     _scatter(ext_plot, '#ff9900', 's', _ext_label(), 50)
-    # Bright-star cores drawn on top as red circles so they aren't lost.
-    _scatter(bs_tbl,    '#ff2222', 'o', f'Bright star ({n_bs_total})', 36)
+    _scatter(art_table, '#ff00ff', 'x',
+             f'Artifact ({0 if art_table is None else len(art_table)})', 30)
+    # Bright stars last (on top) and large enough to see over a saturated core.
+    _scatter(bs_tbl, '#ff2222', 'o', f'Bright star ({n_bs_total})', 35)
 
     if gaia_xy is not None and len(gaia_xy) > 0:
         gaia_y_flip = (_ny_full - 1 - gaia_xy[:, 1]) / decimation
@@ -1658,8 +1669,8 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
                    s=45, marker='o', facecolors='none', edgecolors='#ffdd88',
                    linewidths=0.5, alpha=0.7, label=f'Gaia DR3 ({len(gaia_xy)})')
 
-    if (point_table is not None and len(point_table) > 0) or \
-       (ext_table   is not None and len(ext_table)   > 0) or \
+    if any(t is not None and len(t) > 0
+           for t in (point_table, ext_table, art_table)) or \
        (gaia_xy is not None and len(gaia_xy) > 0):
         leg = ax.legend(fontsize=7, loc='upper right',
                         facecolor='#333333', edgecolor='#555555', labelcolor='white',
