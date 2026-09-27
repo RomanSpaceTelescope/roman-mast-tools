@@ -531,12 +531,22 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
             diag[k] = res[k]
 
         cls = _np.asarray(merged['class'])
-        pts_tbl = merged[cls == 'point']
+        # Bright-star cores go into their own table: the saturated core is
+        # masked and the sky annulus at 10-15x FWHM sits inside the star's
+        # own halo, so aperture flux is negative and the SNR cut below would
+        # drop them from the point catalog. Photometer them separately (no
+        # SNR cut) so the overlay and downstream code still see them.
+        bs = (_np.asarray(merged['bs_flag']) if 'bs_flag' in merged.colnames
+              else _np.array([''] * len(merged)))
+        is_bright = (cls == 'point') & (bs == 'bright_star')
+        pts_tbl = merged[(cls == 'point') & ~is_bright]
+        bs_tbl  = merged[is_bright]
         ext_tbl = merged[cls == 'extended']
         # Bright-star fragments (Fix B) and sharper-than-PSF events (Fix D):
         # kept out of both catalogs, written to their own table.
         art_tbl = merged[cls == 'artifact']
         diag['n_point']    = int(len(pts_tbl))
+        diag['n_bright_star'] = int(len(bs_tbl))
         diag['n_extended'] = int(len(ext_tbl))
         diag['n_artifact_final'] = int(len(art_tbl))
 
@@ -554,13 +564,19 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
                     pts_tbl, bkgd['data_sub'], err, bkgd,
                     segm_p, detector, filter_name, zp_ab,
                 )
+            with _stage(timer, 'phot_bright_stars'):
+                bs_phot = photometer_points(
+                    bs_tbl, bkgd['data_sub'], err, bkgd,
+                    segm_p, detector, filter_name, zp_ab,
+                )
         finally:
             if not apply_stpsf:
                 _rpd.make_aperture_correction = _orig_ap_corr
     finally:
         undo_params()
 
-    # SNR cut on point sources
+    # SNR cut on point sources (bright stars bypass it: their aperture flux
+    # is untrustworthy but the row is still catalogued).
     if len(pts_phot) > 0:
         snr_col = ('snr_apcorr' if 'snr_apcorr' in pts_phot.colnames
                    else 'snr' if 'snr' in pts_phot.colnames
@@ -579,12 +595,14 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
 
     diag['n_point_final']    = len(pts_phot)
     diag['n_extended_final'] = len(ext_phot)
+    diag['n_bright_star_final'] = len(bs_phot)
 
     # Store slim background info for build_summary compatibility
-    diag['n_sources'] = len(pts_phot) + len(ext_phot)
+    diag['n_sources'] = len(pts_phot) + len(ext_phot) + len(bs_phot)
     diag['bkg_model'] = data - bkgd['data_sub']
     # Popped by _phot_sca_core, like bkg_model.
     diag['artifact_table'] = art_tbl[[c for c in _ARTIFACT_COLS if c in art_tbl.colnames]]
+    diag['bright_star_table'] = bs_phot
 
     return pts_phot, ext_phot, diag
 
@@ -658,6 +676,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
 
     bkg_model = None
     art_phot = None
+    bs_phot = None
     phot_failed = False
     if _is_spectroscopic or _bkg_only:
         pts_phot, ext_phot, diag = _no_phot()
@@ -673,6 +692,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                 )
                 bkg_model = diag.pop('bkg_model', None)
                 art_phot = diag.pop('artifact_table', None)
+                bs_phot = diag.pop('bright_star_table', None)
         except Exception as exc:
             # Keep going: the background maps and image thumbnails don't
             # depend on the photometry, so the SCA still shows in the mosaics.
@@ -680,7 +700,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
             phot_failed = True
             pts_phot, ext_phot, diag = _no_phot()
 
-    for tbl in (pts_phot, ext_phot, art_phot):
+    for tbl in (pts_phot, ext_phot, art_phot, bs_phot):
         if tbl is not None and len(tbl) > 0:
             tbl['sca'] = sca_num
             tbl['detector'] = detector
@@ -688,12 +708,15 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
         _add_radec(pts_phot, wcs_hdr)
         _add_radec(ext_phot, wcs_hdr)
         _add_radec(art_phot, wcs_hdr)
+        _add_radec(bs_phot, wcs_hdr)
 
     if not quiet and not _is_spectroscopic and not _bkg_only and not phot_failed:
+        _nbs = diag.get('n_bright_star_final', 0)
         print(
             f'[roman_phot] SCA {sca_num:02d} ({detector}): '
             f'bkg={diag["bkg_level"]:.3g}  rms={diag["bkg_rms_median"]:.3g}  '
-            f'point={diag["n_point_final"]}  extended={diag["n_extended_final"]}',
+            f'point={diag["n_point_final"]}  extended={diag["n_extended_final"]}  '
+            f'bright_star={_nbs}',
             file=sys.stderr,
         )
 
@@ -763,6 +786,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
         'point_table': pts_phot,
         'ext_table': ext_phot,
         'artifact_table': art_phot,
+        'bright_star_table': bs_phot,
         'diag': diag,
         'bkg_map_fit': bkg_map_fit,
         'bkg_map_residual': bkg_map_residual,
@@ -1547,8 +1571,71 @@ def _brightest(tbl, n):
     return tbl[:n]
 
 
+def _extract_morph(tbl):
+    """Return (a_pix, b_pix, theta_rad) or None if morphology cols missing.
+
+    photutils SourceCatalog exposes `semimajor_axis` / `semiminor_axis` as
+    1-sigma Gaussian widths in pixels (astropy Quantity) and `orientation`
+    as an angle Quantity (rad). Older tables may drop the units.
+    """
+    import numpy as _np
+    a_col = next((c for c in ('semimajor_axis', 'semimajor_sigma') if c in tbl.colnames), None)
+    b_col = next((c for c in ('semiminor_axis', 'semiminor_sigma') if c in tbl.colnames), None)
+    o_col = 'orientation' if 'orientation' in tbl.colnames else None
+    if a_col is None or b_col is None or o_col is None:
+        return None
+    def _v(col):
+        return _np.asarray(getattr(tbl[col], 'value', tbl[col]), dtype=float)
+    return _v(a_col), _v(b_col), _v(o_col)
+
+
+def _draw_extended_ellipses(ax, tbl, color, label, *, decimation, ny_full,
+                            nsigma=3.0, min_pix=3.0, lw=0.8):
+    """Draw one ellipse per extended source; fall back to a square scatter
+    when photutils morphology columns aren't in the table.
+    Sizes are photutils 1-sigma Gaussian widths x ``nsigma`` (in pixels)."""
+    import numpy as _np
+    from matplotlib.patches import Ellipse
+    if tbl is None or len(tbl) == 0:
+        # Still emit a legend entry via an empty scatter so the marker shows.
+        ax.scatter([], [], s=50, marker='s', facecolors='none', edgecolors=color,
+                   linewidths=lw, label=label)
+        return
+    xcol = 'x_centroid' if 'x_centroid' in tbl.colnames else 'x'
+    ycol = 'y_centroid' if 'y_centroid' in tbl.colnames else 'y'
+    if xcol not in tbl.colnames or ycol not in tbl.colnames:
+        return
+    x = _np.asarray(tbl[xcol], dtype=float) / decimation
+    y = ((ny_full - decimation) / decimation
+         - _np.asarray(tbl[ycol], dtype=float) / decimation)
+    morph = _extract_morph(tbl)
+    if morph is None:
+        ax.scatter(x, y, s=50, marker='s', facecolors='none', edgecolors=color,
+                   linewidths=lw, alpha=0.9, label=label)
+        return
+    a_pix, b_pix, theta = morph
+    # Photutils orientation is CCW from +x in native (y-up) pixel space. We
+    # display flipud(thumb) with origin='upper', which reflects the image
+    # across the x-axis. The reflection negates the angle in the display
+    # frame; the flipped y-axis (positive-down on screen) then negates it
+    # again, so passing the native angle directly gives the right on-screen
+    # tilt.
+    theta_deg = _np.degrees(theta)
+    for xi, yi, ai, bi, ti in zip(x, y, a_pix, b_pix, theta_deg):
+        if not (_np.isfinite(ai) and _np.isfinite(bi) and _np.isfinite(ti)):
+            continue
+        w = max(2.0 * nsigma * ai / decimation, min_pix)
+        h = max(2.0 * nsigma * bi / decimation, min_pix)
+        ax.add_patch(Ellipse((xi, yi), width=w, height=h, angle=ti,
+                             facecolor='none', edgecolor=color,
+                             linewidth=lw, alpha=0.9))
+    # Legend proxy (matplotlib doesn't auto-label patches added in a loop).
+    ax.scatter([], [], s=50, marker='s', facecolors='none', edgecolors=color,
+               linewidths=lw, label=label)
+
+
 def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
-                         art_table=None,
+                         art_table=None, bs_table=None,
                          sca_num=None, detector=None, title=None, unit='MJy/sr',
                          decimation=2, quiet=False, gaia_xy=None,
                          max_point=None, max_extended=None):
@@ -1599,7 +1686,7 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
     fig, ax = plt.subplots(figsize=(_fig_in, _fig_in * _ny / _nx),
                            facecolor='#1a1a1a')
     ax.set_facecolor('#1a1a1a')
-    ax.imshow(display, origin='upper', cmap='viridis', norm=norm,
+    ax.imshow(display, origin='upper', cmap='grayscale', norm=norm,
               interpolation='nearest', aspect='equal')
     ax.set_xticks([])
     ax.set_yticks([])
@@ -1627,16 +1714,21 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
             kw.update(color=color)
         ax.scatter(x, y, **kw)
 
-    # Split bright stars out of the point table so they're not lost in the
-    # crowd. bs_flag='bright_star' rows are the star cores; the ring/spike
-    # fragments are in art_table (with bs_flag='bs_halo'/'bs_spike').
+    # Bright-star cores come in via ``bs_table`` (separate catalog because
+    # their aperture flux is untrustworthy). Older callers may still put them
+    # in point_table with bs_flag='bright_star'; peel those out too.
     pt_regular = point_table
-    bs_tbl = None
+    bs_tbl = bs_table
     if point_table is not None and 'bs_flag' in point_table.colnames:
         bs_mask = np.asarray(point_table['bs_flag']) == 'bright_star'
         if bs_mask.any():
-            bs_tbl = point_table[bs_mask]
+            legacy_bs = point_table[bs_mask]
             pt_regular = point_table[~bs_mask]
+            if bs_tbl is None or len(bs_tbl) == 0:
+                bs_tbl = legacy_bs
+            else:
+                from astropy.table import vstack as _vstack
+                bs_tbl = _vstack([bs_tbl, legacy_bs], metadata_conflicts='silent')
 
     n_pt_total  = len(pt_regular)  if pt_regular  is not None else 0
     n_ext_total = len(ext_table)   if ext_table   is not None else 0
@@ -1657,11 +1749,12 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
                 else f'Extended ({n_ext_total})')
 
     _scatter(pt_plot,  '#00ffcc', 'o', _pt_label(),  30)
-    _scatter(ext_plot, '#ff9900', 's', _ext_label(), 50)
-    _scatter(art_table, '#ff00ff', 'x',
-             f'Artifact ({0 if art_table is None else len(art_table)})', 30)
+    _draw_extended_ellipses(ax, ext_plot, '#ff9900', _ext_label(),
+                            decimation=decimation, ny_full=_ny_full)
+    # _scatter(art_table, '#ff00ff', 'x',
+    #          f'Artifact ({0 if art_table is None else len(art_table)})', 30)
     # Bright stars last (on top) and large enough to see over a saturated core.
-    _scatter(bs_tbl, '#ff2222', 'o', f'Bright star ({n_bs_total})', 35)
+    _scatter(bs_tbl, '#ff2222', 'o', f'Bright star ({n_bs_total})', 50)
 
     if gaia_xy is not None and len(gaia_xy) > 0:
         gaia_y_flip = (_ny_full - 1 - gaia_xy[:, 1]) / decimation
@@ -2509,7 +2602,8 @@ def build_summary(results, sca_maps_full_fit=None):
                 'n_point':     n_point,
                 'n_extended':  n_ext,
                 'n_artifact':  int(diag.get('n_artifact_final', 0)),
-                'n_bright_stars': int(diag.get('n_bright_stars', 0)),
+                'n_bright_stars': int(diag.get('n_bright_star_final',
+                                               diag.get('n_bright_stars', 0))),
                 'snr_min':     snr_min,
                 'snr_median':  snr_median,
                 'snr_max':     snr_max,
@@ -2634,7 +2728,7 @@ def reject_outliers(data, method='iqr', iqr_mult=1.5, clip_lo=True, clip_hi=True
 
 def make_histograms_from_csv(csv_path, output_path, columns=None, bins=30, outlier_method='iqr',
                              table=None, highlight_col=None, highlight_value=None,
-                             highlight_label=None):
+                             highlight_label=None, overlay_table=None):
     """Generate histograms from a photometry CSV file.
 
     Parameters
@@ -2706,19 +2800,28 @@ def make_histograms_from_csv(csv_path, output_path, columns=None, bins=30, outli
             ax.set_title(colname)
             continue
 
+        _has_overlay = ((highlight_col and highlight_col in table.colnames)
+                        or (overlay_table is not None and colname in overlay_table.colnames
+                            and len(overlay_table) > 0))
         _, edges, _ = ax.hist(plot_data, bins=bins, edgecolor='black', alpha=0.7,
-                              label='All' if highlight_col else None)
-        # Overlay a subset (e.g. bs_flag='bright_star') as a second histogram
-        # sharing the same bin edges, stacked in a darker shade.
-        if highlight_col and highlight_col in table.colnames:
+                              label='All' if _has_overlay else None)
+        # Overlay a subset as a second histogram sharing the same bin edges,
+        # stacked in a darker shade. Prefer an external overlay_table (e.g.
+        # bright-star catalog) over an intra-table highlight_col selector.
+        sub = None
+        if overlay_table is not None and colname in overlay_table.colnames:
+            sub = np.asarray(overlay_table[colname], dtype=float)
+        elif highlight_col and highlight_col in table.colnames:
             mask = np.asarray(table[highlight_col]) == highlight_value
             sub = np.asarray(data)[mask]
+        if sub is not None:
             sub = sub[np.isfinite(sub)]
             sub = sub[(sub >= edges[0]) & (sub <= edges[-1])]
             if len(sub):
                 ax.hist(sub, bins=edges, color='#c00000', edgecolor='black',
                         alpha=0.85,
-                        label=(highlight_label or highlight_value) + f' ({len(sub)})')
+                        label=(highlight_label or highlight_value or 'overlay')
+                              + f' ({len(sub)})')
                 ax.legend(fontsize=9, loc='upper left')
         ax.set_xlabel(colname)
         ax.set_ylabel('Count')
@@ -2768,15 +2871,15 @@ def _timed_task(name, fn, *args, **kwargs):
     return {'task': name, 'wall_s': round(time.perf_counter() - t0, 3), 'pid': os.getpid()}
 
 
-def _render_sca_overlay(thumb, pt, ext, out_path, *, art=None, gaia=None, quiet=False,
-                        max_point=2000, max_extended=1000, decimation=1, **kw):
+def _render_sca_overlay(thumb, pt, ext, out_path, *, art=None, bs=None, gaia=None,
+                        quiet=False, max_point=2000, max_extended=1000, decimation=1, **kw):
     """Overlay render task; with ``gaia`` (fetch_gaia_for_sca kwargs) the Gaia
     query runs here too, in the pool, rather than serially in the main process."""
     gaia_xy = None
     if gaia is not None:
         _ny, _nx = thumb.shape[0] * decimation, thumb.shape[1] * decimation
         gaia_xy = fetch_gaia_for_sca(image_shape=(_ny, _nx), quiet=quiet, **gaia)
-    make_sca_overlay_png(thumb, pt, ext, out_path, art_table=art,
+    make_sca_overlay_png(thumb, pt, ext, out_path, art_table=art, bs_table=bs,
                          quiet=quiet, gaia_xy=gaia_xy,
                          max_point=max_point, max_extended=max_extended,
                          decimation=decimation, **kw)
@@ -2812,7 +2915,8 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                 sca_id = r['sca']
                 if _new_style:
                     for kind, key in (('point', 'point_table'), ('ext', 'ext_table'),
-                                      ('artifact', 'artifact_table')):
+                                      ('artifact', 'artifact_table'),
+                                      ('bright_star', 'bright_star_table')):
                         tbl = r.get(key)
                         if tbl is not None and len(tbl) > 0:
                             path = p(f'{exp_label}_sca{sca_id:02d}_{kind}.csv')
@@ -2859,6 +2963,19 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                 if not args.quiet:
                     print(f'[roman_phot] artifacts ({len(art_combined)} rows) -> '
                           f'{p(f"{exp_label}_artifacts.csv")}', file=sys.stderr)
+            # Bright-star cores: separate table because aperture flux is
+            # untrustworthy (saturated core + sky annulus inside the halo),
+            # so they bypass the SNR cut and stay out of the point catalog.
+            bs_tables = [r['bright_star_table'] for r in results
+                         if r.get('bright_star_table') is not None and len(r['bright_star_table']) > 0]
+            bs_combined = None
+            if bs_tables:
+                bs_combined = vstack(bs_tables, metadata_conflicts='silent')
+                bs_combined.write(p(f'{exp_label}_bright_stars.csv'),
+                                  format='ascii.csv', overwrite=True)
+                if not args.quiet:
+                    print(f'[roman_phot] bright stars ({len(bs_combined)} rows) -> '
+                          f'{p(f"{exp_label}_bright_stars.csv")}', file=sys.stderr)
             # Combined catalog (common columns only) — mirrors roman_pointext_demo
             all_tables = pt_tables + ext_tables
             if all_tables:
@@ -2918,6 +3035,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
             pt  = r.get('point_table') if _new_style else r.get('table')
             ext = r.get('ext_table')   if _new_style else None
             art = r.get('artifact_table') if _new_style else None
+            bs  = r.get('bright_star_table') if _new_style else None
             gaia = None
             if getattr(args, 'gaia', False):
                 gaia = dict(
@@ -2930,7 +3048,8 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
             plot_all = getattr(args, 'plot_all_sources', True)
             render_tasks.append((f'overlay_sca{sca_id:02d}', _render_sca_overlay,
                                  (overlay_img, pt, ext, p(f'{exp_label}_sca{sca_id:02d}_overlay.png')),
-                                 dict(art=art, gaia=gaia, sca_num=sca_id, detector=r.get('detector'),
+                                 dict(art=art, bs=bs, gaia=gaia, sca_num=sca_id,
+                                      detector=r.get('detector'),
                                       title=exp_title, unit=unit, decimation=overlay_dec,
                                       quiet=args.quiet,
                                       max_point=None if plot_all else 2000,
@@ -3002,11 +3121,12 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                                   table=hist_tbl)))
         # Magnitude histogram — only when mag_ab was computed (new-style point catalog)
         if _new_style and pt_combined is not None and 'mag_ab' in pt_combined.colnames:
+            _bs_overlay = (bs_combined if bs_combined is not None
+                           and 'mag_ab' in bs_combined.colnames else None)
             render_tasks.append(('magnitudes', make_histograms_from_csv,
                                  (None, p(f'{exp_label}_magnitudes.png')),
                                  dict(columns=['mag_ab'], table=pt_combined,
-                                      highlight_col='bs_flag',
-                                      highlight_value='bright_star',
+                                      overlay_table=_bs_overlay,
                                       highlight_label='Bright stars')))
 
     # Create symlinks in program-level background/ and image/ folders. Links

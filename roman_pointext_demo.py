@@ -130,6 +130,8 @@ COMPACT_TOL         = 0.50    # allow source_fwhm up to (1+COMPACT_TOL)*PSF_locu
 CONCENTR_TOL        = 0.35    # allow concentration down to (1-CONCENTR_TOL)*locus
 MIN_SNR_FOR_CLASS   = 8.0     # classify only sources above this SNR; else 'point'
 MIN_SNR_FOR_LOCUS   = 20.0    # only use these to derive the stellar locus
+USE_WINDOWED_COMPACTNESS = True  # Prefer windowed FWHM for compactness when available.
+                                 # Segment moments grow with flux (Fix C); windowed does not.
 # Legacy absolute thresholds (kept for diagnose script; not used by classify()):
 MAX_COMPACT_POINT   = 2.5     # source_fwhm/kernel_fwhm; retuned from ~1.3
 MIN_CONCENTR_POINT  = 0.25    # log10(SB_core/SB_ring); retuned from 0.40
@@ -676,9 +678,32 @@ def classify(merged):
     This replaces the previous fixed-threshold logic, which was miscalibrated
     for the actual Roman/WFI PSF sampling.
     """
+    print(f"[classify] ENTER  n={len(merged)}  FWHM_POINT_PIX={FWHM_POINT_PIX:.4f}")
+
+    # --- D3 (diagnostic, read-only) ---
+    if 'detected_in' in merged.colnames:
+        _v, _n = np.unique(np.asarray(merged['detected_in']).astype(str),
+                            return_counts=True)
+        print("[D3] detected_in = " + ", ".join(f"{a!r}:{b}" for a, b in zip(_v, _n)))
+    else:
+        print("[D3] detected_in: COLUMN ABSENT")
+
     e = np.asarray(merged['ellipticity']).astype(float)
     c = np.asarray(merged['compactness']).astype(float)
     n = np.asarray(merged['concentration']).astype(float)
+
+    # --- Prefer windowed FWHM for compactness (flux-independent) ---
+    if USE_WINDOWED_COMPACTNESS and 'fwhm_win_pix' in merged.colnames:
+        c_win = np.asarray(merged['fwhm_win_pix'], float) / FWHM_POINT_PIX
+        # Use the windowed value only where it is a sane positive number;
+        # fall back to the moment-based value elsewhere.
+        ok_win = np.isfinite(c_win) & (c_win > 0)
+        c = np.where(ok_win, c_win, c)
+        merged['compactness_win'] = c_win
+        merged['compactness_used'] = c
+        print(f"[classify] windowed compactness used for "
+              f"{int(ok_win.sum())}/{len(merged)} sources")
+
     snr = _snr_column(merged)
 
     # Sources that were detected in the point-optimized pass are the
@@ -1281,6 +1306,98 @@ def classify_psf_relative(merged, data_sub, err, bad, fwhm_psf, scatter):
     return m
 
 
+def diagnose_bright(merged, stars=None, top=15):
+    """STEP 0 diagnostic. Prints why the brightest sources were classified
+    as they were. Read-only: does not modify `merged`."""
+    snr = _snr_column(merged)
+    order = np.argsort(-snr)[:top]
+    cols = ['class', 'ellipticity', 'compactness', 'concentration']
+    has_win = 'fwhm_win_pix' in merged.colnames
+    has_bs  = 'bs_flag' in merged.colnames
+    print(f"\n[diag] top {top} sources by SNR "
+          f"(fwhm_win_pix {'PRESENT' if has_win else 'ABSENT'})")
+    print(f"[diag] cuts from meta: ellip<={merged.meta.get('ellip_cut_max')} "
+          f"compact<={merged.meta.get('compact_cut_max')} "
+          f"conc>={merged.meta.get('concentr_cut_min')}")
+    for i in order:
+        parts = [f"snr={snr[i]:9.1f}"]
+        for c in cols:
+            if c in merged.colnames:
+                v = merged[c][i]
+                parts.append(f"{c}={v}" if isinstance(v, str) else f"{c}={float(v):7.3f}")
+        if has_win:
+            parts.append(f"fwhm_win={float(merged['fwhm_win_pix'][i]):6.3f}")
+        if has_bs:
+            parts.append(f"bs={merged['bs_flag'][i]!r}")
+        print("[diag]  " + "  ".join(parts))
+    if stars is not None and len(stars) > 0:
+        print(f"[diag] {len(stars)} bright-star seeds; "
+              f"r_halo {float(np.min(stars['r_halo'])):.0f}-"
+              f"{float(np.max(stars['r_halo'])):.0f} px; "
+              f"r_core {float(np.min(stars['r_core'])):.0f}-"
+              f"{float(np.max(stars['r_core'])):.0f} px")
+    else:
+        print("[diag] NO bright-star seeds found")
+
+
+def diagnose_misclassified(merged, snr_min=30.0, top=25):
+    """Find sources classified 'extended' that look point-like by the
+    flux-independent windowed width. These are the Step 1 target population.
+    Read-only."""
+    snr = _snr_column(merged)
+    cl  = np.asarray(merged['class'])
+    e   = np.asarray(merged['ellipticity'], float)
+    c   = np.asarray(merged['compactness'], float)
+    w   = (np.asarray(merged['fwhm_win_pix'], float)
+           if 'fwhm_win_pix' in merged.colnames
+           else np.full(len(merged), np.nan))
+    bs  = (np.asarray(merged['bs_flag']).astype(str)
+           if 'bs_flag' in merged.colnames else np.array([''] * len(merged)))
+
+    print(f"\n[diag2] fwhm_win_pix: {int(np.isfinite(w).sum())}/{len(w)} finite "
+          f"({100.0 * np.isfinite(w).mean():.1f}%)")
+    fin_w = w[np.isfinite(w)]
+    if fin_w.size:
+        print(f"[diag2] fwhm_win median={np.median(fin_w):.3f} "
+              f"p10={np.percentile(fin_w, 10):.3f} "
+              f"p90={np.percentile(fin_w, 90):.3f}")
+
+    # Flux-dependence of moment compactness, in SNR bins.
+    print("[diag2] moment compactness vs SNR (all sources):")
+    for lo, hi in [(8, 20), (20, 50), (50, 100), (100, 200),
+                   (200, 500), (500, 1e9)]:
+        m = (snr >= lo) & (snr < hi) & np.isfinite(c)
+        if m.sum() < 5:
+            continue
+        mw = m & np.isfinite(w)
+        print(f"[diag2]   SNR {lo:>4}-{hi:<6.0f} N={m.sum():>6} "
+              f"median_moment={np.median(c[m]):6.3f}"
+              + (f"  median_win={np.median(w[mw]):6.3f}" if mw.sum() >= 5 else ""))
+
+    # The target set: extended, bright, unprotected, but narrow.
+    cand = ((cl == 'extended') & (snr >= snr_min) & (bs == '')
+            & np.isfinite(w))
+    print(f"\n[diag2] TARGET SET: 'extended', SNR>={snr_min}, no bs_flag, "
+          f"finite fwhm_win: N={int(cand.sum())}")
+    idx = np.flatnonzero(cand)
+    for i in idx[np.argsort(-snr[idx])][:top]:
+        print(f"[diag2]  snr={snr[i]:8.1f} ellip={e[i]:6.3f} "
+              f"moment_c={c[i]:7.3f} fwhm_win={w[i]:6.3f}")
+
+    # How many of the target set would ellipticity alone still reject?
+    if cand.any():
+        print(f"[diag2] of target set, {int((e[cand] > 0.30).sum())} still fail "
+              f"ellip<=0.30 (these stay extended regardless of Step 1)")
+
+    # Guard against over-flagging by the bright-star halos.
+    for tag in ('bright_star', 'bs_halo', 'bs_spike', 'bs_neighbour'):
+        print(f"[diag2] bs_flag={tag}: {int((bs == tag).sum())}")
+    if 'detected_in' in merged.colnames:
+        print(f"[diag2] extended detected_in='ext': "
+              f"{int(((cl == 'extended') & (np.asarray(merged['detected_in']).astype(str) == 'ext')).sum())}")
+
+
+
 def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
                         windowed=True, stage=None):
     """Two-pass detection + classification, with Fixes B-D.
@@ -1309,6 +1426,30 @@ def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
         with stage('bright_stars'):
             stars = find_bright_stars(data_sub, dq, bkgd['rms_med'],
                                       hot_mask=bkgd.get('hot_mask'))
+
+    # --- D1 (diagnostic, read-only) ---
+    if stars is not None:
+        print("\n[D1] seed table columns:", list(stars.colnames))
+        print(f"[D1] n_seeds = {len(stars)}")
+        for _c in ('n_sat_pix', 'n_seed_pix', 'r_core', 'r_halo'):
+            if _c not in stars.colnames:
+                print(f"[D1] {_c}: COLUMN ABSENT")
+                continue
+            _v = np.asarray(stars[_c], float)
+            print(f"[D1] {_c}: min={_v.min():.0f} p50={np.percentile(_v,50):.0f} "
+                  f"p90={np.percentile(_v,90):.0f} p99={np.percentile(_v,99):.0f} "
+                  f"max={_v.max():.0f}")
+        if 'n_sat_pix' in stars.colnames:
+            _s = np.asarray(stars['n_sat_pix'], float)
+            for _t in (0, 1, 5, 20, 50, 100, 500):
+                print(f"[D1] n_sat_pix > {_t:>4}: {int((_s > _t).sum())} seeds")
+        # Total halo area vs detector area (are we covering the whole SCA?)
+        _rh = np.asarray(stars['r_halo'], float)
+        _npix = float(data_sub.size)
+        print(f"[D1] sum(pi*r_halo^2)/detector_area = "
+              f"{(np.pi * (_rh ** 2)).sum() / _npix:.2f}  (overlaps counted twice)")
+        print(f"[D1] same for spike zone (x{BS_SPIKE_FACTOR}): "
+              f"{(np.pi * ((BS_SPIKE_FACTOR * _rh) ** 2)).sum() / _npix:.2f}")
 
     def _classify(src_p, fwhm):
         with stage('merge'):
@@ -1358,6 +1499,7 @@ def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
                 merged['fwhm_win_pix'] = windowed_size(data_sub, bad, *_xy(merged).T)
     finally:
         FWHM_POINT_PIX = fwhm0
+    diagnose_bright(merged, stars=stars)
     out.update(merged=merged, segm_p=segm_p, segm_e=segm_e,
                n_p=len(src_p), n_e=len(src_e))
     return out
@@ -1504,13 +1646,36 @@ def photometer_extended(ext_tbl, data_sub, err, segm, bad_mask,
             tbl['mag_err'] = np.full(len(tbl), np.nan)
 
     # Carry over morphology & classification
+    from collections import Counter
     for col in _CARRY_COLS:
         if col in ext_tbl.colnames and col not in tbl.colnames:
             # Match by label if possible, else by order
-            if 'label' in tbl.colnames and 'label' in ext_tbl.colnames:
-                lut = dict(zip(np.asarray(ext_tbl['label']),
-                               np.asarray(ext_tbl[col])))
-                tbl[col] = np.array([lut.get(int(l), None) for l in tbl['label']])
+            have_keys = all(c in t.colnames for t, c in
+                            ((tbl, 'label'), (tbl, 'detected_in'),
+                             (ext_tbl, 'label'), (ext_tbl, 'detected_in')))
+            if have_keys:
+                # Key on (detected_in, label) to avoid label collisions between passes
+                src_keys = [(str(d), int(l)) for d, l in
+                            zip(np.asarray(ext_tbl['detected_in']), np.asarray(ext_tbl['label']))]
+                dup = {k for k, c in Counter(src_keys).items() if c > 1}
+                if dup:
+                    print(f"[carry] WARNING {len(dup)} duplicate (detected_in,label) keys for "
+                          f"'{col}'; those rows fall back to positional match")
+                lut = {k: v for k, v in zip(src_keys, np.asarray(ext_tbl[col])) if k not in dup}
+
+                dst_keys = [(str(d), int(l)) for d, l in
+                            zip(np.asarray(tbl['detected_in']), np.asarray(tbl['label']))]
+                fallback = np.asarray(ext_tbl[col]) if len(tbl) == len(ext_tbl) else None
+                n_miss = sum(1 for k in dst_keys if k not in lut)
+                if n_miss:
+                    print(f"[carry] {n_miss}/{len(tbl)} rows unmatched for '{col}' "
+                          f"-> {'positional fallback' if fallback is not None else 'empty'}")
+                # Preserve the dtype of the source column
+                src_dtype = np.asarray(ext_tbl[col]).dtype
+                vals = [lut[k] if k in lut
+                        else (fallback[i] if fallback is not None else '')
+                        for i, k in enumerate(dst_keys)]
+                tbl[col] = np.array(vals, dtype=src_dtype)
             elif len(tbl) == len(ext_tbl):
                 tbl[col] = ext_tbl[col]
 
@@ -1812,6 +1977,10 @@ def main(filepath=None, img=None):
     n_ext  = int(len(merged) - n_pt)
     print(f"[class] point={n_pt}  extended={n_ext}")
 
+    # STEP 0 diagnostics
+    diagnose_bright(merged, stars=None)
+    diagnose_misclassified(merged, snr_min=30.0)
+
     # 7. Split
     pts_tbl = merged[merged['is_point']]
     ext_tbl = merged[~merged['is_point']]
@@ -1895,6 +2064,18 @@ def main(filepath=None, img=None):
     }
     with open(OUTPUT_DIR / "diagnostics.json", 'w') as f:
         json.dump(diag, f, indent=2, default=float)
+
+    # --- D2 (diagnostic, read-only) ---
+    for _name, _t in (('pts_phot', pts_phot), ('ext_phot', ext_phot)):
+        print(f"\n[D2] {_name}: n={len(_t)}  cols={list(_t.colnames)}")
+        for _c in ('class', 'bs_flag', 'detected_in'):
+            if _c in _t.colnames:
+                _v, _n = np.unique(np.asarray(_t[_c]).astype(str),
+                                    return_counts=True)
+                print(f"[D2] {_name}['{_c}'] = "
+                      + ", ".join(f"{a!r}:{b}" for a, b in zip(_v, _n)))
+            else:
+                print(f"[D2] {_name}['{_c}']: COLUMN ABSENT")
 
     # 11. Plots
     plot_detection_overview(bkgd['data_sub'], merged, pts_phot, ext_phot,
