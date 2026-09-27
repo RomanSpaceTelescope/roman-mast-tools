@@ -1638,7 +1638,8 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
                          art_table=None, bs_table=None,
                          sca_num=None, detector=None, title=None, unit='MJy/sr',
                          decimation=2, quiet=False, gaia_xy=None,
-                         max_point=None, max_extended=None):
+                         max_point=None, max_extended=None,
+                         bkg_level=None, bkg_rms=None):
     """Render a single-SCA image with detected sources overlaid and save to PNG.
 
     Parameters
@@ -1667,7 +1668,17 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
 
     finite = thumb[np.isfinite(thumb)]
     if len(finite):
-        vmin = np.percentile(finite, 0.5)
+        # Anchor vmin at bkg_level + 1 x bkg_rms when both are available:
+        # matches what the photometry stage measured as sky and lifts the
+        # black point just above the noise floor so 1-sigma fluctuations
+        # don't crush the display.
+        if (bkg_level is not None and np.isfinite(bkg_level)
+                and bkg_rms is not None and np.isfinite(bkg_rms)):
+            vmin = float(bkg_level) + float(bkg_rms)
+        elif bkg_level is not None and np.isfinite(bkg_level):
+            vmin = float(bkg_level)
+        else:
+            vmin = np.percentile(finite, 0.5)
         vmax = np.percentile(finite, 99.5)
         vmin = max(vmin, 0.05)
     else:
@@ -1686,8 +1697,8 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
     fig, ax = plt.subplots(figsize=(_fig_in, _fig_in * _ny / _nx),
                            facecolor='#1a1a1a')
     ax.set_facecolor('#1a1a1a')
-    ax.imshow(display, origin='upper', cmap='grayscale', norm=norm,
-              interpolation='nearest', aspect='equal')
+    im = ax.imshow(display, origin='upper', cmap='cividis', norm=norm,
+                   interpolation='nearest', aspect='equal')
     ax.set_xticks([])
     ax.set_yticks([])
 
@@ -1777,11 +1788,24 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
     sca_label = '  '.join(label_parts)
     title_str = f'{title}  —  {sca_label}' if title and sca_label else (title or sca_label)
 
+    # Horizontal colorbar between the title and the image. Use an inset axes
+    # attached to the main axis so it doesn't disturb the figure's aspect
+    # ratio; the ticks/label sit on top so it reads naturally under a title.
+    cax = ax.inset_axes([0.0, 1.02, 1.0, 0.02])
+    cbar = fig.colorbar(im, cax=cax, orientation='horizontal')
+    cbar.ax.xaxis.set_ticks_position('top')
+    cbar.ax.xaxis.set_label_position('top')
+    cbar.set_label(unit, color='white', fontsize=8)
+    cbar.ax.tick_params(colors='white', labelsize=7, length=3, width=0.6)
+    for spine in cbar.ax.spines.values():
+        spine.set_edgecolor('#555555')
+    cbar.outline.set_edgecolor('#555555')
+
     fig.suptitle(title_str, color='white', fontsize=9, fontfamily='serif',
-                 y=1.01, va='bottom')
+                 y=1.06, va='bottom')
 
     ax.axis('off')
-    fig.subplots_adjust(left=0.01, right=0.99, bottom=0.01, top=0.99)
+    fig.subplots_adjust(left=0.01, right=0.99, bottom=0.01, top=0.93)
     _add_watermark(fig)
     fig.savefig(out_path, dpi=fig_dpi, facecolor=fig.get_facecolor(),
                 bbox_inches='tight', pad_inches=0.05)
@@ -2872,7 +2896,8 @@ def _timed_task(name, fn, *args, **kwargs):
 
 
 def _render_sca_overlay(thumb, pt, ext, out_path, *, art=None, bs=None, gaia=None,
-                        quiet=False, max_point=2000, max_extended=1000, decimation=1, **kw):
+                        quiet=False, max_point=2000, max_extended=1000, decimation=1,
+                        bkg_level=None, bkg_rms=None, **kw):
     """Overlay render task; with ``gaia`` (fetch_gaia_for_sca kwargs) the Gaia
     query runs here too, in the pool, rather than serially in the main process."""
     gaia_xy = None
@@ -2882,7 +2907,8 @@ def _render_sca_overlay(thumb, pt, ext, out_path, *, art=None, bs=None, gaia=Non
     make_sca_overlay_png(thumb, pt, ext, out_path, art_table=art, bs_table=bs,
                          quiet=quiet, gaia_xy=gaia_xy,
                          max_point=max_point, max_extended=max_extended,
-                         decimation=decimation, **kw)
+                         decimation=decimation, bkg_level=bkg_level,
+                         bkg_rms=bkg_rms, **kw)
 
 
 def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
@@ -3046,12 +3072,16 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                     start_time=r.get('start_time'),
                 )
             plot_all = getattr(args, 'plot_all_sources', True)
+            _diag = r.get('diag', {}) or {}
+            _bkg_level = _diag.get('bkg_level')
+            _bkg_rms = _diag.get('bkg_rms_median')
             render_tasks.append((f'overlay_sca{sca_id:02d}', _render_sca_overlay,
                                  (overlay_img, pt, ext, p(f'{exp_label}_sca{sca_id:02d}_overlay.png')),
                                  dict(art=art, bs=bs, gaia=gaia, sca_num=sca_id,
                                       detector=r.get('detector'),
                                       title=exp_title, unit=unit, decimation=overlay_dec,
-                                      quiet=args.quiet,
+                                      quiet=args.quiet, bkg_level=_bkg_level,
+                                      bkg_rms=_bkg_rms,
                                       max_point=None if plot_all else 2000,
                                       max_extended=None if plot_all else 1000)))
 
