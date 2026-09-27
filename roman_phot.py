@@ -738,6 +738,9 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
 
     thumb = data[::2, ::2].astype(np.float32) if image_mosaic else None
     stamp = data[::4, ::4].astype(np.float32) if image_mosaic else None
+    # Full-resolution copy for the per-SCA overlay so every pixel is visible;
+    # the multi-SCA mosaics stay on `thumb`.
+    full_image = data.astype(np.float32) if image_mosaic else None
 
     return {
         'sca': sca_num,
@@ -752,6 +755,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
         'bkg_map_full_residual': bkg_map_full_residual,
         'thumb': thumb,
         'stamp': stamp,
+        'full_image': full_image,
         'conversion_megajanskys': conversion_megajanskys,
         'wcs_hdr': wcs_hdr,
         'start_time': start_time,
@@ -1528,6 +1532,7 @@ def _brightest(tbl, n):
 
 
 def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
+                         art_table=None,
                          sca_num=None, detector=None, title=None, unit='MJy/sr',
                          decimation=2, quiet=False, gaia_xy=None,
                          max_point=None, max_extended=None):
@@ -1565,7 +1570,13 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
 
     norm = simple_norm(thumb, 'asinh', vmin=vmin, vmax=vmax)
 
-    fig, ax = plt.subplots(figsize=(7, 7), facecolor='#1a1a1a')
+    # Size the figure so each image pixel maps to at least one output pixel
+    # at fig_dpi below (no forced decimation of the display).
+    fig_dpi = 150
+    _ny, _nx = thumb.shape
+    _fig_in = max(7.0, _nx / fig_dpi)
+    fig, ax = plt.subplots(figsize=(_fig_in, _fig_in * _ny / _nx),
+                           facecolor='#1a1a1a')
     ax.set_facecolor('#1a1a1a')
     ax.imshow(thumb, origin='upper', cmap='viridis', norm=norm,
               interpolation='nearest', aspect='equal')
@@ -1584,10 +1595,22 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
         ax.scatter(x, y, s=size, marker=marker, facecolors='none',
                    edgecolors=color, linewidths=0.6, label=label, alpha=0.8)
 
-    n_pt_total  = len(point_table)  if point_table  is not None else 0
-    n_ext_total = len(ext_table)    if ext_table    is not None else 0
-    pt_plot  = _brightest(point_table,  max_point)
-    ext_plot = _brightest(ext_table,    max_extended)
+    # Split bright stars out of the point table so they're not lost in the
+    # crowd. bs_flag='bright_star' rows are the star cores; the ring/spike
+    # fragments are in art_table (with bs_flag='bs_halo'/'bs_spike').
+    pt_regular = point_table
+    bs_tbl = None
+    if point_table is not None and 'bs_flag' in point_table.colnames:
+        bs_mask = np.asarray(point_table['bs_flag']) == 'bright_star'
+        if bs_mask.any():
+            bs_tbl = point_table[bs_mask]
+            pt_regular = point_table[~bs_mask]
+
+    n_pt_total  = len(pt_regular)  if pt_regular  is not None else 0
+    n_ext_total = len(ext_table)   if ext_table   is not None else 0
+    n_bs_total  = len(bs_tbl)      if bs_tbl      is not None else 0
+    pt_plot  = _brightest(pt_regular, max_point)
+    ext_plot = _brightest(ext_table,  max_extended)
     n_pt_plot  = len(pt_plot)  if pt_plot  is not None else 0
     n_ext_plot = len(ext_plot) if ext_plot is not None else 0
 
@@ -1603,6 +1626,8 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
 
     _scatter(pt_plot,  '#00ffcc', 'o', _pt_label(),  30)
     _scatter(ext_plot, '#ff9900', 's', _ext_label(), 50)
+    # Bright-star cores drawn on top as red circles so they aren't lost.
+    _scatter(bs_tbl,    '#ff2222', 'o', f'Bright star ({n_bs_total})', 36)
 
     if gaia_xy is not None and len(gaia_xy) > 0:
         ax.scatter(gaia_xy[:, 0] / decimation, gaia_xy[:, 1] / decimation,
@@ -1629,7 +1654,6 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
 
     ax.axis('off')
     fig.subplots_adjust(left=0.01, right=0.99, bottom=0.01, top=0.99)
-    fig_dpi = 150
     fig.savefig(out_path, dpi=fig_dpi, facecolor=fig.get_facecolor(),
                 bbox_inches='tight', pad_inches=0.05)
     plt.close(fig)
@@ -2677,16 +2701,18 @@ def _timed_task(name, fn, *args, **kwargs):
     return {'task': name, 'wall_s': round(time.perf_counter() - t0, 3), 'pid': os.getpid()}
 
 
-def _render_sca_overlay(thumb, pt, ext, out_path, *, gaia=None, quiet=False,
-                        max_point=800, max_extended=300, **kw):
+def _render_sca_overlay(thumb, pt, ext, out_path, *, art=None, gaia=None, quiet=False,
+                        max_point=2000, max_extended=1000, decimation=1, **kw):
     """Overlay render task; with ``gaia`` (fetch_gaia_for_sca kwargs) the Gaia
     query runs here too, in the pool, rather than serially in the main process."""
     gaia_xy = None
     if gaia is not None:
-        _ny, _nx = thumb.shape[0] * 2, thumb.shape[1] * 2
+        _ny, _nx = thumb.shape[0] * decimation, thumb.shape[1] * decimation
         gaia_xy = fetch_gaia_for_sca(image_shape=(_ny, _nx), quiet=quiet, **gaia)
-    make_sca_overlay_png(thumb, pt, ext, out_path, quiet=quiet, gaia_xy=gaia_xy,
-                         max_point=max_point, max_extended=max_extended, **kw)
+    make_sca_overlay_png(thumb, pt, ext, out_path, art_table=art,
+                         quiet=quiet, gaia_xy=gaia_xy,
+                         max_point=max_point, max_extended=max_extended,
+                         decimation=decimation, **kw)
 
 
 def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
@@ -2815,11 +2841,16 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
         _gaia_cache_dir = getattr(args, 'gaia_cache_dir', None) or out_dir
         for r in results:
             sca_id = r['sca']
-            thumb = r.get('thumb')
-            if thumb is None:
+            # Full-resolution overlay: use the un-decimated image so every
+            # pixel shows.
+            _full = r.get('full_image')
+            overlay_img = _full if _full is not None else r.get('thumb')
+            if overlay_img is None:
                 continue
+            overlay_dec = 1 if _full is not None else 2
             pt  = r.get('point_table') if _new_style else r.get('table')
             ext = r.get('ext_table')   if _new_style else None
+            art = r.get('artifact_table') if _new_style else None
             gaia = None
             if getattr(args, 'gaia', False):
                 gaia = dict(
@@ -2831,11 +2862,12 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                 )
             plot_all = getattr(args, 'plot_all_sources', False)
             render_tasks.append((f'overlay_sca{sca_id:02d}', _render_sca_overlay,
-                                 (thumb, pt, ext, p(f'{exp_label}_sca{sca_id:02d}_overlay.png')),
-                                 dict(gaia=gaia, sca_num=sca_id, detector=r.get('detector'),
-                                      title=exp_title, unit=unit, decimation=2, quiet=args.quiet,
-                                      max_point=None if plot_all else 800,
-                                      max_extended=None if plot_all else 300)))
+                                 (overlay_img, pt, ext, p(f'{exp_label}_sca{sca_id:02d}_overlay.png')),
+                                 dict(art=art, gaia=gaia, sca_num=sca_id, detector=r.get('detector'),
+                                      title=exp_title, unit=unit, decimation=overlay_dec,
+                                      quiet=args.quiet,
+                                      max_point=None if plot_all else 2000,
+                                      max_extended=None if plot_all else 1000)))
 
     # Metadata to pass to mosaic functions (unit excluded — not all functions accept it)
     meta_kwargs = dict(ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll, quiet=args.quiet)

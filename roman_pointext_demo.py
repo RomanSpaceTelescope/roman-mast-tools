@@ -158,6 +158,8 @@ BS_SPIKE_FACTOR     = 3.0     # spike zone = this x halo radius
 BS_SPIKE_ANGLE_TOL  = 20.0    # deg: major axis within this of the direction to the star -> spike
 BS_STREAK_MIN_ELLIP = 0.6     # in the spike zone, this elongated + diffuse -> spike
 BS_CORE_MATCH_PIX   = 3.0     # min radius for matching a detection to a star's core
+BS_RESCUE_RADIUS    = 40      # px: for seeds the 2-px ring test rejects, walk out this far to find a bright unsaturated pixel
+BS_RESCUE_MIN_SAT   = 6       # only rescue seeds with at least this many saturated pixels
 # Fix C: size in a fixed Gaussian window, which does not grow with flux.
 # Reported as the fwhm_win_pix column only; Fix D does the classifying.
 WIN_SIGMA_PIX       = 1.0
@@ -831,6 +833,20 @@ def find_bright_stars(data_sub, dq, rms, hot_mask=None):
     peak_ok = peak_near[ndi.maximum(lab2, lab, idx).astype(int) - 1] > BS_PEAK_NSIGMA * rms
     cy, cx = np.array(ndi.center_of_mass(seed, lab, idx)).T
     finite = np.isfinite(data_sub)
+    # Rescue big saturated cores whose 2-px ring is fully saturated: check a
+    # BS_RESCUE_RADIUS box around each rejected seed one at a time. Only
+    # applied to seeds with enough saturated pixels to plausibly be a real
+    # bright star (cosmic rays and hot pixels don't meet BS_RESCUE_MIN_SAT).
+    R = int(BS_RESCUE_RADIUS)
+    thr = BS_PEAK_NSIGMA * rms
+    for k in np.flatnonzero(~peak_ok & (nsat >= BS_RESCUE_MIN_SAT)):
+        yi, xi = int(cy[k]), int(cx[k])
+        i0, i1 = max(yi - R, 0), min(yi + R + 1, ny)
+        j0, j1 = max(xi - R, 0), min(xi + R + 1, nx)
+        win_ok = (~sat[i0:i1, j0:j1] & ~notstar[i0:i1, j0:j1]
+                  & np.isfinite(data_sub[i0:i1, j0:j1]))
+        if win_ok.any() and np.nanmax(data_sub[i0:i1, j0:j1][win_ok]) > thr:
+            peak_ok[k] = True
     rows = []
     for k in np.flatnonzero(peak_ok):
         x0, y0 = cx[k], cy[k]
