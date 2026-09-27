@@ -2423,7 +2423,7 @@ def load_uri_file(path):
 # Summary table builder
 # ---------------------------------------------------------------------------
 
-def build_summary(results):
+def build_summary(results, sca_maps_full_fit=None):
     """Build an astropy Table with one row per SCA."""
     from astropy.table import Table
 
@@ -2441,6 +2441,15 @@ def build_summary(results):
             n_sources = diag.get('n_sources', 0)
             n_point   = diag.get('n_point_final', len(pts) if pts is not None else 0)
             n_ext     = diag.get('n_extended_final', len(ext) if ext is not None else 0)
+            # Fine background map stats (from bkg_map_full_fit if available)
+            full_fit_map = (sca_maps_full_fit or {}).get(sca) if sca_maps_full_fit else r.get('bkg_map_full_fit')
+            if full_fit_map is not None:
+                finite = full_fit_map[np.isfinite(full_fit_map)]
+                bkg_fit_median = float(np.median(finite)) if len(finite) else float('nan')
+                bkg_fit_mean   = float(np.mean(finite))   if len(finite) else float('nan')
+            else:
+                bkg_fit_median = float('nan')
+                bkg_fit_mean   = float('nan')
             # SNR from point sources (aperture-corrected preferred)
             snr_min = snr_max = snr_median = float('nan')
             if pts is not None and len(pts) > 0:
@@ -2456,6 +2465,8 @@ def build_summary(results):
                 'detector':    det,
                 'bkg_level':   bkg_level,
                 'bkg_rms':     bkg_rms,
+                'bkg_fit_median': bkg_fit_median,
+                'bkg_fit_mean':   bkg_fit_mean,
                 'n_sources':   n_sources,
                 'n_point':     n_point,
                 'n_extended':  n_ext,
@@ -2621,11 +2632,9 @@ def make_histograms_from_csv(csv_path, output_path, columns=None, bins=30, outli
 
     n_cols = len(columns)
     n_rows = (n_cols + 1) // 2
-    fig, axes = plt.subplots(n_rows, 2, figsize=(12, 4 * n_rows))
-    if n_cols == 1:
-        axes = np.array([[axes, axes]])
-    elif n_rows == 1:
-        axes = axes.reshape(1, -1)
+    n_grid_cols = 1 if n_cols == 1 else 2
+    fig, axes = plt.subplots(n_rows, n_grid_cols, figsize=(6 * n_grid_cols, 4 * n_rows),
+                             squeeze=False)
 
     axes_flat = axes.flatten()
 

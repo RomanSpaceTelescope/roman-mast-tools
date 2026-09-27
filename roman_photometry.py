@@ -461,7 +461,7 @@ def fit_background_iterative(data, bad_mask=None, box_size=128, filter_size=5,
             mask=mask,
             exclude_percentile=excl,
         )
-        used = np.asarray(b.npixels_mesh) > box_npix * (1.0 - excl / 100.0)
+        used = np.asarray(b.n_pixels_mesh) > box_npix * (1.0 - excl / 100.0)
         return b, float(np.mean(used))
 
     bkg = None
@@ -797,9 +797,13 @@ def aperture_photometry_robust(data_sub, err, positions, source_ids,
 
     ap_area = CircularAperture(positions[:1], r=r_aperture).area
 
+    # photutils 3.x warns on NaN*weight in variance computation; NaN pixels are
+    # already excluded by bad_mask, so replacing them with 0 is safe.
+    err_safe = np.where(np.isfinite(err), err, 0.0) if err is not None else err
+
     ap_stats = aperture_stats_chunked(
         data_sub, lambda p: CircularAperture(p, r=r_aperture), positions,
-        ('sum', 'sum_err'), error=err, mask=bad_mask,
+        ('sum', 'sum_err'), error=err_safe, mask=bad_mask,
     )
     ap_sum = ap_stats['sum']
     ap_sum_err = ap_stats['sum_err']
