@@ -2883,7 +2883,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                         _gaia_cache_dir, f'{exp_label}_sca{sca_id:02d}_gaia_dr3.ecsv'),
                     start_time=r.get('start_time'),
                 )
-            plot_all = getattr(args, 'plot_all_sources', False)
+            plot_all = getattr(args, 'plot_all_sources', True)
             render_tasks.append((f'overlay_sca{sca_id:02d}', _render_sca_overlay,
                                  (overlay_img, pt, ext, p(f'{exp_label}_sca{sca_id:02d}_overlay.png')),
                                  dict(art=art, gaia=gaia, sca_num=sca_id, detector=r.get('detector'),
@@ -3168,10 +3168,11 @@ def build_parser():
     # Histogram generation
     ap.add_argument('--no-hist', action='store_true',
                     help='Skip histogram generation at the end')
-    ap.add_argument('--plot-all-sources', action='store_true',
-                    help='Overlay every detected source on the SCA PNGs. '
-                         'By default only the 800 brightest point sources and '
-                         '300 brightest extended sources are plotted.')
+    ap.add_argument('--no-plot-all-sources', dest='plot_all_sources',
+                    action='store_false',
+                    help='Limit overlays to the 2000 brightest point sources and '
+                         '1000 brightest extended sources. By default all sources are plotted.')
+    ap.set_defaults(plot_all_sources=True)
 
     ap.add_argument(
         '--DN', action='store_true',
