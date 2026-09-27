@@ -2591,7 +2591,8 @@ def reject_outliers(data, method='iqr', iqr_mult=1.5):
 
 
 def make_histograms_from_csv(csv_path, output_path, columns=None, bins=30, outlier_method='iqr',
-                             table=None):
+                             table=None, highlight_col=None, highlight_value=None,
+                             highlight_label=None):
     """Generate histograms from a photometry CSV file.
 
     Parameters
@@ -2662,7 +2663,20 @@ def make_histograms_from_csv(csv_path, output_path, columns=None, bins=30, outli
             ax.set_title(colname)
             continue
 
-        ax.hist(plot_data, bins=bins, edgecolor='black', alpha=0.7)
+        _, edges, _ = ax.hist(plot_data, bins=bins, edgecolor='black', alpha=0.7,
+                              label='All' if highlight_col else None)
+        # Overlay a subset (e.g. bs_flag='bright_star') as a second histogram
+        # sharing the same bin edges, stacked in a darker shade.
+        if highlight_col and highlight_col in table.colnames:
+            mask = np.asarray(table[highlight_col]) == highlight_value
+            sub = np.asarray(data)[mask]
+            sub = sub[np.isfinite(sub)]
+            sub = sub[(sub >= edges[0]) & (sub <= edges[-1])]
+            if len(sub):
+                ax.hist(sub, bins=edges, color='#c00000', edgecolor='black',
+                        alpha=0.85,
+                        label=(highlight_label or highlight_value) + f' ({len(sub)})')
+                ax.legend(fontsize=9, loc='upper left')
         ax.set_xlabel(colname)
         ax.set_ylabel('Count')
         title_str = f'{colname} (n={len(plot_data)}'
@@ -2946,7 +2960,10 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
         if _new_style and pt_combined is not None and 'mag_ab' in pt_combined.colnames:
             render_tasks.append(('magnitudes', make_histograms_from_csv,
                                  (None, p(f'{exp_label}_magnitudes.png')),
-                                 dict(columns=['mag_ab'], table=pt_combined)))
+                                 dict(columns=['mag_ab'], table=pt_combined,
+                                      highlight_col='bs_flag',
+                                      highlight_value='bright_star',
+                                      highlight_label='Bright stars')))
 
     # Create symlinks in program-level background/ and image/ folders. Links
     # may briefly dangle until the renders above land; that's fine.
