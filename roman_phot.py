@@ -1167,7 +1167,8 @@ def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
     from astropy.convolution import Gaussian2DKernel
     from photutils.segmentation import detect_sources
     from roman_photometry import convolve_separable
-    from scipy.ndimage import binary_dilation, generate_binary_structure, iterate_structure
+    from scipy.ndimage import (binary_dilation, generate_binary_structure, iterate_structure,
+                               distance_transform_cdt)
 
     if residual is not None:
         # Same image at another superpixel size: the fit, RMS and source mask
@@ -1223,10 +1224,17 @@ def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
         conv = convolve_separable(data_sub, kernel, mask=mask)
         segmap = detect_sources(conv, mask_sigma * rms, n_pixels=5)
         if segmap is not None:
-            # Single-pass dilation with a pre-expanded disk avoids dilate_radius
-            # serial GIL-holding iterations over the full array.
-            disk = iterate_structure(generate_binary_structure(2, 1), dilate_radius)
-            src_mask = binary_dilation(segmap.data > 0, structure=disk)
+            # Dilation by the dilate_radius diamond (the 4-connected cross
+            # iterated) is exactly "city-block distance to a source pixel
+            # <= dilate_radius": one two-pass distance transform (~0.1 s)
+            # instead of binary_dilation with a 41x41 structure (~4 s per SCA
+            # on sparse fields). Identical mask.
+            seg = segmap.data > 0
+            if seg.any() and dilate_radius >= 1:   # iterate_structure(.., 0) is the cross itself
+                src_mask = distance_transform_cdt(~seg, metric='taxicab') <= dilate_radius
+            elif seg.any():
+                disk = iterate_structure(generate_binary_structure(2, 1), dilate_radius)
+                src_mask = binary_dilation(seg, structure=disk)
     except Exception as exc:
         print(f'[roman_phot] WARNING: source masking skipped: {exc}', file=sys.stderr)
 
