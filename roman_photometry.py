@@ -212,15 +212,69 @@ def _multi_peak_labels(data, segm_data):
     return np.flatnonzero(counts >= 2)
 
 
+# Stack size (levels x cutout pixels) above which make_markers falls back to
+# photutils' level-by-level loop, to bound memory on huge segments.
+_MULTILEVEL_MAX_PIX = 2 ** 24
+_stock_make_markers = None
+
+
+def _fast_make_markers(self, *, return_all=False):
+    """photutils' make_markers with all thresholds labelled in one call.
+
+    photutils labels the cutout once per threshold (_detect_sources: label,
+    find_objects, drop components < n_pixels): 32 calls per segment, ~1.7M
+    calls and ~45 s on a crowded SCA, nearly all per-call overhead. Here the
+    levels are stacked and labelled together with no connectivity between
+    levels. ndimage.label numbers components in raster order, so level l's
+    labels are its own 2-D labels plus the number of components in the
+    levels below: subtracting that offset gives photutils' arrays exactly,
+    small components zeroed and label gaps kept (relabel=False), and None
+    for a level with fewer than two components.
+    """
+    thresholds = self.compute_thresholds()
+    if return_all or len(thresholds) * self.data.size > _MULTILEVEL_MAX_PIX:
+        return _stock_make_markers(self, return_all=return_all)
+    from scipy.ndimage import label as ndi_label
+    nlev = len(thresholds)
+    with np.errstate(invalid='ignore'):
+        stack = self.data[None] > thresholds[:, None, None]
+    stack &= self.segment_mask
+    structure = np.zeros((3,) + self.footprint.shape, bool)
+    structure[1] = self.footprint
+    lab, n = ndi_label(stack, structure=structure)
+    # Level l's labels are (first[l], last[l]]; small components are dropped
+    # after the offsets are taken, as photutils drops them after labelling.
+    last = np.maximum.accumulate(lab.reshape(nlev, -1).max(axis=1))
+    first = np.r_[0, last[:-1]]
+    keep = np.bincount(lab.ravel(), minlength=n + 1) >= self.n_pixels
+    keep[0] = False
+    lab[~keep[lab]] = 0
+    segm_lower = None
+    for i in range(nlev):
+        if keep[first[i] + 1:last[i] + 1].sum() < 2:
+            level = None
+        else:
+            level = np.where(lab[i] > 0, lab[i] - first[i], 0).astype(lab.dtype)
+        if i == 0:
+            segm_lower = level
+        elif level is not None:
+            segm_lower = self.make_marker_segment(segm_lower, level)
+    return segm_lower
+
+
 def _install_fast_deblend_markers():
+    global _stock_make_markers
     try:
         from photutils.segmentation import deblend as _deblend_mod
         cls = _deblend_mod._SingleSourceDeblender
     except (ImportError, AttributeError):
-        return False  # older/newer photutils layout: keep the stock method
+        return False  # older/newer photutils layout: keep the stock methods
     if not hasattr(cls, 'make_marker_segment'):
         return False
     cls.make_marker_segment = _fast_make_marker_segment
+    if hasattr(cls, 'make_markers') and hasattr(cls, 'compute_thresholds'):
+        _stock_make_markers = cls.make_markers
+        cls.make_markers = _fast_make_markers
     return True
 
 
