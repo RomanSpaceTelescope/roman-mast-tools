@@ -92,8 +92,8 @@ window is never picked up. To backfill, run
 `slurm/submit.sh --start-date 2026-09-01 ...` once by hand.
 
 roman-phot options go after `--` and apply to every cycle. Changing them
-later doesn't redo exposures that are already done. For that, add
-`--include-done` to one cycle, or point at a new output root.
+(or the code) later doesn't redo exposures that are already done. To redo
+them, see [Reprocessing](#reprocessing).
 
 ### 3. Run one cycle by hand first
 
@@ -177,6 +177,48 @@ Things to know:
   `_runs/` and are small; prune them as you like.
 - After rotating the MAST token, overwrite the token file. The next cycle
   uses the new one; tasks already running keep the old one.
+
+## Reprocessing
+
+After a code or option change, add `--reprocess` to the plan arguments to
+redo exposures that are already done. Outputs are overwritten in place, so
+you don't need to delete any folders:
+
+```bash
+slurm/submit.sh --program 1047 --reprocess -- --no-stpsf
+# [batch] 212 exposure(s) found: 212 to run, 0 already done, 0 claimed by unfinished runs
+# [batch] reprocessing outputs finished before 2026-09-28T18:04:11Z; to resume this
+#         reprocess later, plan again with --reprocess 2026-09-28T18:04:11Z
+```
+
+- **What gets redone:** every exposure the other arguments select whose
+  `{exp_label}_timing.json` is older than the cutoff. With a bare
+  `--reprocess` the cutoff is the moment of planning. The cutoff is stored
+  in the manifest, so the array tasks need no extra flag, and a requeued
+  task skips exposures this reprocess has already redone.
+- **Resuming:** if some tasks time out or fail, run the same command with
+  the printed time, e.g. `--reprocess 2026-09-28T18:04:11Z`. Only
+  exposures not yet redone since then are planned. To redo everything
+  finished before a code change, give that time instead:
+  `--reprocess 2026-09-28` (dates and times are UTC).
+- **Continuous mode:** never put a bare `--reprocess` in the scrontab or
+  `watch.sbatch` line, because every cycle would redo everything again. A
+  fixed time is safe: add `--reprocess 2026-09-28T18:00Z` to the scheduled
+  line to spread a large reprocess over several cycles alongside new data.
+  Once everything is redone the cycles have nothing extra to do, and you
+  can remove it.
+- **Interrupted tasks:** before an exposure is redone, its old
+  `_timing.json` is removed. If the task dies part-way, that exposure no
+  longer counts as done, and the next cycle picks it up.
+- **Leftover files:** a run only writes files it has content for (e.g. an
+  empty per-SCA catalog isn't written). A file the new run didn't produce
+  keeps the old run's contents. Files older than the exposure's
+  `_timing.json` are leftovers.
+- **Claims:** exposures claimed by a cycle that is still running are
+  skipped. Resume with the same cutoff once that cycle has reported.
+
+`roman-phot-batch run --force` still exists to re-run one task's slice by
+hand. `--include-done` is an old name for a bare `--reprocess`.
 
 ## Sizing
 
