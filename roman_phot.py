@@ -387,8 +387,8 @@ def _run_legacy_photometry(data, dq, phot_kwargs):
 # unless a flag overrides one.
 DEFAULT_PHOT_PARAMS = dict(
     fwhm_pix=1.5,                  # PSF FWHM in pixels
-    detection_sigma=10.0,          # detection threshold for point sources (sigma)
-    detection_sigma_extended=10.0,  # detection threshold for extended sources (sigma)
+    detection_sigma=5.0,          # detection threshold for point sources (sigma)
+    detection_sigma_extended=5.0,  # detection threshold for extended sources (sigma)
     max_ellipticity=0.30,          # max ellipticity to classify as point source
     aperture_radius_fwhm=2.5,      # aperture radius in units of FWHM
     annulus_inner_fwhm=10.0,       # sky annulus inner radius (x FWHM)
