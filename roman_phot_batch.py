@@ -247,7 +247,13 @@ def cmd_plan(argv):
                     help='Ignore claims from unfinished runs older than this (default 24).')
     ap.add_argument('--limit', type=int, default=None,
                     help='Plan at most this many exposures (oldest first).')
+    ap.add_argument('--gaia', action='store_true',
+                    help='Forward --gaia to roman-phot (overlay Gaia DR3 sources on '
+                         'per-SCA PNGs and cache the query). Equivalent to passing '
+                         '"-- --gaia".')
     args = ap.parse_args(argv)
+    if args.gaia and '--gaia' not in phot_args:
+        phot_args.append('--gaia')
     try:
         redo_before = _parse_utc(args.reprocess) if args.reprocess else None
     except argparse.ArgumentTypeError as exc:
