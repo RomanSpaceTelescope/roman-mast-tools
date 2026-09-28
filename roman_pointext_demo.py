@@ -162,6 +162,19 @@ BS_STREAK_MIN_ELLIP = 0.6     # in the spike zone, this elongated + diffuse -> s
 BS_CORE_MATCH_PIX   = 3.0     # min radius for matching a detection to a star's core
 BS_RESCUE_RADIUS    = 40      # px: for seeds the 2-px ring test rejects, walk out this far to find a bright unsaturated pixel
 BS_RESCUE_MIN_SAT   = 6       # only rescue seeds with at least this many saturated pixels
+# Crowded fields (LMC, program 1028 F146): the annulus 90th percentile never
+# falls to 3 sigma because neighbouring stars fill it, so every halo ran to
+# BS_R_MAX and the zones covered the SCA twice over (spike zones 20x),
+# relabelling nearly every source. The halo threshold is raised by the
+# field's crowding level: the image 90th percentile in excess of the pure-
+# noise value (1.28 sigma). Below BS_CROWD_MIN_EXCESS x rms it is ignored,
+# so sparse fields keep exactly the old threshold.
+BS_CROWD_MIN_EXCESS = 0.5
+# An unsaturated seed only counts as a bright star if its halo reaches past
+# BS_R_MIN: Fix B is for stars whose halo/spikes shred into fragments. In deep
+# or crowded exposures 100 x rms is an ordinary star (27 901 of them on an LMC
+# SCA once halos were crowding-aware); those are photometered as points.
+BS_REQUIRE_HALO     = True
 # Fix C: size in a fixed Gaussian window, which does not grow with flux.
 # Reported as the fwhm_win_pix column only; Fix D does the classifying.
 WIN_SIGMA_PIX       = 1.0
@@ -176,6 +189,28 @@ PSF_EXT_NSIGMA      = 2.0     # extended / too sharp if |FWHM_src - FWHM_psf| > 
 PSF_MAX_FIT_ERR     = 1.0     # px; a less certain width is 'unmeasured' (-> point)
 PSF_MIN_STARS       = 5       # fewer usable PSF stars -> keep the locus classifier
 PSF_MAX_STARS       = 500     # measure on at most this many (highest SNR): crowded fields
+# Fix E (2026-09-28, notebooks/star_galaxy_separation.ipynb): find the stars
+# from the data before trusting any class. In high-latitude fields (program
+# 1020) Fix D's PSF sample was mostly compact galaxies, because the real stars
+# were all 'bright_star' rows and so excluded; the PSF came out ~2x too wide
+# and galaxies passed as points. Concentration is bimodal there: stars form
+# the tight, most-concentrated peak (Gaia-confirmed), galaxies spread below.
+# E1: the stellar locus = the highest-concentration KDE peak of SNR >=
+#     LOCUS_SNR_MIN sources; its members (bright-star rows included) measure
+#     the PSF width.
+# E2: a source is extended if it is significantly less concentrated than the
+#     locus OR significantly wider than the PSF (ext_score = the larger).
+# E3: an unsaturated bright-star seed that E2 calls extended is a galaxy core:
+#     it is not a bright star, and its zone is not relabelled.
+LOCUS_SNR_MIN       = 20.0
+LOCUS_KDE_BW        = 0.04    # dex; KDE bandwidth for the concentration distribution
+LOCUS_PEAK_FRAC     = 0.3     # a peak counts if it reaches this fraction of the tallest
+LOCUS_MEMBER_NSIG   = 2.0     # locus members: |conc - peak| <= this x locus sigma
+LOCUS_MIN_SIGMA     = 0.03    # dex; floor on the locus width (KDE resolution)
+CONC_EXT_NSIGMA     = 3.0     # extended if (locus - conc) > this x (conc err (+) locus sigma)
+CONC_MAX_CORE_BAD   = 0.05    # concentration only trusted if < this fraction of the core is masked
+TOP2_MAX_FRAC       = 0.7     # 'too_sharp' if the 2 brightest pixels hold more than this of the r<=3 px flux
+                              # (2-pixel cosmic rays / hot-pixel pairs: ~0.9; stars, even F062: < 0.5)
 
 # DQ bits that mark reference-file defects. These can carry SATURATED too,
 # but they are not stars.
@@ -538,10 +573,11 @@ def merge_passes(src_p, src_e, match_radius=MATCH_RADIUS_PIX):
 # is measured by aperture photometry on the bkg-subtracted image.
 
 # %%
-def compute_morphology(merged, data_sub, bad_mask, fwhm_pix=FWHM_POINT_PIX):
+def compute_morphology(merged, data_sub, bad_mask, fwhm_pix=FWHM_POINT_PIX, err=None):
     """
     Attach `ellipticity`, `r_equiv_pix`, `compactness`, `concentration`
-    columns to a merged detection table.
+    columns to a merged detection table. With `err`, also
+    `concentration_err` (1-sigma, from the error map; used by Fix E).
 
     Robust to different photutils versions and to missing columns.
     """
@@ -629,6 +665,32 @@ def compute_morphology(merged, data_sub, bad_mask, fwhm_pix=FWHM_POINT_PIX):
         conc = np.log10(np.where(ratio > 0, ratio, np.nan))
     merged['conc_ratio']    = ratio
     merged['concentration'] = np.where(np.isfinite(conc), conc, 0.0)
+
+    if err is not None:
+        # sigma(mean) = sqrt(mean(err^2) / N) in each aperture; propagated
+        # through log10(core/ring). Masked pixels are ignored by the means,
+        # so N is slightly overestimated where the aperture is partly masked.
+        var2 = np.where(np.isfinite(err), err.astype(float) ** 2, np.nan)
+        v_core = rp.aperture_stats_chunked(
+            var2, lambda p: CircularAperture(p, r=core_r), positions,
+            ('mean',), mask=bad_mask)['mean']
+        v_ring = rp.aperture_stats_chunked(
+            var2, lambda p: CircularAnnulus(p, r_in=ann_in, r_out=ann_out), positions,
+            ('mean',), mask=bad_mask)['mean']
+        n_core = np.pi * core_r ** 2
+        n_ring = np.pi * (ann_out ** 2 - ann_in ** 2)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            rel = np.hypot(np.sqrt(v_core / n_core) / mean_core,
+                           np.sqrt(v_ring / n_ring) / mean_ring)
+        merged['concentration_err'] = np.where(np.isfinite(rel) & (mean_ring > 0),
+                                               rel / np.log(10), np.nan)
+        # A masked pixel in the core (saturated / hot-pixel masked) removes
+        # the brightest light and makes a star look diffuse: Fix E only
+        # trusts the concentration where the core is clean.
+        if bad_mask is not None:
+            merged['core_bad_frac'] = rp.aperture_stats_chunked(
+                bad_mask.astype(np.float32), lambda p: CircularAperture(p, r=core_r),
+                positions, ('mean',))['mean']
 
     return merged
 
@@ -824,7 +886,36 @@ def nan_aware_concentration(merged):
     return merged
 
 
-def find_bright_stars(data_sub, dq, rms, hot_mask=None):
+def _annulus_pctl_below(vals, rbin, R, pctl, thr, min_n=5):
+    """For r = 0..R: is np.percentile(vals[rbin == r], pctl) < thr? (False
+    below min_n values.) Exact, without sorting: the percentile is below thr
+    iff enough values are; only when thr falls between the two order
+    statistics np.percentile interpolates are those two values needed, and
+    they are the largest value below thr and the smallest at or above it.
+    The per-annulus np.percentile calls this replaces took >10 min per SCA
+    in crowded fields (LMC, program 1028), where halos run to BS_R_MAX.
+    """
+    from scipy import ndimage as ndi
+    lab = rbin + 1
+    idx = np.arange(1, R + 2)
+    n = np.bincount(rbin, minlength=R + 1)[:R + 1]
+    lt = vals < thr
+    k = np.bincount(rbin, weights=lt, minlength=R + 1)[:R + 1]
+    q = (pctl / 100.0) * np.maximum(n - 1, 0)
+    lo = np.floor(q)
+    hi = np.minimum(lo + 1, np.maximum(n - 1, 0))
+    below = k > hi
+    edge = (k == hi) & (hi > lo)
+    if edge.any():
+        vmax_lt = np.asarray(ndi.maximum(np.where(lt, vals, -np.inf), lab, idx))
+        vmin_ge = np.asarray(ndi.minimum(np.where(lt, np.inf, vals), lab, idx))
+        with np.errstate(invalid='ignore'):
+            p = vmax_lt + (vmin_ge - vmax_lt) * (q - lo)
+        below |= edge & (p < thr)
+    return below & (n >= min_n)
+
+
+def find_bright_stars(data_sub, dq, rms, hot_mask=None, adaptive=True):
     """Fix B: bright stars and the reach of their halos.
 
     Seeds are DQ SATURATED pixels (not reference-file defects) or pixels
@@ -832,6 +923,9 @@ def find_bright_stars(data_sub, dq, rms, hot_mask=None):
     bright *unsaturated* pixels sit right next to it, which saturated
     defects and cosmic rays don't have. The halo radius is where the
     BS_HALO_PCTL percentile of each annulus drops below BS_HALO_NSIGMA x rms.
+    `adaptive` (Fix E's companion; off reproduces 2026-09-26): add the
+    crowding level to that threshold and require unsaturated seeds to show a
+    halo (BS_CROWD_MIN_EXCESS, BS_REQUIRE_HALO).
     """
     from scipy import ndimage as ndi
     cols = ('x', 'y', 'n_seed_pix', 'n_sat_pix', 'r_core', 'r_halo')
@@ -858,6 +952,10 @@ def find_bright_stars(data_sub, dq, rms, hot_mask=None):
     peak_ok = peak_near[ndi.maximum(lab2, lab, idx).astype(int) - 1] > BS_PEAK_NSIGMA * rms
     cy, cx = np.array(ndi.center_of_mass(seed, lab, idx)).T
     finite = np.isfinite(data_sub)
+    good = finite & ~notstar & ~sat
+    p90 = float(np.percentile(data_sub[good][::7], 90)) if good.any() else 0.0
+    excess = max(p90 - 1.2816 * rms, 0.0)
+    halo_thr = BS_HALO_NSIGMA * rms + (excess if adaptive and excess >= BS_CROWD_MIN_EXCESS * rms else 0.0)
     # Rescue big saturated cores whose 2-px ring is fully saturated: check a
     # BS_RESCUE_RADIUS box around each rejected seed one at a time. Only
     # applied to seeds with enough saturated pixels to plausibly be a real
@@ -888,22 +986,18 @@ def find_bright_stars(data_sub, dq, rms, hot_mask=None):
             rr = np.hypot(xx - x0, yy - y0).astype(int)
             ok = finite[i0:i1, j0:j1] & ~sat[i0:i1, j0:j1] & (rr <= R)
             vals, rbin = data_sub[i0:i1, j0:j1][ok], rr[ok]
-            # stable argsort of int16 = radix sort; np.percentile re-sorts
-            # each annulus, so the order within one doesn't matter
-            o = np.argsort(rbin.astype(np.int16), kind='stable')
-            vals, rbin = vals[o], rbin[o]
-            e = np.searchsorted(rbin, np.arange(R + 2))
-            prof = np.array([np.percentile(vals[e[r]:e[r + 1]], BS_HALO_PCTL)
-                             if e[r + 1] - e[r] >= 5 else np.nan
-                             for r in range(R + 1)])
             below = np.flatnonzero((np.arange(R + 1) > r_core)
-                                   & (prof < BS_HALO_NSIGMA * rms))
+                                   & _annulus_pctl_below(vals, rbin, R, BS_HALO_PCTL, halo_thr))
             if len(below):
                 r_halo = float(below[0])
                 break
+        if adaptive and BS_REQUIRE_HALO and nsat[k] == 0 and r_halo <= BS_R_MIN:
+            continue
         rows.append((x0, y0, int(npix[k]), int(nsat[k]), r_core,
                      float(np.clip(r_halo, BS_R_MIN, BS_R_MAX))))
     t = Table(rows=rows, names=cols) if rows else Table(names=cols)
+    t.meta['halo_threshold'] = halo_thr
+    t.meta['crowding_excess'] = excess
     # A saturated patch on a brighter star's spike belongs to that star.
     t.sort('n_seed_pix', reverse=True)
     keep = np.ones(len(t), bool)
@@ -1225,42 +1319,121 @@ def _fit_psf_gaussian_one(data_sub, err, bad, x, y, half=None, sigma0=0.6):
                 at_bound=min(sx, sy) < 0.16 or max(sx, sy) > 3.95)
 
 
-def psf_star_sample(merged):
+def _trusted_concentration(merged, rows=slice(None)):
+    """Concentration (and its error) with NaN where the core is masked."""
+    conc = np.asarray(merged['concentration'], float)[rows]
+    cerr = (np.asarray(merged['concentration_err'], float)[rows]
+            if 'concentration_err' in merged.colnames else np.zeros(len(conc)))
+    if 'core_bad_frac' in merged.colnames:
+        dirty = ~(np.asarray(merged['core_bad_frac'], float)[rows] < CONC_MAX_CORE_BAD)
+        conc = np.where(dirty, np.nan, conc)
+    return conc, cerr
+
+
+def stellar_locus(merged):
+    """Fix E1: the stellar concentration locus, found from the data.
+
+    Stars are the most concentrated real population: every galaxy is the PSF
+    convolved with something wider. Among SNR >= LOCUS_SNR_MIN sources with a
+    measured concentration (artifacts excluded, bright-star rows included),
+    take the highest-concentration peak of the KDE that reaches
+    LOCUS_PEAK_FRAC of the tallest one: cosmic rays and hot pixels are more
+    concentrated still, but scattered, so they never form a peak. The
+    locus sigma comes from the upper side of that peak, where galaxies don't
+    contaminate. Returns dict(conc, sigma, members, n), or None when the
+    distribution has a single peak (then Fix D's point-class sample is used).
+    """
+    n = len(merged)
+    if n == 0 or 'concentration' not in merged.colnames:
+        return None
+    conc, _ = _trusted_concentration(merged)
+    snr = _snr_column(merged)
+    cls = np.asarray(merged['class']).astype(str) if 'class' in merged.colnames else np.full(n, '')
+    sel = np.isfinite(conc) & (snr >= LOCUS_SNR_MIN) & (cls != 'artifact')
+    if sel.sum() < PSF_MIN_STARS:
+        return None
+    v = conc[sel]
+    grid = np.arange(np.percentile(v, 0.5) - 0.2, np.percentile(v, 99.5) + 0.2, LOCUS_KDE_BW / 4)
+    # Gaussian KDE on a grid; chunked so 1e5 sources stay cheap.
+    dens = np.zeros(len(grid))
+    for i in range(0, len(v), 20000):
+        dens += np.exp(-0.5 * ((grid[:, None] - v[None, i:i + 20000]) / LOCUS_KDE_BW) ** 2).sum(axis=1)
+    peaks = np.flatnonzero((dens[1:-1] >= dens[:-2]) & (dens[1:-1] > dens[2:])) + 1
+    peaks = peaks[dens[peaks] >= LOCUS_PEAK_FRAC * dens.max()]
+    # One peak means one population (or two that don't separate): nothing
+    # says whether it is stars (LMC) or galaxies (1035's aberrated PSF, where
+    # the stars are only a shoulder). Fall back to Fix D rather than guess.
+    if len(peaks) < 2:
+        return None
+    c0 = float(grid[peaks[-1]])
+    up = v[(v > c0) & (v < c0 + 0.5)] - c0
+    sig = float(1.4826 * np.median(up)) if len(up) >= 3 else LOCUS_KDE_BW
+    sig = max(sig, LOCUS_MIN_SIGMA)
+    members = sel & (np.abs(conc - c0) <= LOCUS_MEMBER_NSIG * sig)
+    if members.sum() < PSF_MIN_STARS:
+        return None
+    # Re-centre on the members (the KDE peak is quantised to the grid).
+    c0 = float(np.median(conc[members]))
+    return dict(conc=c0, sigma=sig, members=members, n=int(members.sum()))
+
+
+def psf_star_sample(merged, locus=None):
     """Fix D: (x, y) of clean PSF stars: pass-1 point, outside bright-star
     zones, SNR >= PSF_SNR_MIN, no other detection within PSF_ISOLATION_PIX.
-    At most PSF_MAX_STARS, highest SNR first."""
+    At most PSF_MAX_STARS, highest SNR first.
+
+    With a Fix-E `locus`, the stars are the locus members instead (any
+    class; 'bright_star' rows are usually the best-measured stars there are),
+    and only non-artifact detections count as neighbours: a bright star's own
+    ring fragments would otherwise make it 'crowded'."""
     from scipy.spatial import cKDTree
-    det = merged[np.asarray(merged['detected_in']) == 'pt']
-    if len(det) == 0:
-        return np.array([]), np.array([])
-    x, y = _xy(det).T
-    bs = (np.asarray(det['bs_flag']) if 'bs_flag' in det.colnames
-          else np.full(len(det), ''))
-    sel = ((np.asarray(det['class']) == 'point') & (bs == '')
-           & (np.asarray(det['snr_est'], float) >= PSF_SNR_MIN)
-           & np.isfinite(x) & np.isfinite(y))
+    n = len(merged)
+    bs_all = (np.asarray(merged['bs_flag']) if 'bs_flag' in merged.colnames
+              else np.full(n, ''))
+    cls_all = np.asarray(merged['class']).astype(str)
+    snr_all = np.asarray(merged['snr_est'], float)
     xy_all = _xy(merged)
-    xy_all = xy_all[np.all(np.isfinite(xy_all), axis=1)]
-    if sel.any() and len(xy_all) >= 2:
-        d2, _ = cKDTree(xy_all).query(np.column_stack([x[sel], y[sel]]), k=2)
-        sel[np.flatnonzero(sel)] = d2[:, 1] > PSF_ISOLATION_PIX
+    if locus is not None:
+        sel = (locus['members'] & (snr_all >= PSF_SNR_MIN)
+               & np.isin(bs_all, ('', 'bright_star', 'bs_neighbour')))
+        # Clean cores before taking the PSF_MAX_STARS brightest: in crowded
+        # fields (LMC) the brightest are saturated, the fit rejects them all,
+        # and the PSF went unmeasured.
+        if 'core_bad_frac' in merged.colnames:
+            sel &= np.asarray(merged['core_bad_frac'], float) < CONC_MAX_CORE_BAD
+        nb = cls_all != 'artifact'
+    else:
+        sel = ((np.asarray(merged['detected_in']) == 'pt') & (cls_all == 'point')
+               & (bs_all == '') & (snr_all >= PSF_SNR_MIN))
+        nb = np.ones(n, bool)
+    sel &= np.all(np.isfinite(xy_all), axis=1)
+    nb &= np.all(np.isfinite(xy_all), axis=1)
+    if sel.any() and nb.sum() >= 2:
+        d2, _ = cKDTree(xy_all[nb]).query(xy_all[sel], k=2)
+        # nearest *other* neighbour: skip the source itself when it is in nb
+        dn = np.where(d2[:, 0] < 1e-6, d2[:, 1], d2[:, 0])
+        sel[np.flatnonzero(sel)] = dn > PSF_ISOLATION_PIX
     k = np.flatnonzero(sel)
     if len(k) > PSF_MAX_STARS:
-        snr = np.asarray(det['snr_est'], float)[k]
-        k = np.sort(k[np.argsort(-snr, kind='stable')[:PSF_MAX_STARS]])
-    return x[k], y[k]
+        k = np.sort(k[np.argsort(-snr_all[k], kind='stable')[:PSF_MAX_STARS]])
+    return xy_all[k, 0], xy_all[k, 1]
 
 
-def measure_psf_fwhm(merged, data_sub, err, bad):
+def measure_psf_fwhm(merged, data_sub, err, bad, locus=None, relax_chi2=False):
     """Fix D: median fitted FWHM of the PSF stars (3-sigma MAD clipped).
 
     Returns (fwhm, star-to-star scatter, n stars used), or None with fewer
     than PSF_MIN_STARS usable stars.
     """
     fits = [_fit_psf_gaussian_one(data_sub, err, bad, x, y)
-            for x, y in zip(*psf_star_sample(merged))]
+            for x, y in zip(*psf_star_sample(merged, locus=locus))]
+    # chi2 < 25 as in the notebook, unless the whole sample fits worse: bright
+    # crowded-field stars (LMC F146, SNR ~1000) have median chi2 ~500 for a
+    # Gaussian with a well-measured width, and every star was rejected.
+    chi2 = np.array([f['chi2'] for f in fits if f is not None and not f['at_bound']])
+    chi2_max = max(25.0, 3.0 * float(np.median(chi2))) if relax_chi2 and len(chi2) else 25.0
     fw = np.array([f['fwhm'] for f in fits
-                   if f is not None and not f['at_bound'] and f['chi2'] < 25])
+                   if f is not None and not f['at_bound'] and f['chi2'] < chi2_max])
     if len(fw) < PSF_MIN_STARS:
         return None
     keep = np.ones(len(fw), bool)
@@ -1271,7 +1444,30 @@ def measure_psf_fwhm(merged, data_sub, err, bad):
     return med, float(1.4826 * np.median(np.abs(fw[keep] - med))), int(keep.sum())
 
 
-def classify_psf_relative(merged, data_sub, err, bad, fwhm_psf, scatter):
+def top2_fraction(data_sub, x, y, r=3):
+    """Fraction of the positive flux within r px held by the two brightest
+    pixels: a sharpness measure that needs no PSF model and survives masked
+    neighbours. NaN off the image."""
+    ny, nx = data_sub.shape
+    yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
+    disk = (xx ** 2 + yy ** 2) <= r * r
+    out = np.full(len(x), np.nan)
+    for k, (xc, yc) in enumerate(zip(x, y)):
+        if not (np.isfinite(xc) and np.isfinite(yc)):
+            continue
+        xi, yi = int(round(xc)), int(round(yc))
+        if xi - r < 0 or yi - r < 0 or xi + r >= nx or yi + r >= ny:
+            continue
+        v = np.nan_to_num(data_sub[yi - r:yi + r + 1, xi - r:xi + r + 1][disk], nan=0.0)
+        v = np.clip(v, 0, None)
+        tot = v.sum()
+        if tot > 0:
+            out[k] = np.sort(v)[-2:].sum() / tot
+    return out
+
+
+def classify_psf_relative(merged, data_sub, err, bad, fwhm_psf, scatter, locus=None,
+                          guards=False):
     """Fix D: classify each source by its own fitted width vs the PSF.
 
     Wider than the PSF by more than PSF_EXT_NSIGMA x (fit error (+) star
@@ -1279,6 +1475,16 @@ def classify_psf_relative(merged, data_sub, err, bad, fwhm_psf, scatter):
     pixel pairs, cosmic-ray residuals); otherwise point. An unfittable or
     too-uncertain width -> point, psf_flag 'unmeasured'. Rows in
     bright-star zones keep their Fix-B class.
+
+    With a Fix-E `locus` (E2) a source is also extended when its
+    concentration is below the locus by more than CONC_EXT_NSIGMA x
+    (concentration_err (+) locus sigma), and an otherwise 'unmeasured' width
+    no longer decides alone. Columns ext_sig_size / ext_sig_conc give each
+    test's significance and ext_score = their maximum in units of its own
+    threshold (>1 = extended), for users who want their own cut.
+
+    `guards` (on whenever Fix E is, even without a locus): the width is only
+    trusted with a clean core and no other detection inside the fit box.
     """
     m = merged.copy()
     n = len(m)
@@ -1290,20 +1496,146 @@ def classify_psf_relative(merged, data_sub, err, bad, fwhm_psf, scatter):
     cls = np.asarray(m['class']).astype('U16')
     k = np.flatnonzero(todo)
     f = fit_psf_gaussian(data_sub, err, bad, *_xy(m[k]).T)
-    with np.errstate(invalid='ignore'):
+    with np.errstate(invalid='ignore', divide='ignore'):
         measured = f['ok'] & np.isfinite(f['fwhm_err']) & (f['fwhm_err'] <= PSF_MAX_FIT_ERR)
-        tol = PSF_EXT_NSIGMA * np.hypot(f['fwhm_err'], scatter)
-        wide = measured & (f['fwhm'] - fwhm_psf > tol)
-        sharp = measured & ~wide & (fwhm_psf - f['fwhm'] > tol)
+        if guards and 'core_bad_frac' in m.colnames:
+            # Masked pixels next to the peak bias the fitted width too (1020
+            # F062: stars at 3 px vs a 1.6 px PSF): same clean-core rule as
+            # the concentration test.
+            measured &= np.asarray(m['core_bad_frac'], float)[k] < CONC_MAX_CORE_BAD
+        if guards and len(k):
+            # The fit box assumes one source: a neighbour inside it widens the
+            # fit (LMC: most 'extended' were faint stars next to another star).
+            from scipy.spatial import cKDTree
+            xy = _xy(m)
+            real = np.all(np.isfinite(xy), axis=1) & (cls != 'artifact')
+            if real.sum() >= 2:
+                d2, _ = cKDTree(xy[real]).query(np.nan_to_num(xy[k], nan=-1e9), k=2)
+                dn = np.where(d2[:, 0] < 1e-6, d2[:, 1], d2[:, 0])
+                measured &= dn > PSF_FIT_HALF + 1.5
+        s_size = (f['fwhm'] - fwhm_psf) / np.hypot(f['fwhm_err'], scatter)
+        wide = measured & (s_size > PSF_EXT_NSIGMA)
+        sharp = measured & ~wide & (-s_size > PSF_EXT_NSIGMA)
     m['fwhm_fit'][k[measured]] = f['fwhm'][measured]
     m['fwhm_fit_err'][k[measured]] = f['fwhm_err'][measured]
-    m['psf_flag'][k[~measured]] = 'unmeasured'
+    m['ext_sig_size'] = np.full(n, np.nan)
+    m['ext_sig_size'][k[measured]] = s_size[measured]
+    if locus is not None:
+        conc, cerr = _trusted_concentration(m, k)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            s_conc = (locus['conc'] - conc) / np.hypot(np.nan_to_num(cerr, nan=np.inf),
+                                                       locus['sigma'])
+        diffuse = np.isfinite(s_conc) & (s_conc > CONC_EXT_NSIGMA) & ~sharp
+        # More concentrated than any star by the same margin: 2-pixel cosmic-ray
+        # / hot-pixel pairs that the width fit can't pin down (1020 F062: c~2.8
+        # vs a 1.1 locus). Only where the width doesn't say 'wide'.
+        spike = np.isfinite(s_conc) & (-s_conc > 2 * CONC_EXT_NSIGMA) & ~wide
+        sharp = sharp | spike
+        diffuse &= ~spike
+        m['ext_sig_conc'] = np.full(n, np.nan)
+        m['ext_sig_conc'][k] = s_conc
+        wide = wide | diffuse
+        with np.errstate(invalid='ignore'):
+            score = np.fmax(s_size / PSF_EXT_NSIGMA, s_conc / CONC_EXT_NSIGMA)
+        m['ext_score'] = np.full(n, np.nan)
+        m['ext_score'][k] = score
+        # 'unmeasured' only matters when neither test could say anything.
+        unmeasured = ~measured & ~np.isfinite(s_conc)
+    else:
+        unmeasured = ~measured
+    if guards and len(k):
+        # 2-pixel cosmic rays / hot-pixel pairs that neither test pinned down
+        # (masked core, no locus in crowded fields): LMC and 1020 catalogs
+        # carried them as points, and they were most 'transients'.
+        t2 = top2_fraction(data_sub, *_xy(m[k]).T)
+        m['top2_frac'] = np.full(n, np.nan)
+        m['top2_frac'][k] = t2
+        with np.errstate(invalid='ignore'):
+            sharp = sharp | (t2 > TOP2_MAX_FRAC)
+        wide = wide & ~sharp
+        unmeasured = unmeasured & ~sharp
+    m['psf_flag'][k[unmeasured]] = 'unmeasured'
     m['psf_flag'][k[sharp]] = 'too_sharp'
     cls[k] = np.where(wide, 'extended', np.where(sharp, 'artifact', 'point'))
     m['class'] = cls
     m['is_point'] = cls == 'point'
     m.meta['fwhm_psf'], m.meta['fwhm_psf_scatter'] = fwhm_psf, scatter
+    if locus is not None:
+        m.meta['locus_conc'], m.meta['locus_conc_sigma'] = locus['conc'], locus['sigma']
+        m.meta['n_locus_stars'] = locus['n']
     return m
+
+
+def consolidate_shredded(merged, src_e, segm_e, data_sub, bad, err, fwhm):
+    """Fix E4: a galaxy the pass-1 deblender split into several pieces.
+
+    When every pass-1 row inside one pass-2 (not deblended) segment is
+    'extended' and there are at least two, replace them with that pass-2
+    source, so the galaxy is photometered once on its whole segment instead
+    of as fragments (~5% of extended rows on 1020 WFI04 F158). A star on top
+    of a galaxy keeps its own row: mixed parents are left alone.
+    """
+    if segm_e is None or len(merged) == 0 or len(src_e) == 0:
+        return merged, 0
+    se = segm_e.data if hasattr(segm_e, 'data') else segm_e
+    ny, nx = se.shape
+    x, y = _xy(merged).T
+    ok = np.isfinite(x) & np.isfinite(y)
+    xi = np.clip(np.round(np.where(ok, x, 0)).astype(int), 0, nx - 1)
+    yi = np.clip(np.round(np.where(ok, y, 0)).astype(int), 0, ny - 1)
+    parent = np.where(ok & (np.asarray(merged['detected_in']) == 'pt'), se[yi, xi], 0)
+    cls = np.asarray(merged['class']).astype(str)
+    labels, counts = np.unique(parent[parent > 0], return_counts=True)
+    labels = labels[counts >= 2]
+    shred = [p for p in labels if np.all(cls[parent == p] == 'extended')]
+    if not shred:
+        return merged, 0
+    # A parent whose centroid was > MATCH_RADIUS_PIX from every fragment is
+    # already an 'ext' row: drop its fragments, don't add it twice.
+    have = np.asarray(merged['label'])[np.asarray(merged['detected_in']) == 'ext']
+    par = src_e[np.isin(np.asarray(src_e['label']), np.setdiff1d(shred, have))]
+    keep = ~np.isin(parent, shred)
+    if len(par) == 0:
+        return merged[keep], int((~keep).sum())
+    common = [c for c in merged.colnames if c in par.colnames]
+    par = par[common]
+    par['detected_in'] = np.array(['ext'] * len(par), dtype=merged['detected_in'].dtype)
+    par = compute_morphology(par, data_sub, bad, fwhm_pix=fwhm, err=err)
+    par['class'] = np.array(['extended'] * len(par), dtype=merged['class'].dtype)
+    par['is_point'] = np.zeros(len(par), bool)
+    par['snr_est'] = _snr_column(par)
+    # Scores: the strongest child's (the parent is at least as extended).
+    for c in ('ext_score', 'ext_sig_conc', 'ext_sig_size'):
+        if c in merged.colnames:
+            v = np.asarray(merged[c], float)
+            par[c] = [np.nanmax(v[parent == p]) if np.isfinite(v[parent == p]).any() else np.nan
+                      for p in np.asarray(par['label'])]
+    # Same columns as merged, so vstack doesn't turn anything masked.
+    for c in merged.colnames:
+        if c not in par.colnames:
+            kind = merged[c].dtype.kind
+            fill = {'f': np.nan, 'U': '', 'S': b'', 'b': False}.get(kind, -1)
+            par[c] = np.full(len(par), fill, dtype=merged[c].dtype)
+    out = vstack([merged[keep], par[merged.colnames]], metadata_conflicts='silent')
+    out.meta = merged.meta
+    return out, int((~keep).sum())
+
+
+def galaxy_seeds(merged, stars, locus):
+    """Fix E3: indices into `stars` of unsaturated bright-star seeds whose
+    matched row is less concentrated than the stellar locus by more than
+    CONC_EXT_NSIGMA x (concentration_err (+) locus sigma): galaxy cores.
+    Deep exposures make BS_PEAK_NSIGMA x rms a modest surface brightness,
+    so bright galaxy cores reach it (112 of them on 1020 WFI04 F158)."""
+    if stars is None or len(stars) == 0 or locus is None or 'bright_star_id' not in merged.colnames:
+        return np.array([], dtype=int)
+    row = (np.asarray(merged['bs_flag']) == 'bright_star') & (np.asarray(merged['detected_in']) != 'bright')
+    j = np.asarray(merged['bright_star_id'])[row]
+    conc, cerr = _trusted_concentration(merged, row)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        s = (locus['conc'] - conc) / np.hypot(np.nan_to_num(cerr, nan=np.inf), locus['sigma'])
+    unsat = np.asarray(stars['n_sat_pix'])[j] == 0
+    return np.unique(j[unsat & np.isfinite(s) & (s > CONC_EXT_NSIGMA)])
 
 
 def diagnose_bright(merged, stars=None, top=15):
@@ -1399,17 +1731,19 @@ def diagnose_misclassified(merged, snr_min=30.0, top=25):
 
 
 def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
-                        windowed=True, stage=None):
-    """Two-pass detection + classification, with Fixes B-D.
+                        windowed=True, locus=True, stage=None):
+    """Two-pass detection + classification, with Fixes B-E.
 
     Starts from the FWHM_POINT_PIX module value and restores it on return,
     so photometer_points keeps the configured aperture/annulus radii (and
     the batch's STPSF aperture-correction cache stays valid) whatever width
-    was measured. All three off = the original detect/merge/morphology/
+    was measured. All off = the original detect/merge/morphology/
     classify sequence. `stage(name)` returns a timing context manager.
+    `locus` (Fix E) needs `measure_fwhm`.
 
     Returns dict(merged, segm_p, segm_e, n_p, n_e, stars, fwhm_psf,
-    fwhm_psf_scatter, n_psf_stars, fwhm_iterations, fwhm_detect).
+    fwhm_psf_scatter, n_psf_stars, fwhm_iterations, fwhm_detect,
+    locus_conc, locus_conc_sigma, n_locus_stars, n_galaxy_seeds).
     """
     from contextlib import nullcontext
     global FWHM_POINT_PIX
@@ -1425,7 +1759,8 @@ def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
     if bright_stars:
         with stage('bright_stars'):
             stars = find_bright_stars(data_sub, dq, bkgd['rms_med'],
-                                      hot_mask=bkgd.get('hot_mask'))
+                                      hot_mask=bkgd.get('hot_mask'),
+                                      adaptive=locus and measure_fwhm)
 
     # --- D1 (diagnostic, read-only) ---
     if stars is not None:
@@ -1451,30 +1786,59 @@ def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
         print(f"[D1] same for spike zone (x{BS_SPIKE_FACTOR}): "
               f"{(np.pi * ((BS_SPIKE_FACTOR * _rh) ** 2)).sum() / _npix:.2f}")
 
-    def _classify(src_p, fwhm):
+    use_locus = locus and measure_fwhm
+
+    def _classify(src_p, fwhm, stars, loc=None):
         with stage('merge'):
             merged = merge_passes(src_p, src_e)
         with stage('morphology'):
-            merged = compute_morphology(merged, data_sub, bad, fwhm_pix=fwhm)
+            merged = compute_morphology(merged, data_sub, bad, fwhm_pix=fwhm,
+                                        err=err if use_locus else None)
         with stage('classify'):
             merged = classify(merged)
         if bright_stars:
             with stage('bright_stars'):
                 merged = nan_aware_concentration(merged)
+                # With a Fix-E locus, 'compact' in a halo means inside the
+                # stellar concentration locus, not the pass-1 median (which
+                # galaxies dominate at high latitude).
+                conc_min = (loc['conc'] - CONC_EXT_NSIGMA * loc['sigma'] if loc
+                            else merged.meta['concentr_cut_min'])
                 merged = flag_bright_star_zones(
-                    merged, stars, conc_min=merged.meta['concentr_cut_min'],
+                    merged, stars, conc_min=conc_min,
                     ellip_max=merged.meta['ellip_cut_max'])
         return merged
 
+    def _locus(merged, stars):
+        """E1 + E3: the stellar locus; drop galaxy-core bright-star seeds
+        and relabel the zones without them. Returns (merged, stars, loc)."""
+        with stage('stellar_locus'):
+            loc = stellar_locus(merged)
+        if loc is None or not bright_stars:
+            return merged, stars, loc
+        gal = galaxy_seeds(merged, stars, loc)
+        if len(gal):
+            out['n_galaxy_seeds'] += len(gal)
+            stars = stars[np.setdiff1d(np.arange(len(stars)), gal)]
+            merged = _classify(src_p, FWHM_POINT_PIX, stars, loc)
+            with stage('stellar_locus'):
+                loc = stellar_locus(merged) or loc
+        return merged, stars, loc
+
     out = dict(stars=stars, fwhm_psf=float('nan'), fwhm_psf_scatter=float('nan'),
-               n_psf_stars=0, fwhm_iterations=0, fwhm_detect=fwhm0)
+               n_psf_stars=0, fwhm_iterations=0, fwhm_detect=fwhm0,
+               locus_conc=float('nan'), locus_conc_sigma=float('nan'),
+               n_locus_stars=0, n_galaxy_seeds=0, n_shredded_rows=0)
     try:
-        merged = _classify(src_p, fwhm0)
+        merged = _classify(src_p, fwhm0, stars)
         if measure_fwhm:
-            fwhm_used, meas = fwhm0, None
+            fwhm_used, meas, loc = fwhm0, None, None
             for it in range(1, PSF_MAX_ITER + 1):
+                if use_locus:
+                    merged, stars, loc = _locus(merged, stars)
                 with stage('psf_fwhm'):
-                    m = measure_psf_fwhm(merged, data_sub, err, bad)
+                    m = measure_psf_fwhm(merged, data_sub, err, bad, locus=loc,
+                                         relax_chi2=use_locus)
                 if m is None:
                     break
                 meas = m
@@ -1484,16 +1848,24 @@ def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
                 fwhm_used = FWHM_POINT_PIX = m[0]
                 with stage('psf_redetect'):
                     src_p, segm_p = detect_point_pass(bkgd, err)
-                merged = _classify(src_p, fwhm_used)
+                merged = _classify(src_p, fwhm_used, stars, loc)
             if meas is None:
                 warnings.warn(f"fewer than {PSF_MIN_STARS} usable PSF stars; kept "
                               f"fwhm_pix={fwhm0:g} and the locus classifier")
             else:
                 out.update(fwhm_psf=meas[0], fwhm_psf_scatter=meas[1],
-                           n_psf_stars=meas[2], fwhm_detect=fwhm_used)
+                           n_psf_stars=meas[2], fwhm_detect=fwhm_used, stars=stars)
+                if loc is not None:
+                    out.update(locus_conc=loc['conc'], locus_conc_sigma=loc['sigma'],
+                               n_locus_stars=loc['n'])
                 with stage('psf_classify'):
                     merged = classify_psf_relative(merged, data_sub, err, bad,
-                                                   meas[0], meas[1])
+                                                   meas[0], meas[1], locus=loc,
+                                                   guards=use_locus)
+                if use_locus:
+                    with stage('consolidate'):
+                        merged, out['n_shredded_rows'] = consolidate_shredded(
+                            merged, src_e, segm_e, data_sub, bad, err, fwhm_used)
         if windowed:
             with stage('windowed_size'):
                 merged['fwhm_win_pix'] = windowed_size(data_sub, bad, *_xy(merged).T)
@@ -1508,7 +1880,8 @@ def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
 # Columns carried from the classified table into the photometry tables.
 _CARRY_COLS = ('ellipticity', 'compactness', 'concentration', 'class', 'detected_in',
                'bs_flag', 'bright_star_id', 'psf_flag', 'fwhm_fit', 'fwhm_fit_err',
-               'fwhm_win_pix')
+               'fwhm_win_pix', 'concentration_err', 'ext_sig_size', 'ext_sig_conc',
+               'ext_score', 'top2_frac')
 
 
 # %% [markdown]
@@ -1645,8 +2018,20 @@ def photometer_extended(ext_tbl, data_sub, err, segm, bad_mask,
         else:
             tbl['mag_err'] = np.full(len(tbl), np.nan)
 
-    # Carry over morphology & classification
+    # Carry over morphology & classification. Within one pass (the usual
+    # case: roman_phot passes segm_p, so each call sees one pass) labels are
+    # unique: match on them. The positional fallback below silently
+    # mismatched rows whenever a label was missing from the catalog.
     from collections import Counter
+    if ('label' in tbl.colnames and 'label' in ext_tbl.colnames
+            and len(np.unique(np.asarray(ext_tbl['label']))) == len(ext_tbl)):
+        pos = {int(l): i for i, l in enumerate(np.asarray(ext_tbl['label']))}
+        idx = np.array([pos.get(int(l), -1) for l in np.asarray(tbl['label'])], dtype=int)
+        tbl = tbl[idx >= 0]
+        idx = idx[idx >= 0]
+        for col in _CARRY_COLS:
+            if col in ext_tbl.colnames and col not in tbl.colnames:
+                tbl[col] = np.asarray(ext_tbl[col])[idx]
     for col in _CARRY_COLS:
         if col in ext_tbl.colnames and col not in tbl.colnames:
             # Match by label if possible, else by order
@@ -1710,7 +2095,7 @@ def plot_detection_overview(data_sub, merged, points_phot, ext_phot,
                   if 'orientation' in ext_phot.colnames else np.zeros_like(a))
             for xi, yi, ai, bi, pai in zip(xs, ys, a, b, pa):
                 e = Ellipse((xi, yi), width=6*ai, height=6*bi,
-                            angle=np.degrees(pai),
+                            angle=pai,   # photutils orientation is already in degrees
                             edgecolor='orange', facecolor='none', lw=0.8)
                 ax.add_patch(e)
         else:
@@ -1887,7 +2272,7 @@ def show_interactive(data_sub, residual, merged, points_phot, ext_phot,
         for xi, yi, ai, bi, pai in zip(xs, ys, a, b, pa):
             ell = Ellipse(
                 (xi, yi), width=6 * ai, height=6 * bi,
-                angle=np.degrees(pai),
+                angle=pai,   # photutils orientation is already in degrees
                 edgecolor='orange', facecolor='none', lw=0.6,
             )
             axes[1].add_patch(ell)
