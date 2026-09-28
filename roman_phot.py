@@ -1920,19 +1920,22 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
                 if max_extended is not None and n_ext_total > n_ext_plot
                 else f'Extended ({n_ext_total})')
 
-    _scatter(pt_plot,  '#00ffcc', 'o', _pt_label(),  30)
-    _draw_extended_ellipses(ax, ext_plot, '#ff9900', _ext_label(),
+    _scatter(pt_plot,  '#ff00ff', 'o', _pt_label(),  30)
+    _draw_extended_ellipses(ax, ext_plot, '#ff4dd2', _ext_label(),
                             decimation=decimation, ny_full=_ny_full)
     # _scatter(art_table, '#ff00ff', 'x',
     #          f'Artifact ({0 if art_table is None else len(art_table)})', 30)
     # Bright stars last (on top) and large enough to see over a saturated core.
-    _scatter(bs_tbl, '#ff2222', 'o', f'Bright star ({n_bs_total})', 50)
+    _scatter(bs_tbl, '#ff2222', 'o', f'Bright star ({n_bs_total})', 30)
 
     if gaia_xy is not None and len(gaia_xy) > 0:
         gaia_y_flip = (_ny_full - 1 - gaia_xy[:, 1]) / decimation
         ax.scatter(gaia_xy[:, 0] / decimation, gaia_y_flip,
-                   s=45, marker='o', facecolors='none', edgecolors='#ffdd88',
-                   linewidths=0.5, alpha=0.7, label=f'Gaia DR3 ({len(gaia_xy)})')
+             s=55, marker='D', facecolors='none', edgecolors='#000000',
+             linewidths=1.4, alpha=0.8, label=None)
+        ax.scatter(gaia_xy[:, 0] / decimation, gaia_y_flip,
+             s=45, marker='D', facecolors='none', edgecolors='#ffffff',
+             linewidths=0.6, alpha=0.9, label=f'Gaia DR3 ({len(gaia_xy)})')
 
     if any(t is not None and len(t) > 0
            for t in (point_table, ext_table, art_table)) or \
