@@ -766,7 +766,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
         # --share-bkg: reuse the photometry background (fitted on the MJy/sr
         # image; the estimator is linear, so dividing by the conversion gives
         # the DN/s model) instead of a second iterative Background2D fit.
-        # Masks differ slightly (DEFAULT_BAD_BITS vs dq != 0), hence opt-in.
+        # The two fits mask pixels differently, hence opt-in.
         shared_fit = None
         if bkg_kwargs.get('share_bkg') and bkg_model is not None:
             scale = (conversion_megajanskys
@@ -1181,7 +1181,12 @@ def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
                 else None, bin_to_superpixels(residual, superpixel))
 
     ny, nx = data.shape
-    mask = (dq != 0) if dq is not None else np.zeros_like(data, dtype=bool)
+    # The pixels photometry masks. dq != 0 also masked JUMP_DET, which is a
+    # ramp-fit flag, not a bad pixel: it covers ~97% of some program-1054
+    # exposures, and Background2D then had no usable boxes and the maps failed.
+    from roman_photometry import DEFAULT_BAD_BITS
+    mask = (((np.asarray(dq) & DEFAULT_BAD_BITS) != 0) if dq is not None
+            else np.zeros_like(data, dtype=bool))
     # bkg_fit may be supplied by the caller to skip re-fitting when binning
     # the same image at a second (finer) superpixel scale.
 
