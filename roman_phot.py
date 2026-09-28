@@ -401,6 +401,13 @@ DEFAULT_PHOT_PARAMS = dict(
     bright_stars=True,             # B: bright-star ring/spike fragments -> artifact table
     windowed_size=True,            # C: fwhm_win_pix column (not used to classify)
     measure_fwhm=True,             # D: measure the PSF FWHM, classify by width vs PSF
+    # E (notebooks/star_galaxy_separation.ipynb): find the stars as the most
+    # concentrated population, measure the PSF on them, and call a source
+    # extended if it is less concentrated OR wider than they are.
+    stellar_locus=True,
+    epsf=True,                     # effective PSF per SCA from the locus stars (roman_epsf)
+    conc_ext_nsigma=3.0,           # E: extended if this many sigma below the stellar concentration
+    psf_ext_nsigma=2.0,            # D/E: extended if this many sigma wider than the PSF
 )
 
 
@@ -422,6 +429,8 @@ def _apply_pointext_params(phot_kwargs):
         'ANN_INNER_FWHM':      float(phot_kwargs.get('annulus_inner_fwhm', d['annulus_inner_fwhm'])),
         'ANN_OUTER_FWHM':      float(phot_kwargs.get('annulus_outer_fwhm', d['annulus_outer_fwhm'])),
     }
+    for key, const in (('conc_ext_nsigma', 'CONC_EXT_NSIGMA'), ('psf_ext_nsigma', 'PSF_EXT_NSIGMA')):
+        new[const] = float(phot_kwargs.get(key, d[key]))
     if phot_kwargs.get('deblend_nlevels') is not None:
         new['DEBLEND_NLEVELS'] = int(phot_kwargs['deblend_nlevels'])
     if phot_kwargs.get('deblend_max_area') is not None:
@@ -461,7 +470,8 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     apply_stpsf     = bool(phot_kwargs.get('apply_stpsf', True))
     apply_pam       = bool(phot_kwargs.get('apply_pam', False))
     fixes = {k: bool(phot_kwargs.get(k, d[k]))
-             for k in ('hot_pixel_mask', 'bright_stars', 'windowed_size', 'measure_fwhm')}
+             for k in ('hot_pixel_mask', 'bright_stars', 'windowed_size', 'measure_fwhm',
+                       'stellar_locus')}
 
     diag = {'detector': detector, 'filter': filter_name}
 
@@ -518,7 +528,7 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
         res = detect_and_classify(
             bkgd, err, dq, bright_stars=fixes['bright_stars'],
             measure_fwhm=fixes['measure_fwhm'], windowed=fixes['windowed_size'],
-            stage=lambda name: _stage(timer, name))
+            locus=fixes['stellar_locus'], stage=lambda name: _stage(timer, name))
         merged, segm_p, segm_e = res['merged'], res['segm_p'], res['segm_e']
         # STEP 0b diagnostics
         from roman_pointext_demo import diagnose_misclassified
@@ -527,8 +537,29 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
         diag['n_detected_extended_pass'] = res['n_e']
         diag['n_bright_stars'] = len(res['stars']) if res['stars'] is not None else 0
         for k in ('fwhm_psf', 'fwhm_psf_scatter', 'n_psf_stars', 'fwhm_iterations',
-                  'fwhm_detect'):
+                  'fwhm_detect', 'locus_conc', 'locus_conc_sigma', 'n_locus_stars',
+                  'n_galaxy_seeds', 'n_shredded_rows'):
             diag[k] = res[k]
+        # Notebooks (notebooks/nb_common.run_sca) look at the classified table
+        # and the maps behind it. Large: _phot_sca_core drops it.
+        if phot_kwargs.get('keep_intermediates'):
+            diag['intermediates'] = dict(merged=merged, bkgd=bkgd, segm_p=segm_p,
+                                         segm_e=segm_e, stars=res['stars'])
+
+        # Effective PSF from the stellar-locus stars (roman_epsf). Failures
+        # are recorded, never fatal: the catalogs don't depend on it.
+        if phot_kwargs.get('epsf', d['epsf']) and fixes['stellar_locus']:
+            with _stage(timer, 'epsf'):
+                try:
+                    import roman_epsf
+                    arr, info = roman_epsf.epsf_for_sca(merged, bkgd['data_sub'], err,
+                                                        bkgd['full_bad'])
+                    diag['epsf'] = (arr, info)
+                except Exception as exc:
+                    diag['epsf'] = (None, {'error': f'{type(exc).__name__}: {exc}'})
+            _info = diag['epsf'][1]
+            for k in ('fwhm_pix', 'ee50_pix', 'ee80_pix', 'ellipticity', 'n_stars', 'oversampling'):
+                diag[f'epsf_{k}'] = _info.get(k, float('nan'))
 
         cls = _np.asarray(merged['class'])
         # Bright-star cores go into their own table: the saturated core is
@@ -621,7 +652,7 @@ def _add_watermark(fig, dark=True):
 _ARTIFACT_COLS = ('label', 'x_centroid', 'y_centroid', 'detected_in', 'class',
                   'bs_flag', 'bright_star_id', 'psf_flag', 'fwhm_fit', 'fwhm_fit_err',
                   'fwhm_win_pix', 'flux', 'snr_est', 'ellipticity', 'compactness',
-                  'concentration')
+                  'concentration', 'ext_score')
 
 
 def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
@@ -675,6 +706,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
               file=sys.stderr)
 
     bkg_model = None
+    epsf = None
     art_phot = None
     bs_phot = None
     phot_failed = False
@@ -691,6 +723,8 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                     phot_kwargs, timer=timer,
                 )
                 bkg_model = diag.pop('bkg_model', None)
+                diag.pop('intermediates', None)
+                epsf = diag.pop('epsf', None)
                 art_phot = diag.pop('artifact_table', None)
                 bs_phot = diag.pop('bright_star_table', None)
         except Exception as exc:
@@ -787,6 +821,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
         'ext_table': ext_phot,
         'artifact_table': art_phot,
         'bright_star_table': bs_phot,
+        'epsf': epsf,
         'diag': diag,
         'bkg_map_fit': bkg_map_fit,
         'bkg_map_residual': bkg_map_residual,
@@ -1495,12 +1530,25 @@ def fetch_gaia_for_sca(wcs_hdr, image_shape, *, g_limit=21.0, cache_path=None,
             coords = SkyCoord(ra=center_sky.ra.deg, dec=center_sky.dec.deg, unit='deg')
             pages = []
             offset = 0
+            # astroquery 2026.x defaults the catalog to 'dbo.gaia_source', which
+            # MAST rejects for this collection; older releases don't take the
+            # keyword. Try the explicit name first.
+            cat_kw = [{'catalog': 'gaiadr3.gaia_source'}, {}]
+
+            def _query(offset):
+                while True:
+                    try:
+                        return Catalogs.query_region(
+                            coords, radius=radius_deg * u.deg, collection='gaiadr3',
+                            select_cols=_GAIA_COLS, limit=_GAIA_PAGE_SIZE, offset=offset,
+                            phot_g_mean_mag=f'<{g_limit}', **cat_kw[0])
+                    except Exception:
+                        if len(cat_kw) == 1:
+                            raise
+                        cat_kw.pop(0)
+
             while True:
-                page = Catalogs.query_region(
-                    coords, radius=radius_deg * u.deg, collection='gaiadr3',
-                    select_cols=_GAIA_COLS, limit=_GAIA_PAGE_SIZE, offset=offset,
-                    phot_g_mean_mag=f'<{g_limit}',
-                )
+                page = _query(offset)
                 if len(page) == 0:
                     break
                 pages.append(page)
@@ -1572,11 +1620,12 @@ def _brightest(tbl, n):
 
 
 def _extract_morph(tbl):
-    """Return (a_pix, b_pix, theta_rad) or None if morphology cols missing.
+    """Return (a_pix, b_pix, theta_deg) or None if morphology cols missing.
 
     photutils SourceCatalog exposes `semimajor_axis` / `semiminor_axis` as
-    1-sigma Gaussian widths in pixels (astropy Quantity) and `orientation`
-    as an angle Quantity (rad). Older tables may drop the units.
+    1-sigma Gaussian widths in pixels and `orientation` in DEGREES, CCW from
+    +x (every photutils version; 3.x wraps it to [0, 360)). Tables read back
+    from CSV have no units, so unitless orientation is taken as degrees too.
     """
     import numpy as _np
     a_col = next((c for c in ('semimajor_axis', 'semimajor_sigma') if c in tbl.colnames), None)
@@ -1586,7 +1635,10 @@ def _extract_morph(tbl):
         return None
     def _v(col):
         return _np.asarray(getattr(tbl[col], 'value', tbl[col]), dtype=float)
-    return _v(a_col), _v(b_col), _v(o_col)
+    o = tbl[o_col]
+    theta = (_np.asarray(o.to_value('deg'), dtype=float) if getattr(o, 'unit', None)
+             else _v(o_col))
+    return _v(a_col), _v(b_col), theta
 
 
 def _draw_extended_ellipses(ax, tbl, color, label, *, decimation, ny_full,
@@ -1613,15 +1665,13 @@ def _draw_extended_ellipses(ax, tbl, color, label, *, decimation, ny_full,
         ax.scatter(x, y, s=50, marker='s', facecolors='none', edgecolors=color,
                    linewidths=lw, alpha=0.9, label=label)
         return
-    a_pix, b_pix, theta = morph
-    # Photutils orientation is CCW from +x in native (y-up) pixel space. We
-    # display flipud(thumb) with origin='upper', which reflects the image
-    # across the x-axis. The reflection negates the angle in the display
-    # frame; the flipped y-axis (positive-down on screen) then negates it
-    # again, so passing the native angle directly gives the right on-screen
-    # tilt.
-    theta_deg = _np.degrees(theta)
-    for xi, yi, ai, bi, ti in zip(x, y, a_pix, b_pix, theta_deg):
+    a_pix, b_pix, theta_deg = morph
+    # Orientation is CCW from +x in native (y-up) pixels. The axes' data y is
+    # the flipud row, ny-1-y: a reflection, so the angle in data coordinates
+    # is -theta. matplotlib then maps the inverted (origin='upper') axis to
+    # the screen itself, and the source shows its native tilt.
+    # (Checked against synthetic sources at known angles.)
+    for xi, yi, ai, bi, ti in zip(x, y, a_pix, b_pix, -theta_deg):
         if not (_np.isfinite(ai) and _np.isfinite(bi) and _np.isfinite(ti)):
             continue
         w = max(2.0 * nsigma * ai / decimation, min_pix)
@@ -1632,6 +1682,116 @@ def _draw_extended_ellipses(ax, tbl, color, label, *, decimation, ny_full,
     # Legend proxy (matplotlib doesn't auto-label patches added in a loop).
     ax.scatter([], [], s=50, marker='s', facecolors='none', edgecolors=color,
                linewidths=lw, label=label)
+
+
+_ZOO_TILE = 64      # px per zoo tile after resampling
+
+
+def extended_zoo_stamps(results, *, max_objects=None, tile=_ZOO_TILE):
+    """Cut one stamp per extended source from each SCA's full-res image.
+
+    Stamp half-size follows the source (3 x the photutils 1-sigma semimajor
+    axis, 8-48 px), then every stamp is resampled to `tile` px so small and
+    large galaxies share one grid. Returns a list of dicts sorted brightest
+    first (mag_ab, then kron flux): img, sca, x, y, mag, a/b/theta in tile
+    px/deg (for the ellipse), ext_score.
+    """
+    from scipy.ndimage import zoom
+    rows = []
+    for r in results:
+        img = r.get('full_image')
+        ext = r.get('ext_table')
+        if img is None or ext is None or len(ext) == 0:
+            continue
+        ny, nx = img.shape
+        morph = _extract_morph(ext)
+        a, b, th = morph if morph is not None else (np.full(len(ext), 2.0),) * 2 + (np.zeros(len(ext)),)
+        mag = (np.asarray(ext['mag_ab'], float) if 'mag_ab' in ext.colnames
+               else np.full(len(ext), np.nan))
+        flux = (np.asarray(ext['kron_flux'], float) if 'kron_flux' in ext.colnames
+                else np.full(len(ext), np.nan))
+        score = (np.asarray(ext['ext_score'], float) if 'ext_score' in ext.colnames
+                 else np.full(len(ext), np.nan))
+        for i, (x, y) in enumerate(zip(np.asarray(ext['x_centroid'], float),
+                                       np.asarray(ext['y_centroid'], float))):
+            if not (np.isfinite(x) and np.isfinite(y)):
+                continue
+            half = int(np.clip(np.ceil(3 * (a[i] if np.isfinite(a[i]) else 3)), 8, 48))
+            xi, yi = int(round(x)), int(round(y))
+            st = np.full((2 * half + 1, 2 * half + 1), np.nan, np.float32)
+            y0, y1, x0, x1 = max(yi - half, 0), min(yi + half + 1, ny), max(xi - half, 0), min(xi + half + 1, nx)
+            if y1 <= y0 or x1 <= x0:
+                continue
+            st[y0 - (yi - half):y1 - (yi - half), x0 - (xi - half):x1 - (xi - half)] = img[y0:y1, x0:x1]
+            s = tile / st.shape[0]
+            rows.append(dict(img=zoom(np.nan_to_num(st, nan=np.nanmedian(st)), s, order=1)[:tile, :tile],
+                             sca=r['sca'], x=x, y=y, mag=mag[i], flux=flux[i],
+                             a=a[i] * s, b=b[i] * s, theta=th[i], score=score[i]))
+    key = lambda d: (d['mag'] if np.isfinite(d['mag']) else np.inf,
+                     -d['flux'] if np.isfinite(d['flux']) else np.inf)
+    rows.sort(key=key)
+    return rows[:max_objects] if max_objects else rows
+
+
+def make_extended_zoo_png(stamps, out_path, *, title=None, ncols=20, page=None,
+                          n_pages=None, n_total=None, quiet=False):
+    """One page of the extended-source zoo: a grid of resampled stamps,
+    each with its own asinh stretch (sky from the stamp border), the Kron
+    ellipse orientation (3-sigma photutils ellipse) and SCA / AB mag.
+    Tiles are in native detector orientation (x right, y up)."""
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Ellipse
+    if not stamps:
+        return
+    plt.rcParams['font.family'] = 'serif'
+    n = len(stamps)
+    nrows = int(np.ceil(n / ncols))
+    t = stamps[0]['img'].shape[0]
+    canvas = np.full((nrows * t, ncols * t), np.nan, np.float32)
+    for k, s in enumerate(stamps):
+        im = s['img'].astype(np.float32)
+        border = np.concatenate([im[:3].ravel(), im[-3:].ravel(), im[:, :3].ravel(), im[:, -3:].ravel()])
+        sky = np.nanmedian(border)
+        noise = 1.4826 * np.nanmedian(np.abs(border - sky)) or 1e-6
+        hi = np.nanpercentile(im - sky, 99.7)
+        v = (im - sky) / max(hi, 5 * noise)
+        v = np.arcsinh(10 * np.clip(v, -0.05, 1.0)) / np.arcsinh(10)
+        r, c = divmod(k, ncols)
+        canvas[(nrows - 1 - r) * t:(nrows - r) * t, c * t:(c + 1) * t] = v
+    fig_w = ncols * 0.8
+    fig, ax = plt.subplots(figsize=(fig_w, fig_w * nrows / ncols + 0.6), facecolor='#111111')
+    ax.imshow(canvas, origin='lower', cmap='magma', vmin=0, vmax=1, interpolation='nearest')
+    for k, s in enumerate(stamps):
+        r, c = divmod(k, ncols)
+        cx, cy = c * t + t / 2 - 0.5, (nrows - 1 - r) * t + t / 2 - 0.5
+        if np.isfinite(s['a']) and np.isfinite(s['b']) and np.isfinite(s['theta']):
+            ax.add_patch(Ellipse((cx, cy), width=min(6 * s['a'], t), height=min(6 * s['b'], t),
+                                 angle=s['theta'], facecolor='none', edgecolor='#33ddff',
+                                 lw=0.4, alpha=0.7))
+        lab = f"{s['sca']:02d}" + (f"  {s['mag']:.1f}" if np.isfinite(s['mag']) else '')
+        ax.text(c * t + 2, (nrows - 1 - r) * t + 2, lab, color='white', fontsize=4.5,
+                va='bottom', ha='left', family='monospace')
+    for k in range(1, ncols):
+        ax.axvline(k * t - 0.5, color='#111111', lw=0.6)
+    for k in range(1, nrows):
+        ax.axhline(k * t - 0.5, color='#111111', lw=0.6)
+    ax.set_axis_off()
+    head = title or 'Extended sources'
+    if page is not None and n_pages:
+        head += f'  —  extended-source zoo, page {page}/{n_pages}'
+    if n_total is not None:
+        head += f'  ({n_total} objects, brightest first; label = SCA, AB mag)'
+    ax.set_title(head, color='white', fontsize=8)
+    # Watermark under the grid, not at the figure corner: with bbox 'tight'
+    # a corner label keeps the whole (partly empty) canvas.
+    import datetime
+    ax.text(1.0, -0.004, f'{datetime.date.today().isoformat()}  roman-phot v{_PHOT_VERSION}',
+            transform=ax.transAxes, ha='right', va='top', fontsize=5, color='#888888',
+            family='monospace')
+    fig.savefig(out_path, dpi=150, facecolor=fig.get_facecolor(), bbox_inches='tight', pad_inches=0.05)
+    plt.close(fig)
+    if not quiet:
+        print(f'[roman_phot] extended zoo -> {out_path}', file=sys.stderr)
 
 
 def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
@@ -2636,6 +2796,14 @@ def build_summary(results, sca_maps_full_fit=None):
                 # per-SCA image-quality monitor.
                 'fwhm_psf':    float(diag.get('fwhm_psf', float('nan'))),
                 'n_psf_stars': int(diag.get('n_psf_stars', 0)),
+                # Fix E stellar locus and the ePSF built on it (roman_epsf).
+                'locus_conc':  float(diag.get('locus_conc', float('nan'))),
+                'n_locus_stars': int(diag.get('n_locus_stars', 0)),
+                'epsf_fwhm':   float(diag.get('epsf_fwhm_pix', float('nan'))),
+                'epsf_ee50':   float(diag.get('epsf_ee50_pix', float('nan'))),
+                'epsf_ee80':   float(diag.get('epsf_ee80_pix', float('nan'))),
+                'epsf_ellip':  float(diag.get('epsf_ellipticity', float('nan'))),
+                'epsf_n_stars': int(diag.get('epsf_n_stars', 0) or 0),
             })
         else:
             # Legacy structure (old photometry.run_aperture_photometry path)
@@ -3085,6 +3253,36 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                                       max_point=None if plot_all else 2000,
                                       max_extended=None if plot_all else 1000)))
 
+    # Effective PSFs: one FITS per SCA and a mosaic PNG.
+    epsfs = {r['sca']: r.get('epsf') for r in results if r.get('epsf') and r['epsf'][0] is not None}
+    if epsfs:
+        import roman_epsf
+        with _stage(timer, 'write_epsf'):
+            for sca_id, (arr, info) in epsfs.items():
+                roman_epsf.write_epsf_fits(
+                    p(f'{exp_label}_sca{sca_id:02d}_epsf.fits'), arr, info, sca=sca_id,
+                    detector=next((r.get('detector') for r in results if r['sca'] == sca_id), None),
+                    filter_name=next((r['diag'].get('filter') for r in results if r['sca'] == sca_id), None),
+                    exp_label=exp_label)
+        render_tasks.append(('epsf_mosaic', roman_epsf.make_epsf_mosaic_png,
+                             (epsfs, p(f'{exp_label}_epsf_mosaic.png')),
+                             dict(title=f'{exp_title} — effective PSF', quiet=args.quiet)))
+
+    # Extended-source zoo: every extended source of the exposure, brightest
+    # first, 400 per page. Stamps are cut here (the full-res images live in
+    # `results`), each page renders in the pool.
+    if args.image_mosaic and _new_style and not getattr(args, 'no_zoo', False):
+        with _stage(timer, 'zoo_stamps'):
+            zoo = extended_zoo_stamps(results, max_objects=getattr(args, 'zoo_max', None) or None)
+        per_page = 400
+        n_pages = int(np.ceil(len(zoo) / per_page))
+        for k in range(n_pages):
+            render_tasks.append((f'zoo_p{k + 1:02d}', make_extended_zoo_png,
+                                 (zoo[k * per_page:(k + 1) * per_page],
+                                  p(f'{exp_label}_extended_zoo_p{k + 1:02d}.png')),
+                                 dict(title=exp_title, page=k + 1, n_pages=n_pages,
+                                      n_total=len(zoo), quiet=args.quiet)))
+
     # Metadata to pass to mosaic functions (unit excluded — not all functions accept it)
     meta_kwargs = dict(ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll, quiet=args.quiet)
 
@@ -3317,9 +3515,28 @@ def build_parser():
     ap.add_argument('--no-measure-fwhm', action='store_true',
                     help='Fix D off: detect with --fwhm and classify on the stellar locus '
                          'instead of measuring the PSF width and classifying by width vs PSF.')
+    ap.add_argument('--no-stellar-locus', action='store_true',
+                    help='Fix E off: take the PSF stars from the Fix-D point class and '
+                         'classify by fitted width only (the 2026-09-26 behaviour), instead '
+                         'of finding the stars as the most concentrated population and '
+                         'also testing concentration.')
+    ap.add_argument('--conc-ext-nsigma', type=float, default=DEFAULT_PHOT_PARAMS['conc_ext_nsigma'],
+                    metavar='N', help='Fix E: extended if the concentration is this many sigma '
+                                      'below the stellar locus (default: %(default)s)')
+    ap.add_argument('--psf-ext-nsigma', type=float, default=DEFAULT_PHOT_PARAMS['psf_ext_nsigma'],
+                    metavar='N', help='Fix D/E: extended if the fitted FWHM is this many sigma '
+                                      'wider than the PSF (default: %(default)s)')
     ap.add_argument('--legacy-classify', action='store_true',
-                    help='All bright-star/classification fixes off (A-D): the pre-2026-09 '
+                    help='All bright-star/classification fixes off (A-E): the pre-2026-09 '
                          'catalogs, with no artifact table.')
+    ap.add_argument('--no-epsf', action='store_true',
+                    help='Skip the effective-PSF build (roman_epsf: ~3-5 s per SCA; '
+                         '{exp}_sca{NN}_epsf.fits, {exp}_epsf_mosaic.png, epsf_* summary columns).')
+    ap.add_argument('--no-zoo', action='store_true',
+                    help='Skip the extended-source zoo PNGs ({exp}_extended_zoo_pNN.png: '
+                         'a stamp of every extended source, brightest first, 400 per page).')
+    ap.add_argument('--zoo-max', type=int, default=0, metavar='N',
+                    help='Zoo only the N brightest extended sources (default: 0 = all)')
     ap.add_argument('--legacy-phot', action='store_true',
                     help='Use the old DAOStarFinder + polynomial background pipeline '
                          '(photometry.py) instead of the two-pass segmentation pipeline. '
@@ -3488,6 +3705,10 @@ def phot_kwargs_from_args(args):
         bright_stars=not (args.no_bright_stars or args.legacy_classify),
         windowed_size=not args.legacy_classify,
         measure_fwhm=not (args.no_measure_fwhm or args.legacy_classify),
+        stellar_locus=not (args.no_stellar_locus or args.legacy_classify),
+        epsf=not args.no_epsf,
+        conc_ext_nsigma=args.conc_ext_nsigma,
+        psf_ext_nsigma=args.psf_ext_nsigma,
     )
 
 

@@ -188,6 +188,20 @@ worker per SCA:
 | peak RSS | ~1.9 GB |
 | CPU time | 60–90 s (single-threaded; BLAS pinned to 1 thread) |
 
+Measured 2026-09-28 on real data (devcontainer, one worker per SCA):
+
+| field | per SCA |
+|---|---|
+| high latitude, 307 s F158 (program 1020, ~1000 pass-1 detections) | ~50 s wall: `bkg_map` ~13 s, streaming ~14 s, ePSF build ~4 s (was ~15 s with 200 stars × 10 iterations) |
+| LMC, 60 s F146 (program 1028, ~125k detections) | ~130 s wall (was > 10 min: the bright-star halo profile, fixed) |
+
+The effective-PSF build (`roman_epsf`, on by default) adds ~3–5 s per SCA;
+`-- --no-epsf` skips it. The extended-source zoo PNGs (`--no-zoo` to skip)
+are cheap to cut but a crowded exposure can fill many 400-object pages; cap
+them with `--zoo-max N`. On a small machine (8 GB) the full-resolution
+per-SCA overlay renders for 18 SCAs can run out of memory after the
+catalogs are written; that is a render-stage limit, not a SLURM one.
+
 `phot_array.sbatch` asks for 18 CPUs and 60 GB, which is one worker per SCA
 with ~3 GB each. An exposure then takes roughly as long as its slowest SCA.
 With fewer CPUs, workers take SCAs in turn. `--workers` defaults to
