@@ -573,6 +573,67 @@ def merge_passes(src_p, src_e, match_radius=MATCH_RADIUS_PIX):
 # is measured by aperture photometry on the bkg-subtracted image.
 
 # %%
+def aperture_mean_center(data, positions, r_out, r_in=None, mask=None, chunk=16384):
+    """ApertureStats(data, CircularAperture(positions, r_out) [or
+    CircularAnnulus(r_in, r_out)], mask=mask).mean, vectorized.
+
+    Same pixels as photutils' 'center' method (pixel centre inside the
+    circle, inside the image, finite and unmasked); the mean agrees to
+    float64 rounding (~1e-15 relative: the summation order differs).
+    Positions with a pixel centre within ~1e-7 px^2 of an aperture edge
+    (where photutils' own grid arithmetic decides), or a non-finite
+    position, are handed to roman_photometry.aperture_stats_chunked.
+    compute_morphology's five ApertureStats passes were ~20% of a crowded
+    SCA's run time.
+    """
+    from photutils.aperture import CircularAperture, CircularAnnulus
+    pos = np.asarray(positions, float).reshape(-1, 2)
+    n = len(pos)
+    out = np.full(n, np.nan)
+    ny, nx = data.shape
+    K = int(np.ceil(r_out)) + 1
+    off = np.arange(-K, K + 1)
+    ro2 = float(r_out) ** 2
+    ri2 = None if r_in is None else float(r_in) ** 2
+    eps = 1e-7
+    fin = np.all(np.isfinite(pos), axis=1)
+    slow = ~fin
+    for c0 in range(0, n, chunk):
+        k = np.flatnonzero(fin[c0:c0 + chunk]) + c0
+        if not len(k):
+            continue
+        x, y = pos[k, 0], pos[k, 1]
+        ix = np.floor(x).astype(int)[:, None] + off        # (m, S)
+        iy = np.floor(y).astype(int)[:, None] + off
+        dx2 = (ix - x[:, None]) ** 2
+        dy2 = (iy - y[:, None]) ** 2
+        d2 = dy2[:, :, None] + dx2[:, None, :]              # (m, S, S), row-major (y, x)
+        inside = d2 < ro2
+        amb = np.abs(d2 - ro2) < eps
+        if ri2 is not None:
+            inside &= ~(d2 < ri2)
+            amb |= np.abs(d2 - ri2) < eps
+        amb = amb.reshape(len(k), -1).any(axis=1)
+        vy = (iy >= 0) & (iy < ny)
+        vx = (ix >= 0) & (ix < nx)
+        Y = np.clip(iy, 0, ny - 1)[:, :, None]
+        X = np.clip(ix, 0, nx - 1)[:, None, :]
+        v = data[Y, X].astype(float)
+        use = inside & vy[:, :, None] & vx[:, None, :] & np.isfinite(v)
+        if mask is not None:
+            use &= ~mask[Y, X]
+        v = np.where(use, v, 0.0).reshape(len(k), -1)
+        cnt = use.reshape(len(k), -1).sum(axis=1)
+        good = (cnt > 0) & ~amb
+        out[k[good]] = v[good].sum(axis=1) / cnt[good]
+        slow[k[amb]] = True
+    if slow.any():
+        make = ((lambda p: CircularAperture(p, r=r_out)) if r_in is None
+                else (lambda p: CircularAnnulus(p, r_in=r_in, r_out=r_out)))
+        out[slow] = rp.aperture_stats_chunked(data, make, pos[slow], ('mean',), mask=mask)['mean']
+    return out
+
+
 def compute_morphology(merged, data_sub, bad_mask, fwhm_pix=FWHM_POINT_PIX, err=None):
     """
     Attach `ellipticity`, `r_equiv_pix`, `compactness`, `concentration`
@@ -581,8 +642,6 @@ def compute_morphology(merged, data_sub, bad_mask, fwhm_pix=FWHM_POINT_PIX, err=
 
     Robust to different photutils versions and to missing columns.
     """
-    from photutils.aperture import CircularAperture, ApertureStats
-
     n = len(merged)
 
     def _col(name):
@@ -638,7 +697,6 @@ def compute_morphology(merged, data_sub, bad_mask, fwhm_pix=FWHM_POINT_PIX, err=
     if n == 0:
         merged['concentration'] = np.array([])
         return merged
-    from photutils.aperture import CircularAnnulus
     positions = np.column_stack([merged['x_centroid'], merged['y_centroid']])
     core_r    = max(0.5 * fwhm_pix, 1.0)      # inner aperture
     ann_in    = fwhm_pix                       # annulus inner
@@ -651,13 +709,8 @@ def compute_morphology(merged, data_sub, bad_mask, fwhm_pix=FWHM_POINT_PIX, err=
     ann_in = max(ann_in, core_r + 0.5)
     ann_out = max(ann_out, ann_in + 2.0)
 
-    # Chunked: one ApertureStats over 30k+ sources holds every cutout at once.
-    mean_core = rp.aperture_stats_chunked(
-        data_sub, lambda p: CircularAperture(p, r=core_r), positions,
-        ('mean',), mask=bad_mask)['mean']
-    mean_ring = rp.aperture_stats_chunked(
-        data_sub, lambda p: CircularAnnulus(p, r_in=ann_in, r_out=ann_out), positions,
-        ('mean',), mask=bad_mask)['mean']
+    mean_core = aperture_mean_center(data_sub, positions, core_r, mask=bad_mask)
+    mean_ring = aperture_mean_center(data_sub, positions, ann_out, r_in=ann_in, mask=bad_mask)
     # Concentration = log10(mean_core / mean_ring). For a Roman/WFI point
     # source this is ~0.5-1.0; for a smooth extended source it is ~0-0.2.
     with np.errstate(divide='ignore', invalid='ignore'):
@@ -671,12 +724,8 @@ def compute_morphology(merged, data_sub, bad_mask, fwhm_pix=FWHM_POINT_PIX, err=
         # through log10(core/ring). Masked pixels are ignored by the means,
         # so N is slightly overestimated where the aperture is partly masked.
         var2 = np.where(np.isfinite(err), err.astype(float) ** 2, np.nan)
-        v_core = rp.aperture_stats_chunked(
-            var2, lambda p: CircularAperture(p, r=core_r), positions,
-            ('mean',), mask=bad_mask)['mean']
-        v_ring = rp.aperture_stats_chunked(
-            var2, lambda p: CircularAnnulus(p, r_in=ann_in, r_out=ann_out), positions,
-            ('mean',), mask=bad_mask)['mean']
+        v_core = aperture_mean_center(var2, positions, core_r, mask=bad_mask)
+        v_ring = aperture_mean_center(var2, positions, ann_out, r_in=ann_in, mask=bad_mask)
         n_core = np.pi * core_r ** 2
         n_ring = np.pi * (ann_out ** 2 - ann_in ** 2)
         with np.errstate(divide='ignore', invalid='ignore'):
@@ -688,9 +737,8 @@ def compute_morphology(merged, data_sub, bad_mask, fwhm_pix=FWHM_POINT_PIX, err=
         # the brightest light and makes a star look diffuse: Fix E only
         # trusts the concentration where the core is clean.
         if bad_mask is not None:
-            merged['core_bad_frac'] = rp.aperture_stats_chunked(
-                bad_mask.astype(np.float32), lambda p: CircularAperture(p, r=core_r),
-                positions, ('mean',))['mean']
+            merged['core_bad_frac'] = aperture_mean_center(
+                bad_mask.astype(np.float32), positions, core_r)
 
     return merged
 
@@ -915,6 +963,45 @@ def _annulus_pctl_below(vals, rbin, R, pctl, thr, min_n=5):
     return below & (n >= min_n)
 
 
+def _halo_prescreen(data_sub, finite, sat, x, y, r_core, thr, rs, chunk=1024):
+    """halo_radius() for many seeds at once, answered only from the annuli
+    r <= rs - 1 (all complete in a (2 rs + 1)^2 stamp): the first annulus
+    outside the core whose BS_HALO_PCTL percentile is below `thr`, or -1
+    when none of them is. halo_radius's first window (48 px) sees the same
+    pixels in those annuli, so where this finds a drop it is exactly the
+    answer halo_radius returns. Most seeds in crowded fields are ordinary
+    stars whose profile drops within a few pixels (LMC: ~33 000 per SCA,
+    r_halo 2-4 px), and profiling each in a 97 x 97 window one at a time
+    was ~90% of find_bright_stars. Seeds this can't settle go to halo_radius.
+    """
+    ny, nx = data_sub.shape
+    off = np.arange(-rs, rs + 1)
+    out = np.full(len(x), -1, dtype=int)
+    for c0 in range(0, len(x), chunk):
+        xs, ys = x[c0:c0 + chunk], y[c0:c0 + chunk]
+        m = len(xs)
+        yy = np.floor(ys).astype(int)[:, None] + off      # (m, S)
+        xx = np.floor(xs).astype(int)[:, None] + off
+        vy = (yy >= 0) & (yy < ny)
+        vx = (xx >= 0) & (xx < nx)
+        yc, xc = np.clip(yy, 0, ny - 1), np.clip(xx, 0, nx - 1)
+        # Same arithmetic as halo_radius: hypot(xx - x0, yy - y0) -> int.
+        rr = np.hypot(xx[:, None, :] - xs[:, None, None],
+                      yy[:, :, None] - ys[:, None, None]).astype(int)
+        Y, X = yc[:, :, None], xc[:, None, :]
+        ok = (vy[:, :, None] & vx[:, None, :] & (rr <= rs - 1)
+              & finite[Y, X] & ~sat[Y, X])
+        vals = data_sub[Y, X][ok]
+        rbin = (np.arange(m)[:, None, None] * rs + rr)[ok]
+        below = _annulus_pctl_below(vals, rbin, m * rs - 1, BS_HALO_PCTL, thr).reshape(m, rs)
+        below &= np.arange(rs)[None, :] > np.asarray(r_core[c0:c0 + chunk], float)[:, None]
+        out[c0:c0 + chunk] = np.where(below.any(axis=1), below.argmax(axis=1), -1)
+    return out
+
+
+BS_PRESCREEN_R = 12   # _halo_prescreen stamp half-size; must be <= the first halo_radius window
+
+
 def find_bright_stars(data_sub, dq, rms, hot_mask=None, adaptive=True):
     """Fix B: bright stars and the reach of their halos.
 
@@ -1011,19 +1098,86 @@ def find_bright_stars(data_sub, dq, rms, hot_mask=None, adaptive=True):
     # n_seed_pix resolve the same way whichever seeds end up dropped.
     t.sort('n_seed_pix', reverse=True, kind='stable')
     x, y = np.asarray(t['x']), np.asarray(t['y'])
+    r_core, n_sat = np.asarray(t['r_core']), np.asarray(t['n_sat_pix'])
+    # Halo radii of the next unclaimed seeds, a batch at a time (-2 = not yet
+    # screened, -1 = needs the full halo_radius).
+    rs = int(BS_PRESCREEN_R)
+    pre = np.full(len(t), -2 if 1 <= rs <= min(48, BS_R_MAX) else -1)
     keep = np.ones(len(t), bool)
     for a in range(len(t)):
         if not keep[a]:
             continue
-        r_halo = halo_radius(x[a], y[a], t['r_core'][a])
-        if adaptive and BS_REQUIRE_HALO and t['n_sat_pix'][a] == 0 and r_halo <= BS_R_MIN:
+        if pre[a] == -2:
+            b = a + np.flatnonzero(keep[a:])[:1024]
+            pre[b] = _halo_prescreen(data_sub, finite, sat, x[b], y[b], r_core[b], halo_thr, rs)
+        r_halo = float(pre[a]) if pre[a] >= 0 else halo_radius(x[a], y[a], r_core[a])
+        if adaptive and BS_REQUIRE_HALO and n_sat[a] == 0 and r_halo <= BS_R_MIN:
             keep[a] = False
             continue
         r = float(np.clip(r_halo, BS_R_MIN, BS_R_MAX))
         t['r_halo'][a] = r
-        d = np.hypot(x - x[a], y - y[a])
-        keep[(np.arange(len(t)) > a) & (d < r)] = False
+        d = np.hypot(x[a + 1:] - x[a], y[a + 1:] - y[a])
+        keep[a + 1:][d < r] = False
     return t[keep] if keep.any() else empty()
+
+
+def _deepest_halo_dense(x, y, sx, sy, r_halo, chunk=4096):
+    """(j, d_j): argmin_j d_ij / r_halo_j over all stars, and that distance."""
+    n = len(x)
+    j = np.zeros(n, dtype=int)
+    dj = np.full(n, np.nan)
+    for i0 in range(0, n, chunk):
+        d = np.hypot(x[i0:i0 + chunk, None] - sx[None, :],
+                     y[i0:i0 + chunk, None] - sy[None, :])
+        jj = np.argmin(d / r_halo[None, :], axis=1)
+        j[i0:i0 + chunk] = jj
+        dj[i0:i0 + chunk] = d[np.arange(len(jj)), jj]
+    return j, dj
+
+
+def _deepest_halo(x, y, sx, sy, r_halo, r_core, chunk=4096):
+    """_deepest_halo_dense wherever its answer can matter, via a KD-tree.
+
+    flag_bright_star_zones only uses (j, d_j) through d_j <= r_halo[j],
+    BS_SPIKE_FACTOR x r_halo[j] and r_core[j]. A source farther than
+    max(BS_SPIKE_FACTOR x r_halo, r_core) from every star fails all three
+    whichever star is j, so it gets j = 0, d_j = NaN (as a NaN position
+    does) without the O(sources x stars) distance matrix: 150k x 2k on an
+    LMC SCA, three times per SCA. Every star a source is within
+    T = max(BS_SPIKE_FACTOR, 1) halo radii of is a KD-tree candidate, so when
+    the best candidate ratio is <= T it is the global argmin (ties: lowest
+    index, like np.argmin), with the same arithmetic. Sources with candidates
+    but no ratio <= T (r_core zones, float edge cases) use the dense path.
+    """
+    from scipy.spatial import cKDTree
+    n = len(x)
+    j = np.zeros(n, dtype=int)
+    dj = np.full(n, np.nan)
+    T = max(float(BS_SPIKE_FACTOR), 1.0)
+    reach = np.maximum(T * r_halo, r_core) * (1 + 1e-9) + 1e-9
+    fin = np.flatnonzero(np.isfinite(x) & np.isfinite(y))
+    if not len(fin) or not len(sx):
+        return j, dj
+    lists = cKDTree(np.column_stack([x[fin], y[fin]])).query_ball_point(
+        np.column_stack([sx, sy]), reach)
+    lens = np.array([len(l) for l in lists])
+    if not lens.sum():
+        return j, dj
+    rows = fin[np.concatenate([np.asarray(l, dtype=int) for l in lists])]
+    st = np.repeat(np.arange(len(sx)), lens)
+    d = np.hypot(x[rows] - sx[st], y[rows] - sy[st])
+    ratio = d / r_halo[st]
+    o = np.lexsort((st, ratio, rows))
+    rows, st, d, ratio = rows[o], st[o], d[o], ratio[o]
+    first = np.r_[True, rows[1:] != rows[:-1]]
+    rows, st, d, ratio = rows[first], st[first], d[first], ratio[first]
+    ok = ratio <= T
+    j[rows[ok]] = st[ok]
+    dj[rows[ok]] = d[ok]
+    rest = rows[~ok]
+    if len(rest):
+        j[rest], dj[rest] = _deepest_halo_dense(x[rest], y[rest], sx, sy, r_halo, chunk)
+    return j, dj
 
 
 def flag_bright_star_zones(merged, stars, conc_min, ellip_max,
@@ -1054,16 +1208,8 @@ def flag_bright_star_zones(merged, stars, conc_min, ellip_max,
     sx, sy = np.asarray(stars['x'], float), np.asarray(stars['y'], float)
     r_halo = np.asarray(stars['r_halo'], float)
     r_core = np.maximum(np.asarray(stars['r_core'], float), core_match)
-    # Each source belongs to the star whose halo it sits deepest in. Chunked:
-    # a crowded SCA has 1e4-1e5 sources and 1e3 stars.
-    j = np.zeros(n, dtype=int)
-    dj = np.full(n, np.nan)
-    for i0 in range(0, n, chunk):
-        d = np.hypot(x[i0:i0 + chunk, None] - sx[None, :],
-                     y[i0:i0 + chunk, None] - sy[None, :])
-        jj = np.argmin(d / r_halo[None, :], axis=1)
-        j[i0:i0 + chunk] = jj
-        dj[i0:i0 + chunk] = d[np.arange(len(jj)), jj]
+    # Each source belongs to the star whose halo it sits deepest in.
+    j, dj = _deepest_halo(x, y, sx, sy, r_halo, r_core, chunk)
     in_halo = dj <= r_halo[j]
     in_spike_zone = dj <= BS_SPIKE_FACTOR * r_halo[j]
     in_core = dj <= r_core[j]
@@ -1108,46 +1254,48 @@ def flag_bright_star_zones(merged, stars, conc_min, ellip_max,
     return merged
 
 
-def windowed_size(data_sub, bad_mask, x, y, sigma_w=None, half=5, n_iter=3):
+def windowed_size(data_sub, bad_mask, x, y, sigma_w=None, half=5, n_iter=3, chunk=8192):
     """Fix C: FWHM (px) from Gaussian-weighted second moments in a fixed
     window (SExtractor *WIN* style), window deconvolved analytically.
-    Flat with flux, unlike segment moments. NaN if the core is masked."""
+    Flat with flux, unlike segment moments. NaN if the core is masked.
+    All sources at once: a per-source loop was ~10 s on a crowded SCA."""
     sigma_w = WIN_SIGMA_PIX if sigma_w is None else sigma_w
+    x, y = np.asarray(x, float), np.asarray(y, float)
     ny, nx = data_sub.shape
     fw = np.full(len(x), np.nan)
     yy0, xx0 = np.mgrid[-half:half + 1, -half:half + 1]
-    for k, (xc, yc) in enumerate(zip(x, y)):
-        if not (np.isfinite(xc) and np.isfinite(yc)):
-            continue
-        xi, yi = int(round(xc)), int(round(yc))
-        if xi - half < 0 or yi - half < 0 or xi + half >= nx or yi + half >= ny:
-            continue
-        cut = data_sub[yi - half:yi + half + 1, xi - half:xi + half + 1]
-        good = np.isfinite(cut) & ~bad_mask[yi - half:yi + half + 1, xi - half:xi + half + 1]
-        if good[half - 1:half + 2, half - 1:half + 2].sum() < 5:
-            continue
+    fin = np.isfinite(x) & np.isfinite(y)
+    xi = np.round(np.where(fin, x, 0.0)).astype(int)
+    yi = np.round(np.where(fin, y, 0.0)).astype(int)
+    inside = fin & (xi - half >= 0) & (yi - half >= 0) & (xi + half < nx) & (yi + half < ny)
+    off = np.arange(-half, half + 1)
+    wsum = lambda a: a.sum(axis=(1, 2))
+    for c0 in range(0, len(x), chunk):
+        k = np.flatnonzero(inside[c0:c0 + chunk]) + c0
+        Y = (yi[k, None] + off)[:, :, None]
+        X = (xi[k, None] + off)[:, None, :]
+        cut = data_sub[Y, X]
+        good = np.isfinite(cut) & ~bad_mask[Y, X]
+        k_ok = good[:, half - 1:half + 2, half - 1:half + 2].sum(axis=(1, 2)) >= 5
+        k, cut, good = k[k_ok], cut[k_ok], good[k_ok]
         img = np.where(good, cut, 0.0)
-        cx, cy = xc - xi, yc - yi
-        ok = True
-        for _ in range(n_iter):
-            w = np.exp(-((xx0 - cx) ** 2 + (yy0 - cy) ** 2) / (2 * sigma_w ** 2)) * good
-            s = (w * img).sum()
-            if s <= 0:
-                ok = False
-                break
-            cx, cy = (w * img * xx0).sum() / s, (w * img * yy0).sum() / s
-        if not ok:
-            continue
-        dx, dy = xx0 - cx, yy0 - cy
-        qxx, qyy, qxy = [(w * img * v).sum() / s for v in (dx * dx, dy * dy, dx * dy)]
-        tr = qxx + qyy
-        det = np.sqrt(max(((qxx - qyy) / 2) ** 2 + qxy ** 2, 0.0))
-        a2, b2 = tr / 2 + det, tr / 2 - det
-        if b2 <= 0:
-            continue
-        inv = 1 / np.array([a2, b2]) - 1 / sigma_w ** 2   # 1/s_true^2 = 1/s_meas^2 - 1/s_w^2
-        if np.all(inv > 0):
-            fw[k] = 2.3548 * np.sqrt(np.prod(1 / np.sqrt(inv)))
+        cx, cy = x[k] - xi[k], y[k] - yi[k]
+        alive = np.ones(len(k), bool)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            for _ in range(n_iter):
+                w = np.exp(-((xx0 - cx[:, None, None]) ** 2 + (yy0 - cy[:, None, None]) ** 2)
+                           / (2 * sigma_w ** 2)) * good
+                s = wsum(w * img)
+                alive &= s > 0
+                cx, cy = wsum(w * img * xx0) / s, wsum(w * img * yy0) / s
+            dx, dy = xx0 - cx[:, None, None], yy0 - cy[:, None, None]
+            qxx, qyy, qxy = [wsum(w * img * v) / s for v in (dx * dx, dy * dy, dx * dy)]
+            det = np.sqrt(np.maximum(((qxx - qyy) / 2) ** 2 + qxy ** 2, 0.0))
+            a2, b2 = (qxx + qyy) / 2 + det, (qxx + qyy) / 2 - det
+            # 1/s_true^2 = 1/s_meas^2 - 1/s_w^2
+            inv_a, inv_b = 1 / a2 - 1 / sigma_w ** 2, 1 / b2 - 1 / sigma_w ** 2
+            ok = alive & (b2 > 0) & (inv_a > 0) & (inv_b > 0)
+            fw[k[ok]] = 2.3548 * np.sqrt((1 / np.sqrt(inv_a[ok])) * (1 / np.sqrt(inv_b[ok])))
     return fw
 
 
@@ -1161,11 +1309,23 @@ def _pix_gauss_1d(edges, x0, s):
     x0 and s (N,) -> (N, P)."""
     from scipy.special import erf
     s = s[:, None]
-    u_hi = (edges[None, :] + 1 - x0[:, None]) / s
-    u_lo = (edges[None, :] - x0[:, None]) / s
-    g = 0.5 * (erf(u_hi / np.sqrt(2)) - erf(u_lo / np.sqrt(2)))
-    phi_hi = np.exp(-0.5 * u_hi ** 2) / np.sqrt(2 * np.pi)
-    phi_lo = np.exp(-0.5 * u_lo ** 2) / np.sqrt(2 * np.pi)
+    # A pixel's upper edge is the next pixel's lower edge (edges are
+    # consecutive half-integers, so edges[i] + 1 == edges[i + 1] exactly):
+    # evaluate erf and exp once per edge instead of twice. Same values.
+    e = np.append(edges, edges[-1] + 1)
+    if np.array_equal(e[:-1] + 1, e[1:]):
+        u = (e[None, :] - x0[:, None]) / s
+        E = erf(u / np.sqrt(2))
+        PHI = np.exp(-0.5 * u ** 2) / np.sqrt(2 * np.pi)
+        u_hi, u_lo = u[:, 1:], u[:, :-1]
+        g = 0.5 * (E[:, 1:] - E[:, :-1])
+        phi_hi, phi_lo = PHI[:, 1:], PHI[:, :-1]
+    else:
+        u_hi = (edges[None, :] + 1 - x0[:, None]) / s
+        u_lo = (edges[None, :] - x0[:, None]) / s
+        g = 0.5 * (erf(u_hi / np.sqrt(2)) - erf(u_lo / np.sqrt(2)))
+        phi_hi = np.exp(-0.5 * u_hi ** 2) / np.sqrt(2 * np.pi)
+        phi_lo = np.exp(-0.5 * u_lo ** 2) / np.sqrt(2 * np.pi)
     dg_dx0 = -(phi_hi - phi_lo) / s
     dg_ds = -(phi_hi * u_hi - phi_lo * u_lo) / s
     return g, dg_dx0, dg_ds
@@ -1462,25 +1622,27 @@ def measure_psf_fwhm(merged, data_sub, err, bad, locus=None, relax_chi2=False):
     return med, float(1.4826 * np.median(np.abs(fw[keep] - med))), int(keep.sum())
 
 
-def top2_fraction(data_sub, x, y, r=3):
+def top2_fraction(data_sub, x, y, r=3, chunk=65536):
     """Fraction of the positive flux within r px held by the two brightest
     pixels: a sharpness measure that needs no PSF model and survives masked
     neighbours. NaN off the image."""
     ny, nx = data_sub.shape
     yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
     disk = (xx ** 2 + yy ** 2) <= r * r
+    dy, dx = yy[disk], xx[disk]
+    x, y = np.asarray(x, float), np.asarray(y, float)
     out = np.full(len(x), np.nan)
-    for k, (xc, yc) in enumerate(zip(x, y)):
-        if not (np.isfinite(xc) and np.isfinite(yc)):
-            continue
-        xi, yi = int(round(xc)), int(round(yc))
-        if xi - r < 0 or yi - r < 0 or xi + r >= nx or yi + r >= ny:
-            continue
-        v = np.nan_to_num(data_sub[yi - r:yi + r + 1, xi - r:xi + r + 1][disk], nan=0.0)
-        v = np.clip(v, 0, None)
-        tot = v.sum()
-        if tot > 0:
-            out[k] = np.sort(v)[-2:].sum() / tot
+    fin = np.isfinite(x) & np.isfinite(y)
+    xi = np.round(np.where(fin, x, 0.0)).astype(int)
+    yi = np.round(np.where(fin, y, 0.0)).astype(int)
+    k = np.flatnonzero(fin & (xi - r >= 0) & (yi - r >= 0) & (xi + r < nx) & (yi + r < ny))
+    for c0 in range(0, len(k), chunk):
+        kk = k[c0:c0 + chunk]
+        v = np.clip(np.nan_to_num(data_sub[yi[kk, None] + dy, xi[kk, None] + dx], nan=0.0), 0, None)
+        tot = v.sum(axis=1)
+        v.sort(axis=1)
+        pos = tot > 0
+        out[kk[pos]] = (v[pos, -2] + v[pos, -1]) / tot[pos]
     return out
 
 
