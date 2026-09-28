@@ -11,6 +11,8 @@
 #   slurm/submit.sh --days 2                                   # continuous mode
 #   slurm/submit.sh --program 340 --pass 1 -- --no-stpsf
 #   slurm/submit.sh --s3-prefix s3://stpubdata/roman/nexus/soc_simulations/r00340/l2
+#   slurm/submit.sh --program 1047 --reprocess   # redo done exposures in place
+#                                                   (see README "Reprocessing")
 #
 # Knobs (env): RUN_ROOT (default $ROMAN_PHOT_OUTPUT_ROOT/_runs), CHUNK
 # exposures per array task (default 8), THROTTLE max concurrent tasks

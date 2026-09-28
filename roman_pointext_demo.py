@@ -970,15 +970,11 @@ def find_bright_stars(data_sub, dq, rms, hot_mask=None, adaptive=True):
                   & np.isfinite(data_sub[i0:i1, j0:j1]))
         if win_ok.any() and np.nanmax(data_sub[i0:i1, j0:j1][win_ok]) > thr:
             peak_ok[k] = True
-    rows = []
-    for k in np.flatnonzero(peak_ok):
-        x0, y0 = cx[k], cy[k]
-        r_core = np.sqrt(npix[k] / np.pi)
+    def halo_radius(x0, y0, r_core):
         # The halo radius is the first annulus outside the core whose profile
         # drops below threshold. Annulus r only uses pixels at radius r, so
         # search growing windows and stop at the first drop: same answer as
         # profiling out to BS_R_MAX, at a fraction of the cost for small halos.
-        r_halo = float(BS_R_MAX)
         for R in sorted({min(48, BS_R_MAX), min(128, BS_R_MAX), BS_R_MAX}):
             i0, i1 = int(max(y0 - R, 0)), int(min(y0 + R + 1, ny))
             j0, j1 = int(max(x0 - R, 0)), int(min(x0 + R + 1, nx))
@@ -989,23 +985,45 @@ def find_bright_stars(data_sub, dq, rms, hot_mask=None, adaptive=True):
             below = np.flatnonzero((np.arange(R + 1) > r_core)
                                    & _annulus_pctl_below(vals, rbin, R, BS_HALO_PCTL, halo_thr))
             if len(below):
-                r_halo = float(below[0])
-                break
-        if adaptive and BS_REQUIRE_HALO and nsat[k] == 0 and r_halo <= BS_R_MIN:
-            continue
-        rows.append((x0, y0, int(npix[k]), int(nsat[k]), r_core,
-                     float(np.clip(r_halo, BS_R_MIN, BS_R_MAX))))
-    t = Table(rows=rows, names=cols) if rows else Table(names=cols)
+                return float(below[0])
+        return float(BS_R_MAX)
+
+    def empty():
+        t = Table(names=cols)
+        t.meta['halo_threshold'] = halo_thr
+        t.meta['crowding_excess'] = excess
+        return t
+
+    ks = np.flatnonzero(peak_ok)
+    if not len(ks):
+        return empty()
+    t = Table([cx[ks], cy[ks], npix[ks].astype(int), nsat[ks].astype(int),
+               np.sqrt(npix[ks] / np.pi), np.zeros(len(ks))], names=cols)
     t.meta['halo_threshold'] = halo_thr
     t.meta['crowding_excess'] = excess
     # A saturated patch on a brighter star's spike belongs to that star.
-    t.sort('n_seed_pix', reverse=True)
+    # Walk the seeds brightest-core first and only profile the ones no
+    # brighter star's halo has already claimed: a claimed seed's own halo
+    # never matters. In crowded fields (LMC, programs 1029/1047) profiling
+    # all ~10^4 seeds before throwing all but ~10^2 away took ~25 min per SCA.
+    # A seed without the required halo is dropped and claims nothing, as if
+    # it had never been a seed. The sort is stable so that ties in
+    # n_seed_pix resolve the same way whichever seeds end up dropped.
+    t.sort('n_seed_pix', reverse=True, kind='stable')
+    x, y = np.asarray(t['x']), np.asarray(t['y'])
     keep = np.ones(len(t), bool)
     for a in range(len(t)):
-        if keep[a]:
-            d = np.hypot(t['x'] - t['x'][a], t['y'] - t['y'][a])
-            keep[(np.arange(len(t)) > a) & (d < t['r_halo'][a])] = False
-    return t[keep]
+        if not keep[a]:
+            continue
+        r_halo = halo_radius(x[a], y[a], t['r_core'][a])
+        if adaptive and BS_REQUIRE_HALO and t['n_sat_pix'][a] == 0 and r_halo <= BS_R_MIN:
+            keep[a] = False
+            continue
+        r = float(np.clip(r_halo, BS_R_MIN, BS_R_MAX))
+        t['r_halo'][a] = r
+        d = np.hypot(x - x[a], y - y[a])
+        keep[(np.arange(len(t)) > a) & (d < r)] = False
+    return t[keep] if keep.any() else empty()
 
 
 def flag_bright_star_zones(merged, stars, conc_min, ellip_max,

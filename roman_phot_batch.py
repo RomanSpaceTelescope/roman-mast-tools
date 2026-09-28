@@ -22,10 +22,18 @@ unattended (see slurm/submit.sh):
 An exposure counts as done when its {exp_label}_timing.json exists (written
 after every output, so a killed task leaves it absent and the exposure is
 re-planned next cycle). With --no-timing, {exp_label}_summary.csv is used.
+
+To redo finished exposures in place (new code or new options), add
+--reprocess to plan: every selected exposure whose marker predates the plan
+is run again, outputs overwritten, no folders deleted. The cutoff is stored
+in the manifest, so run needs no --force, and a requeued or re-planned task
+skips exposures this pass already redid. `--reprocess WHEN` uses an explicit
+cutoff instead, which is how a reprocess that didn't finish is resumed.
 """
 
 import argparse
 import dataclasses
+import datetime
 import glob
 import json
 import math
@@ -109,9 +117,33 @@ def _done_marker(out_dir, exp_label, timing=True):
     return os.path.join(out_dir, name)
 
 
-def is_done(job, output_root, timing=True):
+def is_done(job, output_root, timing=True, redo_before=None):
+    """Outputs are complete, and (with `redo_before`, epoch seconds) were
+    finished at or after that time: older ones are due for reprocessing."""
     out_dir, exp_label = roman_phot.exposure_output_dir(job, output_root)
-    return os.path.exists(_done_marker(out_dir, exp_label, timing))
+    marker = _done_marker(out_dir, exp_label, timing)
+    if not os.path.exists(marker):
+        return False
+    return redo_before is None or os.path.getmtime(marker) >= redo_before
+
+
+def _parse_utc(value):
+    """'now', '2026-09-28', '2026-09-28T18:00' or '...T18:00:00Z' (UTC) ->
+    epoch seconds."""
+    if value == 'now':
+        return float(int(time.time()))   # whole seconds, as the manifest stores it
+    try:
+        dt = datetime.datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f'--reprocess: expected a UTC date/time like 2026-09-28T18:00Z, got {value!r}')
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.timestamp()
+
+
+def _utc_iso(epoch):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(epoch))
 
 
 # ---------------------------------------------------------------------------
@@ -199,8 +231,15 @@ def cmd_plan(argv):
     ap.add_argument('--chunk', type=int, default=1,
                     help='Exposures per array task (default 1). Larger chunks '
                          'amortize worker start-up + auth; aim for 10-60 min tasks.')
-    ap.add_argument('--include-done', action='store_true',
-                    help='Re-plan exposures whose outputs are already complete.')
+    ap.add_argument('--reprocess', nargs='?', const='now', default=None, metavar='BEFORE',
+                    help='Redo exposures that are already done, overwriting their '
+                         'outputs in place (no need to delete folders). Bare: every '
+                         'selected exposure. With a UTC time (e.g. 2026-09-28T18:00Z): '
+                         'only those finished before it; re-use the time to resume '
+                         'a reprocess that did not finish.')
+    # Old spelling, kept so existing command lines still work.
+    ap.add_argument('--include-done', dest='reprocess', action='store_const', const='now',
+                    help=argparse.SUPPRESS)
     ap.add_argument('--runs-root', default=None,
                     help='Skip exposures claimed by unfinished runs under this dir '
                          '(default: parent of the manifest\'s run dir).')
@@ -209,6 +248,10 @@ def cmd_plan(argv):
     ap.add_argument('--limit', type=int, default=None,
                     help='Plan at most this many exposures (oldest first).')
     args = ap.parse_args(argv)
+    try:
+        redo_before = _parse_utc(args.reprocess) if args.reprocess else None
+    except argparse.ArgumentTypeError as exc:
+        ap.error(str(exc))
 
     # Validate the roman-phot options now, not inside 500 array tasks.
     phot_ns = roman_phot.build_parser().parse_args(phot_args)
@@ -247,7 +290,7 @@ def cmd_plan(argv):
     items, n_done, n_claimed = [], 0, 0
     for job in jobs:
         _, exp_label = roman_phot.exposure_output_dir(job, output_root)
-        if not args.include_done and is_done(job, output_root, timing):
+        if is_done(job, output_root, timing, redo_before):
             n_done += 1
             continue
         if exp_label in claimed:
@@ -271,10 +314,15 @@ def cmd_plan(argv):
         'chunk': max(1, args.chunk),
         'n_tasks': n_tasks,
         'phot_args': phot_args,
+        'redo_before': _utc_iso(redo_before) if redo_before is not None else None,
     }
     write_manifest(args.manifest, header, items)
     print(f'[batch] {len(jobs)} exposure(s) found: {len(items)} to run, {n_done} already '
           f'done, {n_claimed} claimed by unfinished runs -> {args.manifest}', file=sys.stderr)
+    if redo_before is not None:
+        print(f'[batch] reprocessing outputs finished before {header["redo_before"]}; '
+              f'to resume this reprocess later, plan again with '
+              f'--reprocess {header["redo_before"]}', file=sys.stderr)
     if n_tasks:
         print(f'[batch] submit with: --array=0-{n_tasks - 1}  (chunk={header["chunk"]})',
               file=sys.stderr)
@@ -308,14 +356,23 @@ def cmd_run(argv):
         phot_args.server = header['server']
     output_root = header['output_root']
     timing = not phot_args.no_timing
+    redo_before = (_parse_utc(header['redo_before'])
+                   if header.get('redo_before') else None)
 
     jobs, skipped = [], []
     for it in mine:
         job = _job_from_item(it)
-        if not args.force and is_done(job, output_root, timing):
+        if not args.force and is_done(job, output_root, timing, redo_before):
             skipped.append(it['exp_label'])
-        else:
-            jobs.append((it['exp_label'], job))
+            continue
+        # Reprocessing in place: drop the old done marker first, so if this
+        # task dies part-way the exposure (now a mix of old and new files)
+        # isn't mistaken for done by the next cycle.
+        out_dir, label = roman_phot.exposure_output_dir(job, output_root)
+        marker = _done_marker(out_dir, label, timing)
+        if os.path.exists(marker):
+            os.remove(marker)
+        jobs.append((it['exp_label'], job))
 
     t0 = time.time()
     failed = []
