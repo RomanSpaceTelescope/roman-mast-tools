@@ -25,7 +25,8 @@ EPSF_LOCUS_NSIG = 2.0    # |concentration - locus| <= this x locus sigma
 
 
 def select_epsf_stars(merged, bad, *, size=EPSF_SIZE, snr_min=EPSF_SNR_MIN,
-                      max_stars=EPSF_MAX_STARS, locus_nsig=EPSF_LOCUS_NSIG):
+                      max_stars=EPSF_MAX_STARS, locus_nsig=EPSF_LOCUS_NSIG,
+                      return_stats=False):
     """Rows of the classified `merged` table usable as ePSF stars.
 
     Point sources (and unsaturated bright-star rows) on the stellar
@@ -36,7 +37,8 @@ def select_epsf_stars(merged, bad, *, size=EPSF_SIZE, snr_min=EPSF_SNR_MIN,
     from scipy.spatial import cKDTree
     n = len(merged)
     if n == 0:
-        return np.array([], dtype=int)
+        empty = np.array([], dtype=int)
+        return (empty, dict(n_input=0)) if return_stats else empty
     x = np.asarray(merged['x_centroid'], float)
     y = np.asarray(merged['y_centroid'], float)
     cls = np.asarray(merged['class']).astype(str)
@@ -44,14 +46,20 @@ def select_epsf_stars(merged, bad, *, size=EPSF_SIZE, snr_min=EPSF_SNR_MIN,
           else np.full(n, ''))
     snr = np.asarray(merged['snr_est'], float)
     conc = np.asarray(merged['concentration'], float)
+    stats = dict(n_input=int(n))
     ok = (cls == 'point') & np.isin(bs, ('', 'bright_star', 'bs_neighbour'))
-    ok &= np.isfinite(x) & np.isfinite(y) & (snr >= snr_min)
+    ok &= np.isfinite(x) & np.isfinite(y)
+    stats['n_point'] = int(ok.sum())
+    ok &= (snr >= snr_min)
+    stats['n_after_snr'] = int(ok.sum())
     c0, sig = merged.meta.get('locus_conc'), merged.meta.get('locus_conc_sigma')
     if c0 is not None and sig is not None and np.isfinite(c0) and np.isfinite(sig):
         ok &= np.abs(conc - c0) <= locus_nsig * sig
+    stats['n_after_locus'] = int(ok.sum())
     half = size // 2
     ny, nx = bad.shape
     ok &= (x >= half + 1) & (y >= half + 1) & (x < nx - half - 2) & (y < ny - half - 2)
+    stats['n_after_edge'] = int(ok.sum())
     # Isolation from every detection, artifacts included: in crowded fields
     # (LMC) 'artifact' rows are often real neighbours inside a bright star's
     # zone, and a neighbour in the stamp widens the ePSF (EE50 9 px vs 1.7).
@@ -61,6 +69,7 @@ def select_epsf_stars(merged, bad, *, size=EPSF_SIZE, snr_min=EPSF_SNR_MIN,
         d, _ = cKDTree(np.column_stack([x[real], y[real]])).query(np.column_stack([x[k], y[k]]), k=2)
         dn = np.where(d[:, 0] < 1e-6, d[:, 1], d[:, 0])
         k = k[dn > half * np.sqrt(2)]
+    stats['n_after_isolation'] = int(len(k))
     # Clean core: saturated / hot-pixel-masked centres bias the stack.
     r = EPSF_CORE_CLEAN_PIX
     yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
@@ -68,7 +77,10 @@ def select_epsf_stars(merged, bad, *, size=EPSF_SIZE, snr_min=EPSF_SNR_MIN,
     clean = [not bad[int(round(y[i])) - r:int(round(y[i])) + r + 1,
                      int(round(x[i])) - r:int(round(x[i])) + r + 1][disk].any() for i in k]
     k = k[np.asarray(clean, bool)] if len(k) else k
-    return k[np.argsort(-snr[k])][:max_stars]
+    stats['n_after_clean_core'] = int(len(k))
+    k = k[np.argsort(-snr[k])][:max_stars]
+    stats['n_selected'] = int(len(k))
+    return (k, stats) if return_stats else k
 
 
 def auto_oversampling(n_stars):
@@ -143,14 +155,29 @@ def epsf_metrics(arr, oversampling):
 
 def epsf_for_sca(merged, data_sub, err, bad, **kw):
     """select_epsf_stars + build_epsf; (None, info) when too few stars."""
-    idx = select_epsf_stars(merged, bad, **{k: v for k, v in kw.items()
-                                            if k in ('size', 'snr_min', 'max_stars')})
+    idx, stats = select_epsf_stars(merged, bad, return_stats=True,
+                                   **{k: v for k, v in kw.items()
+                                      if k in ('size', 'snr_min', 'max_stars')})
     if len(idx) < EPSF_MIN_STARS:
-        return None, dict(n_stars=int(len(idx)), reason=f'fewer than {EPSF_MIN_STARS} stars')
+        # Which filter cut the sample below EPSF_MIN_STARS? Pick the last
+        # stage whose count was >= EPSF_MIN_STARS: that stage is the culprit.
+        stages = ('n_input', 'n_point', 'n_after_snr', 'n_after_locus',
+                  'n_after_edge', 'n_after_isolation', 'n_after_clean_core')
+        culprit = 'n_input'
+        for i, s in enumerate(stages[:-1]):
+            if stats.get(s, 0) >= EPSF_MIN_STARS and stats.get(stages[i + 1], 0) < EPSF_MIN_STARS:
+                culprit = stages[i + 1]
+        reason = (f'fewer than {EPSF_MIN_STARS} stars ({len(idx)}); '
+                  f'cut by {culprit}; ' +
+                  ', '.join(f'{k}={v}' for k, v in stats.items()))
+        return None, dict(n_stars=int(len(idx)), reason=reason, **stats)
     x = np.asarray(merged['x_centroid'], float)[idx]
     y = np.asarray(merged['y_centroid'], float)[idx]
-    return build_epsf(data_sub, x, y, err=err, bad=bad,
-                      **{k: v for k, v in kw.items() if k in ('size', 'oversampling', 'maxiters')})
+    arr, info = build_epsf(data_sub, x, y, err=err, bad=bad,
+                           **{k: v for k, v in kw.items()
+                              if k in ('size', 'oversampling', 'maxiters')})
+    info.update(stats)
+    return arr, info
 
 
 def write_epsf_fits(path, arr, info, *, sca=None, detector=None, filter_name=None, exp_label=None):
@@ -168,32 +195,78 @@ def write_epsf_fits(path, arr, info, *, sca=None, detector=None, filter_name=Non
     fits.PrimaryHDU(arr.astype(np.float32), header=h).writeto(path, overwrite=True)
 
 
-def make_epsf_mosaic_png(epsfs, out_path, *, title=None, quiet=False):
-    """3 x 6 grid of per-SCA ePSFs (log stretch) with FWHM / ellipticity /
-    star count, plus a radial-profile panel comparing all SCAs."""
+def make_epsf_mosaic_png(epsfs, out_path, *, title=None, quiet=False,
+                         fig_w=14.0, dpi=None):
+    """Per-SCA ePSFs placed on the WFI focal-plane layout (same geometry as
+    the image mosaic), log stretch, with FWHM / ellipticity / N annotated
+    on each tile and a radial-profile inset."""
     import sys
     import matplotlib.pyplot as plt
     from matplotlib.colors import LogNorm
+    from matplotlib.patches import Rectangle
+    # Import here to avoid a circular import at module load.
+    from roman_phot import _WFI_SCA_LAYOUT, _ROMAN_SCA_FULL_SIZE, _ROMAN_PIXEL_SCALE_MM, _add_watermark
+
+    plt.rcParams['font.family'] = 'serif'
+    plt.rcParams['font.serif'] = ['Times New Roman', 'Times', 'DejaVu Serif']
+
     epsfs = {s: v for s, v in sorted(epsfs.items()) if v is not None and v[0] is not None}
     if not epsfs:
         return
-    fig = plt.figure(figsize=(16, 7.5), facecolor='white')
-    gs = fig.add_gridspec(3, 8, width_ratios=[1] * 6 + [0.15, 2.2])
+
+    half = _ROMAN_SCA_FULL_SIZE * _ROMAN_PIXEL_SCALE_MM / 2  # 20.48 mm
+    all_cx = [cx for cx, _, _ in _WFI_SCA_LAYOUT.values()]
+    all_cy = [cy for _, cy, _ in _WFI_SCA_LAYOUT.values()]
+    pad = 5.0
+    x_lo, x_hi = min(all_cx) - half - pad, max(all_cx) + half + pad
+    y_lo, y_hi = min(all_cy) - half - pad, max(all_cy) + half + pad
+
+    aspect = (x_hi - x_lo) / (y_hi - y_lo)
+    mosaic_h = fig_w / aspect
+    # Reserve ~30% extra width on the right for the radial-profile panel so it
+    # sits alongside the focal plane rather than on top of it.
+    side_frac = 0.30
+    fig_h = mosaic_h
+    fig_w_total = fig_w * (1.0 + side_frac)
+    fig = plt.figure(figsize=(fig_w_total, fig_h), facecolor='#1a1a1a')
+    ax = fig.add_axes([0.0, 0.0, fig_w / fig_w_total, 1.0], facecolor='#1a1a1a')
+    ax.set_xlim(x_hi, x_lo)  # East on sky = left
+    ax.set_ylim(y_lo, y_hi)
+    ax.set_aspect('equal')
+    ax.set_xticks([]); ax.set_yticks([])
+
     peak = max(v[0].max() for v in epsfs.values())
-    for sca in range(1, 19):
-        ax = fig.add_subplot(gs[(sca - 1) // 6, (sca - 1) % 6])
-        ax.set_xticks([])
-        ax.set_yticks([])
-        if sca not in epsfs:
-            ax.text(0.5, 0.5, f'WFI{sca:02d}\n—', ha='center', va='center', transform=ax.transAxes)
-            continue
-        arr, info = epsfs[sca]
-        ax.imshow(np.clip(arr, peak * 1e-4, None), origin='lower', cmap='inferno',
-                  norm=LogNorm(vmin=peak * 1e-4, vmax=peak))
-        ax.set_title(f"WFI{sca:02d}  EE50 {info['ee50_pix']:.2f}px\n"
-                     f"FWHM {info['fwhm_pix']:.2f}  e={info['ellipticity']:.2f}  N={info['n_stars']}",
-                     fontsize=7)
-    ax = fig.add_subplot(gs[:, 7])
+    norm = LogNorm(vmin=peak * 1e-4, vmax=peak)
+
+    for sca_num, (cx_mm, cy_mm, rot) in _WFI_SCA_LAYOUT.items():
+        x0, x1 = cx_mm - half, cx_mm + half
+        y0, y1 = cy_mm - half, cy_mm + half
+        has_data = sca_num in epsfs
+        if has_data:
+            arr, info = epsfs[sca_num]
+            tile = np.clip(arr, peak * 1e-4, None)
+            tile = np.fliplr(np.flipud(tile))
+            if rot == 180.0:
+                tile = np.rot90(tile, 2)
+            ax.imshow(tile, extent=[x0, x1, y0, y1], origin='upper',
+                      cmap='inferno', norm=norm, interpolation='nearest', aspect='auto')
+            ax.text(cx_mm, y0 + 0.6,
+                    f"FWHM {info['fwhm_pix']:.2f}  e={info['ellipticity']:.2f}\n"
+                    f"EE50 {info['ee50_pix']:.2f}px  N={info['n_stars']}",
+                    ha='center', va='bottom', fontsize=6.5,
+                    color='white', family='serif')
+        ax.add_patch(Rectangle((x0, y0), x1 - x0, y1 - y0, linewidth=0.6,
+                               edgecolor='#555555' if has_data else '#333333',
+                               facecolor='none'))
+        ax.text(cx_mm, y1 + 0.5, f'WFI{sca_num:02d}',
+                ha='center', va='bottom', fontsize=7,
+                color='#888888' if has_data else '#555555',
+                fontweight='bold')
+
+    # Radial-profile panel in the reserved right-hand strip (no overlap with SCAs).
+    strip_x0 = fig_w / fig_w_total
+    ax_r = fig.add_axes([strip_x0 + 0.04, 0.20, (1 - strip_x0) - 0.08, 0.60],
+                        facecolor='#1a1a1a')
     for sca, (arr, info) in epsfs.items():
         o = info['oversampling']
         ny, nx = arr.shape
@@ -204,16 +277,26 @@ def make_epsf_mosaic_png(epsfs, out_path, *, title=None, quiet=False):
         idx = np.digitize(r, rb)
         prof = np.array([arr.ravel()[idx == i].mean() if (idx == i).any() else np.nan
                          for i in range(1, len(rb))])
-        ax.semilogy(rb[:-1] + 0.125, prof / np.nanmax(prof), lw=0.8, label=f'{sca:02d}')
-    ax.set_xlabel('radius (native px)')
-    ax.set_ylabel('azimuthal mean / peak')
-    ax.set_xlim(0, (next(iter(epsfs.values()))[1]['size']) / 2)
-    ax.set_ylim(1e-4, 1.5)
-    ax.legend(fontsize=6, ncol=3, title='SCA', title_fontsize=7)
-    ax.grid(alpha=0.3)
-    fig.suptitle(title or 'Effective PSF per SCA', fontsize=10)
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=120)
+        ax_r.semilogy(rb[:-1] + 0.125, prof / np.nanmax(prof), lw=0.7, label=f'{sca:02d}')
+    ax_r.set_xlabel('radius (native px)', color='white', fontsize=9)
+    ax_r.set_ylabel('azimuthal mean / peak', color='white', fontsize=9)
+    ax_r.set_xlim(0, next(iter(epsfs.values()))[1]['size'] / 2)
+    ax_r.set_ylim(1e-4, 1.5)
+    ax_r.tick_params(colors='white', labelsize=8)
+    for spine in ax_r.spines.values():
+        spine.set_color('#555555')
+    ax_r.grid(alpha=0.2, color='#555555')
+    ax_r.legend(fontsize=7, ncol=3, title='SCA', title_fontsize=8,
+                labelcolor='white', facecolor='#1a1a1a', edgecolor='#555555')
+
+    ax.text(0.5 * (x_hi + x_lo), y_hi - 1.5,
+            title or 'Effective PSF per SCA',
+            color='white', fontsize=12, ha='center', va='top',
+            transform=ax.transData, family='serif')
+    ax.axis('off')
+    _add_watermark(fig)
+    fig_dpi = dpi if dpi is not None else round(300 * fig_w / 14.0)
+    fig.savefig(out_path, dpi=fig_dpi, facecolor=fig.get_facecolor())
     plt.close(fig)
     if not quiet:
         print(f'[roman_phot] ePSF mosaic -> {out_path}', file=sys.stderr)

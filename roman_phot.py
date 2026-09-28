@@ -560,6 +560,7 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
             _info = diag['epsf'][1]
             for k in ('fwhm_pix', 'ee50_pix', 'ee80_pix', 'ellipticity', 'n_stars', 'oversampling'):
                 diag[f'epsf_{k}'] = _info.get(k, float('nan'))
+            diag['epsf_reason'] = _info.get('reason') or _info.get('error') or ''
 
         cls = _np.asarray(merged['class'])
         # Bright-star cores go into their own table: the saturated core is
@@ -2803,7 +2804,8 @@ def build_summary(results, sca_maps_full_fit=None):
                 'epsf_ee50':   float(diag.get('epsf_ee50_pix', float('nan'))),
                 'epsf_ee80':   float(diag.get('epsf_ee80_pix', float('nan'))),
                 'epsf_ellip':  float(diag.get('epsf_ellipticity', float('nan'))),
-                'epsf_n_stars': int(diag.get('epsf_n_stars', 0) or 0),
+                'epsf_n_stars': int(_v) if (_v := diag.get('epsf_n_stars')) and _v == _v else 0,
+                'epsf_reason': str(diag.get('epsf_reason', '')),
             })
         else:
             # Legacy structure (old photometry.run_aperture_photometry path)
