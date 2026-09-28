@@ -3108,6 +3108,11 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
     _new_style = 'point_table' in results[0]
     render_tasks = []   # (name, fn, args, kwargs)
 
+    def _p_sub(subdir, name):
+        d = os.path.join(out_dir, subdir)
+        os.makedirs(d, exist_ok=True)
+        return os.path.join(d, name)
+
     with _stage(timer, 'write_csv'):
         if args.per_sca:
             for r in results:
@@ -3249,7 +3254,8 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
             _bkg_level = _diag.get('bkg_level')
             _bkg_rms = _diag.get('bkg_rms_median')
             render_tasks.append((f'overlay_sca{sca_id:02d}', _render_sca_overlay,
-                                 (overlay_img, pt, ext, p(f'{exp_label}_sca{sca_id:02d}_overlay.png')),
+                                 (overlay_img, pt, ext,
+                                  _p_sub('overlays', f'{exp_label}_sca{sca_id:02d}_overlay.png')),
                                  dict(art=art, bs=bs, gaia=gaia, sca_num=sca_id,
                                       detector=r.get('detector'),
                                       title=exp_title, unit=unit, decimation=overlay_dec,
@@ -3284,7 +3290,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
         for k in range(n_pages):
             render_tasks.append((f'zoo_p{k + 1:02d}', make_extended_zoo_png,
                                  (zoo[k * per_page:(k + 1) * per_page],
-                                  p(f'{exp_label}_extended_zoo_p{k + 1:02d}.png')),
+                                  _p_sub('zoo', f'{exp_label}_extended_zoo_p{k + 1:02d}.png')),
                                  dict(title=exp_title, page=k + 1, n_pages=n_pages,
                                       n_total=len(zoo), quiet=args.quiet)))
 
