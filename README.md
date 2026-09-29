@@ -401,6 +401,39 @@ parser, so batch runs get these unless you pass a flag.
 | `--annulus-inner N` | 10.0 | Sky annulus inner radius (× FWHM) |
 | `--annulus-outer N` | 15.0 | Sky annulus outer radius (× FWHM) |
 | `--snr-threshold N` | 5.0 | Minimum SNR to keep a point source (0 = off) |
+| `--no-psf-phot` | off | Use aperture fluxes for point sources and bright stars instead of the ePSF fit |
+
+### Point-source and bright-star fluxes
+
+Point sources and bright stars are measured the same way: the per-SCA
+effective PSF (`roman_epsf`) is fitted to each star, flux and position,
+in a 7x7 px box. Only DQ-saturated pixels (grown by 1 px) and bad pixels
+are left out of the fit. When a star's core is saturated, the fit moves
+to the 25x25 px ePSF stamp with a free local sky, so the unsaturated
+wings measure the flux. One factor per SCA (`psf_flux_scale` in the
+summary: median aperture-corrected / ePSF flux over clean stars with
+SNR >= 50) keeps the existing flux scale and zeropoint.
+
+Aperture photometry could not do this for bright stars. The 8 px
+saturation mask covers the whole 3.75 px aperture, and the sky annulus
+sits in the star's own halo, so bright-star magnitudes were NaN or too
+faint, and the magnitude histogram broke where the bright-star table
+took over.
+
+Columns in `point_sources.csv` and `bright_stars.csv`:
+
+- `flux_corrected`, `flux_corrected_err`, `mag_ab`, `mag_err`: the ePSF flux on the aperture-corrected scale.
+- `flux_aper`, `flux_aper_err`, `mag_aper`, `mag_aper_err`: the aperture values these used to hold.
+- `flux_psf`, `flux_psf_err`, `snr_psf`: the raw ePSF fit.
+- `x_psf`, `y_psf`: the fitted position.
+- `psf_chi2r`: reduced chi-squared of the fit.
+- `psf_masked_frac`: fraction of the star's model flux that fell on masked pixels.
+- `psf_box`: fit box size (7 or 25 px).
+- `flux_method`: `psf`, or `aper` where the fit failed.
+- `psf_fit_flag`: `extrapolated` when more than 90 % of the flux was masked (about 0.15 mag too faint on 1043 F158), `failed` when the fit failed.
+
+Without an ePSF (`--no-epsf`, or too few stars), the aperture fluxes are
+kept.
 
 ### Outputs
 
@@ -410,7 +443,8 @@ All outputs land in `{visit_id}_{exposure_num}/`:
 | --- | --- | --- |
 | `sources.csv` | always (if any sources) | Combined per-source table (all SCAs) with `sca`, `detector`, and photutils columns |
 | `summary.csv` | always | Per-SCA statistics: `bkg_level_mjysr` (MJy/sr, initial sky level from `build_masks_and_background`), `bkg_rms` (MJy/sr), `bkg_fit_median`/`bkg_fit_mean` (DN/s, median/mean of the source-masked fine background map from `background_map_one_sca`), `n_sources`, … |
-| `histograms.png` | unless `--no-hist` | Histograms of `aperture_sum_0` and `snr` |
+| `histograms.png` | unless `--no-hist` | Histograms of point-source `flux_corrected` and `snr` |
+| `magnitudes.png` | unless `--no-hist` | `mag_ab` histogram of all stars (point sources + bright stars), bright stars highlighted |
 | `sca{NN}.csv` | with `--per-sca` | Per-SCA source table |
 | `bkg_mosaic.png` | with `--bkg-mosaic` | Focal-plane background map |
 | `bkg_mosaic_full.png` | with `--bkg-mosaic` | Fine-resolution fitted-background mosaic |

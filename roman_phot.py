@@ -411,6 +411,10 @@ DEFAULT_PHOT_PARAMS = dict(
     # edge / multi-object / star-on-galaxy / near-mask rows keep 'extended' with ext_flag.
     ext_screen=True,
     epsf=True,                     # effective PSF per SCA from the locus stars (roman_epsf)
+    # Point sources and bright stars measured by ePSF fit (saturated pixels
+    # excluded) instead of aperture photometry, so the two catalogues' fluxes
+    # join up; needs the ePSF. Aperture values stay as flux_aper / mag_aper.
+    psf_phot=True,
     conc_ext_nsigma=3.0,           # E: extended if this many sigma below the stellar concentration
     psf_ext_nsigma=2.0,            # D/E: extended if this many sigma wider than the PSF
 )
@@ -624,6 +628,15 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
         if snr_col is not None:
             pts_phot = pts_phot[_np.asarray(pts_phot[snr_col]) >= snr_threshold]
 
+    # ePSF photometry for point sources and bright stars alike (roman_epsf):
+    # the aperture flux of a bright star is lost under the saturation mask,
+    # so without this the two catalogues don't join up in magnitude.
+    epsf_arr, epsf_info = diag.get('epsf', (None, {}))
+    if phot_kwargs.get('psf_phot', d['psf_phot']) and epsf_arr is not None:
+        with _stage(timer, 'phot_psf'):
+            _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p,
+                                  epsf_arr, epsf_info.get('oversampling'), zp_ab, diag)
+
     # Kron photometry on extended sources
     with _stage(timer, 'phot_extended'):
         ext_phot = photometer_extended(
@@ -645,6 +658,71 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     diag['bright_star_table'] = bs_phot
 
     return pts_phot, ext_phot, diag
+
+
+def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
+                          oversampling, zp_ab, diag):
+    """Replace the aperture fluxes of both point tables with ePSF fluxes, in place.
+
+    flux_corrected / mag_ab / mag_err become the ePSF flux scaled to the
+    aperture-corrected scale (one factor per SCA from clean stars, so the
+    zeropoint is unchanged). The aperture values stay as flux_aper,
+    flux_aper_err, mag_aper, mag_aper_err. Rows whose fit fails keep the
+    aperture values (flux_method 'aper').
+    """
+    import roman_epsf
+    bad = bkgd['bad_mask'] if bkgd.get('hot_mask') is None else (bkgd['bad_mask'] | bkgd['hot_mask'])
+    mask, saturated = roman_epsf.psf_fit_mask(dq, bad)
+    fits_ = {}
+    for name, t in (('point', pts_phot), ('bright_star', bs_phot)):
+        if t is None or len(t) == 0 or 'x' not in t.colnames:
+            continue
+        fits_[name] = roman_epsf.psf_photometry(
+            t['x'], t['y'], bkgd['data_sub'], err, mask, epsf_arr, oversampling,
+            labels=t['source_id'] if 'source_id' in t.colnames else None, segm=segm_p,
+            saturated=saturated, recenter=(name == 'bright_star'))
+    if 'point' in fits_:
+        r = fits_['point']
+        scale, n_cal = roman_epsf.psf_flux_scale(pts_phot['flux_corrected'], pts_phot['snr'],
+                                                 r['flux'], r['masked'], r['ok'])
+    else:
+        scale, n_cal = float('nan'), 0
+    diag['psf_flux_scale'] = scale
+    diag['n_psf_scale_stars'] = n_cal
+    diag['n_psf_extrapolated'] = 0
+    if not np.isfinite(scale):
+        print(f"[roman_phot] WARNING: {diag.get('detector')}: only {n_cal} clean stars to "
+              f"scale ePSF fluxes; keeping aperture fluxes", file=sys.stderr)
+        return
+    for name, t in (('point', pts_phot), ('bright_star', bs_phot)):
+        if name not in fits_:
+            continue
+        r = fits_[name]
+        ok = r['ok'] & (r['flux'] > 0)
+        for src, dst in (('flux_corrected', 'flux_aper'), ('flux_corrected_err', 'flux_aper_err'),
+                         ('mag_ab', 'mag_aper'), ('mag_err', 'mag_aper_err')):
+            t[dst] = np.asarray(t[src], float)
+        t['flux_psf'] = r['flux']
+        t['flux_psf_err'] = r['flux_err']
+        t['x_psf'] = r['x']
+        t['y_psf'] = r['y']
+        t['psf_chi2r'] = r['chi2r']
+        t['psf_masked_frac'] = r['masked']
+        t['psf_box'] = r['box']
+        flux = np.where(ok, scale * r['flux'], t['flux_aper'])
+        flux_err = np.where(ok, scale * r['flux_err'], t['flux_aper_err'])
+        with np.errstate(invalid='ignore', divide='ignore'):
+            safe = np.where(flux > 0, flux, np.nan)
+            t['flux_corrected'] = flux
+            t['flux_corrected_err'] = flux_err
+            t['mag_ab'] = -2.5 * np.log10(safe) + zp_ab
+            t['mag_err'] = 1.0857 * flux_err / safe
+            t['snr_psf'] = np.where(ok, r['flux'] / r['flux_err'], np.nan)
+        t['flux_method'] = np.where(ok, 'psf', 'aper')
+        extrap = ok & (r['masked'] > roman_epsf.PSF_EXTRAP_MASKED)
+        t['psf_fit_flag'] = np.where(~ok, 'failed', np.where(extrap, 'extrapolated', ''))
+        diag['n_psf_extrapolated'] += int(extrap.sum())
+        diag[f'n_psf_failed_{name}'] = int((~ok).sum())
 
 
 # Fix F outcomes, one summary column each (n_ext_screen_<reason>).
@@ -2827,6 +2905,11 @@ def build_summary(results, sca_maps_full_fit=None):
                 'epsf_ellip':  float(diag.get('epsf_ellipticity', float('nan'))),
                 'epsf_n_stars': int(_v) if (_v := diag.get('epsf_n_stars')) and _v == _v else 0,
                 'epsf_reason': str(diag.get('epsf_reason', '')),
+                # ePSF photometry: aperture-corrected / ePSF flux factor and
+                # the stars behind it; rows fitted from < 10 % of their flux.
+                'psf_flux_scale': float(diag.get('psf_flux_scale', float('nan'))),
+                'n_psf_scale_stars': int(diag.get('n_psf_scale_stars', 0)),
+                'n_psf_extrapolated': int(diag.get('n_psf_extrapolated', 0)),
                 # Fix F: large-window stellar size locus and what the extended
                 # screen changed (roman_pointext_demo.screen_extended).
                 'win_big_locus': float(diag.get('win_big_locus', float('nan'))),
@@ -3386,9 +3469,15 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
         if _new_style and pt_combined is not None and 'mag_ab' in pt_combined.colnames:
             _bs_overlay = (bs_combined if bs_combined is not None
                            and 'mag_ab' in bs_combined.colnames else None)
+            # "All" is every star: point sources plus bright stars, so the bins
+            # span both and the bright end is not cut off at the point range.
+            from astropy.table import Table as _Table
+            _all_mag = _Table({'mag_ab': np.concatenate(
+                [np.asarray(pt_combined['mag_ab'], float)]
+                + ([np.asarray(_bs_overlay['mag_ab'], float)] if _bs_overlay is not None else []))})
             render_tasks.append(('magnitudes', make_histograms_from_csv,
                                  (None, p(f'{exp_label}_magnitudes.png')),
-                                 dict(columns=['mag_ab'], table=pt_combined,
+                                 dict(columns=['mag_ab'], table=_all_mag,
                                       overlay_table=_bs_overlay,
                                       highlight_label='Bright stars')))
 
@@ -3559,6 +3648,11 @@ def build_parser():
                     help='Fix F off: keep every row Fix D/E calls extended (bright stars, '
                          'star pairs, star fans, streaks and coreless halo patches included) '
                          'instead of screening the extended class.')
+    ap.add_argument('--no-psf-phot', action='store_true',
+                    help='Measure point sources and bright stars with aperture photometry '
+                         '(the pre-2026-09-29 fluxes) instead of the ePSF fit. Bright-star '
+                         'aperture fluxes are unreliable: their cores sit under the saturation '
+                         'mask.')
     ap.add_argument('--zoo-all', action='store_true',
                     help="Extended-source zoo: also show rows with ext_flag 'edge' or "
                          "'multi' (hidden by default).")
@@ -3750,6 +3844,7 @@ def phot_kwargs_from_args(args):
         stellar_locus=not (args.no_stellar_locus or args.legacy_classify),
         ext_screen=not (args.no_ext_screen or args.no_stellar_locus or args.legacy_classify),
         epsf=not args.no_epsf,
+        psf_phot=not (args.no_psf_phot or args.no_epsf),
         conc_ext_nsigma=args.conc_ext_nsigma,
         psf_ext_nsigma=args.psf_ext_nsigma,
     )
