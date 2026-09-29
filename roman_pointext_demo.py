@@ -211,6 +211,42 @@ CONC_EXT_NSIGMA     = 3.0     # extended if (locus - conc) > this x (conc err (+
 CONC_MAX_CORE_BAD   = 0.05    # concentration only trusted if < this fraction of the core is masked
 TOP2_MAX_FRAC       = 0.7     # 'too_sharp' if the 2 brightest pixels hold more than this of the r<=3 px flux
                               # (2-pixel cosmic rays / hot-pixel pairs: ~0.9; stars, even F062: < 0.5)
+# Fix F (2026-09-29, 1031 obs 12 F158): screen the 'extended' class. Fix D/E
+# call a source extended when it differs *significantly* from the PSF; at SNR
+# ~1e3 any PSF-model mismatch (Gaussian vs real PSF wings, pixel phase, core
+# flattening near saturation) is significant, so the brightest stars came out
+# 'extended' and topped the zoo. Close star pairs, bright-star fans, streaks,
+# masked-core arcs and coreless halo gradients were also 'extended', because
+# 'extended' only meant 'not a star'. Fix F asks for an effect size on a
+# flux-independent size, then for a galaxy-like shape:
+# F1: large-window moment size vs the stellar locus of the same SCA (stars:
+#     0.01 px scatter, flat in flux); closer than EXT_SIZE_MIN_FRAC -> point.
+# F2: two PSFs fit a compact source much better than one smooth ellipse -> point.
+# F3: star fans, streaks, arcs on masked cores, coreless patches -> artifact.
+# F4: truncated at the detector edge, several objects in one segment, a star
+#     on the galaxy, masked pixels around it -> kept extended with ext_flag set
+#     (the zoo skips 'edge' and 'multi').
+WIN_BIG_SIGMA       = 2.5     # px; Gaussian window of the size used by F1
+WIN_BIG_HALF        = 10      # window box half-size (px)
+EXT_SIZE_MIN_FRAC   = 0.05    # F1: extended needs size >= (1 + this) x stellar locus
+PAIR_SNR_MIN        = 50.0    # F2: only fit sources with a smoothed peak SNR above this
+PAIR_CHI_MIN        = 30.0    # F2: ... that one smooth ellipse fits badly (reduced chi2)
+PAIR_CHI_RATIO      = 0.8     # F2: pair if chi2(2 PSFs) < this x chi2(ellipse)
+PAIR_MIN_SEP        = 1.0     # F2: px
+PAIR_MIN_RATIO      = 0.1     # F2: faint/bright flux ratio
+PAIR_MAX_R90        = 6.0     # F2: px; only compact sources
+EXT_EDGE_PIX        = 2       # F4: segment within this of the detector edge -> 'edge'
+EXT_MASKED_RING_MAX = 0.15    # F3/F4: masked fraction of the 3 px ring around the segment:
+EXT_MASKED_RING_ARC = 0.30    #   above ARC, or above MAX with an off-centre peak -> artifact
+                              #   (arcs on masked star cores); above MAX but centred -> ext_flag 'masked'
+EXT_FAN_NPEAKS      = 10      # F3: this many separate peaks in one segment AND ...
+EXT_FAN_OFFSET      = 0.40    #     ... the brightest this far off-centre -> star fan
+                              #     (big spirals have 10+ knots but a centred nucleus)
+EXT_STREAK_ELLIP    = 0.85    # F3: streak if this elongated and coreless
+EXT_NOCORE_GINI     = 0.30    # F3: no core = Gini below this and ...
+EXT_NOCORE_OFFSET   = 0.40    #     ... brightest point this far off the light centroid (x size)
+EXT_NOCORE_MIN_AREA = 100     #     ... on a segment this big (smaller: Gini is noise)
+EXT_MULTI_OFFSET    = 0.35    # F4: 2+ peaks and the brightest this far off-centre -> 'multi'
 
 # DQ bits that mark reference-file defects. These can carry SATURATED too,
 # but they are not stars.
@@ -1656,6 +1692,263 @@ def galaxy_seeds(merged, stars, locus):
     return np.unique(j[unsat & np.isfinite(s) & (s > CONC_EXT_NSIGMA)])
 
 
+def window_moment_size(data_sub, bad, x, y, sigma_w=None, half=None, n_iter=3):
+    """Fix F1: sqrt(a*b) (px) of the Gaussian-weighted second moments in a
+    WIN_BIG_SIGMA window, not deconvolved. Wide enough to see a galaxy's
+    envelope; for stars it is flat with flux (0.01 px scatter on 1031 F158)
+    because the window, not the noise, sets the weights. NaN off the image."""
+    sigma_w = WIN_BIG_SIGMA if sigma_w is None else sigma_w
+    half = WIN_BIG_HALF if half is None else half
+    ny, nx = data_sub.shape
+    out = np.full(len(x), np.nan)
+    yy0, xx0 = np.mgrid[-half:half + 1, -half:half + 1]
+    for k, (xc, yc) in enumerate(zip(x, y)):
+        if not (np.isfinite(xc) and np.isfinite(yc)):
+            continue
+        xi, yi = int(round(xc)), int(round(yc))
+        if xi - half < 0 or yi - half < 0 or xi + half >= nx or yi + half >= ny:
+            continue
+        cut = data_sub[yi - half:yi + half + 1, xi - half:xi + half + 1]
+        good = np.isfinite(cut) & ~bad[yi - half:yi + half + 1, xi - half:xi + half + 1]
+        img = np.where(good, cut, 0.0)
+        cx, cy, s = xc - xi, yc - yi, 0.0
+        for _ in range(n_iter):
+            w = np.exp(-((xx0 - cx) ** 2 + (yy0 - cy) ** 2) / (2 * sigma_w ** 2)) * good
+            s = (w * img).sum()
+            if s <= 0:
+                break
+            cx, cy = (w * img * xx0).sum() / s, (w * img * yy0).sum() / s
+        if s <= 0:
+            continue
+        dx, dy = xx0 - cx, yy0 - cy
+        qxx, qyy, qxy = [(w * img * v).sum() / s for v in (dx * dx, dy * dy, dx * dy)]
+        det = qxx * qyy - qxy ** 2
+        if det > 0:
+            out[k] = det ** 0.25
+    return out
+
+
+def segment_shape(data_sub, bad, seg, sl, label, fwhm, sig_s, pad=4):
+    """Fix F3/F4: shape of one source on its own segment (`seg` = label map,
+    `sl` = its find_objects slices). Returns dict(area, edge, masked_ring,
+    n_peaks, n_point_peaks, peak_offset, peak_snr, gini, r90), or None if the
+    label is not in `seg`.
+
+    n_peaks counts local maxima of the PSF-smoothed image that stand out from
+    the saddle to the brightest one by > 5 sig_s and 20%; a peak whose raw
+    pixel is > 4x the mean of its r=2-3 px ring is point-like. peak_offset is
+    the brightest point's distance from the light centroid in units of the
+    segment's equivalent radius."""
+    from scipy import ndimage as ndi
+    ny, nx = data_sub.shape
+    if not (0 < label <= len(sl)) or sl[label - 1] is None:
+        return None
+    sy, sx = sl[label - 1]
+    y0, y1 = max(sy.start - pad, 0), min(sy.stop + pad, ny)
+    x0, x1 = max(sx.start - pad, 0), min(sx.stop + pad, nx)
+    m = seg[y0:y1, x0:x1] == label
+    b = bad[y0:y1, x0:x1]
+    c = np.where(b | ~np.isfinite(data_sub[y0:y1, x0:x1]), 0.0, data_sub[y0:y1, x0:x1].astype(float))
+    area = int(m.sum())
+    ring = ndi.binary_dilation(m, iterations=3) & ~m
+    out = dict(area=area, masked_ring=float(b[ring].mean()) if ring.any() else np.nan,
+               edge=bool(sy.start < EXT_EDGE_PIX or sx.start < EXT_EDGE_PIX
+                         or sy.stop > ny - EXT_EDGE_PIX or sx.stop > nx - EXT_EDGE_PIX),
+               n_peaks=0, n_point_peaks=0, peak_offset=np.nan, peak_snr=np.nan,
+               gini=np.nan, r90=np.nan)
+    w = np.clip(np.where(m, c, 0.0), 0, None)
+    if area == 0 or w.sum() <= 0:
+        return out
+    yy, xx = np.mgrid[0:y1 - y0, 0:x1 - x0]
+    xc, yc = (w * xx).sum() / w.sum(), (w * yy).sum() / w.sum()
+    sm = ndi.gaussian_filter(c, fwhm / 2.3548)
+    py, px = np.unravel_index(np.argmax(np.where(m, sm, -np.inf)), sm.shape)
+    out['peak_offset'] = float(np.hypot(px - xc, py - yc) / np.sqrt(area / np.pi))
+    out['peak_snr'] = float(sm[py, px] / sig_s)
+    size = int(2 * round(fwhm)) + 1
+    npk, npt = 1, 0
+    for qy, qx in np.argwhere((sm == ndi.maximum_filter(sm, size=size)) & m & (sm > 5 * sig_s)):
+        d = np.hypot(qy - py, qx - px)
+        if d < 2 * fwhm:
+            continue
+        t = np.linspace(0, 1, int(np.ceil(2 * d)) + 2)
+        prom = sm[qy, qx] - ndi.map_coordinates(sm, [py + t * (qy - py), px + t * (qx - px)], order=1).min()
+        if prom > 5 * sig_s and prom > 0.2 * sm[qy, qx]:
+            npk += 1
+            r = np.hypot(yy - qy, xx - qx)
+            rng = c[(r >= 2) & (r <= 3)]
+            if rng.size and rng.mean() > 0 and c[qy, qx] > 4 * rng.mean():
+                npt += 1
+    out['n_peaks'], out['n_point_peaks'] = npk, npt
+    f = np.sort(np.abs(c[m]))
+    if f.size > 2 and f.mean() > 0:
+        out['gini'] = float(((2 * np.arange(1, f.size + 1) - f.size - 1) * f).sum()
+                            / (f.mean() * f.size * (f.size - 1)))
+    rr = np.hypot(xx - px, yy - py)[m]
+    o = np.argsort(rr)
+    cw = np.cumsum(w[m][o])
+    out['r90'] = float(rr[o][min(np.searchsorted(cw, 0.9 * cw[-1]), len(o) - 1)])
+    return out
+
+
+def _pix_gauss_img(n, xs, ys, fl, s):
+    """Sum of pixel-integrated circular Gaussians (sigma s) on an n x n grid."""
+    e = np.arange(n) - 0.5
+    gx = np.stack([_pix_gauss_1d(e, np.array([x]), np.array([s]))[0][0] for x in xs])
+    gy = np.stack([_pix_gauss_1d(e, np.array([y]), np.array([s]))[0][0] for y in ys])
+    return np.einsum('k,ky,kx->yx', np.asarray(fl, float), gy, gx)
+
+
+def pair_test(data_sub, err, bad, x, y, fwhm, half=7):
+    """Fix F2: reduced chi2 of one smooth elliptical Gaussian vs two PSFs
+    (pixel-integrated Gaussians of the measured width) on a (2*half+1)^2 box.
+    Returns dict(chi_ext, chi_pair, sep, ratio) or None off the image."""
+    from scipy.optimize import least_squares
+    from scipy import ndimage as ndi
+    ny, nx = data_sub.shape
+    xi, yi = int(round(x)), int(round(y))
+    if not (half <= xi < nx - half and half <= yi < ny - half):
+        return None
+    sl = (slice(yi - half, yi + half + 1), slice(xi - half, xi + half + 1))
+    st = data_sub[sl].astype(float)
+    w = ~bad[sl] & np.isfinite(st)
+    e = err[sl].astype(float)
+    e = np.where(np.isfinite(e) & (e > 0), e, np.nanmedian(e[e > 0]) if np.any(e > 0) else 1.0)
+    if w.sum() < 20:
+        return None
+    n, s = 2 * half + 1, fwhm / 2.3548
+    st = np.where(w, st, 0.0)
+    pk = np.unravel_index(np.argmax(np.where(w, ndi.gaussian_filter(st, s), -np.inf)), st.shape)
+    yy, xx = np.mgrid[0:n, 0:n]
+
+    def fit(fun, x0, lo, hi):
+        lo, hi = np.asarray(lo, float), np.asarray(hi, float)
+        x0 = np.clip(np.nan_to_num(np.asarray(x0, float)),
+                     np.where(np.isfinite(lo), lo + 1e-6, lo), np.where(np.isfinite(hi), hi - 1e-6, hi))
+        return least_squares(fun, x0, bounds=(lo, hi))
+
+    def ell(p):
+        a, x0, y0, sx, sy, th, b = p
+        u = (xx - x0) * np.cos(th) + (yy - y0) * np.sin(th)
+        v = -(xx - x0) * np.sin(th) + (yy - y0) * np.cos(th)
+        return a * np.exp(-0.5 * ((u / sx) ** 2 + (v / sy) ** 2)) + b
+    p1 = fit(lambda p: ((ell(p) - st) / e)[w], [st[pk], pk[1], pk[0], 1.5 * s, 1.2 * s, 0.0, 0.0],
+             [0, 0, 0, 0.3, 0.3, -np.pi, -np.inf], [np.inf, n - 1, n - 1, n, n, np.pi, np.inf])
+    one = lambda p: ((_pix_gauss_img(n, [p[1]], [p[2]], [p[0]], s) + p[3] - st) / e)[w]
+    q = fit(one, [max(st[w].sum(), 1e-9), pk[1], pk[0], 0.0],
+            [0, 0, 0, -np.inf], [np.inf, n - 1, n - 1, np.inf]).x
+    res = st - _pix_gauss_img(n, [q[1]], [q[2]], [q[0]], s) - q[3]
+    ry, rx = np.unravel_index(np.argmax(np.where(w, ndi.gaussian_filter(res, s), -np.inf)), res.shape)
+    two = lambda p: ((_pix_gauss_img(n, [p[1], p[4]], [p[2], p[5]], [p[0], p[3]], s) + p[6] - st) / e)[w]
+    p2 = fit(two, [0.7 * q[0], q[1], q[2], max(res[ry, rx], 0) * 2 * np.pi * s * s, rx, ry, q[3]],
+             [0, 0, 0, 0, 0, 0, -np.inf], [np.inf, n - 1, n - 1, np.inf, n - 1, n - 1, np.inf])
+    dof = max(int(w.sum()) - 7, 1)
+    f = p2.x
+    return dict(chi_ext=2 * p1.cost / dof, chi_pair=2 * p2.cost / dof,
+                sep=float(np.hypot(f[1] - f[4], f[2] - f[5])),
+                ratio=float(min(f[0], f[3]) / max(f[0], f[3], 1e-12)))
+
+
+def screen_extended(merged, segm_p, segm_e, data_sub, err, bad, fwhm, rms):
+    """Fix F: re-examine every 'extended' row (see the Fix F notes at the top).
+
+    Adds columns win_big (px), win_big_excess (fraction above the stellar
+    locus) and ext_flag, and may change class ('point' with psf_flag
+    'size_locus' / 'pair', or 'artifact' with psf_flag 'star_fan', 'streak',
+    'masked_border', 'no_core'). Rows kept extended but flagged carry ext_flag
+    'edge', 'multi', 'star_blend' or 'masked'. Returns (merged, dict of counts).
+    """
+    from scipy import ndimage as ndi
+    m = merged.copy()
+    n = len(m)
+    cls = np.asarray(m['class']).astype('U16')
+    psf_flag = (np.asarray(m['psf_flag']).astype('U16') if 'psf_flag' in m.colnames
+                else np.full(n, '', dtype='U16'))
+    ext_flag = np.full(n, '', dtype='U16')
+    x, y = _xy(m).T
+    snr = np.asarray(m['snr_est'], float) if 'snr_est' in m.colnames else _snr_column(m)
+    bs = np.asarray(m['bs_flag']).astype(str) if 'bs_flag' in m.colnames else np.full(n, '')
+    din = np.asarray(m['detected_in']).astype(str)
+    counts = {}
+
+    # F1: stellar locus of the large-window size, from this SCA's points.
+    star = (cls == 'point') & (snr >= PSF_SNR_MIN) & np.isin(bs, ('', 'bright_star', 'bs_neighbour'))
+    if 'core_bad_frac' in m.colnames:
+        star &= np.asarray(m['core_bad_frac'], float) < CONC_MAX_CORE_BAD
+    ext = np.flatnonzero(cls == 'extended')
+    win = np.full(n, np.nan)
+    todo = np.flatnonzero(star | (cls == 'extended'))
+    win[todo] = window_moment_size(data_sub, bad, x[todo], y[todo])
+    ws = win[star & np.isfinite(win)]
+    locus = float(np.median(ws)) if len(ws) >= PSF_MIN_STARS else np.nan
+    excess = win / locus - 1 if np.isfinite(locus) else np.full(n, np.nan)
+    m['win_big'] = win
+    m['win_big_excess'] = excess
+    m.meta['win_big_locus'] = locus
+    m.meta['win_big_locus_scatter'] = (float(1.4826 * np.median(np.abs(ws - locus)))
+                                       if np.isfinite(locus) else np.nan)
+    with np.errstate(invalid='ignore'):
+        small = ext[excess[ext] < EXT_SIZE_MIN_FRAC]
+    cls[small] = 'point'
+    psf_flag[small] = 'size_locus'
+    counts['size_locus'] = len(small)
+
+    # F2-F4 on each remaining extended row's own segment.
+    maps = {}
+    for key, sg in (('pt', segm_p), ('ext', segm_e)):
+        if sg is not None:
+            a = np.asarray(getattr(sg, 'data', sg))
+            maps[key] = (a, ndi.find_objects(a))
+    sig_s = rms / (2 * np.sqrt(np.pi) * fwhm / 2.3548)   # noise of the PSF-smoothed image
+    lab = np.asarray(m['label']).astype(int)
+    for i in np.flatnonzero(cls == 'extended'):
+        key = 'pt' if din[i] == 'pt' else 'ext'
+        if key not in maps:
+            continue
+        sh = segment_shape(data_sub, bad, *maps[key], lab[i], fwhm, sig_s)
+        if sh is None:
+            continue
+        e_ = float(np.asarray(getattr(m['ellipticity'], 'value', m['ellipticity']))[i]) \
+            if 'ellipticity' in m.colnames else np.nan
+        reason = ''
+        if sh['r90'] <= PAIR_MAX_R90 and sh['peak_snr'] >= PAIR_SNR_MIN:
+            pt = pair_test(data_sub, err, bad, x[i], y[i], fwhm)
+            if (pt and pt['chi_ext'] > PAIR_CHI_MIN and pt['chi_pair'] < PAIR_CHI_RATIO * pt['chi_ext']
+                    and pt['sep'] >= PAIR_MIN_SEP and pt['ratio'] >= PAIR_MIN_RATIO):
+                cls[i], psf_flag[i] = 'point', 'pair'
+                counts['pair'] = counts.get('pair', 0) + 1
+                continue
+        if sh['n_peaks'] >= EXT_FAN_NPEAKS and sh['peak_offset'] > EXT_FAN_OFFSET:
+            reason = 'star_fan'
+        elif e_ >= EXT_STREAK_ELLIP and (sh['gini'] < 0.4 or sh['peak_offset'] > 0.5):
+            reason = 'streak'
+        elif sh['masked_ring'] > EXT_MASKED_RING_ARC or (
+                sh['masked_ring'] > EXT_MASKED_RING_MAX and sh['peak_offset'] > EXT_MULTI_OFFSET):
+            reason = 'masked_border'
+        elif (sh['area'] >= EXT_NOCORE_MIN_AREA and sh['gini'] < EXT_NOCORE_GINI
+              and sh['peak_offset'] > EXT_NOCORE_OFFSET):
+            reason = 'no_core'
+        if reason:
+            cls[i], psf_flag[i] = 'artifact', reason
+            counts[reason] = counts.get(reason, 0) + 1
+            continue
+        if sh['edge']:
+            ext_flag[i] = 'edge'
+        elif sh['n_peaks'] >= 2 and sh['peak_offset'] > EXT_MULTI_OFFSET:
+            ext_flag[i] = 'multi'
+        elif sh['n_point_peaks'] >= 1:
+            ext_flag[i] = 'star_blend'
+        elif sh['masked_ring'] > EXT_MASKED_RING_MAX:
+            ext_flag[i] = 'masked'
+        if ext_flag[i]:
+            counts[ext_flag[i]] = counts.get(ext_flag[i], 0) + 1
+    m['class'] = cls
+    m['is_point'] = cls == 'point'
+    m['psf_flag'] = psf_flag
+    m['ext_flag'] = ext_flag
+    return m, counts
+
+
 def diagnose_bright(merged, stars=None, top=15):
     """STEP 0 diagnostic. Prints why the brightest sources were classified
     as they were. Read-only: does not modify `merged`."""
@@ -1749,7 +2042,7 @@ def diagnose_misclassified(merged, snr_min=30.0, top=25):
 
 
 def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
-                        windowed=True, locus=True, stage=None):
+                        windowed=True, locus=True, screen=True, stage=None):
     """Two-pass detection + classification, with Fixes B-E.
 
     Starts from the FWHM_POINT_PIX module value and restores it on return,
@@ -1757,7 +2050,7 @@ def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
     the batch's STPSF aperture-correction cache stays valid) whatever width
     was measured. All off = the original detect/merge/morphology/
     classify sequence. `stage(name)` returns a timing context manager.
-    `locus` (Fix E) needs `measure_fwhm`.
+    `locus` (Fix E) needs `measure_fwhm`; `screen` (Fix F) needs `locus`.
 
     Returns dict(merged, segm_p, segm_e, n_p, n_e, stars, fwhm_psf,
     fwhm_psf_scatter, n_psf_stars, fwhm_iterations, fwhm_detect,
@@ -1846,7 +2139,8 @@ def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
     out = dict(stars=stars, fwhm_psf=float('nan'), fwhm_psf_scatter=float('nan'),
                n_psf_stars=0, fwhm_iterations=0, fwhm_detect=fwhm0,
                locus_conc=float('nan'), locus_conc_sigma=float('nan'),
-               n_locus_stars=0, n_galaxy_seeds=0, n_shredded_rows=0)
+               n_locus_stars=0, n_galaxy_seeds=0, n_shredded_rows=0,
+               ext_screen={}, win_big_locus=float('nan'))
     try:
         merged = _classify(src_p, fwhm0, stars)
         if measure_fwhm:
@@ -1884,6 +2178,12 @@ def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
                     with stage('consolidate'):
                         merged, out['n_shredded_rows'] = consolidate_shredded(
                             merged, src_e, segm_e, data_sub, bad, err, fwhm_used)
+                    if screen:
+                        with stage('ext_screen'):
+                            merged, out['ext_screen'] = screen_extended(
+                                merged, segm_p, segm_e, data_sub, err, bad,
+                                meas[0], bkgd['rms_med'])
+                        out['win_big_locus'] = merged.meta.get('win_big_locus', float('nan'))
         if windowed:
             with stage('windowed_size'):
                 merged['fwhm_win_pix'] = windowed_size(data_sub, bad, *_xy(merged).T)
@@ -1899,7 +2199,7 @@ def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
 _CARRY_COLS = ('ellipticity', 'compactness', 'concentration', 'class', 'detected_in',
                'bs_flag', 'bright_star_id', 'psf_flag', 'fwhm_fit', 'fwhm_fit_err',
                'fwhm_win_pix', 'concentration_err', 'ext_sig_size', 'ext_sig_conc',
-               'ext_score', 'top2_frac')
+               'ext_score', 'top2_frac', 'win_big', 'win_big_excess', 'ext_flag')
 
 
 # %% [markdown]

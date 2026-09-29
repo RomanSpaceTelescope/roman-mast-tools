@@ -405,6 +405,11 @@ DEFAULT_PHOT_PARAMS = dict(
     # concentrated population, measure the PSF on them, and call a source
     # extended if it is less concentrated OR wider than they are.
     stellar_locus=True,
+    # F: screen the extended class (roman_pointext_demo, Fix F notes): stars
+    # within 5% of the stellar size locus and resolved star pairs -> point;
+    # star fans, streaks, masked-core arcs, coreless patches -> artifact;
+    # edge / multi-object / star-on-galaxy / near-mask rows keep 'extended' with ext_flag.
+    ext_screen=True,
     epsf=True,                     # effective PSF per SCA from the locus stars (roman_epsf)
     conc_ext_nsigma=3.0,           # E: extended if this many sigma below the stellar concentration
     psf_ext_nsigma=2.0,            # D/E: extended if this many sigma wider than the PSF
@@ -471,7 +476,7 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     apply_pam       = bool(phot_kwargs.get('apply_pam', False))
     fixes = {k: bool(phot_kwargs.get(k, d[k]))
              for k in ('hot_pixel_mask', 'bright_stars', 'windowed_size', 'measure_fwhm',
-                       'stellar_locus')}
+                       'stellar_locus', 'ext_screen')}
 
     diag = {'detector': detector, 'filter': filter_name}
 
@@ -528,7 +533,8 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
         res = detect_and_classify(
             bkgd, err, dq, bright_stars=fixes['bright_stars'],
             measure_fwhm=fixes['measure_fwhm'], windowed=fixes['windowed_size'],
-            locus=fixes['stellar_locus'], stage=lambda name: _stage(timer, name))
+            locus=fixes['stellar_locus'], screen=fixes['ext_screen'],
+            stage=lambda name: _stage(timer, name))
         merged, segm_p, segm_e = res['merged'], res['segm_p'], res['segm_e']
         # STEP 0b diagnostics
         from roman_pointext_demo import diagnose_misclassified
@@ -538,8 +544,10 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
         diag['n_bright_stars'] = len(res['stars']) if res['stars'] is not None else 0
         for k in ('fwhm_psf', 'fwhm_psf_scatter', 'n_psf_stars', 'fwhm_iterations',
                   'fwhm_detect', 'locus_conc', 'locus_conc_sigma', 'n_locus_stars',
-                  'n_galaxy_seeds', 'n_shredded_rows'):
+                  'n_galaxy_seeds', 'n_shredded_rows', 'win_big_locus'):
             diag[k] = res[k]
+        for k, v in res['ext_screen'].items():
+            diag[f'n_ext_screen_{k}'] = int(v)
         # Notebooks (notebooks/nb_common.run_sca) look at the classified table
         # and the maps behind it. Large: _phot_sca_core drops it.
         if phot_kwargs.get('keep_intermediates'):
@@ -639,6 +647,10 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     return pts_phot, ext_phot, diag
 
 
+# Fix F outcomes, one summary column each (n_ext_screen_<reason>).
+_EXT_SCREEN_REASONS = ('size_locus', 'pair', 'star_fan', 'streak', 'masked_border', 'no_core',
+                       'edge', 'multi', 'star_blend', 'masked')
+
 # Columns written to the artifact table (not photometered).
 def _add_watermark(fig, dark=True):
     """Stamp creation date and version in the bottom-right corner of fig."""
@@ -653,7 +665,7 @@ def _add_watermark(fig, dark=True):
 _ARTIFACT_COLS = ('label', 'x_centroid', 'y_centroid', 'detected_in', 'class',
                   'bs_flag', 'bright_star_id', 'psf_flag', 'fwhm_fit', 'fwhm_fit_err',
                   'fwhm_win_pix', 'flux', 'snr_est', 'ellipticity', 'compactness',
-                  'concentration', 'ext_score')
+                  'concentration', 'ext_score', 'win_big', 'win_big_excess')
 
 
 def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
@@ -1688,7 +1700,7 @@ def _draw_extended_ellipses(ax, tbl, color, label, *, decimation, ny_full,
 _ZOO_TILE = 64      # px per zoo tile after resampling
 
 
-def extended_zoo_stamps(results, *, max_objects=None, tile=_ZOO_TILE):
+def extended_zoo_stamps(results, *, max_objects=None, tile=_ZOO_TILE, include_flagged=False):
     """Cut one stamp per extended source from each SCA's full-res image.
 
     Stamp half-size follows the source (3 x the photutils 1-sigma semimajor
@@ -1713,9 +1725,15 @@ def extended_zoo_stamps(results, *, max_objects=None, tile=_ZOO_TILE):
                 else np.full(len(ext), np.nan))
         score = (np.asarray(ext['ext_score'], float) if 'ext_score' in ext.colnames
                  else np.full(len(ext), np.nan))
+        # Fix F ext_flag: edge-truncated and multi-object rows stay in the
+        # catalog but not in the zoo unless asked for ('star_blend'/'masked'
+        # rows are real galaxies and are shown).
+        flagged = (np.isin(np.asarray(ext['ext_flag']).astype(str), ('edge', 'multi'))
+                   if 'ext_flag' in ext.colnames and not include_flagged
+                   else np.zeros(len(ext), bool))
         for i, (x, y) in enumerate(zip(np.asarray(ext['x_centroid'], float),
                                        np.asarray(ext['y_centroid'], float))):
-            if not (np.isfinite(x) and np.isfinite(y)):
+            if not (np.isfinite(x) and np.isfinite(y)) or flagged[i]:
                 continue
             half = int(np.clip(np.ceil(3 * (a[i] if np.isfinite(a[i]) else 3)), 8, 48))
             xi, yi = int(round(x)), int(round(y))
@@ -2809,6 +2827,11 @@ def build_summary(results, sca_maps_full_fit=None):
                 'epsf_ellip':  float(diag.get('epsf_ellipticity', float('nan'))),
                 'epsf_n_stars': int(_v) if (_v := diag.get('epsf_n_stars')) and _v == _v else 0,
                 'epsf_reason': str(diag.get('epsf_reason', '')),
+                # Fix F: large-window stellar size locus and what the extended
+                # screen changed (roman_pointext_demo.screen_extended).
+                'win_big_locus': float(diag.get('win_big_locus', float('nan'))),
+                **{f'n_ext_screen_{k}': int(diag.get(f'n_ext_screen_{k}', 0))
+                   for k in _EXT_SCREEN_REASONS},
             })
         else:
             # Legacy structure (old photometry.run_aperture_photometry path)
@@ -3284,7 +3307,8 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
     # `results`), each page renders in the pool.
     if args.image_mosaic and _new_style and not getattr(args, 'no_zoo', False):
         with _stage(timer, 'zoo_stamps'):
-            zoo = extended_zoo_stamps(results, max_objects=getattr(args, 'zoo_max', None) or None)
+            zoo = extended_zoo_stamps(results, max_objects=getattr(args, 'zoo_max', None) or None,
+                                      include_flagged=getattr(args, 'zoo_all', False))
         per_page = 400
         n_pages = int(np.ceil(len(zoo) / per_page))
         for k in range(n_pages):
@@ -3531,6 +3555,13 @@ def build_parser():
                          'classify by fitted width only (the 2026-09-26 behaviour), instead '
                          'of finding the stars as the most concentrated population and '
                          'also testing concentration.')
+    ap.add_argument('--no-ext-screen', action='store_true',
+                    help='Fix F off: keep every row Fix D/E calls extended (bright stars, '
+                         'star pairs, star fans, streaks and coreless halo patches included) '
+                         'instead of screening the extended class.')
+    ap.add_argument('--zoo-all', action='store_true',
+                    help="Extended-source zoo: also show rows with ext_flag 'edge' or "
+                         "'multi' (hidden by default).")
     ap.add_argument('--conc-ext-nsigma', type=float, default=DEFAULT_PHOT_PARAMS['conc_ext_nsigma'],
                     metavar='N', help='Fix E: extended if the concentration is this many sigma '
                                       'below the stellar locus (default: %(default)s)')
@@ -3717,6 +3748,7 @@ def phot_kwargs_from_args(args):
         windowed_size=not args.legacy_classify,
         measure_fwhm=not (args.no_measure_fwhm or args.legacy_classify),
         stellar_locus=not (args.no_stellar_locus or args.legacy_classify),
+        ext_screen=not (args.no_ext_screen or args.no_stellar_locus or args.legacy_classify),
         epsf=not args.no_epsf,
         conc_ext_nsigma=args.conc_ext_nsigma,
         psf_ext_nsigma=args.psf_ext_nsigma,
