@@ -409,7 +409,7 @@ All outputs land in `{visit_id}_{exposure_num}/`:
 | File | When | Contents |
 | --- | --- | --- |
 | `sources.csv` | always (if any sources) | Combined per-source table (all SCAs) with `sca`, `detector`, and photutils columns |
-| `summary.csv` | always | Per-SCA statistics: `bkg_level`, `bkg_rms`, `n_sources`, … |
+| `summary.csv` | always | Per-SCA statistics: `bkg_level_mjysr` (MJy/sr, initial sky level from `build_masks_and_background`), `bkg_rms` (MJy/sr), `bkg_fit_median`/`bkg_fit_mean` (DN/s, median/mean of the source-masked fine background map from `background_map_one_sca`), `n_sources`, … |
 | `histograms.png` | unless `--no-hist` | Histograms of `aperture_sum_0` and `snr` |
 | `sca{NN}.csv` | with `--per-sca` | Per-SCA source table |
 | `bkg_mosaic.png` | with `--bkg-mosaic` | Focal-plane background map |
