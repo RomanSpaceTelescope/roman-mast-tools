@@ -1562,7 +1562,15 @@ def fetch_gaia_for_sca(wcs_hdr, image_shape, *, g_limit=21.0, cache_path=None,
                      np.isfinite(np.asarray(gcat['pmdec'], dtype=float)))
             gcat = gcat[pm_ok]
             if cache_path:
-                gcat.write(cache_path, overwrite=True)
+                # A cache that can't be written (e.g. --gaia-cache-dir not
+                # created yet) must not throw away a good query.
+                try:
+                    os.makedirs(os.path.dirname(cache_path) or '.', exist_ok=True)
+                    gcat.write(cache_path, overwrite=True)
+                except OSError as exc:
+                    if not quiet:
+                        print(f'[roman_phot] WARNING: could not write Gaia cache '
+                              f'{cache_path}: {exc}', file=sys.stderr)
             if not quiet:
                 print(f'[roman_phot] Gaia: queried {len(gcat)} sources '
                       f'(r={radius_deg:.3f} deg, G<{g_limit})', file=sys.stderr)
