@@ -204,7 +204,10 @@ PSF_MAX_STARS       = 500     # measure on at most this many (highest SNR): crow
 #     it is not a bright star, and its zone is not relabelled.
 LOCUS_SNR_MIN       = 20.0
 LOCUS_KDE_BW        = 0.04    # dex; KDE bandwidth for the concentration distribution
-LOCUS_PEAK_FRAC     = 0.3     # a peak counts if it reaches this fraction of the tallest
+LOCUS_PEAK_FRAC     = 0.1     # a peak counts if it reaches this fraction of the tallest
+LOCUS_MIN_PROM      = 0.3     # ... and its prominence is at least this fraction of its height
+                              # (1062 stars: 0.36-0.63 at 0.19-0.34 of the galaxy peak;
+                              # wiggles inside the galaxy peak: <= 0.18)
 LOCUS_MEMBER_NSIG   = 2.0     # locus members: |conc - peak| <= this x locus sigma
 LOCUS_MIN_SIGMA     = 0.03    # dex; floor on the locus width (KDE resolution)
 CONC_EXT_NSIGMA     = 3.0     # extended if (locus - conc) > this x (conc err (+) locus sigma)
@@ -1355,12 +1358,19 @@ def stellar_locus(merged):
     convolved with something wider. Among SNR >= LOCUS_SNR_MIN sources with a
     measured concentration (artifacts excluded, bright-star rows included),
     take the highest-concentration peak of the KDE that reaches
-    LOCUS_PEAK_FRAC of the tallest one: cosmic rays and hot pixels are more
-    concentrated still, but scattered, so they never form a peak. The
-    locus sigma comes from the upper side of that peak, where galaxies don't
-    contaminate. Returns dict(conc, sigma, members, n), or None when the
-    distribution has a single peak (then Fix D's point-class sample is used).
+    LOCUS_PEAK_FRAC of the tallest one and is a separate population: its
+    prominence (height above the dip that separates it from anything
+    taller) is at least LOCUS_MIN_PROM of its height. Cosmic rays and hot
+    pixels are more concentrated still, but scattered, so they never form a
+    peak. Prominence, not height, is what separates stars from galaxies: at
+    high latitude the star peak is 0.2-0.35 of the galaxy peak (1062 F158),
+    while the wiggles inside the galaxy peak are nearly as tall as it but
+    have no dip. The locus sigma comes from the upper side of that peak,
+    where galaxies don't contaminate. Returns dict(conc, sigma, members, n),
+    or None when the distribution has a single peak (then Fix D's
+    point-class sample is used).
     """
+    from scipy.signal import find_peaks
     n = len(merged)
     if n == 0 or 'concentration' not in merged.colnames:
         return None
@@ -1376,8 +1386,11 @@ def stellar_locus(merged):
     dens = np.zeros(len(grid))
     for i in range(0, len(v), 20000):
         dens += np.exp(-0.5 * ((grid[:, None] - v[None, i:i + 20000]) / LOCUS_KDE_BW) ** 2).sum(axis=1)
-    peaks = np.flatnonzero((dens[1:-1] >= dens[:-2]) & (dens[1:-1] > dens[2:])) + 1
-    peaks = peaks[dens[peaks] >= LOCUS_PEAK_FRAC * dens.max()]
+    # Zero-padded so a peak at the grid edge is found and its prominence is
+    # measured down to zero on that side.
+    peaks, props = find_peaks(np.r_[0.0, dens, 0.0], height=LOCUS_PEAK_FRAC * dens.max(),
+                              prominence=0.0)
+    peaks = (peaks - 1)[props['prominences'] >= LOCUS_MIN_PROM * props['peak_heights']]
     # One peak means one population (or two that don't separate): nothing
     # says whether it is stars (LMC) or galaxies (1035's aberrated PSF, where
     # the stars are only a shoulder). Fall back to Fix D rather than guess.
@@ -1867,6 +1880,14 @@ def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
                 with stage('psf_redetect'):
                     src_p, segm_p = detect_point_pass(bkgd, err)
                 merged = _classify(src_p, fwhm_used, stars, loc)
+            else:
+                # Not converged: `merged` was just re-measured with apertures
+                # scaled to fwhm_used, but `loc` is on the previous iteration's
+                # concentration scale (1062 WFI01: locus 1.77 from 3.1 px
+                # apertures vs stars at 1.33 with 1.56 px ones -> every star
+                # 'extended'). Find the locus again on this `merged`.
+                if use_locus:
+                    merged, stars, loc = _locus(merged, stars)
             if meas is None:
                 warnings.warn(f"fewer than {PSF_MIN_STARS} usable PSF stars; kept "
                               f"fwhm_pix={fwhm0:g} and the locus classifier")
