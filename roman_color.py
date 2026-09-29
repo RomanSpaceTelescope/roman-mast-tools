@@ -49,6 +49,11 @@ in the fixed WFI focal-plane layout (compact, no reprojection); add
     roman-color --mosaic --no-ds9 --save-png mosaic.png --program 1047 \\
         --pass 1 --blue observation=12,exposure=2 \\
         --green observation=5,exposure=2 --red observation=9,exposure=2
+
+PNGs are written pixel-exact (one image pixel per PNG pixel, no DPI
+resampling). --png-bin N sets the resolution: N x N detector pixels are
+averaged into one PNG pixel. Default 1 for --sca (full 4088x4088) and 4
+for --mosaic; --mosaic --png-bin 1 is the full-resolution focal plane.
 """
 from __future__ import annotations
 
@@ -453,30 +458,60 @@ def _run_ds9(layers, blue):
     d.set('zoom to fit')
 
 
-def _sca_png(layers, png_path: str):
+def _block_mean(arr, d):
+    """Block-average a 2-D array by an integer factor `d` (1 = unchanged).
+
+    Trailing rows/columns that don't fill a whole block are dropped.
+    All-NaN blocks (DQ holes, off-footprint WCS padding) stay NaN.
+    """
+    if d <= 1:
+        return arr
+    h, w = (arr.shape[0] // d) * d, (arr.shape[1] // d) * d
+    blocks = arr[:h, :w].reshape(h // d, d, w // d, d)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        return np.nanmean(blocks, axis=(1, 3))
+
+
+def _write_rgb_png(rgb, png_path: str):
+    """Write an (H, W, 3) RGB array to PNG, one array pixel per PNG pixel.
+
+    `rgb` is uint8, or float in [0, 1]. No matplotlib figure is involved,
+    so there is no DPI/figsize resampling: the PNG is exactly H x W. The
+    PNG is encoded in memory and written with one open/write/close, which
+    keeps it safe on the Mountpoint-S3 mounts (see roman_fits._write_hdulist).
+    """
+    from PIL import Image
+    if rgb.dtype != np.uint8:
+        rgb = (255 * np.clip(rgb, 0.0, 1.0) + 0.5).astype(np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(np.ascontiguousarray(rgb), mode='RGB').save(buf, 'PNG')
+    with open(png_path, 'wb') as f:
+        f.write(buf.getvalue())
+    h, w = rgb.shape[:2]
+    print(f'[rgb] wrote PNG {png_path} ({w}x{h} px, '
+          f'{buf.tell() / 1e6:.0f} MB)', file=sys.stderr)
+
+
+def _sca_png(layers, png_path: str, *, png_bin: int = 1):
     """Render the three aligned single-SCA layers to an RGB PNG.
 
     Same per-channel asinh limits as the DS9 push (`_sca_limits`), array
     row 0 at the bottom like DS9's default display and the mosaic PNGs.
+    Written pixel-exact: `png_bin`=1 gives the full 4088 x 4088 SCA,
+    larger values block-average by that factor before the stretch.
     Needs only `layers[channel]['aligned']`, so it works for both the
     streamed and the --from-cache layer dicts.
     """
-    import matplotlib.pyplot as plt
     rgb = None
     for idx, channel in enumerate(('red', 'green', 'blue')):
         arr = layers[channel]['aligned']
         lo, hi = _sca_limits(arr, channel, tag='png ')
+        tile = _block_mean(arr, png_bin)
         if rgb is None:
-            rgb = np.zeros(arr.shape + (3,), dtype=np.float32)
-        rgb[:, :, idx] = _asinh_scale(arr, lo, hi)
-    rgb = np.flipud(rgb)
-    fig, ax = plt.subplots(figsize=(12, 12), dpi=150)
-    ax.imshow(rgb, origin='upper', interpolation='nearest')
-    ax.set_axis_off()
-    fig.savefig(png_path, bbox_inches='tight', pad_inches=0,
-                facecolor='black')
-    plt.close(fig)
-    print(f'[rgb] wrote PNG {png_path}', file=sys.stderr)
+            rgb = np.zeros(tile.shape + (3,), dtype=np.uint8)
+        rgb[:, :, idx] = 255 * _asinh_scale(tile, lo, hi) + 0.5
+    _write_rgb_png(np.flipud(rgb), png_path)
 
 
 def _push_ds9(push, *args, file_outputs: bool, **kwargs) -> bool:
@@ -587,7 +622,6 @@ def _focal_plane_png(sca_layers, limits, png_path, *, decimate=4):
     """
     from roman_phot import (_WFI_SCA_LAYOUT, _ROMAN_SCA_FULL_SIZE,
                             _ROMAN_PIXEL_SCALE_MM)
-    import matplotlib.pyplot as plt
 
     mm_per_px = _ROMAN_PIXEL_SCALE_MM * decimate        # canvas pixel pitch
     half = _ROMAN_SCA_FULL_SIZE * _ROMAN_PIXEL_SCALE_MM / 2  # 20.48 mm
@@ -598,14 +632,6 @@ def _focal_plane_png(sca_layers, limits, png_path, *, decimate=4):
     width = int(np.ceil((x_hi - x_lo) / mm_per_px))
     height = int(np.ceil((y_hi - y_lo) / mm_per_px))
     canvas = np.zeros((height, width, 3), dtype=np.uint8)
-
-    def _block_mean(arr, d):
-        h, w = (arr.shape[0] // d) * d, (arr.shape[1] // d) * d
-        blocks = arr[:h, :w].reshape(h // d, d, w // d, d)
-        with warnings.catch_warnings():
-            # All-NaN blocks (DQ holes) become NaN -> black; no warning.
-            warnings.simplefilter('ignore', RuntimeWarning)
-            return np.nanmean(blocks, axis=(1, 3))
 
     n_tiles = 0
     for sca in sorted(sca_layers):
@@ -624,23 +650,17 @@ def _focal_plane_png(sca_layers, limits, png_path, *, decimate=4):
             h, w = tile.shape
             r1, c1 = min(row0 + h, height), min(col0 + w, width)
             canvas[row0:r1, col0:c1, idx] = (
-                255 * tile[:r1 - row0, :c1 - col0]).astype(np.uint8)
+                255 * tile[:r1 - row0, :c1 - col0] + 0.5).astype(np.uint8)
         n_tiles += 1
 
-    fig_w = 16.0
-    fig, ax = plt.subplots(figsize=(fig_w, fig_w * height / width), dpi=150)
-    ax.imshow(canvas, origin='upper', interpolation='nearest')
-    ax.set_axis_off()
-    fig.savefig(png_path, bbox_inches='tight', pad_inches=0,
-                facecolor='black')
-    plt.close(fig)
-    print(f'[rgb] wrote PNG {png_path} (focal-plane layout, '
-          f'{n_tiles} SCAs, canvas {width}x{height} px at decimate='
-          f'{decimate})', file=sys.stderr)
+    print(f'[rgb] focal-plane layout: {n_tiles} SCAs, decimate={decimate}',
+          file=sys.stderr)
+    _write_rgb_png(canvas, png_path)
 
 
 def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
-                     png_path=None, channel_meta=None, png_wcs=False):
+                     png_path=None, channel_meta=None, png_wcs=False,
+                     png_bin=4):
     """Stitch each channel's per-SCA aligned arrays into one focal-plane image.
 
     All three channels land on the same celestial grid (derived from blue's
@@ -653,13 +673,16 @@ def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
         `png_wcs` is set; the default PNG is the fixed focal-plane layout
         from `_focal_plane_png`, which needs no reprojection.
 
+    Either PNG is written pixel-exact after block-averaging by `png_bin`
+    (1 = native resolution).
+
     Channels are processed one at a time and dropped before the next so
     only one ~0.8 GB full-focal-plane array is resident.
     """
     if png_path is not None and not png_wcs:
         # Default PNG: fixed focal-plane tiling. Cheap, and no blank corners
         # from putting a rolled focal plane on a north-up sky grid.
-        _focal_plane_png(sca_layers, limits, png_path)
+        _focal_plane_png(sca_layers, limits, png_path, decimate=png_bin)
         png_path = None
     if fits_dir is None and png_path is None:
         return
@@ -705,25 +728,19 @@ def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
             )
 
         if png_path is not None:
+            binned = _block_mean(mosaic, png_bin)
             if rgb is None:
-                rgb = np.zeros((common_shape[0], common_shape[1], 3),
-                               dtype=np.float32)
+                rgb = np.zeros(binned.shape + (3,), dtype=np.uint8)
             lo, hi = limits[channel]
-            rgb[:, :, idx] = _asinh_scale(mosaic, lo, hi)
+            rgb[:, :, idx] = 255 * _asinh_scale(binned, lo, hi) + 0.5
+            del binned
         del mosaic
 
     if png_path is not None and rgb is not None:
-        import matplotlib.pyplot as plt
-        # Matplotlib expects sky-north-up. Astropy WCS puts DEC increasing
-        # in array Y; flip vertically so the PNG looks like DS9's default.
-        rgb = np.flipud(rgb)
-        fig, ax = plt.subplots(figsize=(12, 12), dpi=150)
-        ax.imshow(rgb, origin='upper')
-        ax.set_axis_off()
-        fig.savefig(png_path, bbox_inches='tight', pad_inches=0,
-                    facecolor='black')
-        plt.close(fig)
-        print(f'[rgb] wrote PNG {png_path} (WCS grid)', file=sys.stderr)
+        # Astropy WCS puts DEC increasing in array Y; flip vertically so
+        # the PNG is north-up like DS9's default.
+        print(f'[rgb] WCS grid PNG, bin={png_bin}', file=sys.stderr)
+        _write_rgb_png(np.flipud(rgb), png_path)
 
 
 def _run_ds9_mosaic(sca_layers, limits, ref_hdrs, out_dir=None):
@@ -764,12 +781,13 @@ def _run_ds9_mosaic(sca_layers, limits, ref_hdrs, out_dir=None):
 
 
 def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
-               save_png=None, save_fits=False, no_ds9=False, png_wcs=False):
+               save_png=None, save_fits=False, no_ds9=False, png_wcs=False,
+               png_bin=4):
     """Stream all 18 SCAs for each of the three channels, align per-SCA
     (blue as pivot), then: write per-SCA aligned FITS, optionally stitch
     each channel into one full-focal-plane image (`save_fits` → plain FITS,
     `save_png` → RGB PNG in the fixed focal-plane layout, or on the common
-    WCS grid when `png_wcs`), and push one WCS-stitched RGB frame into DS9
+    WCS grid when `png_wcs`; block-averaged by `png_bin`), and push one WCS-stitched RGB frame into DS9
     unless `no_ds9`. File products are written before the DS9 push, and a
     DS9 failure after them is a warning, not an error."""
     import glob as _glob
@@ -809,7 +827,8 @@ def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
         limits = _stretch_per_channel(pool)
         _stitch_channels(sca_layers, limits, ref_hdrs,
                          fits_dir=out_dir if save_fits else None,
-                         png_path=save_png, png_wcs=png_wcs)
+                         png_path=save_png, png_wcs=png_wcs,
+                         png_bin=png_bin)
         if not no_ds9:
             _push_ds9(_run_ds9_mosaic, sca_layers, limits, ref_hdrs,
                       out_dir=out_dir,
@@ -884,7 +903,7 @@ def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
     _stitch_channels(sca_layers, limits, ref_hdrs,
                      fits_dir=out_dir if save_fits else None,
                      png_path=save_png, channel_meta=channel_meta,
-                     png_wcs=png_wcs)
+                     png_wcs=png_wcs, png_bin=png_bin)
     if not no_ds9:
         _push_ds9(_run_ds9_mosaic, sca_layers, limits, ref_hdrs,
                   out_dir=out_dir, file_outputs=bool(save_png or save_fits))
@@ -954,7 +973,7 @@ def main():
                          'requested.')
     ap.add_argument('--save-png', nargs='?', const=_AUTO_PNG, default=None,
                     metavar='PATH',
-                    help='Write an RGB PNG with matplotlib using the same '
+                    help='Write an RGB PNG using the same '
                          'asinh stretch as the DS9 view. Works with or '
                          'without DS9, in both --sca and --mosaic modes. '
                          'PATH is absolute or relative to --out-dir; with '
@@ -962,6 +981,13 @@ def main():
                          '--out-dir. With --mosaic the 18 SCAs are tiled in '
                          'the fixed WFI focal-plane layout (no reprojection) '
                          'unless --png-wcs is given.')
+    ap.add_argument('--png-bin', type=int, default=None, metavar='N',
+                    help='Resolution of the --save-png image: block-average '
+                         'N x N detector pixels into one PNG pixel. The PNG '
+                         'is written pixel-exact (no figure/DPI resampling). '
+                         '1 = full resolution (4088x4088 per SCA; the full '
+                         'mosaic is then ~1.3 GB of RAM and a very large '
+                         'PNG). Default: 1 with --sca, 4 with --mosaic.')
     ap.add_argument('--png-wcs', action='store_true',
                     help='(--mosaic only) With --save-png, reproject the '
                          'PNG onto a common north-up celestial grid instead '
@@ -1021,6 +1047,9 @@ def main():
 
     if not args.mosaic and args.sca is None:
         ap.error('either --sca N or --mosaic is required')
+    if args.png_bin is not None and args.png_bin < 1:
+        ap.error('--png-bin must be >= 1')
+    png_bin = args.png_bin or (4 if args.mosaic else 1)
 
     globals_ = {}
     for k, v in (('program', args.program), ('pass_', args.pass_),
@@ -1053,6 +1082,7 @@ def main():
             save_fits=args.save_fits,
             no_ds9=args.no_ds9,
             png_wcs=args.png_wcs,
+            png_bin=png_bin,
         )
         return
 
@@ -1104,7 +1134,7 @@ def main():
                                'obs': obs, 'exp': expn, 'filter': filt}
         blue = layers['blue']
         if png_path:
-            _sca_png(layers, png_path)
+            _sca_png(layers, png_path, png_bin=png_bin)
         if not args.no_ds9:
             _push_ds9(_run_ds9, layers, blue, file_outputs=bool(png_path))
         print('[rgb] done (cache).', file=sys.stderr)
@@ -1137,7 +1167,7 @@ def main():
 
     # PNG before DS9, so a missing DS9 can't cost us the file.
     if png_path:
-        _sca_png(layers, png_path)
+        _sca_png(layers, png_path, png_bin=png_bin)
     pushed = False
     if not args.no_ds9:
         pushed = _push_ds9(_run_ds9, layers, blue,
