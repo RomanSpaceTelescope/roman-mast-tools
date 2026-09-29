@@ -2782,7 +2782,7 @@ def build_summary(results, sca_maps_full_fit=None):
             rows.append({
                 'sca':         sca,
                 'detector':    det,
-                'bkg_level':   bkg_level,
+                'bkg_level_mjysr': bkg_level,
                 'bkg_rms':     bkg_rms,
                 'bkg_fit_median': bkg_fit_median,
                 'bkg_fit_mean':   bkg_fit_mean,
@@ -2824,7 +2824,7 @@ def build_summary(results, sca_maps_full_fit=None):
             rows.append({
                 'sca':               sca,
                 'detector':          det,
-                'bkg_level':         stats.get('bkg_level', float('nan')),
+                'bkg_level_mjysr':   stats.get('bkg_level', float('nan')),
                 'bkg_rms':           stats.get('bkg_rms_median', float('nan')),
                 'n_sources':         stats.get('n_sources', 0),
                 'n_point':           stats.get('n_sources', 0),
