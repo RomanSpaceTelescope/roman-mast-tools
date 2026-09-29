@@ -27,3 +27,8 @@ profile.txt
 .gitignore
 photometry.prof
 *.fits
+roman-phot_7780.txt
+.gitignore
+s3-nexus
+roman-phot_error_7780.txt
+tree.txt
