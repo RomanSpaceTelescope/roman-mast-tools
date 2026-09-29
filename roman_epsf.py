@@ -180,6 +180,232 @@ def epsf_for_sca(merged, data_sub, err, bad, **kw):
     return arr, info
 
 
+# ---------------------------------------------------------------------------
+# ePSF photometry: one flux measurement for every star, saturated or not
+# ---------------------------------------------------------------------------
+# Aperture photometry fails on bright stars: the saturation mask (DQ SATURATED
+# grown by SAT_DILATE_PIX = 8 px) covers the whole 3.75 px aperture, and the
+# 15-22 px sky annulus sits in the star's own halo. Fitting the ePSF to the
+# pixels that are left (only DQ-saturated pixels + 1 px are dropped, not the
+# 8-px zone) measures every star the same way, so the bright-star and
+# faint-star magnitudes join up. Validation (1043 F158 SCA 10): masking the
+# core of unsaturated stars to r = 1.5 / 2.5 / 3.5 / 5 px recovers
+# 100.6 / 99.9 / 98.6 / 97.0 % of their flux; saturated stars sit on the
+# unsaturated stars' Gaia G / BP-RP relation to 0.02-0.04 mag while up to
+# 90 % of their PSF flux is masked, ~0.15 mag faint beyond that.
+
+PSF_FIT_HALF = 3            # 7x7 box for stars with a clean core
+PSF_FIT_HALF_SAT = 12       # 25x25 (the ePSF stamp) when the core is masked
+PSF_BIG_BOX_MASKED = 0.2    # switch to the big box above this masked model-flux fraction
+PSF_SAT_GROW = 1            # px grown around DQ SATURATED pixels for the fit
+PSF_EXTRAP_MASKED = 0.9     # psf_fit_flag 'extrapolated' above this masked fraction
+PSF_CAL_SNR_MIN = 50.0      # stars used for the PSF -> aperture-corrected flux scale
+PSF_CAL_MIN_STARS = 10
+PSF_N_ITER = 3              # position refinements before the final flux fit
+PSF_MAX_SHIFT = 1.5         # px from the catalogue centroid
+PSF_CHUNK = 20000           # stars per vectorised batch (memory)
+PSF_RECENTER_PIX = 8.0      # bright-star rows: start at a saturated cluster within this
+_DQ_SATURATED = 1 << 1
+
+
+def epsf_sampler(arr, oversampling):
+    """f(dx, dy): the oversampled ePSF at native-pixel offsets from the star.
+
+    The ePSF is pixel-integrated, so point samples at native-pixel steps sum
+    to ~1 (0.996-0.998 at any sub-pixel phase for the 25 px stamp).
+    """
+    from scipy.ndimage import map_coordinates
+    a = np.asarray(arr, float)
+    c = (a.shape[0] - 1) / 2.0
+
+    def f(dx, dy):
+        dx = np.asarray(dx, float)
+        v = map_coordinates(a, [(c + np.asarray(dy) * oversampling).ravel(),
+                                (c + dx * oversampling).ravel()],
+                            order=3, mode='constant', cval=0.0)
+        return v.reshape(dx.shape)
+    return f
+
+
+def psf_fit_mask(dq, bad, *, grow=PSF_SAT_GROW):
+    """(mask, saturated) for the ePSF fit. `mask`: pixels the fit ignores, DQ
+    SATURATED grown by `grow` px plus `bad` (DQ-bad / hot pixels; not the
+    8-px saturation zone used for detection). `saturated`: the grown DQ
+    SATURATED pixels alone, which pick the big fit box."""
+    from scipy.ndimage import binary_dilation
+    sat = np.zeros(bad.shape, bool) if dq is None else (
+        (np.asarray(dq).astype(np.uint32) & _DQ_SATURATED) > 0)
+    if grow > 0 and sat.any():
+        sat = binary_dilation(sat, iterations=grow)
+    return sat | bad, sat
+
+
+def _any_in_box(flag, x, y, half):
+    """True where `flag` is set anywhere in the (2*half+1)^2 box around (x, y)."""
+    ny, nx = flag.shape
+    k = np.arange(-half, half + 1)
+    oy, ox = (a.ravel() for a in np.meshgrid(k, k, indexing='ij'))
+    px = np.clip(np.round(x).astype(int)[:, None] + ox[None, :], 0, nx - 1)
+    py = np.clip(np.round(y).astype(int)[:, None] + oy[None, :], 0, ny - 1)
+    return flag[py, px].any(axis=1)
+
+
+def _solve(A, w, d):
+    """Weighted least squares per star: A (n, m, k), w/d (n, m) -> (sol, cov, ok)."""
+    AtA = np.einsum('nmi,nm,nmj->nij', A, w, A)
+    Atd = np.einsum('nmi,nm,nm->ni', A, w, d)
+    k = A.shape[-1]
+    sol = np.full((len(A), k), np.nan)
+    cov = np.full((len(A), k, k), np.nan)
+    with np.errstate(invalid='ignore', over='ignore'):
+        ok = np.isfinite(AtA).all(axis=(1, 2)) & (np.linalg.cond(AtA) < 1e12)
+    if ok.any():
+        cov[ok] = np.linalg.inv(AtA[ok])
+        sol[ok] = np.einsum('nij,nj->ni', cov[ok], Atd[ok])
+    return sol, cov, ok
+
+
+def _fit_box(data_sub, err, mask, x, y, labels, segm, psf, half, fit_bkg):
+    """Fit F (and dx, dy; optional constant sky) for stars at (x, y) in a
+    (2*half+1)^2 box. Pixels that are masked, non-finite or in another
+    source's segment get zero weight."""
+    ny, nx = data_sub.shape
+    k = np.arange(-half, half + 1)
+    oy, ox = (a.ravel() for a in np.meshgrid(k, k, indexing='ij'))
+    px = np.round(x).astype(int)[:, None] + ox[None, :]
+    py = np.round(y).astype(int)[:, None] + oy[None, :]
+    inside = (px >= 0) & (px < nx) & (py >= 0) & (py < ny)
+    pxc, pyc = np.clip(px, 0, nx - 1), np.clip(py, 0, ny - 1)
+    d = data_sub[pyc, pxc].astype(float)
+    e = err[pyc, pxc].astype(float)
+    use = inside & ~mask[pyc, pxc] & np.isfinite(d) & np.isfinite(e) & (e > 0)
+    if segm is not None and labels is not None:
+        lab = segm[pyc, pxc]
+        use &= (lab == 0) | (lab == labels[:, None])
+    w = np.where(use, 1.0 / np.where(use, e, 1.0) ** 2, 0.0)
+    d = np.where(use, d, 0.0)
+    x0, y0 = x.copy(), y.copy()
+    extra = [np.ones(px.shape)] if fit_bkg else []
+    h = 0.05
+    for _ in range(PSF_N_ITER):
+        dx, dy = px - x0[:, None], py - y0[:, None]
+        p = psf(dx, dy)
+        gx = (psf(dx - h, dy) - psf(dx + h, dy)) / (2 * h)   # d model / d x0 (unit flux)
+        gy = (psf(dx, dy - h) - psf(dx, dy + h)) / (2 * h)
+        sol, _, ok = _solve(np.stack([p, gx, gy] + extra, axis=-1), w, d)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            sx = np.clip(np.nan_to_num(sol[:, 1] / sol[:, 0]), -0.5, 0.5)
+            sy = np.clip(np.nan_to_num(sol[:, 2] / sol[:, 0]), -0.5, 0.5)
+        x0 = np.clip(x0 + np.where(ok, sx, 0.0), x - PSF_MAX_SHIFT, x + PSF_MAX_SHIFT)
+        y0 = np.clip(y0 + np.where(ok, sy, 0.0), y - PSF_MAX_SHIFT, y + PSF_MAX_SHIFT)
+    p = psf(px - x0[:, None], py - y0[:, None])
+    A = np.stack([p] + extra, axis=-1)
+    sol, cov, ok = _solve(A, w, d)
+    npix = use.sum(1)
+    model = np.einsum('nmi,ni->nm', A, np.nan_to_num(sol))
+    with np.errstate(invalid='ignore', divide='ignore'):
+        chi2r = (w * (d - model) ** 2).sum(1) / np.maximum(npix - A.shape[-1], 1)
+        masked = 1.0 - (p * use).sum(1) / p.sum(1)
+    ok &= (npix >= 5) & np.isfinite(sol[:, 0])
+    return dict(flux=sol[:, 0], flux_err=np.sqrt(cov[:, 0, 0]), x=x0, y=y0,
+                chi2r=chi2r, npix=npix, masked=masked, ok=ok)
+
+
+def _recenter_on_saturation(x, y, saturated, radius=PSF_RECENTER_PIX):
+    """Start positions for bright-star rows: the centroid of the nearest
+    saturated-pixel cluster within `radius` px. Catalogue centroids of
+    saturated stars are measured with the core masked and sit up to ~8 px
+    off (1043 F158 SCA 10: 40 of 122 saturated rows more than 1 px), outside
+    the fit's reach. A cluster goes only to its nearest row, so a neighbour
+    is never pulled onto it. Returns (x0, y0, moved)."""
+    from scipy import ndimage
+    from scipy.spatial import cKDTree
+    x0, y0 = x.copy(), y.copy()
+    moved = np.zeros(len(x), bool)
+    lab, n = ndimage.label(saturated, structure=np.ones((3, 3)))
+    if n == 0 or len(x) == 0:
+        return x0, y0, moved
+    com = np.array(ndimage.center_of_mass(saturated, lab, np.arange(1, n + 1)))
+    d, i = cKDTree(np.column_stack([com[:, 1], com[:, 0]])).query(np.column_stack([x, y]))
+    near = np.flatnonzero(d < radius)
+    best = {}
+    for r in near[np.argsort(d[near])]:
+        best.setdefault(i[r], r)
+    for c, r in best.items():
+        x0[r], y0[r] = com[c, 1], com[c, 0]
+        moved[r] = True
+    return x0, y0, moved
+
+
+def psf_photometry(x, y, data_sub, err, mask, epsf_arr, oversampling, *,
+                   labels=None, segm=None, saturated=None, recenter=False):
+    """ePSF flux of every star at (x, y), same model for bright and faint.
+
+    A 7x7 box by default; when the core is saturated (a `saturated` pixel in
+    the box) and more than PSF_BIG_BOX_MASKED of the model flux in it is
+    masked, refit in the 25x25 ePSF stamp with a free constant sky so the
+    unsaturated wings carry the fit. Faint stars with a bad pixel nearby stay
+    in the 7x7 box: a free sky in the big box is unstable at low SNR. Flux is
+    in ePSF units (sum over the 25 px stamp); `psf_flux_scale` puts it on the
+    aperture-corrected scale. `recenter` (bright-star rows) starts each
+    star at its saturated cluster (`_recenter_on_saturation`) and fits it
+    in the big box.
+
+    Returns a dict of arrays: flux, flux_err, x, y, chi2r, npix, masked
+    (fraction of the star's model flux on masked pixels), box, ok.
+    """
+    x = np.asarray(x, float)
+    y = np.asarray(y, float)
+    n = len(x)
+    keys = ('flux', 'flux_err', 'x', 'y', 'chi2r', 'npix', 'masked', 'ok', 'box')
+    out = {k: np.full(n, np.nan) for k in keys}
+    out['ok'] = np.zeros(n, bool)
+    out['box'] = np.zeros(n, int)
+    out['npix'] = np.zeros(n, int)
+    if n == 0 or epsf_arr is None:
+        return out
+    psf = epsf_sampler(epsf_arr, oversampling)
+    lab = None if labels is None else np.asarray(labels).astype(int)
+    seg = None if segm is None else np.asarray(getattr(segm, 'data', segm))
+    moved = np.zeros(n, bool)
+    if recenter and saturated is not None:
+        x, y, moved = _recenter_on_saturation(x, y, saturated)
+    for s in range(0, n, PSF_CHUNK):
+        sl = slice(s, s + PSF_CHUNK)
+        sub_lab = None if lab is None else lab[sl]
+        r = _fit_box(data_sub, err, mask, x[sl], y[sl], sub_lab, seg, psf, PSF_FIT_HALF, False)
+        r['box'] = np.full(len(r['flux']), 2 * PSF_FIT_HALF + 1)
+        big = ~(r['masked'] <= PSF_BIG_BOX_MASKED)
+        if saturated is not None:
+            big &= _any_in_box(saturated, x[sl], y[sl], PSF_FIT_HALF)
+        big = np.flatnonzero(big | moved[sl])
+        if len(big):
+            rb = _fit_box(data_sub, err, mask, x[sl][big], y[sl][big],
+                          None if sub_lab is None else sub_lab[big], seg, psf,
+                          PSF_FIT_HALF_SAT, True)
+            for k in rb:
+                r[k][big] = rb[k]
+            r['box'][big] = 2 * PSF_FIT_HALF_SAT + 1
+        for k in keys:
+            out[k][sl] = r[k]
+    return out
+
+
+def psf_flux_scale(aper_flux, snr, psf_flux, masked, ok):
+    """Median aperture-corrected / ePSF flux over clean, high-SNR stars.
+
+    Both methods agree to ~0.5 % star to star (flat from SNR 50 to 1000 on
+    1043 F158), so one factor per SCA keeps the existing flux scale and
+    zeropoint. Returns (scale, n_stars); scale is NaN below PSF_CAL_MIN_STARS.
+    """
+    aper_flux, psf_flux = np.asarray(aper_flux, float), np.asarray(psf_flux, float)
+    use = (ok & (np.asarray(snr, float) >= PSF_CAL_SNR_MIN) & (masked < 0.01)
+           & np.isfinite(aper_flux) & (aper_flux > 0) & (psf_flux > 0))
+    if use.sum() < PSF_CAL_MIN_STARS:
+        return float('nan'), int(use.sum())
+    return float(np.median(aper_flux[use] / psf_flux[use])), int(use.sum())
+
+
 def write_epsf_fits(path, arr, info, *, sca=None, detector=None, filter_name=None, exp_label=None):
     from astropy.io import fits
     h = fits.Header()
