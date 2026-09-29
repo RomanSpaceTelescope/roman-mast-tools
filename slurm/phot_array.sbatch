@@ -8,7 +8,7 @@
 #SBATCH --job-name=roman-phot
 #SBATCH --cpus-per-task=18
 #SBATCH --mem=60G
-#SBATCH --time=02:00:00
+#SBATCH --time=04:00:00
 #SBATCH --requeue
 set -euo pipefail
 : "${MANIFEST:?MANIFEST must be set (submit.sh does this)}"
