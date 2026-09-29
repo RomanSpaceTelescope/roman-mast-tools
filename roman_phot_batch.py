@@ -251,9 +251,14 @@ def cmd_plan(argv):
                     help='Forward --gaia to roman-phot (overlay Gaia DR3 sources on '
                          'per-SCA PNGs and cache the query). Equivalent to passing '
                          '"-- --gaia".')
+    ap.add_argument('--snr-threshold', action='store_true',
+                    help='Forward --snr-threshold to roman-phot (apply SNR threshold). Equivalent to passing '
+                         '"-- --snr-threshold".')
     args = ap.parse_args(argv)
     if args.gaia and '--gaia' not in phot_args:
         phot_args.append('--gaia')
+    if args.snr_threshold and '--snr-threshold' not in phot_args:
+        phot_args.append('--snr-threshold')
     try:
         redo_before = _parse_utc(args.reprocess) if args.reprocess else None
     except argparse.ArgumentTypeError as exc:
