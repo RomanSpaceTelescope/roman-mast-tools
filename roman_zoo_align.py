@@ -378,16 +378,27 @@ def main(argv=None):
             title = (f'{label} — {field_tag} aligned zoo of top-'
                      f'{len(ref_cat)} sources from {ref_label} (reference); '
                      f'{n_hit} matched @ {args.match_arcsec:.2f}"')
-            field_dir = os.path.join(out_dir, field_tag)
-            os.makedirs(field_dir, exist_ok=True)
-            png_path = os.path.join(field_dir, f'{label}_aligned_zoo.png')
+            # Adaptive layout: keep the grid roughly wider than tall.
+            # <=400 sources -> args.ncols; grow toward 80 cols by 400.
+            n_src = len(ref_cat)
+            if n_src <= 400:
+                ncols_eff = args.ncols
+            else:
+                span = min(80, args.ncols + int(
+                    round((80 - args.ncols) * (n_src - 400) / 400)))
+                ncols_eff = max(args.ncols, span)
+            png_dir = os.path.join(out_dir, field_tag, 'png')
+            fits_dir = os.path.join(out_dir, field_tag, 'fits')
+            os.makedirs(png_dir, exist_ok=True)
+            png_path = os.path.join(png_dir, f'{label}_aligned_zoo.png')
             _render_zoo(tiles, ref_cat, png_path, title=title,
-                         ncols=args.ncols, tile_px=args.tile)
+                         ncols=ncols_eff, tile_px=args.tile)
             if not args.no_fits:
-                fits_path = os.path.join(field_dir,
+                os.makedirs(fits_dir, exist_ok=True)
+                fits_path = os.path.join(fits_dir,
                                           f'{label}_aligned_zoo.fits')
                 _write_aligned_fits(tiles, ref_cat, fits_path,
-                                     ncols=args.ncols)
+                                     ncols=ncols_eff)
     return 0
 
 
