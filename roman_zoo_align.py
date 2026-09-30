@@ -12,6 +12,12 @@ Output: `s3-nexus/{prog:05d}/analysis/zoos/{exp_label}_aligned_zoo.png`
 If roman-ext-vet has run (`analysis/ext_vet/*_ext_vet.csv`), tiles whose
 detection it flags get a corner letter: D detector-fixed, P persistence,
 S screened as an artifact in another exposure, T transient. `--drop-artifacts` leaves flagged sources out of the anchors.
+
+Same-filter repeats also get difference zoos (`diff/`, later minus earliest).
+Each later stamp is reprojected onto the earlier stamp's pixels through the
+per-stamp WCS (so a roll change between passes is taken out), then the small
+offset left over is measured by cross-correlation and removed per SCA pair
+(`--register`).
 """
 from __future__ import annotations
 
@@ -260,108 +266,257 @@ def _build_wcses_for_rows(cat, stamp_hw):
     needed = ('crval1', 'crval2', 'cd11', 'cd12', 'cd21', 'cd22')
     if not all(col in cat.colnames for col in needed):
         return [None] * len(cat)
+    has_xy = 'x' in cat.colnames and 'y' in cat.colnames
     out = []
     for row in cat:
         out.append(_tile_wcs(row['crval1'], row['crval2'],
                               row['cd11'], row['cd12'],
-                              row['cd21'], row['cd22'], stamp_hw))
+                              row['cd21'], row['cd22'], stamp_hw,
+                              x=row['x'] if has_xy else None,
+                              y=row['y'] if has_xy else None))
     return out
 
 
-def _tile_wcs(crval1, crval2, cd11, cd12, cd21, cd22, stamp_hw):
-    """Local tangent-plane WCS for a stamp of half-width `stamp_hw`, with
-    the source (CRVAL) at the stamp center (CRPIX = center+1 in 1-based).
+def _tile_wcs(crval1, crval2, cd11, cd12, cd21, cd22, stamp_hw, x=None, y=None):
+    """Local tangent-plane WCS for a stamp of half-width `stamp_hw`.
+    CRVAL is the sky position of the source centroid (x, y); the stamp was
+    cut around the nearest pixel (round(x), round(y)), so the centroid sits
+    at stamp pixel hw + (x - round(x)), not at the stamp center. Ignoring
+    that puts each stamp's WCS up to 0.5 px off, differently per exposure.
     Returns astropy.wcs.WCS or None if any input is non-finite."""
     from astropy.wcs import WCS
     vals = (crval1, crval2, cd11, cd12, cd21, cd22)
     if any((v is None) or (not np.isfinite(v)) for v in vals):
         return None
+    fx = float(x) - round(float(x)) if x is not None and np.isfinite(x) else 0.0
+    fy = float(y) - round(float(y)) if y is not None and np.isfinite(y) else 0.0
     w = WCS(naxis=2)
     w.wcs.ctype = ['RA---TAN', 'DEC--TAN']
     w.wcs.crval = [float(crval1), float(crval2)]
-    # CRPIX is 1-indexed; put source at stamp center.
-    w.wcs.crpix = [stamp_hw + 1, stamp_hw + 1]
+    w.wcs.crpix = [stamp_hw + 1 + fx, stamp_hw + 1 + fy]   # 1-based
     w.wcs.cd = [[float(cd11), float(cd12)],
                 [float(cd21), float(cd22)]]
     return w
 
 
-def _reproject_onto(src_tile, src_wcs, dst_wcs, out_shape):
-    """Reproject `src_tile` from `src_wcs` onto `dst_wcs` grid of `out_shape`.
-    Uses reproject_interp (bilinear). Returns None if either WCS is missing
-    or reprojection fails."""
+def _roll_deg(wcs) -> float:
+    """Detector +y position angle (deg E of N) of a stamp WCS."""
+    cd = wcs.wcs.cd
+    return float(np.degrees(np.arctan2(cd[0, 1], cd[1, 1])))
+
+
+def _reproject_onto(src_tile, src_wcs, dst_wcs, out_shape, shift=(0.0, 0.0)):
+    """Reproject `src_tile` from `src_wcs` onto the `dst_wcs` grid.
+
+    Bicubic: the PSF is barely Nyquist-sampled, and bilinear smooths the
+    reprojected tile but not the one it is subtracted from, which leaves a
+    ring around every compact source. A bicubic spline turns the whole tile
+    NaN if any input pixel is NaN, so NaNs (masked pixels, stamp edges) are
+    filled with the sky for the interpolation and the pixels they touch are
+    blanked again afterwards; the corners a roll rotates out of the source
+    stamp come back NaN too. `shift` = (dy, dx) in destination pixels moves
+    the result so out[p] = reprojected[p + shift]: the registration offset
+    is folded into the one interpolation.
+    Returns None if either WCS is missing or reprojection fails."""
     if src_wcs is None or dst_wcs is None:
         return None
     try:
         from reproject import reproject_interp
-        arr, _ = reproject_interp((np.nan_to_num(src_tile, nan=0.0), src_wcs),
-                                   dst_wcs, shape_out=out_shape, order='bilinear')
+        if shift[0] or shift[1]:
+            dst_wcs = dst_wcs.deepcopy()
+            dst_wcs.wcs.crpix = dst_wcs.wcs.crpix - np.array([shift[1], shift[0]])
+        src = np.asarray(src_tile, np.float64)
+        bad = ~np.isfinite(src)
+        if bad.all():
+            return None
+        if bad.any():
+            src = np.where(bad, np.nanmedian(src), src)
+        arr, _ = reproject_interp((src, src_wcs), dst_wcs, shape_out=out_shape,
+                                   order='bicubic')
+        if bad.any():
+            spread, _ = reproject_interp((bad.astype(np.float64), src_wcs), dst_wcs,
+                                         shape_out=out_shape, order='bilinear')
+            arr[~(spread < 0.01)] = np.nan
         return arr.astype(np.float32)
-    except Exception:
+    except Exception as exc:
+        _log(f'reproject failed: {exc}')
         return None
 
 
-def _register_tile(a: np.ndarray, b: np.ndarray, max_shift: float = 3.0):
-    """Sub-pixel cross-correlation registration: shift `a` so it aligns with
-    `b`. Correlates the sky-subtracted tiles (peak dominated by the source),
-    fits a parabola around the peak for sub-pixel accuracy, then applies a
-    bilinear shift. Returns the shifted `a` and (dy, dx) applied.
-    Falls back to `a` unchanged if the correlation is degenerate."""
-    from scipy.ndimage import shift as ndshift
+def _sky_sub(v: np.ndarray) -> np.ndarray:
+    """Subtract the median of the 3-px border (NaN-aware)."""
+    border = np.concatenate([v[:3].ravel(), v[-3:].ravel(),
+                              v[:, :3].ravel(), v[:, -3:].ravel()])
+    border = border[np.isfinite(border)]
+    return v - (np.median(border) if border.size else 0.0)
+
+
+def _measure_shift(a: np.ndarray, b: np.ndarray, max_shift: float = 3.0):
+    """Sub-pixel offset (dy, dx) of `a` relative to `b`: a[p] ≈ b[p - shift].
+    Cross-correlates the sky-subtracted, centrally tapered tiles, searches
+    only lags within `max_shift` (so a brighter neighbour can't win), and
+    refines the peak with a parabola. None if degenerate or on the edge."""
     from scipy.signal import fftconvolve
-
-    a = np.asarray(a, np.float32)
-    b = np.asarray(b, np.float32)
+    a = np.asarray(a, np.float64)
+    b = np.asarray(b, np.float64)
     if a.shape != b.shape:
-        return a, (0.0, 0.0)
-
-    # Sky-subtract each tile using the border median so the correlation
-    # peak isn't dominated by DC offsets.
-    def _sky_sub(v):
-        border = np.concatenate([v[:3].ravel(), v[-3:].ravel(),
-                                  v[:, :3].ravel(), v[:, -3:].ravel()])
-        return v - np.nanmedian(border)
-
-    a0 = np.nan_to_num(_sky_sub(a), nan=0.0)
-    b0 = np.nan_to_num(_sky_sub(b), nan=0.0)
-    # Downweight the borders so cross-correlation isn't biased by edges.
+        return None
     ny, nx = a.shape
     yy, xx = np.mgrid[:ny, :nx]
-    cy, cx = (ny - 1) / 2, (nx - 1) / 2
-    r = np.hypot(yy - cy, xx - cx)
+    r = np.hypot(yy - (ny - 1) / 2, xx - (nx - 1) / 2)
     w = np.clip(1.0 - r / (0.45 * min(ny, nx)), 0.0, 1.0)
-    a0 *= w; b0 *= w
+    a0 = np.nan_to_num(_sky_sub(a), nan=0.0) * w
+    b0 = np.nan_to_num(_sky_sub(b), nan=0.0) * w
     if not (np.any(a0) and np.any(b0)):
-        return a, (0.0, 0.0)
-
-    corr = fftconvolve(b0, a0[::-1, ::-1], mode='same')
-    py, px = np.unravel_index(np.argmax(corr), corr.shape)
-    # Parabolic refinement in 3-pixel neighborhood; skip if on edge.
-    dy = dx = 0.0
-    if 1 <= py <= corr.shape[0] - 2 and 1 <= px <= corr.shape[1] - 2:
-        cy0 = corr[py, px]
-        d2y = corr[py + 1, px] - 2 * cy0 + corr[py - 1, px]
-        d2x = corr[py, px + 1] - 2 * cy0 + corr[py, px - 1]
-        if d2y != 0:
-            dy = 0.5 * (corr[py - 1, px] - corr[py + 1, px]) / d2y
-        if d2x != 0:
-            dx = 0.5 * (corr[py, px - 1] - corr[py, px + 1]) / d2x
-    # Integer offset of correlation peak from center of the tile:
-    sy = (py + dy) - (a.shape[0] - 1) / 2
-    sx = (px + dx) - (a.shape[1] - 1) / 2
-    # Clip outrageous shifts (bad match) to avoid ripping the tile apart.
+        return None
+    # Full correlation: zero lag sits exactly at (ny-1, nx-1), whatever the
+    # tile parity; corr[(ny-1)+t] = sum_p a[p] b[p - t], peaks at t = shift.
+    corr = fftconvolve(a0, b0[::-1, ::-1], mode='full')
+    m = int(np.ceil(max_shift)) + 1
+    win = corr[ny - 1 - m:ny + m, nx - 1 - m:nx + m]
+    py, px = np.unravel_index(np.argmax(win), win.shape)
+    if not (1 <= py <= win.shape[0] - 2 and 1 <= px <= win.shape[1] - 2):
+        return None
+    c0 = win[py, px]
+    d2y = win[py + 1, px] - 2 * c0 + win[py - 1, px]
+    d2x = win[py, px + 1] - 2 * c0 + win[py, px - 1]
+    dy = 0.5 * (win[py - 1, px] - win[py + 1, px]) / d2y if d2y < 0 else 0.0
+    dx = 0.5 * (win[py, px - 1] - win[py, px + 1]) / d2x if d2x < 0 else 0.0
+    sy, sx = py - m + dy, px - m + dx
     if abs(sy) > max_shift or abs(sx) > max_shift or not np.isfinite(sy + sx):
-        return a, (0.0, 0.0)
-    shifted = ndshift(np.nan_to_num(a, nan=0.0), shift=(-sy, -sx), order=1,
-                      mode='constant', cval=0.0)
-    return shifted.astype(np.float32), (float(sy), float(sx))
+        return None
+    return float(sy), float(sx)
+
+
+def _shift_tile(v: np.ndarray, shift) -> np.ndarray:
+    """out[p] = v[p + shift] (cubic), NaNs kept as NaN. For tiles without WCS."""
+    from scipy.ndimage import shift as ndshift
+    finite = np.isfinite(v)
+    out = ndshift(np.where(finite, v, 0.0), (-shift[0], -shift[1]), order=3,
+                  mode='constant', cval=0.0)
+    bad = ndshift((~finite).astype(float), (-shift[0], -shift[1]), order=1,
+                  mode='constant', cval=1.0) > 0.01
+    out[bad] = np.nan
+    return out.astype(np.float32)
+
+
+def _pooled_shifts(shifts, groups, min_n: int = 5):
+    """Robust registration offset per slot: the median of the per-tile
+    offsets over all slots in the same group (SCA pair), or over every slot
+    if the group has fewer than `min_n` measurements. Per-tile offsets are
+    noisy on faint sources and would absorb real changes (a transient or a
+    moving object next to the galaxy); the WCS error they correct is smooth
+    across an SCA."""
+    ok = [k for k, s in enumerate(shifts) if s is not None]
+    if not ok:
+        return {}
+    all_med = np.median(np.array([shifts[k] for k in ok]), axis=0)
+    by_group: dict = {}
+    for k in ok:
+        by_group.setdefault(groups[k], []).append(shifts[k])
+    med = {g: (np.median(np.array(v), axis=0) if len(v) >= min_n else all_med)
+           for g, v in by_group.items()}
+    return {k: tuple(med.get(groups[k], all_med)) for k in range(len(shifts))}
+
+
+def _diff_tiles(tiles_a, tiles_b, wcses_a=None, wcses_b=None, groups=None,
+                 register: str = 'sca', n_iter: int = 3):
+    """Native-pixel differences a - b per slot, `a` put on `b`'s pixel grid.
+
+    With WCS on both stamps, `a` is reprojected onto `b` (handles roll,
+    offset and plate-scale changes); without, the tiles are assumed to share
+    the detector orientation and only a shift is fixed. `register`:
+    'sca' (default) measures the offset left after reprojection per tile and
+    applies the median over the SCA pair, 'tile' applies each tile's own
+    offset, 'none' trusts the WCS alone. The cross-correlation offset reads
+    low on broad or elongated sources, but is unbiased at zero, so it is
+    iterated (`n_iter` rounds): apply, re-measure what is left, add.
+    Returns (diffs list with None for missing slots, stats dict)."""
+    n = min(len(tiles_a), len(tiles_b))
+    wcses_a = wcses_a if wcses_a is not None else [None] * n
+    wcses_b = wcses_b if wcses_b is not None else [None] * n
+    groups = groups if groups is not None else [0] * n
+    slots = [k for k in range(n)
+             if tiles_a[k] is not None and tiles_b[k] is not None]
+    use_wcs = [k in slots and wcses_a[k] is not None and wcses_b[k] is not None
+               for k in range(n)]
+
+    first = {}
+    for k in slots:
+        ra = (_reproject_onto(tiles_a[k], wcses_a[k], wcses_b[k],
+                              tiles_b[k].shape) if use_wcs[k] else None)
+        if ra is None:
+            use_wcs[k] = False
+            ra = np.asarray(tiles_a[k], np.float32)
+        first[k] = ra
+
+    def _place(k, s):
+        """`a` on `b`'s grid, moved by the registration offset `s`
+        (folded into the one reprojection when there is a WCS)."""
+        if not (s[0] or s[1]):
+            return first[k]
+        if use_wcs[k]:
+            out = _reproject_onto(tiles_a[k], wcses_a[k], wcses_b[k],
+                                  tiles_b[k].shape, shift=s)
+            return out if out is not None else first[k]
+        return _shift_tile(first[k], s)
+
+    placed = dict(first)
+    applied = {k: (0.0, 0.0) for k in slots}
+    first_meas = []
+    for it in range(n_iter if register != 'none' else 0):
+        meas = [None] * n
+        for k in slots:
+            meas[k] = _measure_shift(placed[k], tiles_b[k])
+        if it == 0:
+            first_meas = [m for m in meas if m is not None]
+        step = ({k: m for k, m in enumerate(meas) if m is not None}
+                if register == 'tile' else _pooled_shifts(meas, groups))
+        if not step:
+            break
+        for k in slots:
+            d = step.get(k, (0.0, 0.0))
+            applied[k] = (applied[k][0] + d[0], applied[k][1] + d[1])
+            placed[k] = _place(k, applied[k])
+        if max(np.hypot(*d) for d in step.values()) < 0.01:
+            break
+
+    diffs = [None] * n
+    for k in slots:
+        diffs[k] = (_sky_sub(placed[k]) - _sky_sub(np.asarray(tiles_b[k], np.float32))
+                    ).astype(np.float32)
+
+    rolls = [_roll_deg(wcses_a[k]) - _roll_deg(wcses_b[k])
+             for k in range(n) if use_wcs[k]]
+    tot = np.array([applied[k] for k in slots]).reshape(-1, 2)
+    raw = np.array(first_meas).reshape(-1, 2)
+    stats = dict(
+        n=len(slots),
+        reprojected=int(sum(use_wcs)),
+        droll=float(np.median((np.array(rolls) + 180) % 360 - 180)) if rolls else float('nan'),
+        shift_med=tuple(np.median(tot, axis=0)) if len(tot) else (np.nan, np.nan),
+        shift_p95=float(np.percentile(np.hypot(*raw.T), 95)) if len(raw) else float('nan'),
+    )
+    return diffs, stats
+
+
+def _resample_nan(v: np.ndarray, tile: int) -> np.ndarray:
+    """`_resample` that keeps NaN regions NaN (for difference tiles)."""
+    finite = np.isfinite(v)
+    if finite.all():
+        return _resample(v, tile)
+    out = _resample(np.where(finite, v, 0.0), tile)
+    frac = _resample(finite.astype(np.float32), tile)
+    out[frac < 0.5] = np.nan
+    return out
 
 
 def _render_diff_zoo(tiles_a, tiles_b, ref_cat, out_path, title, ncols, tile_px,
-                      sigma_scale=5.0, register: bool = True,
-                      wcses_a=None, wcses_b=None, stamp_hw=None):
-    """Difference zoo: (tiles_a - tiles_b) per slot, diverging colormap,
-    symmetric around 0 at ±sigma_scale × robust noise from the whole diff.
+                      sigma_scale=5.0, register: str = 'sca',
+                      wcses_a=None, wcses_b=None, groups=None):
+    """Difference zoo: (tiles_a - tiles_b) per slot, `a` reprojected onto
+    `b`'s pixels (see `_diff_tiles`), diverging colormap, symmetric around 0
+    at ±sigma_scale × robust noise from the whole diff.
     Missing tile in either → NaN slot marked with X."""
     import matplotlib.pyplot as plt
 
@@ -369,41 +524,14 @@ def _render_diff_zoo(tiles_a, tiles_b, ref_cat, out_path, title, ncols, tile_px,
     n = min(len(tiles_a), len(tiles_b))
     nrows = int(np.ceil(n / ncols))
     canvas = np.full((nrows * tile_px, ncols * tile_px), np.nan, np.float32)
+    native, stats = _diff_tiles(tiles_a, tiles_b, wcses_a, wcses_b, groups,
+                                register=register)
     diffs = []
-    shifts_applied = []
-    reprojected = 0
     for k in range(n):
-        r, c = divmod(k, ncols)
-        a, b = tiles_a[k], tiles_b[k]
-        if a is None or b is None:
+        if native[k] is None:
             continue
-        # WCS-driven reprojection first — handles roll and distortion. Only
-        # possible if we have both WCSes (pipeline runs with WCS columns).
-        wa = wcses_a[k] if wcses_a is not None else None
-        wb = wcses_b[k] if wcses_b is not None else None
-        if wa is not None and wb is not None:
-            # Reproject `a` onto `b`'s pixel grid at native stamp size.
-            a_native = _reproject_onto(a.astype(np.float32), wa, wb, b.shape)
-            if a_native is not None:
-                a = a_native
-                reprojected += 1
-        # Resample both to the display tile size, then subtract.
-        da = _resample(a.astype(np.float32), tile_px)
-        db = _resample(b.astype(np.float32), tile_px)
-        # Border-median sky subtraction on each tile before diff — cancels
-        # any residual bg drift so the diff shows source variability.
-        for m, aa in ((0, da), (1, db)):
-            border = np.concatenate([aa[:3].ravel(), aa[-3:].ravel(),
-                                      aa[:, :3].ravel(), aa[:, -3:].ravel()])
-            sky = np.nanmedian(border)
-            if m == 0:
-                da = aa - sky
-            else:
-                db = aa - sky
-        if register:
-            da, shift = _register_tile(da, db)
-            shifts_applied.append(shift)
-        d = da - db
+        r, c = divmod(k, ncols)
+        d = _resample_nan(native[k], tile_px)
         diffs.append(d)
         canvas[(nrows - 1 - r) * tile_px:(nrows - r) * tile_px,
                c * tile_px:(c + 1) * tile_px] = d
@@ -443,14 +571,13 @@ def _render_diff_zoo(tiles_a, tiles_b, ref_cat, out_path, title, ncols, tile_px,
         ax.axhline(k * tile_px - 0.5, color='#111111', lw=0.6)
     ax.set_axis_off()
     subtitle = f'  (±{sigma_scale:.0f}σ, σ≈{rms:.3g})'
-    if wcses_a is not None and wcses_b is not None:
-        subtitle += f'; wcs-reprojected {reprojected}/{len(diffs) or 1}'
-    if register and shifts_applied:
-        sy = np.array([s[0] for s in shifts_applied])
-        sx = np.array([s[1] for s in shifts_applied])
-        subtitle += (f'; xcorr shift median (dy,dx)=({np.median(sy):+.2f},'
-                     f'{np.median(sx):+.2f}) px, |Δ| p95='
-                     f'{np.percentile(np.hypot(sy, sx), 95):.2f} px')
+    subtitle += f'; wcs-reprojected {stats["reprojected"]}/{stats["n"]}'
+    if np.isfinite(stats['droll']):
+        subtitle += f', Δroll {stats["droll"]:+.2f}°'
+    if register != 'none' and np.isfinite(stats['shift_p95']):
+        sy, sx = stats['shift_med']
+        subtitle += (f'; registration offset median (dy,dx)=({sy:+.2f},{sx:+.2f}) px '
+                     f'(per-tile |Δ| p95 {stats["shift_p95"]:.2f}), register={register}')
     ax.set_title(title + subtitle, color='white', fontsize=8)
     import datetime
     ax.text(1.0, -0.004,
@@ -556,9 +683,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument('--save-fits', action='store_true',
                    help='Also write per-exposure aligned FITS (DS9 cube + '
                         'GRID image). Off by default; PNG is always written.')
-    p.add_argument('--no-register', action='store_true',
-                   help='Skip sub-pixel cross-correlation registration '
-                        'before differencing (diagnostic).')
+    p.add_argument('--register', choices=('sca', 'tile', 'none'), default='sca',
+                   help='Difference zoos: after reprojecting onto the earlier '
+                        'exposure\'s pixels, remove the leftover offset '
+                        'measured by cross-correlation — the median over each '
+                        'SCA pair (sca, default), per tile (tile), or not at '
+                        'all (none: trust the WCS).')
+    p.add_argument('--no-register', dest='register', action='store_const',
+                   const='none', help='Same as --register none.')
     return p
 
 
@@ -665,8 +797,8 @@ def main(argv=None):
         os.makedirs(png_dir, exist_ok=True)
 
         # Keep aligned tile stacks per exposure so we can diff same-filter
-        # repeats after the loop. Each entry: (label, filter, tiles, wcses).
-        aligned: list[tuple[str, str, list, list]] = []
+        # repeats after the loop. Each entry: (label, filter, tiles, wcses, scas).
+        aligned: list[tuple[str, str, list, list, list]] = []
         # Reference WCS per tile — built from the ref cube's catalog rows.
         # These are the "target" WCSes when diffing later.
         stamp_hw = int(ref_stamps.shape[1] // 2) if ref_stamps.ndim == 3 else 32
@@ -681,6 +813,7 @@ def main(argv=None):
                 tiles = [np.array(ref_stamps[k], copy=True)
                          for k in range(len(ref_cat))]
                 wcses = list(ref_wcses)
+                scas = [int(v) for v in ref_cat['sca']]
                 n_hit = len(tiles)
                 verdicts = _tile_verdicts(vet, label, ref_cat, np.arange(len(ref_cat)))
             else:
@@ -712,6 +845,8 @@ def main(argv=None):
                 else:
                     tiles = [None] * len(idx)
                     wcses = [None] * len(idx)
+                sca_col = np.asarray(cat['sca']).astype(int)
+                scas = [int(sca_col[j]) if j >= 0 else -1 for j in idx]
                 n_hit = int(np.sum(idx >= 0))
                 verdicts = _tile_verdicts(vet, label, cat, idx)
             _log(f'  [{local_idx}/{len(field)}] {label} ({filt}): matched '
@@ -729,28 +864,28 @@ def main(argv=None):
                                           f'{label}_aligned_zoo.fits')
                 _write_aligned_fits(tiles, ref_cat, fits_path,
                                      ncols=ncols_eff)
-            aligned.append((label, filt, tiles, wcses))
+            aligned.append((label, filt, tiles, wcses, scas))
 
         # Difference zoos: group by filter, subtract each later exposure
         # from the earliest in that filter.
-        by_filter: dict[str, list[tuple[str, list, list]]] = {}
-        for label, filt, tiles, wcses in aligned:
-            by_filter.setdefault(filt, []).append((label, tiles, wcses))
+        by_filter: dict[str, list[tuple[str, list, list, list]]] = {}
+        for label, filt, tiles, wcses, scas in aligned:
+            by_filter.setdefault(filt, []).append((label, tiles, wcses, scas))
         for filt, group in by_filter.items():
             if len(group) < 2:
                 continue
             os.makedirs(diff_dir, exist_ok=True)
-            base_label, base_tiles, base_wcses = group[0]
-            for tgt_label, tgt_tiles, tgt_wcses in group[1:]:
+            base_label, base_tiles, base_wcses, base_scas = group[0]
+            for tgt_label, tgt_tiles, tgt_wcses, tgt_scas in group[1:]:
                 out_name = f'{filt}_{tgt_label}_minus_{base_label}.png'
                 out_path = os.path.join(diff_dir, out_name)
                 title = (f'{field_tag} {filt} — {tgt_label} minus {base_label}')
                 _render_diff_zoo(tgt_tiles, base_tiles, ref_cat, out_path,
                                   title=title, ncols=ncols_eff,
                                   tile_px=args.tile,
-                                  register=not args.no_register,
+                                  register=args.register,
                                   wcses_a=tgt_wcses, wcses_b=base_wcses,
-                                  stamp_hw=stamp_hw)
+                                  groups=list(zip(tgt_scas, base_scas)))
     return 0
 
 
