@@ -3408,6 +3408,28 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                                   _p_sub('zoo', f'{exp_label}_extended_zoo_p{k + 1:02d}.png')),
                                  dict(title=exp_title, page=k + 1, n_pages=n_pages,
                                       n_total=len(zoo), quiet=args.quiet)))
+        # Persist per-source stamps + a DS9-ready GRID image. Reused later by
+        # roman-zoo-align to build aligned zoos across exposures without
+        # re-streaming from MAST.
+        try:
+            from roman_zoo_stamps import write_zoo_stamps_fits
+            _filter_for_stamps = None
+            for r in results:
+                _filter_for_stamps = (r.get('diag') or {}).get('filter')
+                if _filter_for_stamps:
+                    break
+            with _stage(timer, 'zoo_stamps_fits'):
+                write_zoo_stamps_fits(
+                    results,
+                    p(f'{exp_label}_zoo_stamps.fits'),
+                    exp_label=exp_label,
+                    filter_name=_filter_for_stamps or 'UNKNOWN',
+                    include_flagged=getattr(args, 'zoo_all', False),
+                    quiet=args.quiet,
+                )
+        except Exception as exc:
+            print(f'[roman_phot] WARNING: zoo stamps FITS not written: '
+                  f'{type(exc).__name__}: {exc}', file=sys.stderr)
 
     # Metadata to pass to mosaic functions (unit excluded — not all functions accept it)
     meta_kwargs = dict(ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll, quiet=args.quiet)
