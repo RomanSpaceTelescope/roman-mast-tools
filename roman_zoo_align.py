@@ -378,13 +378,14 @@ def main(argv=None):
             title = (f'{label} — {field_tag} aligned zoo of top-'
                      f'{len(ref_cat)} sources from {ref_label} (reference); '
                      f'{n_hit} matched @ {args.match_arcsec:.2f}"')
-            png_path = os.path.join(out_dir,
-                                     f'{field_tag}_{label}_aligned_zoo.png')
+            field_dir = os.path.join(out_dir, field_tag)
+            os.makedirs(field_dir, exist_ok=True)
+            png_path = os.path.join(field_dir, f'{label}_aligned_zoo.png')
             _render_zoo(tiles, ref_cat, png_path, title=title,
                          ncols=args.ncols, tile_px=args.tile)
             if not args.no_fits:
-                fits_path = os.path.join(
-                    out_dir, f'{field_tag}_{label}_aligned_zoo.fits')
+                fits_path = os.path.join(field_dir,
+                                          f'{label}_aligned_zoo.fits')
                 _write_aligned_fits(tiles, ref_cat, fits_path,
                                      ncols=args.ncols)
     return 0
