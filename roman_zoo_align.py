@@ -270,8 +270,12 @@ def _build_parser() -> argparse.ArgumentParser:
                    help='Base directory holding s3-nexus/{program} tree.')
     p.add_argument('--n-objects', type=int, default=400,
                    help='How many brightest reference sources to track (default 400).')
-    p.add_argument('--ncols', type=int, default=20,
-                   help='Zoo grid columns (default 20).')
+    p.add_argument('--ncols', type=int, default=None,
+                   help='Zoo grid columns. Default: choose so the grid '
+                        'matches --aspect (roughly 16:9).')
+    p.add_argument('--aspect', type=float, default=16 / 9,
+                   help='Target width:height aspect ratio of the zoo grid '
+                        '(default 16/9 ≈ 1.78).')
     p.add_argument('--reference', type=int, default=1,
                    help='1-based index (by MJDSTART, within each field) of the '
                         'reference exposure. Applied per field.')
@@ -379,15 +383,13 @@ def main(argv=None):
             title = (f'{label} — {field_tag} aligned zoo of top-'
                      f'{len(ref_cat)} sources from {ref_label} (reference); '
                      f'{n_hit} matched @ {args.match_arcsec:.2f}"')
-            # Adaptive layout: keep the grid roughly wider than tall.
-            # <=400 sources -> args.ncols; grow toward 80 cols by 400.
+            # Aspect-driven ncols: for a grid of square tiles, ncols/nrows
+            # ≈ aspect and ncols*nrows ≥ N → ncols = ceil(sqrt(N * aspect)).
             n_src = len(ref_cat)
-            if n_src <= 400:
-                ncols_eff = args.ncols
+            if args.ncols is not None:
+                ncols_eff = max(1, args.ncols)
             else:
-                span = min(80, args.ncols + int(
-                    round((80 - args.ncols) * (n_src - 400) / 400)))
-                ncols_eff = max(args.ncols, span)
+                ncols_eff = max(1, int(np.ceil(np.sqrt(max(n_src, 1) * args.aspect))))
             png_dir = os.path.join(out_dir, field_tag, 'png')
             fits_dir = os.path.join(out_dir, field_tag, 'fits')
             os.makedirs(png_dir, exist_ok=True)
