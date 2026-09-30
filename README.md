@@ -452,6 +452,39 @@ All outputs land in `{visit_id}_{exposure_num}/`:
 | `mosaic_data.npz` | with `--bkg-mosaic` | Raw arrays for `--remake-mosaics` |
 | `image_mosaic.png` | with `--image-mosaic` | Focal-plane image thumbnails |
 | `sca{NN}.png` | with MAST mode + `--bkg`/`--phot` | Per-SCA image with sources overlaid |
+| `zodi_mosaic.png` | with `--bkg-mosaic`, unless `--no-zodi` | Predicted zodiacal light (MJy/sr) across the focal plane |
+| `bkg_over_zodi_mosaic.png` | with `--bkg-mosaic`, unless `--no-zodi` | Measured background ÷ predicted zodi |
+
+### Predicted zodiacal light (`roman-zodi`)
+
+`roman-phot` predicts the zodiacal light each exposure should see, using
+[zodipy](https://github.com/Cosmoglobe/zodipy) (the COBE/DIRBE dust model of
+Kelsall et al. 1998, observer at Sun–Earth L2). The prediction is made at the
+centre of every background-map superpixel, from each SCA's WCS and the
+exposure start time, and averaged over the filter band.
+
+- `summary.csv` gains `zodi_mjysr` (predicted), `bkg_fit_mjysr` (measured,
+  from the source-masked background map) and `bkg_over_zodi` per SCA.
+- `metadata.csv` gains focal-plane medians `zodi_exp_mjysr` and
+  `bkg_over_zodi_exp`, plus `zodi_filter`, `zodi_model`, `zodi_extrap_frac`.
+- The fitted-background mosaics quote the prediction in MJy/sr and DN/s;
+  `mosaic_data.npz` stores the maps as `zodi_NN`.
+
+`bkg_over_zodi ≈ 1` means the sky is what the zodiacal light alone explains.
+Above 1 means extra light: stray light, or telescope thermal emission (large
+in F184/F213, which zodipy does not model).
+
+The DIRBE model starts at 1.25 µm. For F062, F087, F106 and the blue parts of
+F129/F146 the 1.25 µm value is scaled by the solar colour (zodiacal light
+there is scattered sunlight); `zodi_extrap_frac` is the fraction of the band
+this covers. Expect these filters to be less certain than F158–F213.
+
+Stand-alone, for any pointing and time:
+
+```bash
+roman-zodi --ra 268.0 --dec 65.5 --time 2026-09-20T12:00:00          # every filter
+roman-zodi --filter F158 --csv pointings.csv                           # columns ra, dec, time
+```
 
 ### Photometry parameters
 

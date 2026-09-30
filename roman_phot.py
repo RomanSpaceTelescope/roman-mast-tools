@@ -20,6 +20,8 @@ Usage
     #   r0103900004001001007_0001/bkg_mosaic.png       (with --bkg-mosaic)
     #   r0103900004001001007_0001/source_mosaic.png    (with --bkg-mosaic)
     #   r0103900004001001007_0001/mosaic_data.npz      (with --bkg-mosaic)
+    #   r0103900004001001007_0001/zodi_mosaic.png      (predicted zodi, MJy/sr; --no-zodi skips)
+    #   r0103900004001001007_0001/bkg_over_zodi_mosaic.png  (measured background / predicted zodi)
     #   r0103900004001001007_0001/sca{NN}.csv          (with --per-sca)
 
     # Photometry tuning:
@@ -924,6 +926,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
         'conversion_megajanskys': conversion_megajanskys,
         'wcs_hdr': wcs_hdr,
         'start_time': start_time,
+        'filter': filter_name,
         'stage_errors': stage_errors,
     }
 
@@ -1344,17 +1347,85 @@ def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
     return binned_fit, binned_residual
 
 
+def predict_zodi_maps(results, superpixel, quiet=False):
+    """Predicted zodiacal light (MJy/sr) on the background-map superpixel grid.
+
+    One zodipy call covers every superpixel centre of every SCA (same filter
+    and time), so the maps line up cell-for-cell with bkg_map_fit. Sets
+    r['zodi_mjysr'] (SCA median) and r['bkg_fit_mjysr'] (measured, from
+    bkg_map_fit) on each result. Returns ({sca: map}, info) or ({}, None) when
+    zodipy is missing or nothing has a WCS.
+    """
+    import roman_zodi
+    if not roman_zodi.available():
+        if not quiet:
+            print('[roman_phot] zodipy not installed; skipping zodi prediction '
+                  '(pip install zodipy)', file=sys.stderr)
+        return {}, None
+    from astropy.wcs import WCS
+
+    # Superpixel centres in science-array pixels; bins follow the 4096 grid
+    # before reference-pixel removal, as in bin_to_superpixels.
+    n = _ROMAN_SCA_FULL_SIZE // superpixel
+    c = (np.arange(n) + 0.5) * superpixel - _ROMAN_REF_PIX - 0.5
+    xx, yy = np.meshgrid(c, c)
+    ras, decs, scas = [], [], []
+    for r in results:
+        if r.get('wcs_hdr') is None:
+            continue
+        try:
+            sky = WCS(r['wcs_hdr']).pixel_to_world(xx, yy)
+        except Exception:
+            continue
+        ras.append(sky.ra.deg)
+        decs.append(sky.dec.deg)
+        scas.append(r)
+    if not scas:
+        return {}, None
+    ref = scas[0]
+    vals, info = roman_zodi.zodi_mjysr(np.stack(ras), np.stack(decs), ref['start_time'],
+                                       ref.get('filter', 'UNKNOWN'))
+    if not np.isfinite(vals).any():   # PRISM/GRISM/dark: no band to predict
+        return {}, info
+    maps = {}
+    for r, m in zip(scas, vals):
+        maps[r['sca']] = m
+        r['zodi_mjysr'] = float(np.nanmedian(m)) if np.isfinite(m).any() else float('nan')
+        bkg, conv = r.get('bkg_map_fit'), r.get('conversion_megajanskys')
+        if bkg is not None and conv and np.isfinite(bkg).any():
+            r['bkg_fit_mjysr'] = float(np.nanmedian(bkg)) * conv
+    return maps, info
+
+
+def _zodi_summary(results, info):
+    """Exposure-level zodi columns for the metadata CSV (medians over SCAs)."""
+    if info is None:
+        return None
+    zodi = np.array([r.get('zodi_mjysr', np.nan) for r in results], float)
+    meas = np.array([r.get('bkg_fit_mjysr', np.nan) for r in results], float)
+    ratio = meas / zodi
+    return {'zodi_exp_mjysr': float(np.nanmedian(zodi)) if np.isfinite(zodi).any() else None,
+            'bkg_over_zodi_exp': float(np.nanmedian(ratio)) if np.isfinite(ratio).any() else None,
+            'zodi_filter': info['filter'], 'zodi_model': info['model'],
+            'zodi_extrap_frac': info['extrap_frac']}
+
 
 def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
-                                 pitch=None, roll=None, exp_label=None, quiet=False):
-    """Write a small per-exposure metadata CSV: RA/DEC, ecliptic, galactic, time, pitch, roll."""
+                                 pitch=None, roll=None, exp_label=None, zodi=None,
+                                 quiet=False):
+    """Write a small per-exposure metadata CSV: RA/DEC, ecliptic, galactic, time,
+    pitch, roll and the focal-plane zodi prediction (`zodi`, see _zodi_summary)."""
     import csv
     row = {'exp_label': exp_label,
            'exp_start': str(exp_start).split('.')[0] if exp_start is not None else '',
            'ra_deg': ra, 'dec_deg': dec,
            'ecl_lon_deg': None, 'ecl_lat_deg': None,
            'gal_l_deg': None, 'gal_b_deg': None,
-           'pitch_deg': pitch, 'roll_deg': roll}
+           'pitch_deg': pitch, 'roll_deg': roll,
+           # Always present so the batch run index keeps one schema.
+           'zodi_exp_mjysr': None, 'bkg_over_zodi_exp': None, 'zodi_filter': None,
+           'zodi_model': None, 'zodi_extrap_frac': None}
+    row.update(zodi or {})
     if ra is not None and dec is not None:
         try:
             from astropy.coordinates import SkyCoord
@@ -2105,8 +2176,11 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
 def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
                         pct_lo=2, pct_hi=98, stretch_mode='symmetric',
                         ra=None, dec=None, exp_start=None, pitch=None, roll=None, quiet=False,
-                        unit='MJy/sr', dpi=None):
+                        unit='MJy/sr', dpi=None, cbar_label=None, note=None):
     """Render a WFI focal-plane background mosaic and save to a PNG.
+
+    cbar_label overrides the colour-bar label; note is a line of text in the
+    lower-left corner (e.g. the predicted zodi level).
 
     Parameters
     ----------
@@ -2182,13 +2256,13 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
         vmax = np.percentile(all_vals, pct_hi)
         norm = mcolors.Normalize(vmin=vmin, vmax=vmax)
         cmap = 'viridis'
-        cbar_label = f'Background level ({unit})'
+        cbar_label = cbar_label or f'Background level ({unit})'
     else:
         # Symmetric around zero (viridis)
         abs_lim = max(abs(np.percentile(all_vals, pct_lo)), abs(np.percentile(all_vals, pct_hi)))
         norm = mcolors.Normalize(vmin=-abs_lim, vmax=abs_lim)
         cmap = 'viridis'
-        cbar_label = f'Background residual ({unit})'
+        cbar_label = cbar_label or f'Background residual ({unit})'
 
     aspect = (x_hi - x_lo) / (y_hi - y_lo)
     fig_w = 12.0
@@ -2308,6 +2382,12 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
             title_text,
             color='white', fontsize=12, ha='center', va='top',
             transform=ax.transData, family='serif')
+
+    # Note goes in the empty lower-left corner: the title block already
+    # reaches the top SCA labels once pitch/roll are known.
+    if note:
+        ax.text(0.01, 0.01, note, color='white', fontsize=9, ha='left', va='bottom',
+                transform=ax.transAxes, family='serif')
 
     ax.axis('off')
     fig.tight_layout()
@@ -2910,6 +2990,11 @@ def build_summary(results, sca_maps_full_fit=None):
                 'bkg_rms':     bkg_rms,
                 'bkg_fit_median': bkg_fit_median,
                 'bkg_fit_mean':   bkg_fit_mean,
+                # Predicted zodiacal light vs. the measured sky (both MJy/sr);
+                # set by predict_zodi_maps, NaN when it did not run.
+                'zodi_mjysr':  (_z := r.get('zodi_mjysr', float('nan'))),
+                'bkg_fit_mjysr': (_m := r.get('bkg_fit_mjysr', float('nan'))),
+                'bkg_over_zodi': _m / _z if _z and _z == _z else float('nan'),
                 'n_sources':   n_sources,
                 'n_point':     n_point,
                 'n_extended':  n_ext,
@@ -2977,9 +3062,9 @@ def build_summary(results, sca_maps_full_fit=None):
 # ---------------------------------------------------------------------------
 
 def save_mosaic_data(sca_maps_fit, sca_maps_residual, sca_maps_full_fit, sca_maps_full_residual,
-                     out_path, quiet=False):
-    """Save background maps to a compressed .npz file."""
-    arrays = {}
+                     out_path, quiet=False, zodi_maps=None):
+    """Save background maps (and predicted zodi maps, MJy/sr) to a compressed .npz file."""
+    arrays = {f'zodi_{sca_num:02d}': arr for sca_num, arr in (zodi_maps or {}).items()}
     for sca_num, arr in sca_maps_fit.items():
         if arr is not None:
             arrays[f'bkg_fit_{sca_num:02d}'] = arr
@@ -3345,6 +3430,22 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
             print('[roman_phot] WARNING: no sources detected in any SCA; combined CSV not written',
                   file=sys.stderr)
 
+        zodi_maps, zodi_info, zodi_views = {}, None, ()
+        if not getattr(args, 'no_zodi', False):
+            with _stage(timer, 'zodi'):
+                try:
+                    zodi_maps, zodi_info = predict_zodi_maps(results, args.bkg_superpixel,
+                                                             quiet=args.quiet)
+                except Exception as exc:
+                    print(f'[roman_phot] WARNING: zodi prediction failed: {exc}', file=sys.stderr)
+        zodi_meta = _zodi_summary(results, zodi_info)
+        if zodi_meta and zodi_meta['zodi_exp_mjysr'] is not None and not args.quiet:
+            ratio = zodi_meta['bkg_over_zodi_exp']
+            print(f'[roman_phot] predicted zodi ({zodi_meta["zodi_filter"]}): '
+                  f'{zodi_meta["zodi_exp_mjysr"]:.4g} MJy/sr'
+                  + (f'; measured background / zodi = {ratio:.3g}' if ratio is not None else ''),
+                  file=sys.stderr)
+
         summary = build_summary(results)
         if len(summary) > 0:
             summary.write(p(f'{exp_label}_summary.csv'), format='ascii.csv', overwrite=True)
@@ -3355,7 +3456,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
         _write_exposure_metadata_csv(
             p(f'{exp_label}_metadata.csv'),
             ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll,
-            exp_label=exp_label, quiet=args.quiet,
+            exp_label=exp_label, zodi=zodi_meta, quiet=args.quiet,
         )
 
     # Per-SCA source overlay PNGs (always written when image_mosaic is enabled)
@@ -3462,7 +3563,20 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
         with _stage(timer, 'save_npz'):
             save_mosaic_data(sca_maps_fit, sca_maps_residual,
                              sca_maps_full_fit, sca_maps_full_residual,
-                             p(f'{exp_label}_mosaic_data.npz'), quiet=args.quiet)
+                             p(f'{exp_label}_mosaic_data.npz'), quiet=args.quiet,
+                             zodi_maps=zodi_maps)
+        # A corner note quoting the prediction in both units, so the DN/s
+        # background mosaics can be read against it directly.
+        zodi_note = None
+        if zodi_meta and zodi_meta['zodi_exp_mjysr'] is not None:
+            z = zodi_meta['zodi_exp_mjysr']
+            convs = [r['conversion_megajanskys'] for r in results if r.get('conversion_megajanskys')]
+            # Short lines: the note sits in the narrow gap under WFI18.
+            zodi_note = f'Predicted zodi ({zodi_meta["zodi_model"]}, L2)\n{z:.3g} MJy/sr'
+            if convs:
+                zodi_note += f' ≈ {z / np.median(convs):.3g} DN/s'
+            if zodi_meta['zodi_extrap_frac'] > 0:
+                zodi_note += f'\n{zodi_meta["zodi_extrap_frac"]:.0%} of band extrapolated < 1.25 µm'
         # Background mosaics always in DN/s (maps computed before MJy conversion)
         bkg_specs = [
             ('bkg_mosaic_fit', sca_maps_fit, args.bkg_superpixel, 'percentile',
@@ -3486,8 +3600,33 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                 kw['stretch_mode'] = stretch
             if dpi:
                 kw['dpi'] = dpi
+            if stretch == 'percentile':
+                kw['note'] = zodi_note
             render_tasks.append((suffix, make_bkg_mosaic_png,
                                  (maps, p(f'{exp_label}_{suffix}.png')), kw))
+
+        if zodi_maps:
+            # Predicted zodi, and measured / predicted: ~1 where the sky is
+            # pure zodi; above 1 from stray light or telescope thermal (F184/F213).
+            ratio_maps = {}
+            for r in results:
+                z, b, conv = zodi_maps.get(r['sca']), r.get('bkg_map_fit'), r.get('conversion_megajanskys')
+                if z is not None and b is not None and conv and np.isfinite(b).any():
+                    ratio_maps[r['sca']] = b * conv / z
+            zodi_views = ('zodi_mosaic',) + (('bkg_over_zodi_mosaic',) if ratio_maps else ())
+            render_tasks.append(('zodi_mosaic', make_bkg_mosaic_png,
+                                 (zodi_maps, p(f'{exp_label}_zodi_mosaic.png')),
+                                 dict(superpixel=args.bkg_superpixel, stretch_mode='percentile',
+                                      title=f'{exp_title} — predicted zodiacal light',
+                                      cbar_label='Predicted zodiacal light (MJy/sr)',
+                                      note=zodi_note, **meta_kwargs)))
+            if ratio_maps:
+                render_tasks.append(('bkg_over_zodi_mosaic', make_bkg_mosaic_png,
+                                     (ratio_maps, p(f'{exp_label}_bkg_over_zodi_mosaic.png')),
+                                     dict(superpixel=args.bkg_superpixel, stretch_mode='percentile',
+                                          title=f'{exp_title} — measured background / predicted zodi',
+                                          cbar_label='Measured background / predicted zodi',
+                                          note=zodi_note, **meta_kwargs)))
 
         if tables:
             # Prefer the point catalog (has x/y cols) for the dot mosaic; fall
@@ -3534,7 +3673,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
     # Create symlinks in program-level background/ and image/ folders. Links
     # may briefly dangle until the renders above land; that's fine.
     with _stage(timer, 'symlinks'):
-        _link_program_views(args, exp_label, program_dir)
+        _link_program_views(args, exp_label, program_dir, zodi_views=zodi_views)
 
     if not render_tasks:
         return []
@@ -3555,7 +3694,7 @@ def _relink(link, target):
     os.symlink(target, link)
 
 
-def _link_program_views(args, exp_label, program_dir):
+def _link_program_views(args, exp_label, program_dir, zodi_views=()):
     """Program-level background/, image/, image/postage-stamp/ symlink views."""
     if not program_dir or not (args.bkg_mosaic or args.image_mosaic):
         return
@@ -3578,6 +3717,14 @@ def _link_program_views(args, exp_label, program_dir):
             (os.path.join('full_fit'),                         'bkg_mosaic', ('full_fit',),           2),
             (os.path.join('full_residual'),                    'bkg_mosaic', ('full_residual',),      2),
         ]
+        if zodi_views:
+            # background/zodi/ -> ../.. (2): predicted zodi + measured/predicted
+            d = os.path.join(bkg_dir, 'zodi')
+            os.makedirs(d, exist_ok=True)
+            for kind in zodi_views:
+                fname = f'{exp_label}_{kind}.png'
+                _relink(os.path.join(d, fname),
+                        os.path.join('..', '..', 'exposures', exp_label, fname))
         for sub, kind, suffixes, up in bkg_specs:
             d = os.path.join(bkg_dir, sub)
             os.makedirs(d, exist_ok=True)
@@ -3765,6 +3912,10 @@ def build_parser():
                     help='Faint magnitude cut for Gaia DR3 query in G band (default: 21.0)')
     ap.add_argument('--gaia-cache-dir', metavar='DIR', default=None,
                     help='Directory to cache per-SCA Gaia ECSV files (default: output directory)')
+
+    ap.add_argument('--no-zodi', action='store_true',
+                    help='Skip the zodipy zodiacal-light prediction (zodi_mosaic.png, '
+                         'bkg_over_zodi_mosaic.png, zodi_* CSV columns)')
 
     # Histogram generation
     ap.add_argument('--no-hist', action='store_true',
