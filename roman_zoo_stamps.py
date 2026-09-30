@@ -71,10 +71,11 @@ def _local_linear_wcs(wcs_obj, x: float, y: float):
         s_xp = wcs_obj.pixel_to_world(x + 1, y)
         s_yp = wcs_obj.pixel_to_world(x, y + 1)
         # ΔRA scaled by cos(Dec) so units are consistent (degrees on sky).
+        # Wrap ΔRA into ±180° so a source near RA = 0/360 gets a sane CD.
         cosd = np.cos(np.deg2rad(dec0))
-        cd11 = (float(s_xp.ra.deg) - ra0) * cosd
+        cd11 = ((float(s_xp.ra.deg) - ra0 + 180) % 360 - 180) * cosd
         cd21 = float(s_xp.dec.deg) - dec0
-        cd12 = (float(s_yp.ra.deg) - ra0) * cosd
+        cd12 = ((float(s_yp.ra.deg) - ra0 + 180) % 360 - 180) * cosd
         cd22 = float(s_yp.dec.deg) - dec0
         return ra0, dec0, cd11, cd12, cd21, cd22
     except Exception:
