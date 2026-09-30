@@ -1956,11 +1956,18 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
     _ny, _nx = display.shape
 
     # Size the figure so each image pixel maps to at least one output pixel
-    # at fig_dpi below (no forced decimation of the display).
+    # at fig_dpi below (no forced decimation of the display). The image axes
+    # fill the full width, so the legend drawn inside them sits on the image;
+    # the title and colorbar get a header strip above it. Fonts scale with
+    # the width (a full-res SCA is ~27 in wide, a fixed 9 pt is unreadable).
     fig_dpi = 150
-    _fig_in = max(7.0, _nx / fig_dpi)
-    fig, ax = plt.subplots(figsize=(_fig_in, _fig_in * _ny / _nx),
-                           facecolor='#1a1a1a')
+    _fig_w = max(7.0, _nx / fig_dpi)
+    _img_h = _fig_w * _ny / _nx
+    _hdr_h = 0.10 * _fig_w
+    _fig_h = _img_h + _hdr_h
+    _pt = _fig_w / 7.0          # font scale: 1 at the 7 in minimum width
+    fig = plt.figure(figsize=(_fig_w, _fig_h), facecolor='#1a1a1a')
+    ax = fig.add_axes([0.0, 0.0, 1.0, _img_h / _fig_h])
     ax.set_facecolor('#1a1a1a')
     im = ax.imshow(display, origin='upper', cmap='cividis', norm=norm,
                    interpolation='nearest', aspect='equal')
@@ -2044,39 +2051,43 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
     if any(t is not None and len(t) > 0
            for t in (point_table, ext_table, art_table)) or \
        (gaia_xy is not None and len(gaia_xy) > 0):
-        leg = ax.legend(fontsize=7, loc='upper right',
-                        facecolor='#333333', edgecolor='#555555', labelcolor='white',
-                        framealpha=0.8)
+        ax.legend(fontsize=8 * _pt, loc='upper right', markerscale=1.5 * _pt,
+                  facecolor='#1a1a1a', edgecolor='#555555', labelcolor='white',
+                  framealpha=0.75, borderaxespad=0.6)
 
     label_parts = []
     if sca_num is not None:
         label_parts.append(f'WFI{sca_num:02d}')
-    if detector:
+    # detector is usually the same 'WFInn' string; don't print it twice.
+    if detector and detector not in label_parts:
         label_parts.append(detector)
     sca_label = '  '.join(label_parts)
     title_str = f'{title}  —  {sca_label}' if title and sca_label else (title or sca_label)
 
-    # Horizontal colorbar between the title and the image. Use an inset axes
-    # attached to the main axis so it doesn't disturb the figure's aspect
-    # ratio; the ticks/label sit on top so it reads naturally under a title.
-    cax = ax.inset_axes([0.0, 1.02, 1.0, 0.02])
+    # Header strip: title on top, a slim colorbar centred under it with its
+    # tick labels below the bar, all above the image.
+    _h = lambda inch: inch / _fig_h     # inches -> figure fraction
+    fig.text(0.5, 1.0 - _h(0.02 * _fig_w), title_str, color='white', fontsize=11 * _pt,
+             fontfamily='serif', ha='center', va='top')
+    cax = fig.add_axes([0.3, 1.0 - _h(0.062 * _fig_w), 0.4, _h(0.012 * _fig_w)])
     cbar = fig.colorbar(im, cax=cax, orientation='horizontal')
-    cbar.ax.xaxis.set_ticks_position('top')
-    cbar.ax.xaxis.set_label_position('top')
-    cbar.set_label(unit, color='white', fontsize=8)
-    cbar.ax.tick_params(colors='white', labelsize=7, length=3, width=0.6)
-    for spine in cbar.ax.spines.values():
-        spine.set_edgecolor('#555555')
+    # Evenly spaced along the (asinh) bar; data-space ticks bunch up at one end.
+    cbar.set_ticks(norm.inverse(np.linspace(0.0, 1.0, 5)).ravel())
+    cbar.ax.xaxis.set_major_formatter('{x:.3g}')
+    cbar.ax.tick_params(colors='white', labelsize=7 * _pt, length=3 * _pt, width=0.6 * _pt,
+                        pad=2 * _pt)
     cbar.outline.set_edgecolor('#555555')
+    cbar.outline.set_linewidth(0.6 * _pt)
+    cax.text(1.02, 0.5, unit, transform=cax.transAxes, color='white', fontsize=8 * _pt,
+             ha='left', va='center')
 
-    fig.suptitle(title_str, color='white', fontsize=9, fontfamily='serif',
-                 y=1.06, va='bottom')
-
+    # Scatter/ellipse autoscaling pads the limits by 5 %, which shrinks the
+    # image inside its axes and pushed the legend off it: pin them.
+    ax.set_xlim(-0.5, _nx - 0.5)
+    ax.set_ylim(_ny - 0.5, -0.5)
     ax.axis('off')
-    fig.subplots_adjust(left=0.01, right=0.99, bottom=0.01, top=0.93)
     _add_watermark(fig)
-    fig.savefig(out_path, dpi=fig_dpi, facecolor=fig.get_facecolor(),
-                bbox_inches='tight', pad_inches=0.05)
+    fig.savefig(out_path, dpi=fig_dpi, facecolor=fig.get_facecolor())
     plt.close(fig)
     if not quiet:
         print(f'[roman_phot] SCA overlay -> {out_path}', file=sys.stderr)
