@@ -861,6 +861,84 @@ def _filter_by_date(results, *, days=None, start_date=None):
     return results[keep]
 
 
+# MAST caps a single query_criteria response at 5000 rows. When we hit the cap
+# we don't know which rows were dropped, so silently truncating is dangerous.
+# _query_criteria_paginated recursively splits the search on the next available
+# visit_id component (pass → segment → observation → visit) whenever a subquery
+# comes back at the cap, and vstacks the pieces.
+_MAST_ROW_CAP = 5000
+
+# Order matters: split on the coarsest component the user hasn't already pinned.
+_SPLIT_KEYS = ('pass', 'segment', 'observation', 'visit')
+
+
+def _query_criteria_paginated(missions, search, *, select_cols, _depth=0):
+    """Run query_criteria; if it hits the 5000-row cap, split and recurse.
+
+    The visit_id component fields all narrow server-side, so we split on
+    whichever coarse field the caller hasn't already pinned. Each subquery
+    returns <= 5000 rows or is split again.
+    """
+    from astropy.table import vstack
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        results = missions.query_criteria(**search, select_cols=select_cols)
+        capped = (
+            len(results) >= _MAST_ROW_CAP
+            or any('MaxResultsWarning' in type(w.category).__name__
+                   or 'Maximum results' in str(w.message)
+                   for w in caught)
+        )
+
+    if not capped:
+        return results
+
+    split_key = next((k for k in _SPLIT_KEYS if k not in search), None)
+    if split_key is None:
+        _log(f"WARNING: query capped at {_MAST_ROW_CAP} rows and no further "
+             f"split axis available; results are truncated. Search: {search}")
+        return results
+
+    _log(f"query hit {_MAST_ROW_CAP}-row cap; splitting on {split_key!r} "
+         f"(depth {_depth})")
+
+    # Probe the range of the split key on the capped result. If the column
+    # isn't present, fall back to a numeric sweep 1..N (Roman visit_id
+    # components are bounded small ints).
+    values = None
+    if split_key in results.colnames:
+        try:
+            import numpy as _np
+            col = results[split_key]
+            values = sorted({int(v) for v in col if v is not None
+                             and str(v) not in ('', '--')})
+        except Exception:
+            values = None
+    if not values:
+        # Conservative fallback: pass/segment/observation/visit are all
+        # 3-digit fields in the visit_id (max 999).
+        values = list(range(1, 1000))
+
+    pieces = []
+    for v in values:
+        sub_search = dict(search)
+        sub_search[split_key] = v
+        sub = _query_criteria_paginated(
+            missions, sub_search, select_cols=select_cols, _depth=_depth + 1,
+        )
+        if len(sub) > 0:
+            pieces.append(sub)
+
+    if not pieces:
+        return results  # nothing came back from splits — return the capped set
+
+    merged = vstack(pieces, join_type='outer', metadata_conflicts='silent')
+    _log(f"merged {len(pieces)} sub-queries on {split_key!r} → "
+         f"{len(merged)} rows (depth {_depth})")
+    return merged
+
+
 def list_data(
     *,
     program=None,
@@ -986,6 +1064,17 @@ def list_data(
         if product_type is None:
             product_type = 'p_visit_coadd'
 
+    # Generalization: if every requested kind lives in one product_type family
+    # and the caller didn't pin product_type explicitly, push it server-side.
+    # Without this, MAST returns rows from both families and its 5000-row cap
+    # can silently drop the rows the caller actually wanted.
+    if product_type is None:
+        families = _kinds_product_types(kind_names)
+        if len(families) == 1:
+            product_type = next(iter(families))
+            _log(f"Kinds {kind_names} all belong to product_type={product_type!r}; "
+                 f"pinning server-side to avoid the 5000-row cap dropping matches.")
+
     # Build the ">= YYYY-MM-DDTHH:MM:SS" range string MAST accepts for datetime fields.
     est_filter = None
     if days is not None or start_date is not None:
@@ -1014,8 +1103,8 @@ def list_data(
         data_level = None
 
     with _timed("query_criteria (metadata search)"):
-        results = missions.query_criteria(
-            **search, select_cols=columns or DEFAULT_COLUMNS,
+        results = _query_criteria_paginated(
+            missions, search, select_cols=columns or DEFAULT_COLUMNS,
         )
 
     # Client-side filter: keep only coadd fileSetNames matching the requested
