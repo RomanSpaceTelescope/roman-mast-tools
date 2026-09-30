@@ -291,8 +291,9 @@ def _build_parser() -> argparse.ArgumentParser:
                         'field) to render (default all).')
     p.add_argument('--list', action='store_true',
                    help='Print exposures with field assignments then exit.')
-    p.add_argument('--no-fits', action='store_true',
-                   help='Skip writing per-exposure aligned FITS (only PNG).')
+    p.add_argument('--save-fits', action='store_true',
+                   help='Also write per-exposure aligned FITS (DS9 cube + '
+                        'GRID image). Off by default; PNG is always written.')
     return p
 
 
@@ -393,7 +394,7 @@ def main(argv=None):
             png_path = os.path.join(png_dir, f'{label}_aligned_zoo.png')
             _render_zoo(tiles, ref_cat, png_path, title=title,
                          ncols=ncols_eff, tile_px=args.tile)
-            if not args.no_fits:
+            if args.save_fits:
                 os.makedirs(fits_dir, exist_ok=True)
                 fits_path = os.path.join(fits_dir,
                                           f'{label}_aligned_zoo.fits')
