@@ -54,14 +54,25 @@ PNGs are written pixel-exact (one image pixel per PNG pixel, no DPI
 resampling). --png-bin N sets the resolution: N x N detector pixels are
 averaged into one PNG pixel. Default 1 for --sca (full 4088x4088) and 4
 for --mosaic; --mosaic --png-bin 1 is the full-resolution focal plane.
+
+Grayscale, one filter: --gray FILTER (or a full spec) writes one exposure
+as a grayscale PNG at full resolution (--png-bin 1 by default in both
+modes), titled like roman-phot's image mosaics: visit/exposure/filter/
+exposure time, RA/DEC/start, ecliptic + galactic l/b and pitch/roll, with
+the SCA outlines + labels and an asinh colorbar. PNG only (no FITS, DS9):
+
+    roman-color --gray F062 --exposure 4 --program 1043 --mosaic
+    roman-color --gray filter=F062,exposure=4 --program 1043 --sca 7
 """
 from __future__ import annotations
 
 import argparse
+import datetime
 import io
 import os
 import sys
 import warnings
+from types import SimpleNamespace
 
 import numpy as np
 from astropy.io import fits
@@ -420,8 +431,9 @@ def align_to_ref(raw: np.ndarray, ref_aligned: np.ndarray, *,
 # Per-channel asinh stretch: limits = [median - LOW_SIGMA*rms,
 # median + GAIN_SIGMA[channel]*rms]. Red (F184) is pushed harder to make up
 # for its lower throughput so the composite doesn't go blue-dominated.
-# Shared by the DS9 pushes and the PNG renders in both modes.
-GAIN_SIGMA = {'blue': 30.0, 'green': 25.0, 'red': 20.0}
+# Shared by the DS9 pushes and the PNG renders in both modes. --gray uses
+# the green gain.
+GAIN_SIGMA = {'blue': 30.0, 'green': 25.0, 'red': 20.0, 'gray': 25.0}
 LOW_SIGMA = 1.0
 
 
@@ -484,12 +496,17 @@ def _write_rgb_png(rgb, png_path: str):
     from PIL import Image
     if rgb.dtype != np.uint8:
         rgb = (255 * np.clip(rgb, 0.0, 1.0) + 0.5).astype(np.uint8)
+    _write_pil_png(Image.fromarray(np.ascontiguousarray(rgb), mode='RGB'),
+                   png_path)
+
+
+def _write_pil_png(im, png_path: str):
+    """Encode a PIL image to PNG in memory, then one open/write/close."""
     buf = io.BytesIO()
-    Image.fromarray(np.ascontiguousarray(rgb), mode='RGB').save(buf, 'PNG')
+    im.save(buf, 'PNG')
     with open(png_path, 'wb') as f:
         f.write(buf.getvalue())
-    h, w = rgb.shape[:2]
-    print(f'[rgb] wrote PNG {png_path} ({w}x{h} px, '
+    print(f'[rgb] wrote PNG {png_path} ({im.width}x{im.height} px, '
           f'{buf.tell() / 1e6:.0f} MB)', file=sys.stderr)
 
 
@@ -608,6 +625,36 @@ def _asinh_scale(arr, lo, hi):
     return np.arcsinh(10.0 * x) / np.arcsinh(10.0)
 
 
+def _focal_plane_canvas(decimate: int, pad_mm: float = 0.0):
+    """Pixel geometry of the fixed WFI focal-plane canvas.
+
+    Returns a namespace with `width`, `height`, `half` (SCA half-width,
+    mm), `mm_per_px`, the padded mm bounds and `px(x_mm, y_mm)` → (col,
+    row). Column grows toward -X (East-left, as in roman_phot's mosaics),
+    row grows toward -Y.
+    """
+    from roman_phot import (_WFI_SCA_LAYOUT, _ROMAN_SCA_FULL_SIZE,
+                            _ROMAN_PIXEL_SCALE_MM)
+
+    mm_per_px = _ROMAN_PIXEL_SCALE_MM * decimate        # canvas pixel pitch
+    half = _ROMAN_SCA_FULL_SIZE * _ROMAN_PIXEL_SCALE_MM / 2  # 20.48 mm
+    xs = [cx for cx, _, _ in _WFI_SCA_LAYOUT.values()]
+    ys = [cy for _, cy, _ in _WFI_SCA_LAYOUT.values()]
+    x_hi, y_hi = max(xs) + half + pad_mm, max(ys) + half + pad_mm
+    x_lo, y_lo = min(xs) - half - pad_mm, min(ys) - half - pad_mm
+
+    def px(x_mm, y_mm):
+        return (int(round((x_hi - x_mm) / mm_per_px)),
+                int(round((y_hi - y_mm) / mm_per_px)))
+
+    return SimpleNamespace(
+        width=int(np.ceil((x_hi - x_lo) / mm_per_px)),
+        height=int(np.ceil((y_hi - y_lo) / mm_per_px)),
+        half=half, mm_per_px=mm_per_px,
+        x_lo=x_lo, x_hi=x_hi, y_lo=y_lo, y_hi=y_hi, px=px,
+    )
+
+
 def _focal_plane_png(sca_layers, limits, png_path, *, decimate=4):
     """Render the RGB mosaic in the fixed WFI focal-plane layout (no WCS).
 
@@ -620,17 +667,10 @@ def _focal_plane_png(sca_layers, limits, png_path, *, decimate=4):
     convention as roman_phot's mosaics), and peak memory is one decimated
     tile rather than three full-focal-plane arrays.
     """
-    from roman_phot import (_WFI_SCA_LAYOUT, _ROMAN_SCA_FULL_SIZE,
-                            _ROMAN_PIXEL_SCALE_MM)
+    from roman_phot import _WFI_SCA_LAYOUT
 
-    mm_per_px = _ROMAN_PIXEL_SCALE_MM * decimate        # canvas pixel pitch
-    half = _ROMAN_SCA_FULL_SIZE * _ROMAN_PIXEL_SCALE_MM / 2  # 20.48 mm
-    xs = [cx for cx, _, _ in _WFI_SCA_LAYOUT.values()]
-    ys = [cy for _, cy, _ in _WFI_SCA_LAYOUT.values()]
-    x_hi, y_hi = max(xs) + half, max(ys) + half
-    x_lo, y_lo = min(xs) - half, min(ys) - half
-    width = int(np.ceil((x_hi - x_lo) / mm_per_px))
-    height = int(np.ceil((y_hi - y_lo) / mm_per_px))
+    g = _focal_plane_canvas(decimate)
+    width, height = g.width, g.height
     canvas = np.zeros((height, width, 3), dtype=np.uint8)
 
     n_tiles = 0
@@ -639,8 +679,7 @@ def _focal_plane_png(sca_layers, limits, png_path, *, decimate=4):
         # Canvas column grows toward -X (East-left), row grows toward -Y.
         # Raw array row 0 lands at the bottom of the tile: the same flipud
         # the WCS path applies to the whole mosaic.
-        col0 = int(round((x_hi - (cx + half)) / mm_per_px))
-        row0 = int(round((y_hi - (cy + half)) / mm_per_px))
+        col0, row0 = g.px(cx + g.half, cy + g.half)
         for idx, channel in enumerate(('red', 'green', 'blue')):
             arr = sca_layers[sca].get(channel)
             if arr is None:
@@ -910,9 +949,288 @@ def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
     print(f'[rgb] mosaic done. FITS in {out_dir}', file=sys.stderr)
 
 
+# --gray PNG styling, matched to roman_phot.make_image_mosaic_png.
+_GRAY_BG = 26            # '#1a1a1a' frame background
+_GRAY_EDGE = 85          # '#555555' SCA outline (with data)
+_GRAY_EDGE_EMPTY = 51    # '#333333' SCA outline (no data)
+_GRAY_LABEL = 136        # '#888888' SCA label (with data)
+_GRAY_LABEL_EMPTY = 85   # '#555555' SCA label (no data)
+_FP_PAD_MM = 5.0         # frame padding around the focal plane, mm
+# roman-phot's title is 12 pt on a 14 in figure, i.e. ~1.3 % of the width
+# of the focal-plane frame; SCA labels are 7 pt, the watermark 5 pt.
+_TITLE_FRAC = 0.013
+
+
+def _pil_font(size, *, mono=False):
+    """TrueType font at `size` px: roman-phot's serif stack (Times, then the
+    DejaVu Serif matplotlib ships), or DejaVu Sans Mono for the watermark."""
+    from matplotlib import font_manager
+    from PIL import ImageFont
+    family = (['DejaVu Sans Mono'] if mono
+              else ['Times New Roman', 'Times', 'DejaVu Serif'])
+    path = font_manager.findfont(font_manager.FontProperties(family=family))
+    return ImageFont.truetype(path, max(int(round(size)), 1))
+
+
+def _fit_text(draw, text, size, max_w, max_h=None):
+    """Font no larger than `size` px so multiline `text` fits max_w x max_h.
+    Returns (font, line_spacing_px)."""
+    font = _pil_font(size)
+    l, t, r, b = draw.multiline_textbbox((0, 0), text, font=font,
+                                         spacing=0.25 * size)
+    scale = min(1.0, max_w / max(r - l, 1),
+                (max_h / max(b - t, 1)) if max_h else 1.0)
+    if scale < 1.0:
+        size *= scale
+        font = _pil_font(size)
+    return font, 0.25 * size
+
+
+def _draw_colorbar(im, draw, lo, hi, unit, *, x0, y0, width, fs):
+    """Horizontal asinh colorbar at (x0, y0): gray ramp linear in data value,
+    tick labels and `unit` underneath, `fs` = label font size in px."""
+    from PIL import Image
+    from matplotlib.ticker import MaxNLocator
+    width = int(width)
+    bar_h = max(int(0.6 * fs), 2)
+    ramp = (255 * _asinh_scale(np.linspace(lo, hi, width), lo, hi)
+            + 0.5).astype(np.uint8)
+    im.paste(Image.fromarray(np.ascontiguousarray(
+        np.broadcast_to(ramp, (bar_h, width))), mode='L'), (int(x0), int(y0)))
+    lw = max(int(fs / 40), 1)
+    draw.rectangle([x0 - lw, y0 - lw, x0 + width - 1 + lw, y0 + bar_h - 1 + lw],
+                   outline=_GRAY_EDGE, width=lw)
+    font = _pil_font(fs)
+    for t in MaxNLocator(5).tick_values(lo, hi):
+        if not lo <= t <= hi:
+            continue
+        x = x0 + (t - lo) / max(hi - lo, 1e-12) * (width - 1)
+        draw.line([x, y0 + bar_h, x, y0 + bar_h + 0.3 * fs], fill=255,
+                  width=lw)
+        draw.text((x, y0 + bar_h + 0.4 * fs), f'{t + 0.0:.3g}', fill=255,
+                  font=font, anchor='ma')
+    draw.text((x0 + width / 2, y0 + bar_h + 1.6 * fs), unit, fill=255,
+              font=font, anchor='ma')
+
+
+def _draw_watermark(im, draw, fs):
+    """Creation date + tool name in the bottom-right corner (as roman-phot)."""
+    draw.text((im.width - 0.5 * fs, im.height - 0.3 * fs),
+              f'{datetime.date.today().isoformat()}  roman-color',
+              fill=_GRAY_LABEL, font=_pil_font(fs, mono=True), anchor='rd')
+
+
+def _gray_focal_plane_png(sca_data, lo, hi, png_path, *, decimate=1,
+                          title='', unit=''):
+    """Grayscale focal-plane PNG in roman-phot's image-mosaic style.
+
+    Same fixed WFI layout and orientation as `_focal_plane_png` (no
+    reprojection), on roman-phot's dark frame with a 5 mm pad: every SCA
+    outlined and labelled WFInn (dimmed when missing), the title block in
+    the empty top-centre gap, the colorbar below SCA 9. Written pixel-exact
+    after block-averaging by `decimate` (1 = full resolution).
+    """
+    from PIL import Image, ImageDraw
+    from roman_phot import _WFI_SCA_LAYOUT
+
+    g = _focal_plane_canvas(decimate, pad_mm=_FP_PAD_MM)
+    canvas = np.full((g.height, g.width), _GRAY_BG, dtype=np.uint8)
+    for sca in sorted(sca_data):
+        cx, cy, _ = _WFI_SCA_LAYOUT[sca]
+        col0, row0 = g.px(cx + g.half, cy + g.half)
+        tile = np.flipud(_asinh_scale(_block_mean(sca_data[sca], decimate),
+                                      lo, hi))
+        h, w = tile.shape
+        r1, c1 = min(row0 + h, g.height), min(col0 + w, g.width)
+        canvas[row0:r1, col0:c1] = (
+            255 * tile[:r1 - row0, :c1 - col0] + 0.5).astype(np.uint8)
+    print(f'[rgb] gray focal plane: {len(sca_data)} SCAs, '
+          f'decimate={decimate}', file=sys.stderr)
+
+    im = Image.fromarray(canvas, mode='L')
+    del canvas
+    draw = ImageDraw.Draw(im)
+    fs = _TITLE_FRAC * g.width
+    lw = max(int(round(0.0006 * g.width)), 1)
+    label_font = _pil_font(fs * 7 / 12)
+    for sca, (cx, cy, _) in _WFI_SCA_LAYOUT.items():
+        has = sca in sca_data
+        x0, y0 = g.px(cx + g.half, cy + g.half)
+        x1, y1 = g.px(cx - g.half, cy - g.half)
+        draw.rectangle([x0, y0, x1, y1], width=lw,
+                       outline=_GRAY_EDGE if has else _GRAY_EDGE_EMPTY)
+        draw.text(g.px(cx, cy + g.half + 0.5), f'WFI{sca:02d}',
+                  fill=_GRAY_LABEL if has else _GRAY_LABEL_EMPTY,
+                  font=label_font, anchor='md')
+
+    # Title: the gap between SCAs 4 and 13, from the top of the frame down
+    # to just above the SCA 1/10 labels.
+    gap_x = _WFI_SCA_LAYOUT[13][0] - _WFI_SCA_LAYOUT[4][0] - 2 * g.half
+    top_mm = g.y_hi - 0.5 * _FP_PAD_MM
+    bot_mm = _WFI_SCA_LAYOUT[1][1] + g.half + 0.5 + 2 * fs * g.mm_per_px
+    font, spacing = _fit_text(draw, title, fs,
+                              0.95 * gap_x / g.mm_per_px,
+                              (top_mm - bot_mm) / g.mm_per_px)
+    draw.multiline_text(g.px(0.0, top_mm), title, fill=255, font=font,
+                        anchor='ma', align='center', spacing=spacing)
+
+    # Colorbar: the empty corner below SCA 9, outside SCA 6.
+    x_in = _WFI_SCA_LAYOUT[6][0] - g.half          # SCA 6's -X edge
+    y_top = _WFI_SCA_LAYOUT[9][1] - g.half          # SCA 9's bottom edge
+    c_left, _ = g.px(x_in, 0.0)
+    corner_w = g.width - c_left
+    _, r_top = g.px(0.0, y_top)
+    bar_w = 0.6 * corner_w
+    _draw_colorbar(im, draw, lo, hi, unit, fs=fs * 0.8, width=bar_w,
+                   x0=c_left + (corner_w - bar_w) / 2,
+                   y0=r_top + 0.35 * (g.height - r_top))
+    _draw_watermark(im, draw, fs * 5 / 12)
+    _write_pil_png(im, png_path)
+
+
+def _gray_sca_png(arr, lo, hi, png_path, *, png_bin=1, title='', unit=''):
+    """Grayscale single-SCA PNG: the SCA (row 0 at the bottom, as DS9 and
+    `_sca_png`) under a roman-phot style title band, colorbar beneath."""
+    from PIL import Image, ImageDraw
+
+    tile = (255 * np.flipud(_asinh_scale(_block_mean(arr, png_bin), lo, hi))
+            + 0.5).astype(np.uint8)
+    h, w = tile.shape
+    fs = 0.022 * w
+    probe = ImageDraw.Draw(Image.new('L', (1, 1)))
+    font, spacing = _fit_text(probe, title, fs, 0.95 * w)
+    _, t, _, b = probe.multiline_textbbox((0, 0), title, font=font,
+                                          spacing=spacing)
+    head_h = int(b - t + 1.5 * fs)
+    foot_h = int(3.6 * fs)
+
+    im = Image.new('L', (w, head_h + h + foot_h), _GRAY_BG)
+    im.paste(Image.fromarray(tile, mode='L'), (0, head_h))
+    del tile
+    draw = ImageDraw.Draw(im)
+    draw.multiline_text((w / 2, 0.75 * fs), title, fill=255, font=font,
+                        anchor='ma', align='center', spacing=spacing)
+    _draw_colorbar(im, draw, lo, hi, unit, fs=0.8 * fs, width=0.5 * w,
+                   x0=0.25 * w, y0=head_h + h + 0.5 * fs)
+    _draw_watermark(im, draw, fs * 5 / 12)
+    _write_pil_png(im, png_path)
+
+
+def _gray_title(exp, sca=None):
+    """(exp_label, title) for --gray: roman-phot's exposure title line plus
+    its RA/DEC/start, ecliptic/galactic and pitch/roll lines."""
+    from roman_phot import _exposure_names, _mosaic_title_lines
+    exp_label, exp_title, _ = _exposure_names(SimpleNamespace(exp=exp,
+                                                             pairs=None))
+    pitch = roll = None
+    try:
+        from roman_mast import compute_pitch_roll
+        pitch, roll = compute_pitch_roll(exp)
+    except Exception as e:  # optional roman_opup_tools, or missing metadata
+        print(f'[rgb] WARNING: could not compute pitch/roll: {e}',
+              file=sys.stderr)
+    start = str(exp.exposure_start_time) if exp.exposure_start_time else None
+    head = exp_title + (f'  WFI{sca:02d}' if sca is not None else '')
+    lines = _mosaic_title_lines(ra=exp.ra_v1, dec=exp.dec_v1,
+                                exp_start=start, pitch=pitch, roll=roll)
+    return exp_label, '\n'.join([head] + lines)
+
+
+def _stream_sca_data(exp, missions, scas, workers):
+    """({sca: float32 image}, unit) for one exposure, data array only.
+
+    One stream_materialized call per SCA on a `workers`-thread pool, each
+    closed as soon as its science array is copied out, so at most `workers`
+    full datamodels (data + err + dq + variances, ~0.4 GB each) are resident
+    instead of all 18 at once. Scaled to MJy/sr when the file carries
+    photometry.conversion_megajanskys, else left in DN/s.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _one(sca):
+        dm_dict = stream_materialized(exp, missions, scas=[sca],
+                                      max_workers=1)
+        try:
+            dm = dm_dict.get(sca)
+            if dm is None:
+                return sca, None, None
+            data = np.asarray(dm.data[...], dtype=np.float32)
+            try:
+                data = data * float(
+                    dm.meta.photometry.conversion_megajanskys)
+                return sca, data, 'MJy/sr'
+            except (AttributeError, KeyError, TypeError):
+                return sca, data, 'DN/s'
+        finally:
+            close_streams(dm_dict)
+
+    data, units = {}, set()
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(scas)))) as ex:
+        for sca, arr, unit in ex.map(_one, scas):
+            if arr is None:
+                print(f'[rgb] WARNING: SCA {sca} stream returned None',
+                      file=sys.stderr)
+                continue
+            data[sca] = arr
+            units.add(unit)
+    return data, (units.pop() if len(units) == 1 else 'mixed units')
+
+
+def run_gray(spec, *, sca=None, workers=4, out_dir=None, config=None,
+             save_png=None, png_bin=1):
+    """Stream one exposure (all 18 SCAs, or just `sca`) and write it as a
+    grayscale PNG with a roman-phot style title. One asinh stretch
+    (median - LOW_SIGMA, median + GAIN_SIGMA['gray'] rms) pooled over the
+    SCAs. `save_png` is a path (absolute or relative to the output dir) or
+    None for {exp_label}_gray_mosaic.png / _gray_scaNN.png."""
+    scas = [sca] if sca is not None else ALL_SCAS
+    exp, missions, _ = _resolve_exposure(spec)
+    _log_filenames(exp, scas, tag=f'gray exp={int(exp.exposure)} '
+                                  f'filter={exp.optical_element}')
+    data, unit = _stream_sca_data(exp, missions, scas, workers)
+    if not data:
+        raise RuntimeError('--gray: no SCA data streamed')
+    exp_label, title = _gray_title(exp, sca)
+
+    if out_dir:
+        out_dir = os.path.abspath(out_dir)
+    else:
+        prog = spec.get('program')
+        sub = f'{exp_label}_gray'
+        out_dir = _default_out_dir(
+            os.path.join(f'{int(prog):05d}', sub) if prog is not None
+            else sub, config)
+    os.makedirs(out_dir, exist_ok=True)
+    auto = (f'{exp_label}_gray_sca{sca:02d}.png' if sca is not None
+            else f'{exp_label}_gray_mosaic.png')
+    png_path = _resolve_png_path(save_png or _AUTO_PNG, out_dir, auto)
+
+    lo, hi = _stretch_per_channel({'gray': list(data.values())})['gray']
+    if sca is not None:
+        _gray_sca_png(data[sca], lo, hi, png_path, png_bin=png_bin,
+                      title=title, unit=unit)
+    else:
+        _gray_focal_plane_png(data, lo, hi, png_path, decimate=png_bin,
+                              title=title, unit=unit)
+    print(f'[rgb] gray done: {png_path}', file=sys.stderr)
+    return png_path
+
+
 # Sentinel for `--save-png` given without a path: main() substitutes a
 # mode-specific default filename inside --out-dir.
 _AUTO_PNG = '__auto__'
+
+
+def _resolve_png_path(p, base, auto_name):
+    """None -> None; the --save-png sentinel -> auto_name in base;
+    relative -> under base; absolute unchanged. Creates the parent."""
+    if p is None:
+        return None
+    if p == _AUTO_PNG:
+        p = auto_name
+    path = p if os.path.isabs(p) else os.path.join(base, p)
+    os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+    return path
 
 
 def main():
@@ -929,8 +1247,10 @@ def main():
                          'aligned FITS, and loads one WCS-stitched RGB frame '
                          'into DS9 (unless --no-ds9). Add --save-png and/or '
                          '--save-fits for stitched file output.')
-    ap.add_argument('--workers', type=int, default=8,
-                    help='Concurrent SCA streams per filter (default 8).')
+    ap.add_argument('--workers', type=int, default=None,
+                    help='Concurrent SCA streams per filter (default 8; 4 '
+                         'with --gray, which holds one full datamodel per '
+                         'stream).')
     ap.add_argument('--program', type=int, default=None,
                     help='Global program ID inherited by all three layers '
                          '(override per-layer via the spec).')
@@ -954,6 +1274,19 @@ def main():
                     help='Global exposure number inherited by all three layers '
                          '(override per-layer via the spec). Required when '
                          '--filters is used.')
+    ap.add_argument('--gray', default=None, metavar='FILTER|SPEC',
+                    help='Grayscale mode: one exposure in one filter as a '
+                         'full-resolution grayscale PNG titled like '
+                         'roman-phot\'s image mosaics (visit, exposure, '
+                         'filter, RA/DEC, start, ecl/gal l/b, pitch/roll). '
+                         'A bare filter name (F062) uses --exposure; or '
+                         'give a spec, e.g. filter=F062,exposure=4. With '
+                         '--mosaic the 18 SCAs are tiled in the WFI '
+                         'focal-plane layout; with --sca N one SCA. '
+                         '--png-bin defaults to 1 here in both modes; '
+                         '--save-png PATH sets the file name. PNG only: no '
+                         'FITS, no DS9. Mutually exclusive with '
+                         '--filters/--blue/--green/--red.')
     ap.add_argument('--red', default=None,
                     help='Red-layer spec, e.g. '
                          'observation=9,exposure=2  or  filter=F184,exposure=2')
@@ -1006,6 +1339,42 @@ def main():
                          'run warns and exits cleanly anyway.')
     args = ap.parse_args()
 
+    if args.gray is not None:
+        if args.filters or args.blue or args.green or args.red:
+            ap.error('--gray is mutually exclusive with '
+                     '--filters/--blue/--green/--red')
+        for flag, on in (('--from-cache', args.from_cache),
+                         ('--save-fits', args.save_fits),
+                         ('--png-wcs', args.png_wcs)):
+            if on:
+                ap.error(f'{flag} does not apply with --gray')
+        if not args.mosaic and args.sca is None:
+            ap.error('--gray needs --sca N or --mosaic')
+        if args.png_bin is not None and args.png_bin < 1:
+            ap.error('--png-bin must be >= 1')
+        gray = args.gray.strip()
+        if '=' not in gray:
+            if args.exposure is None:
+                ap.error('--gray FILTER requires --exposure N')
+            gray = f'filter={gray},exposure={args.exposure}'
+        elif 'exposure=' not in gray and args.exposure is not None:
+            gray += f',exposure={args.exposure}'
+        spec = parse_spec(gray)
+        for k, v in (('program', args.program), ('pass_', args.pass_),
+                     ('execution_plan', args.execution_plan),
+                     ('segment', args.segment),
+                     ('observation', args.observation),
+                     ('visit', args.visit)):
+            if v is not None:
+                spec.setdefault(k, v)
+        run_gray(spec, sca=None if args.mosaic else args.sca,
+                 workers=args.workers or 4, out_dir=args.out_dir,
+                 config=args.config,
+                 save_png=None if args.save_png == _AUTO_PNG
+                 else args.save_png,
+                 png_bin=args.png_bin or 1)
+        return
+
     # --filters shorthand: synthesize --blue/--green/--red from filter names.
     if args.filters is not None:
         if args.blue or args.green or args.red:
@@ -1033,17 +1402,6 @@ def main():
             args.blue  = _inject_exposure(args.blue,  args.exposure)
             args.green = _inject_exposure(args.green, args.exposure)
             args.red   = _inject_exposure(args.red,   args.exposure)
-
-    def _resolve_png_path(p, base, auto_name):
-        """None -> None; the --save-png sentinel -> auto_name in base;
-        relative -> under base; absolute unchanged. Creates the parent."""
-        if p is None:
-            return None
-        if p == _AUTO_PNG:
-            p = auto_name
-        path = p if os.path.isabs(p) else os.path.join(base, p)
-        os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
-        return path
 
     if not args.mosaic and args.sca is None:
         ap.error('either --sca N or --mosaic is required')
@@ -1075,7 +1433,7 @@ def main():
         os.makedirs(out_dir, exist_ok=True)
         print(f'[rgb] output dir: {out_dir}', file=sys.stderr)
         run_mosaic(
-            specs, out_dir, workers=args.workers,
+            specs, out_dir, workers=args.workers or 8,
             from_cache=args.from_cache,
             save_png=_resolve_png_path(args.save_png, out_dir,
                                        'rgb_mosaic.png'),
