@@ -211,13 +211,32 @@ def write_zoo_stamps_fits(results, out_path: str, *,
     return out_path
 
 
-def read_zoo_stamps_fits(path: str):
-    """Return (catalog Table, stamps ndarray, header dict). GRID is not
-    returned — the aligned-zoo tool rebuilds a fresh grid after crossmatching."""
+def read_zoo_stamps_fits(path: str, *, indices=None, load_stamps: bool = True):
+    """Return (catalog Table, stamps ndarray, header dict). GRID is never
+    returned — the aligned-zoo tool rebuilds a fresh grid after crossmatching.
+
+    Parameters
+    ----------
+    indices : array-like of int, optional
+        If given, only these stamp rows are loaded (returned in the same
+        order). Cuts memory for large catalogs — the on-disk STAMPS cube can
+        be hundreds of MB.
+    load_stamps : bool
+        If False, skip STAMPS entirely and return None. Used for the
+        catalog-only crossmatch pass.
+    """
     from astropy.io import fits
     from astropy.table import Table
-    with fits.open(path, memmap=False) as hdul:
+    with fits.open(path, memmap=True) as hdul:
         hdr = dict(hdul['PRIMARY'].header)
         cat = Table(hdul['CATALOG'].data)
-        stamps = np.asarray(hdul['STAMPS'].data, dtype=np.float32)
+        if not load_stamps:
+            stamps = None
+        elif indices is None:
+            stamps = np.array(hdul['STAMPS'].data, dtype=np.float32)
+        else:
+            # np.take on the memmapped array pulls only the requested slices.
+            stamps = np.asarray(
+                hdul['STAMPS'].data[np.asarray(indices, int)],
+                dtype=np.float32).copy()
     return cat, stamps, hdr

@@ -445,10 +445,12 @@ def main(argv=None):
                   f'{len(field)} for field {cid + 1}', file=sys.stderr)
             return 2
         _, ref_label, ref_path = field[args.reference - 1]
-        ref_cat, ref_stamps, _ = read_zoo_stamps_fits(ref_path)
-        if args.n_objects and len(ref_cat) > args.n_objects:
-            ref_cat = ref_cat[:args.n_objects]
-            ref_stamps = ref_stamps[:args.n_objects]
+        # Reference cube: only load the top-N stamps we'll actually use.
+        ref_cat_full, _, _ = read_zoo_stamps_fits(ref_path, load_stamps=False)
+        keep = min(args.n_objects, len(ref_cat_full)) if args.n_objects else len(ref_cat_full)
+        ref_cat = ref_cat_full[:keep]
+        _, ref_stamps, _ = read_zoo_stamps_fits(
+            ref_path, indices=np.arange(keep))
         _log(f'{field_tag}: reference={ref_label} ({len(ref_cat)} anchors, '
              f'{len(field)} exposures in this field)')
 
@@ -477,15 +479,34 @@ def main(argv=None):
                 continue
             filt = _read_filter(path)
             if label == ref_label:
-                tiles = [ref_stamps[k] for k in range(len(ref_cat))]
+                # Copy so aligned[] doesn't pin ref_stamps' backing memmap.
+                tiles = [np.array(ref_stamps[k], copy=True)
+                         for k in range(len(ref_cat))]
                 n_hit = len(tiles)
             else:
-                cat, stamps, _ = read_zoo_stamps_fits(path)
+                # Two-pass: crossmatch on ra/dec only, then load just the
+                # matched stamps. Otherwise every full 300-MB cube pinned
+                # 24 exposures deep = OOM.
+                cat, _, _ = read_zoo_stamps_fits(path, load_stamps=False)
                 tgt_ra = np.asarray(cat['ra'], float)
                 tgt_dec = np.asarray(cat['dec'], float)
                 idx = _crossmatch(ref_ra, ref_dec, tgt_ra, tgt_dec,
                                    args.match_arcsec)
-                tiles = [stamps[j] if j >= 0 else None for j in idx]
+                hit_idx = idx[idx >= 0]
+                if len(hit_idx):
+                    _, sub_stamps, _ = read_zoo_stamps_fits(
+                        path, indices=hit_idx)
+                    # Map back from row-in-hit_idx to row-in-idx.
+                    hit_pos = 0
+                    tiles = []
+                    for j in idx:
+                        if j < 0:
+                            tiles.append(None)
+                        else:
+                            tiles.append(sub_stamps[hit_pos])
+                            hit_pos += 1
+                else:
+                    tiles = [None] * len(idx)
                 n_hit = int(np.sum(idx >= 0))
             _log(f'  [{local_idx}/{len(field)}] {label} ({filt}): matched '
                  f'{n_hit}/{len(ref_cat)}')
