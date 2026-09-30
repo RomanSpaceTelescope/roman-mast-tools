@@ -503,6 +503,71 @@ downloaded from the Roman Research Nexus with
 
 ---
 
+## `roman-catalog` — One Photometric Catalog per Program
+
+`roman-phot` writes catalogs per exposure. In a dithered or tiled program a
+source appears in only some exposures, and in several filters.
+`roman-catalog` cross-matches every detection on the sky and writes one row
+per source: a Roman source ID, star/galaxy class, Gaia DR3 name when there is
+one, and its flux and error in every exposure and filter.
+
+Run it on the program folder `roman-phot` wrote (`{output_root}/{program}`).
+No MAST access is needed apart from the Gaia query.
+
+```bash
+# What would be merged (no output)
+roman-catalog /data/phot/01062 --list
+
+# Everything in the program -> /data/phot/01062/catalog/
+roman-catalog /data/phot/01062
+
+# A subset: visit_id fields and filters, same N / N-M / N,M syntax as roman-mast
+roman-catalog /data/phot/01062 --execution-plan 1 --pass 1-2 --filter F106,F158
+
+# FITS or parquet instead of CSV; no Gaia query
+roman-catalog /data/phot/01062 --format parquet --no-gaia
+```
+
+**Only merge exposures with a good WCS.** A WCS error larger than the match
+radius splits each source into several. Check `gaia_recovered_frac` in the
+exposures table; the tool warns when it is low.
+
+### How it works
+
+1. **Collect** the point-source, bright-star and extended-source catalogs of
+   every finished exposure (artifacts are left out). A folder without
+   `{exp_label}_summary.csv` is an unfinished run and is skipped.
+2. **Calibrate** every flux to microjansky with the zeropoint `roman-phot`
+   used for that SCA (`zp_ab` in the summary), so exposures and filters
+   compare directly.
+3. **Match** exposure by exposure, deepest first, against the running mean
+   positions. Detections closer than `--match-radius` (0.25") are one source,
+   with at most one detection per source per exposure.
+4. **Classify**: `class` is the majority vote of the source's detections
+   (point or bright star = `star`, extended = `galaxy`, a tie = `ambiguous`).
+5. **Name** with Gaia DR3. Gaia is queried in ~0.3° cells over the footprint
+   (cached in `catalog/gaia_cache/`), moved to the program's median epoch with
+   proper motions, and matched within `--gaia-radius` (0.3"), or
+   `--gaia-radius-bright` (1") for saturated stars.
+6. **Combine** per filter: inverse-variance mean flux, its error, AB magnitude,
+   number of detections and reduced χ² (a variability / outlier flag). Bright
+   stars count only with an ePSF flux; their aperture flux is lost under the
+   saturation mask.
+
+### Outputs (in `catalog/`, prefix = 5-digit program or `--name`)
+
+| File | One row per | Contents |
+| --- | --- | --- |
+| `{prefix}_catalog.csv` | source | `roman_source_id` (e.g. `ROMAN J035453.43-495300.1`), `ra`, `dec`, `pos_rms_arcsec`, `class`, `n_det`, `n_point` / `n_bright_star` / `n_extended`, `gaia_source_id`, `gaia_name`, `gaia_sep_arcsec`, `gaia_g_mag`; per filter `{filter}_flux`, `_flux_err`, `_mag`, `_mag_err`, `_nobs`, `_chi2nu`; per exposure `{filter}_{visit_id}_{exp}_flux` and `_flux_err` |
+| `{prefix}_detections.csv` | detection | `roman_source_id`, exposure, SCA, kind, catalog id, x/y, ra/dec, separation from the mean, flux (µJy), mag, flux method |
+| `{prefix}_exposures.csv` | exposure | detection counts, median offset vs merged positions and vs Gaia (mas), `gaia_recovered_frac` (share of Gaia stars 14 < G < 20 in its coverage that it detected; ~0.85 for a good WCS) |
+
+Fluxes are in µJy; NaN means not detected **or** not covered by that
+exposure. `--format fits` is limited to 999 columns (about 450 exposures);
+use CSV or parquet beyond that.
+
+---
+
 ## `roman-metadata` — Export ASDF Metadata to CSV
 
 Streams the same exposures `roman-fits` operates on, flattens each SCA's
@@ -1125,6 +1190,7 @@ roman_fits.py       ← output layer: ASDF → FITS/DS9, SIP WCS, catalog overla
 roman_metadata.py   ← metadata CSV export
 roman_view_sca.py   ← interactive single-SCA viewer + background/photometry
 roman_phot.py       ← batch photometry across all 18 SCAs + focal-plane mosaics
+roman_catalog.py    ← per-program catalog: cross-match roman_phot outputs + Gaia names
 ```
 
 **Telemetry pipeline**
