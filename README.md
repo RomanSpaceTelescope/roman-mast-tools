@@ -462,6 +462,12 @@ Background-mosaic tuning: `--bkg-superpixel N`, `--bkg-superpixel-full N`,
 
 Concurrency: `--workers N` (default 8).
 
+### Sharing the outputs
+
+Batch outputs synced to `s3://smdc-rom-com-ops/rrn-ops/` can be searched, previewed and
+downloaded from the Roman Research Nexus with
+[`notebooks/phot_products/explore_phot_products.ipynb`](notebooks/phot_products/README.md).
+
 ---
 
 ## `roman-metadata` — Export ASDF Metadata to CSV

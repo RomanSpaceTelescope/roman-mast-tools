@@ -1,0 +1,6 @@
+# All ship with the Roman Research Nexus 2026.x kernels.
+numpy
+pandas
+matplotlib
+ipywidgets>=8
+s3fs
