@@ -224,6 +224,52 @@ def _render_zoo(tiles, ref_cat, out_path, title, ncols, tile_px):
     _log(f'wrote {out_path}')
 
 
+def _build_wcses_for_rows(cat, stamp_hw):
+    """Return one WCS per row of `cat` (or None if the row lacks WCS cols)."""
+    needed = ('crval1', 'crval2', 'cd11', 'cd12', 'cd21', 'cd22')
+    if not all(col in cat.colnames for col in needed):
+        return [None] * len(cat)
+    out = []
+    for row in cat:
+        out.append(_tile_wcs(row['crval1'], row['crval2'],
+                              row['cd11'], row['cd12'],
+                              row['cd21'], row['cd22'], stamp_hw))
+    return out
+
+
+def _tile_wcs(crval1, crval2, cd11, cd12, cd21, cd22, stamp_hw):
+    """Local tangent-plane WCS for a stamp of half-width `stamp_hw`, with
+    the source (CRVAL) at the stamp center (CRPIX = center+1 in 1-based).
+    Returns astropy.wcs.WCS or None if any input is non-finite."""
+    from astropy.wcs import WCS
+    vals = (crval1, crval2, cd11, cd12, cd21, cd22)
+    if any((v is None) or (not np.isfinite(v)) for v in vals):
+        return None
+    w = WCS(naxis=2)
+    w.wcs.ctype = ['RA---TAN', 'DEC--TAN']
+    w.wcs.crval = [float(crval1), float(crval2)]
+    # CRPIX is 1-indexed; put source at stamp center.
+    w.wcs.crpix = [stamp_hw + 1, stamp_hw + 1]
+    w.wcs.cd = [[float(cd11), float(cd12)],
+                [float(cd21), float(cd22)]]
+    return w
+
+
+def _reproject_onto(src_tile, src_wcs, dst_wcs, out_shape):
+    """Reproject `src_tile` from `src_wcs` onto `dst_wcs` grid of `out_shape`.
+    Uses reproject_interp (bilinear). Returns None if either WCS is missing
+    or reprojection fails."""
+    if src_wcs is None or dst_wcs is None:
+        return None
+    try:
+        from reproject import reproject_interp
+        arr, _ = reproject_interp((np.nan_to_num(src_tile, nan=0.0), src_wcs),
+                                   dst_wcs, shape_out=out_shape, order='bilinear')
+        return arr.astype(np.float32)
+    except Exception:
+        return None
+
+
 def _register_tile(a: np.ndarray, b: np.ndarray, max_shift: float = 3.0):
     """Sub-pixel cross-correlation registration: shift `a` so it aligns with
     `b`. Correlates the sky-subtracted tiles (peak dominated by the source),
@@ -281,7 +327,8 @@ def _register_tile(a: np.ndarray, b: np.ndarray, max_shift: float = 3.0):
 
 
 def _render_diff_zoo(tiles_a, tiles_b, ref_cat, out_path, title, ncols, tile_px,
-                      sigma_scale=5.0, register: bool = True):
+                      sigma_scale=5.0, register: bool = True,
+                      wcses_a=None, wcses_b=None, stamp_hw=None):
     """Difference zoo: (tiles_a - tiles_b) per slot, diverging colormap,
     symmetric around 0 at ±sigma_scale × robust noise from the whole diff.
     Missing tile in either → NaN slot marked with X."""
@@ -293,11 +340,22 @@ def _render_diff_zoo(tiles_a, tiles_b, ref_cat, out_path, title, ncols, tile_px,
     canvas = np.full((nrows * tile_px, ncols * tile_px), np.nan, np.float32)
     diffs = []
     shifts_applied = []
+    reprojected = 0
     for k in range(n):
         r, c = divmod(k, ncols)
         a, b = tiles_a[k], tiles_b[k]
         if a is None or b is None:
             continue
+        # WCS-driven reprojection first — handles roll and distortion. Only
+        # possible if we have both WCSes (pipeline runs with WCS columns).
+        wa = wcses_a[k] if wcses_a is not None else None
+        wb = wcses_b[k] if wcses_b is not None else None
+        if wa is not None and wb is not None:
+            # Reproject `a` onto `b`'s pixel grid at native stamp size.
+            a_native = _reproject_onto(a.astype(np.float32), wa, wb, b.shape)
+            if a_native is not None:
+                a = a_native
+                reprojected += 1
         # Resample both to the display tile size, then subtract.
         da = _resample(a.astype(np.float32), tile_px)
         db = _resample(b.astype(np.float32), tile_px)
@@ -354,6 +412,8 @@ def _render_diff_zoo(tiles_a, tiles_b, ref_cat, out_path, title, ncols, tile_px,
         ax.axhline(k * tile_px - 0.5, color='#111111', lw=0.6)
     ax.set_axis_off()
     subtitle = f'  (±{sigma_scale:.0f}σ, σ≈{rms:.3g})'
+    if wcses_a is not None and wcses_b is not None:
+        subtitle += f'; wcs-reprojected {reprojected}/{len(diffs) or 1}'
     if register and shifts_applied:
         sy = np.array([s[0] for s in shifts_applied])
         sx = np.array([s[1] for s in shifts_applied])
@@ -540,8 +600,12 @@ def main(argv=None):
         os.makedirs(png_dir, exist_ok=True)
 
         # Keep aligned tile stacks per exposure so we can diff same-filter
-        # repeats after the loop. Each entry: (label, filter, tiles).
-        aligned: list[tuple[str, str, list]] = []
+        # repeats after the loop. Each entry: (label, filter, tiles, wcses).
+        aligned: list[tuple[str, str, list, list]] = []
+        # Reference WCS per tile — built from the ref cube's catalog rows.
+        # These are the "target" WCSes when diffing later.
+        stamp_hw = int(ref_stamps.shape[1] // 2) if ref_stamps.ndim == 3 else 32
+        ref_wcses = _build_wcses_for_rows(ref_cat, stamp_hw)
 
         for local_idx, (global_idx, label, path) in enumerate(field, 1):
             if only is not None and local_idx not in only:
@@ -551,6 +615,7 @@ def main(argv=None):
                 # Copy so aligned[] doesn't pin ref_stamps' backing memmap.
                 tiles = [np.array(ref_stamps[k], copy=True)
                          for k in range(len(ref_cat))]
+                wcses = list(ref_wcses)
                 n_hit = len(tiles)
             else:
                 # Two-pass: crossmatch on ra/dec only, then load just the
@@ -565,17 +630,22 @@ def main(argv=None):
                 if len(hit_idx):
                     _, sub_stamps, _ = read_zoo_stamps_fits(
                         path, indices=hit_idx)
+                    hit_wcses = _build_wcses_for_rows(cat[hit_idx], stamp_hw)
                     # Map back from row-in-hit_idx to row-in-idx.
                     hit_pos = 0
                     tiles = []
+                    wcses = []
                     for j in idx:
                         if j < 0:
                             tiles.append(None)
+                            wcses.append(None)
                         else:
                             tiles.append(sub_stamps[hit_pos])
+                            wcses.append(hit_wcses[hit_pos])
                             hit_pos += 1
                 else:
                     tiles = [None] * len(idx)
+                    wcses = [None] * len(idx)
                 n_hit = int(np.sum(idx >= 0))
             _log(f'  [{local_idx}/{len(field)}] {label} ({filt}): matched '
                  f'{n_hit}/{len(ref_cat)}')
@@ -592,26 +662,28 @@ def main(argv=None):
                                           f'{label}_aligned_zoo.fits')
                 _write_aligned_fits(tiles, ref_cat, fits_path,
                                      ncols=ncols_eff)
-            aligned.append((label, filt, tiles))
+            aligned.append((label, filt, tiles, wcses))
 
         # Difference zoos: group by filter, subtract each later exposure
         # from the earliest in that filter.
-        by_filter: dict[str, list[tuple[str, list]]] = {}
-        for label, filt, tiles in aligned:
-            by_filter.setdefault(filt, []).append((label, tiles))
+        by_filter: dict[str, list[tuple[str, list, list]]] = {}
+        for label, filt, tiles, wcses in aligned:
+            by_filter.setdefault(filt, []).append((label, tiles, wcses))
         for filt, group in by_filter.items():
             if len(group) < 2:
                 continue
             os.makedirs(diff_dir, exist_ok=True)
-            base_label, base_tiles = group[0]
-            for tgt_label, tgt_tiles in group[1:]:
+            base_label, base_tiles, base_wcses = group[0]
+            for tgt_label, tgt_tiles, tgt_wcses in group[1:]:
                 out_name = f'{filt}_{tgt_label}_minus_{base_label}.png'
                 out_path = os.path.join(diff_dir, out_name)
                 title = (f'{field_tag} {filt} — {tgt_label} minus {base_label}')
                 _render_diff_zoo(tgt_tiles, base_tiles, ref_cat, out_path,
                                   title=title, ncols=ncols_eff,
                                   tile_px=args.tile,
-                                  register=not args.no_register)
+                                  register=not args.no_register,
+                                  wcses_a=tgt_wcses, wcses_b=base_wcses,
+                                  stamp_hw=stamp_hw)
     return 0
 
 

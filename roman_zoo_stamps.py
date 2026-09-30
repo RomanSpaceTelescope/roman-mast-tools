@@ -54,9 +54,45 @@ def _cut_stamp(image: np.ndarray, x: float, y: float, hw: int) -> Optional[np.nd
     return st
 
 
+def _local_linear_wcs(wcs_obj, x: float, y: float):
+    """Evaluate a linear tangent-plane WCS at (x, y) matching the full SIP
+    WCS locally. Returns (crval1, crval2, cd11, cd12, cd21, cd22). The CRPIX
+    stays at the source pixel by convention — the caller sets CRPIX = (x, y).
+    For 65-px stamps at 0.11″/px, this drops <0.05 px of SIP distortion
+    across the stamp — enough for image differencing."""
+    if wcs_obj is None:
+        return (np.nan,) * 6
+    try:
+        # RA, Dec at (x, y). Use SIP-aware WCS so we anchor at the true sky
+        # position, then read the local Jacobian.
+        sky = wcs_obj.pixel_to_world(x, y)
+        ra0 = float(sky.ra.deg); dec0 = float(sky.dec.deg)
+        # Finite-difference the Jacobian at the source pixel (1-px step).
+        s_xp = wcs_obj.pixel_to_world(x + 1, y)
+        s_yp = wcs_obj.pixel_to_world(x, y + 1)
+        # ΔRA scaled by cos(Dec) so units are consistent (degrees on sky).
+        cosd = np.cos(np.deg2rad(dec0))
+        cd11 = (float(s_xp.ra.deg) - ra0) * cosd
+        cd21 = float(s_xp.dec.deg) - dec0
+        cd12 = (float(s_yp.ra.deg) - ra0) * cosd
+        cd22 = float(s_yp.dec.deg) - dec0
+        return ra0, dec0, cd11, cd12, cd21, cd22
+    except Exception:
+        return (np.nan,) * 6
+
+
 def _collect_sources(results, include_flagged: bool):
     """Flatten per-SCA extended catalogs into one list, sorted brightest
     first by mag_ab (kron flux breaks ties). Returns a list of dicts."""
+    from astropy.wcs import WCS
+    # Build one WCS object per SCA once; reuse for every source on that SCA.
+    wcs_by_sca = {}
+    for r in results:
+        wh = r.get('wcs_hdr')
+        try:
+            wcs_by_sca[int(r['sca'])] = WCS(wh) if wh is not None else None
+        except Exception:
+            wcs_by_sca[int(r['sca'])] = None
     rows = []
     for r in results:
         img = r.get('full_image')
@@ -79,17 +115,22 @@ def _collect_sources(results, include_flagged: bool):
         ys = np.asarray(ext['y_centroid'], float)
         flags = (np.asarray(ext['ext_flag']).astype(str) if 'ext_flag' in cols
                  else np.array([''] * n))
+        wcs_obj = wcs_by_sca.get(int(r['sca']))
         for i in range(n):
             if not (np.isfinite(xs[i]) and np.isfinite(ys[i])):
                 continue
             if not include_flagged and flags[i] in ('edge', 'multi'):
                 continue
+            crval1, crval2, cd11, cd12, cd21, cd22 = _local_linear_wcs(
+                wcs_obj, xs[i], ys[i])
             rows.append(dict(
                 sca=int(r['sca']), x=float(xs[i]), y=float(ys[i]),
                 ra=float(ra[i]), dec=float(dec[i]),
                 mag=float(mag[i]), flux=float(flux[i]),
                 a=float(a[i]), b=float(b[i]), theta=float(th[i]),
                 score=float(score[i]), flag=str(flags[i]),
+                crval1=crval1, crval2=crval2,
+                cd11=cd11, cd12=cd12, cd21=cd21, cd22=cd22,
                 _img=img,   # kept for stamp cutting; stripped before return
             ))
     rows.sort(key=lambda d: (
@@ -185,6 +226,15 @@ def write_zoo_stamps_fits(results, out_path: str, *,
         'orientation': np.array([r['theta'] for r in rows], np.float64),
         'ext_score':   np.array([r['score'] for r in rows], np.float64),
         'ext_flag':    np.array([r['flag'] for r in rows]),
+        # Local linear WCS at the source pixel — enough to reproject a 65-px
+        # stamp onto another exposure's grid (SIP contribution is <0.05 px
+        # across the stamp). CRPIX is the source pixel; store x,y for that.
+        'crval1':      np.array([r['crval1'] for r in rows], np.float64),
+        'crval2':      np.array([r['crval2'] for r in rows], np.float64),
+        'cd11':        np.array([r['cd11']  for r in rows], np.float64),
+        'cd12':        np.array([r['cd12']  for r in rows], np.float64),
+        'cd21':        np.array([r['cd21']  for r in rows], np.float64),
+        'cd22':        np.array([r['cd22']  for r in rows], np.float64),
         'grid_row':    grid_row,
         'grid_col':    grid_col,
     })
