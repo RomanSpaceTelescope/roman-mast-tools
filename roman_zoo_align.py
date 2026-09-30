@@ -224,8 +224,64 @@ def _render_zoo(tiles, ref_cat, out_path, title, ncols, tile_px):
     _log(f'wrote {out_path}')
 
 
+def _register_tile(a: np.ndarray, b: np.ndarray, max_shift: float = 3.0):
+    """Sub-pixel cross-correlation registration: shift `a` so it aligns with
+    `b`. Correlates the sky-subtracted tiles (peak dominated by the source),
+    fits a parabola around the peak for sub-pixel accuracy, then applies a
+    bilinear shift. Returns the shifted `a` and (dy, dx) applied.
+    Falls back to `a` unchanged if the correlation is degenerate."""
+    from scipy.ndimage import shift as ndshift
+    from scipy.signal import fftconvolve
+
+    a = np.asarray(a, np.float32)
+    b = np.asarray(b, np.float32)
+    if a.shape != b.shape:
+        return a, (0.0, 0.0)
+
+    # Sky-subtract each tile using the border median so the correlation
+    # peak isn't dominated by DC offsets.
+    def _sky_sub(v):
+        border = np.concatenate([v[:3].ravel(), v[-3:].ravel(),
+                                  v[:, :3].ravel(), v[:, -3:].ravel()])
+        return v - np.nanmedian(border)
+
+    a0 = np.nan_to_num(_sky_sub(a), nan=0.0)
+    b0 = np.nan_to_num(_sky_sub(b), nan=0.0)
+    # Downweight the borders so cross-correlation isn't biased by edges.
+    ny, nx = a.shape
+    yy, xx = np.mgrid[:ny, :nx]
+    cy, cx = (ny - 1) / 2, (nx - 1) / 2
+    r = np.hypot(yy - cy, xx - cx)
+    w = np.clip(1.0 - r / (0.45 * min(ny, nx)), 0.0, 1.0)
+    a0 *= w; b0 *= w
+    if not (np.any(a0) and np.any(b0)):
+        return a, (0.0, 0.0)
+
+    corr = fftconvolve(b0, a0[::-1, ::-1], mode='same')
+    py, px = np.unravel_index(np.argmax(corr), corr.shape)
+    # Parabolic refinement in 3-pixel neighborhood; skip if on edge.
+    dy = dx = 0.0
+    if 1 <= py <= corr.shape[0] - 2 and 1 <= px <= corr.shape[1] - 2:
+        cy0 = corr[py, px]
+        d2y = corr[py + 1, px] - 2 * cy0 + corr[py - 1, px]
+        d2x = corr[py, px + 1] - 2 * cy0 + corr[py, px - 1]
+        if d2y != 0:
+            dy = 0.5 * (corr[py - 1, px] - corr[py + 1, px]) / d2y
+        if d2x != 0:
+            dx = 0.5 * (corr[py, px - 1] - corr[py, px + 1]) / d2x
+    # Integer offset of correlation peak from center of the tile:
+    sy = (py + dy) - (a.shape[0] - 1) / 2
+    sx = (px + dx) - (a.shape[1] - 1) / 2
+    # Clip outrageous shifts (bad match) to avoid ripping the tile apart.
+    if abs(sy) > max_shift or abs(sx) > max_shift or not np.isfinite(sy + sx):
+        return a, (0.0, 0.0)
+    shifted = ndshift(np.nan_to_num(a, nan=0.0), shift=(-sy, -sx), order=1,
+                      mode='constant', cval=0.0)
+    return shifted.astype(np.float32), (float(sy), float(sx))
+
+
 def _render_diff_zoo(tiles_a, tiles_b, ref_cat, out_path, title, ncols, tile_px,
-                      sigma_scale=5.0):
+                      sigma_scale=5.0, register: bool = True):
     """Difference zoo: (tiles_a - tiles_b) per slot, diverging colormap,
     symmetric around 0 at ±sigma_scale × robust noise from the whole diff.
     Missing tile in either → NaN slot marked with X."""
@@ -236,6 +292,7 @@ def _render_diff_zoo(tiles_a, tiles_b, ref_cat, out_path, title, ncols, tile_px,
     nrows = int(np.ceil(n / ncols))
     canvas = np.full((nrows * tile_px, ncols * tile_px), np.nan, np.float32)
     diffs = []
+    shifts_applied = []
     for k in range(n):
         r, c = divmod(k, ncols)
         a, b = tiles_a[k], tiles_b[k]
@@ -254,6 +311,9 @@ def _render_diff_zoo(tiles_a, tiles_b, ref_cat, out_path, title, ncols, tile_px,
                 da = aa - sky
             else:
                 db = aa - sky
+        if register:
+            da, shift = _register_tile(da, db)
+            shifts_applied.append(shift)
         d = da - db
         diffs.append(d)
         canvas[(nrows - 1 - r) * tile_px:(nrows - r) * tile_px,
@@ -293,8 +353,14 @@ def _render_diff_zoo(tiles_a, tiles_b, ref_cat, out_path, title, ncols, tile_px,
     for k in range(1, nrows):
         ax.axhline(k * tile_px - 0.5, color='#111111', lw=0.6)
     ax.set_axis_off()
-    ax.set_title(title + f'  (±{sigma_scale:.0f}σ, σ≈{rms:.3g})',
-                 color='white', fontsize=8)
+    subtitle = f'  (±{sigma_scale:.0f}σ, σ≈{rms:.3g})'
+    if register and shifts_applied:
+        sy = np.array([s[0] for s in shifts_applied])
+        sx = np.array([s[1] for s in shifts_applied])
+        subtitle += (f'; xcorr shift median (dy,dx)=({np.median(sy):+.2f},'
+                     f'{np.median(sx):+.2f}) px, |Δ| p95='
+                     f'{np.percentile(np.hypot(sy, sx), 95):.2f} px')
+    ax.set_title(title + subtitle, color='white', fontsize=8)
     import datetime
     ax.text(1.0, -0.004,
             f'{datetime.date.today().isoformat()}  roman-zoo-align diff',
@@ -390,6 +456,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument('--save-fits', action='store_true',
                    help='Also write per-exposure aligned FITS (DS9 cube + '
                         'GRID image). Off by default; PNG is always written.')
+    p.add_argument('--no-register', action='store_true',
+                   help='Skip sub-pixel cross-correlation registration '
+                        'before differencing (diagnostic).')
     return p
 
 
@@ -541,7 +610,8 @@ def main(argv=None):
                 title = (f'{field_tag} {filt} — {tgt_label} minus {base_label}')
                 _render_diff_zoo(tgt_tiles, base_tiles, ref_cat, out_path,
                                   title=title, ncols=ncols_eff,
-                                  tile_px=args.tile)
+                                  tile_px=args.tile,
+                                  register=not args.no_register)
     return 0
 
 
