@@ -108,6 +108,16 @@ def _cluster_fields(labels: list[str], ras: list[float], decs: list[float],
     return out
 
 
+def _read_filter(path: str) -> str:
+    """Return the exposure filter recorded in a stamps FITS PRIMARY."""
+    from astropy.io import fits
+    try:
+        with fits.open(path, memmap=True) as hdul:
+            return str(hdul['PRIMARY'].header.get('FILTER', 'UNKNOWN'))
+    except Exception:
+        return 'UNKNOWN'
+
+
 def _sort_by_mjd(entries):
     """Order (label, path) by MJDSTART, falling back to label."""
     from astropy.io import fits
@@ -206,6 +216,88 @@ def _render_zoo(tiles, ref_cat, out_path, title, ncols, tile_px):
     import datetime
     ax.text(1.0, -0.004,
             f'{datetime.date.today().isoformat()}  roman-zoo-align',
+            transform=ax.transAxes, ha='right', va='top', fontsize=5,
+            color='#888888', family='monospace')
+    fig.savefig(out_path, dpi=150, facecolor=fig.get_facecolor(),
+                bbox_inches='tight', pad_inches=0.05)
+    plt.close(fig)
+    _log(f'wrote {out_path}')
+
+
+def _render_diff_zoo(tiles_a, tiles_b, ref_cat, out_path, title, ncols, tile_px,
+                      sigma_scale=5.0):
+    """Difference zoo: (tiles_a - tiles_b) per slot, diverging colormap,
+    symmetric around 0 at ±sigma_scale × robust noise from the whole diff.
+    Missing tile in either → NaN slot marked with X."""
+    import matplotlib.pyplot as plt
+
+    plt.rcParams['font.family'] = 'serif'
+    n = min(len(tiles_a), len(tiles_b))
+    nrows = int(np.ceil(n / ncols))
+    canvas = np.full((nrows * tile_px, ncols * tile_px), np.nan, np.float32)
+    diffs = []
+    for k in range(n):
+        r, c = divmod(k, ncols)
+        a, b = tiles_a[k], tiles_b[k]
+        if a is None or b is None:
+            continue
+        # Resample both to the display tile size, then subtract.
+        da = _resample(a.astype(np.float32), tile_px)
+        db = _resample(b.astype(np.float32), tile_px)
+        # Border-median sky subtraction on each tile before diff — cancels
+        # any residual bg drift so the diff shows source variability.
+        for m, aa in ((0, da), (1, db)):
+            border = np.concatenate([aa[:3].ravel(), aa[-3:].ravel(),
+                                      aa[:, :3].ravel(), aa[:, -3:].ravel()])
+            sky = np.nanmedian(border)
+            if m == 0:
+                da = aa - sky
+            else:
+                db = aa - sky
+        d = da - db
+        diffs.append(d)
+        canvas[(nrows - 1 - r) * tile_px:(nrows - r) * tile_px,
+               c * tile_px:(c + 1) * tile_px] = d
+
+    if diffs:
+        pool = np.concatenate([x.ravel() for x in diffs])
+        pool = pool[np.isfinite(pool)]
+        rms = 1.4826 * np.nanmedian(np.abs(pool - np.nanmedian(pool))) or 1e-6
+    else:
+        rms = 1.0
+    vlim = sigma_scale * rms
+
+    fig_w = ncols * 0.8
+    fig, ax = plt.subplots(figsize=(fig_w, fig_w * nrows / ncols + 0.6),
+                            facecolor='#111111')
+    ax.imshow(canvas, origin='lower', cmap='RdBu_r', vmin=-vlim, vmax=vlim,
+              interpolation='nearest')
+    for k in range(n):
+        r, c = divmod(k, ncols)
+        if tiles_a[k] is None or tiles_b[k] is None:
+            ax.plot([c * tile_px + 4, (c + 1) * tile_px - 4],
+                    [(nrows - 1 - r) * tile_px + 4, (nrows - r) * tile_px - 4],
+                    color='#555555', lw=0.4)
+            ax.plot([c * tile_px + 4, (c + 1) * tile_px - 4],
+                    [(nrows - r) * tile_px - 4, (nrows - 1 - r) * tile_px + 4],
+                    color='#555555', lw=0.4)
+        mag = float(ref_cat['mag_ab'][k]) if k < len(ref_cat) else float('nan')
+        lab = f"{k + 1}"
+        if np.isfinite(mag):
+            lab += f"  {mag:.1f}"
+        ax.text(c * tile_px + 2, (nrows - 1 - r) * tile_px + 2, lab,
+                color='black', fontsize=4.5, va='bottom', ha='left',
+                family='monospace')
+    for k in range(1, ncols):
+        ax.axvline(k * tile_px - 0.5, color='#111111', lw=0.6)
+    for k in range(1, nrows):
+        ax.axhline(k * tile_px - 0.5, color='#111111', lw=0.6)
+    ax.set_axis_off()
+    ax.set_title(title + f'  (±{sigma_scale:.0f}σ, σ≈{rms:.3g})',
+                 color='white', fontsize=8)
+    import datetime
+    ax.text(1.0, -0.004,
+            f'{datetime.date.today().isoformat()}  roman-zoo-align diff',
             transform=ax.transAxes, ha='right', va='top', fontsize=5,
             color='#888888', family='monospace')
     fig.savefig(out_path, dpi=150, facecolor=fig.get_facecolor(),
@@ -363,9 +455,27 @@ def main(argv=None):
         ref_ra = np.asarray(ref_cat['ra'], float)
         ref_dec = np.asarray(ref_cat['dec'], float)
 
+        # Aspect-driven ncols: for a grid of square tiles, ncols/nrows
+        # ≈ aspect and ncols*nrows ≥ N → ncols = ceil(sqrt(N * aspect)).
+        n_src = len(ref_cat)
+        if args.ncols is not None:
+            ncols_eff = max(1, args.ncols)
+        else:
+            ncols_eff = max(1, int(np.ceil(np.sqrt(max(n_src, 1) * args.aspect))))
+
+        png_dir = os.path.join(out_dir, field_tag, 'png')
+        fits_dir = os.path.join(out_dir, field_tag, 'fits')
+        diff_dir = os.path.join(out_dir, field_tag, 'diff')
+        os.makedirs(png_dir, exist_ok=True)
+
+        # Keep aligned tile stacks per exposure so we can diff same-filter
+        # repeats after the loop. Each entry: (label, filter, tiles).
+        aligned: list[tuple[str, str, list]] = []
+
         for local_idx, (global_idx, label, path) in enumerate(field, 1):
             if only is not None and local_idx not in only:
                 continue
+            filt = _read_filter(path)
             if label == ref_label:
                 tiles = [ref_stamps[k] for k in range(len(ref_cat))]
                 n_hit = len(tiles)
@@ -377,22 +487,12 @@ def main(argv=None):
                                    args.match_arcsec)
                 tiles = [stamps[j] if j >= 0 else None for j in idx]
                 n_hit = int(np.sum(idx >= 0))
-            _log(f'  [{local_idx}/{len(field)}] {label}: matched '
+            _log(f'  [{local_idx}/{len(field)}] {label} ({filt}): matched '
                  f'{n_hit}/{len(ref_cat)}')
 
             title = (f'{label} — {field_tag} aligned zoo of top-'
                      f'{len(ref_cat)} sources from {ref_label} (reference); '
                      f'{n_hit} matched @ {args.match_arcsec:.2f}"')
-            # Aspect-driven ncols: for a grid of square tiles, ncols/nrows
-            # ≈ aspect and ncols*nrows ≥ N → ncols = ceil(sqrt(N * aspect)).
-            n_src = len(ref_cat)
-            if args.ncols is not None:
-                ncols_eff = max(1, args.ncols)
-            else:
-                ncols_eff = max(1, int(np.ceil(np.sqrt(max(n_src, 1) * args.aspect))))
-            png_dir = os.path.join(out_dir, field_tag, 'png')
-            fits_dir = os.path.join(out_dir, field_tag, 'fits')
-            os.makedirs(png_dir, exist_ok=True)
             png_path = os.path.join(png_dir, f'{label}_aligned_zoo.png')
             _render_zoo(tiles, ref_cat, png_path, title=title,
                          ncols=ncols_eff, tile_px=args.tile)
@@ -402,6 +502,25 @@ def main(argv=None):
                                           f'{label}_aligned_zoo.fits')
                 _write_aligned_fits(tiles, ref_cat, fits_path,
                                      ncols=ncols_eff)
+            aligned.append((label, filt, tiles))
+
+        # Difference zoos: group by filter, subtract each later exposure
+        # from the earliest in that filter.
+        by_filter: dict[str, list[tuple[str, list]]] = {}
+        for label, filt, tiles in aligned:
+            by_filter.setdefault(filt, []).append((label, tiles))
+        for filt, group in by_filter.items():
+            if len(group) < 2:
+                continue
+            os.makedirs(diff_dir, exist_ok=True)
+            base_label, base_tiles = group[0]
+            for tgt_label, tgt_tiles in group[1:]:
+                out_name = f'{filt}_{tgt_label}_minus_{base_label}.png'
+                out_path = os.path.join(diff_dir, out_name)
+                title = (f'{field_tag} {filt} — {tgt_label} minus {base_label}')
+                _render_diff_zoo(tgt_tiles, base_tiles, ref_cat, out_path,
+                                  title=title, ncols=ncols_eff,
+                                  tile_px=args.tile)
     return 0
 
 
