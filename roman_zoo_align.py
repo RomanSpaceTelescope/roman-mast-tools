@@ -24,6 +24,8 @@ from roman_zoo_stamps import read_zoo_stamps_fits
 
 _DEFAULT_NEXUS = '/home/mrizzo/roman-mast-tools/s3-nexus'
 _MATCH_ARCSEC = 0.3      # crossmatch tolerance
+_FIELD_SPLIT_DEG = 0.35   # pointings farther apart than this go to separate fields
+                          # (WFI FOV ~0.28° per side — no overlap beyond ~0.35°)
 
 
 def _log(msg):
@@ -42,6 +44,67 @@ def _discover_stamp_files(prog_dir: str) -> list[tuple[str, str]]:
     for path in paths:
         label = os.path.basename(path).replace('_zoo_stamps.fits', '')
         out.append((label, path))
+    return out
+
+
+def _read_pointing(prog_dir: str, label: str) -> tuple[float, float]:
+    """Return (ra_deg, dec_deg) for an exposure from its metadata.csv;
+    (nan, nan) if unavailable."""
+    path = os.path.join(prog_dir, 'exposures', label, f'{label}_metadata.csv')
+    if not os.path.exists(path):
+        return float('nan'), float('nan')
+    try:
+        import csv
+        with open(path) as f:
+            reader = csv.DictReader(f)
+            row = next(reader, None)
+        if not row:
+            return float('nan'), float('nan')
+        return float(row.get('ra_deg', 'nan')), float(row.get('dec_deg', 'nan'))
+    except Exception:
+        return float('nan'), float('nan')
+
+
+def _cluster_fields(labels: list[str], ras: list[float], decs: list[float],
+                     split_deg: float) -> list[int]:
+    """Greedy single-link clustering on the sphere. Any two exposures within
+    `split_deg` (great-circle) go in the same cluster. Returns a cluster id
+    per exposure (0-based, ordered by first appearance)."""
+    from astropy.coordinates import SkyCoord
+    import astropy.units as u
+    n = len(labels)
+    coords = SkyCoord(np.asarray(ras) * u.deg, np.asarray(decs) * u.deg)
+    parent = list(range(n))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(i, j):
+        ri, rj = find(i), find(j)
+        if ri != rj:
+            parent[rj] = ri
+
+    for i in range(n):
+        if not np.isfinite(ras[i]) or not np.isfinite(decs[i]):
+            continue
+        for j in range(i + 1, n):
+            if not np.isfinite(ras[j]) or not np.isfinite(decs[j]):
+                continue
+            sep = coords[i].separation(coords[j]).deg
+            if sep <= split_deg:
+                union(i, j)
+
+    # Assign cluster ids in order of first appearance of each root.
+    order: dict[int, int] = {}
+    out = []
+    for i in range(n):
+        root = find(i)
+        if root not in order:
+            order[root] = len(order)
+        out.append(order[root])
     return out
 
 
@@ -210,15 +273,24 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument('--ncols', type=int, default=20,
                    help='Zoo grid columns (default 20).')
     p.add_argument('--reference', type=int, default=1,
-                   help='1-based index (by MJDSTART) of the reference exposure.')
+                   help='1-based index (by MJDSTART, within each field) of the '
+                        'reference exposure. Applied per field.')
     p.add_argument('--tile', type=int, default=64,
                    help='Output tile pixel size after resampling (default 64).')
     p.add_argument('--match-arcsec', type=float, default=_MATCH_ARCSEC,
                    help=f'Crossmatch radius in arcsec (default {_MATCH_ARCSEC}).')
+    p.add_argument('--field-split-deg', type=float, default=_FIELD_SPLIT_DEG,
+                   help=f'Split exposures into separate fields when the '
+                        f'pointing gap exceeds this (default '
+                        f'{_FIELD_SPLIT_DEG}°, roughly WFI FOV).')
+    p.add_argument('--field', type=str, default=None,
+                   help='Comma-separated 1-based field indices to process '
+                        '(default all).')
     p.add_argument('--only', type=str, default=None,
-                   help='Comma-separated 1-based exposure indices to render (default all).')
+                   help='Comma-separated 1-based exposure indices (within a '
+                        'field) to render (default all).')
     p.add_argument('--list', action='store_true',
-                   help='Print available exposures then exit.')
+                   help='Print exposures with field assignments then exit.')
     p.add_argument('--no-fits', action='store_true',
                    help='Skip writing per-exposure aligned FITS (only PNG).')
     return p
@@ -233,23 +305,28 @@ def main(argv=None):
               f'Run roman-phot first.', file=sys.stderr)
         return 1
     entries = _sort_by_mjd(entries)
-    _log(f'{len(entries)} exposures with stamp FITS')
-    for i, (label, path) in enumerate(entries, 1):
-        print(f'  [{i:3d}] {label}   ({os.path.basename(path)})')
+    labels = [e[0] for e in entries]
+    ras = [_read_pointing(prog_dir, lab)[0] for lab in labels]
+    decs = [_read_pointing(prog_dir, lab)[1] for lab in labels]
+    cluster_ids = _cluster_fields(labels, ras, decs, args.field_split_deg)
+    n_fields = max(cluster_ids) + 1 if cluster_ids else 0
+    _log(f'{len(entries)} exposures split into {n_fields} field(s) '
+         f'(split={args.field_split_deg}°)')
+    # Group entries by field, preserving MJD order within each.
+    by_field: dict[int, list[tuple[int, str, str]]] = {}
+    for i, ((label, path), cid) in enumerate(zip(entries, cluster_ids), 1):
+        by_field.setdefault(cid, []).append((i, label, path))
+    for cid in sorted(by_field):
+        field_ras = [ras[i - 1] for i, _, _ in by_field[cid]]
+        field_decs = [decs[i - 1] for i, _, _ in by_field[cid]]
+        cra = float(np.nanmean(field_ras)) if field_ras else float('nan')
+        cdec = float(np.nanmean(field_decs)) if field_decs else float('nan')
+        print(f'  field {cid + 1}/{n_fields}: {len(by_field[cid])} exposures, '
+              f'center ({cra:.3f}, {cdec:.3f})')
+        for i, label, path in by_field[cid]:
+            print(f'    [{i:3d}] {label}   ({os.path.basename(path)})')
     if args.list:
         return 0
-
-    if args.reference < 1 or args.reference > len(entries):
-        print(f'ERROR: --reference {args.reference} out of range 1..{len(entries)}',
-              file=sys.stderr)
-        return 2
-
-    ref_label, ref_path = entries[args.reference - 1]
-    ref_cat, ref_stamps, ref_hdr = read_zoo_stamps_fits(ref_path)
-    if args.n_objects and len(ref_cat) > args.n_objects:
-        ref_cat = ref_cat[:args.n_objects]
-        ref_stamps = ref_stamps[:args.n_objects]
-    _log(f'reference: {ref_label}  ({len(ref_cat)} anchors)')
 
     out_dir = os.path.join(prog_dir, 'analysis', 'zoos')
     os.makedirs(out_dir, exist_ok=True)
@@ -257,35 +334,59 @@ def main(argv=None):
     only = None
     if args.only:
         only = set(int(x) for x in args.only.split(',') if x.strip())
+    wanted_fields = None
+    if args.field:
+        wanted_fields = set(int(x) - 1 for x in args.field.split(',') if x.strip())
 
-    ref_ra = np.asarray(ref_cat['ra'], float)
-    ref_dec = np.asarray(ref_cat['dec'], float)
-
-    for i, (label, path) in enumerate(entries, 1):
-        if only is not None and i not in only:
+    for cid in sorted(by_field):
+        if wanted_fields is not None and cid not in wanted_fields:
             continue
-        if label == ref_label:
-            tiles = [ref_stamps[k] for k in range(len(ref_cat))]
-            n_hit = len(tiles)
-        else:
-            cat, stamps, _ = read_zoo_stamps_fits(path)
-            tgt_ra = np.asarray(cat['ra'], float)
-            tgt_dec = np.asarray(cat['dec'], float)
-            idx = _crossmatch(ref_ra, ref_dec, tgt_ra, tgt_dec, args.match_arcsec)
-            tiles = [stamps[j] if j >= 0 else None for j in idx]
-            n_hit = int(np.sum(idx >= 0))
-        _log(f'[{i}/{len(entries)}] {label}: matched {n_hit}/{len(ref_cat)}')
+        field = by_field[cid]
+        field_tag = f'field{cid + 1:02d}'
+        if args.reference < 1 or args.reference > len(field):
+            print(f'ERROR: --reference {args.reference} out of range 1..'
+                  f'{len(field)} for field {cid + 1}', file=sys.stderr)
+            return 2
+        _, ref_label, ref_path = field[args.reference - 1]
+        ref_cat, ref_stamps, _ = read_zoo_stamps_fits(ref_path)
+        if args.n_objects and len(ref_cat) > args.n_objects:
+            ref_cat = ref_cat[:args.n_objects]
+            ref_stamps = ref_stamps[:args.n_objects]
+        _log(f'{field_tag}: reference={ref_label} ({len(ref_cat)} anchors, '
+             f'{len(field)} exposures in this field)')
 
-        title = (f'{label} — aligned zoo of top-{len(ref_cat)} extended '
-                 f'sources from {ref_label} (reference); {n_hit} matched '
-                 f'@ {args.match_arcsec:.2f}"')
-        _render_zoo(tiles, ref_cat,
-                     os.path.join(out_dir, f'{label}_aligned_zoo.png'),
-                     title=title, ncols=args.ncols, tile_px=args.tile)
-        if not args.no_fits:
-            _write_aligned_fits(tiles, ref_cat,
-                                 os.path.join(out_dir, f'{label}_aligned_zoo.fits'),
-                                 ncols=args.ncols)
+        ref_ra = np.asarray(ref_cat['ra'], float)
+        ref_dec = np.asarray(ref_cat['dec'], float)
+
+        for local_idx, (global_idx, label, path) in enumerate(field, 1):
+            if only is not None and local_idx not in only:
+                continue
+            if label == ref_label:
+                tiles = [ref_stamps[k] for k in range(len(ref_cat))]
+                n_hit = len(tiles)
+            else:
+                cat, stamps, _ = read_zoo_stamps_fits(path)
+                tgt_ra = np.asarray(cat['ra'], float)
+                tgt_dec = np.asarray(cat['dec'], float)
+                idx = _crossmatch(ref_ra, ref_dec, tgt_ra, tgt_dec,
+                                   args.match_arcsec)
+                tiles = [stamps[j] if j >= 0 else None for j in idx]
+                n_hit = int(np.sum(idx >= 0))
+            _log(f'  [{local_idx}/{len(field)}] {label}: matched '
+                 f'{n_hit}/{len(ref_cat)}')
+
+            title = (f'{label} — {field_tag} aligned zoo of top-'
+                     f'{len(ref_cat)} sources from {ref_label} (reference); '
+                     f'{n_hit} matched @ {args.match_arcsec:.2f}"')
+            png_path = os.path.join(out_dir,
+                                     f'{field_tag}_{label}_aligned_zoo.png')
+            _render_zoo(tiles, ref_cat, png_path, title=title,
+                         ncols=args.ncols, tile_px=args.tile)
+            if not args.no_fits:
+                fits_path = os.path.join(
+                    out_dir, f'{field_tag}_{label}_aligned_zoo.fits')
+                _write_aligned_fits(tiles, ref_cat, fits_path,
+                                     ncols=args.ncols)
     return 0
 
 
