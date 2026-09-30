@@ -566,6 +566,79 @@ Fluxes are in µJy; NaN means not detected **or** not covered by that
 exposure. `--format fits` is limited to 999 columns (about 450 exposures);
 use CSV or parquet beyond that.
 
+## `roman-ext-vet` — Flag Extended-Source Artifacts Across Exposures
+
+`roman-phot` finds extended sources one exposure at a time, so detector
+features, persistence and cosmic-ray debris can pass as galaxies. `roman-ext-vet`
+checks every extended detection of a program against the program's other
+exposures, using only the roman-phot catalogs on disk (no MAST streaming):
+
+| Verdict | Meaning |
+| --- | --- |
+| `detector` | The same SCA pixel (≤ 0.3 px) has an extended source in ≥ 3 exposures at ≥ 2 different sky positions, equally bright (≤ 0.5 mag) wherever one filter saw it twice: it follows the detector |
+| `persistence` | A star brighter than mag 19 sat on this pixel (≤ 2 px, +1 px per mag brighter than 17) in one of the previous 3 exposures (≤ 2 h), at a different sky position |
+| `screened` | Nothing real nearby elsewhere, but roman-phot's own screen put it in the artifact table (bright-star spike/halo piece, or sharper than the PSF; within 1″) in another exposure: it escaped the screen here |
+| `transient` | A same-filter exposure covers the position and has nothing within 1″, and the source is brighter than the magnitude where same-filter repeats recover ≥ 99 % of sources |
+| `unseen_faint` | As `transient`, but fainter than that limit (a near-threshold miss) |
+| `blend_split` | Nothing within 1″ elsewhere, but inside the segment bounding box of a larger extended detection there: the deblender split this blend in one exposure only (it does so even between identical repeats) |
+| `confirmed` | Detected again at the same sky position on different pixels (dither / other pointing) |
+| `same_pixel` | Detected again, but only on the same pixels: undithered repeats can't separate sky from detector |
+| `single` | No other exposure covers the position |
+
+Coverage comes from a cubic sky→pixel map fitted per exposure and SCA to its
+point sources, so chip gaps, edges and failed SCAs count as not covered. The
+log prints how many hotspots and persistence hits to expect by chance (the same
+search with each pointing group's pixels shifted by 20–80 px; exposures that
+share pixels move together, so real repeats stay together).
+
+```bash
+roman-ext-vet /data/phot/01062 --list
+roman-ext-vet /data/phot/01062                 # -> 01062/analysis/ext_vet/
+roman-ext-vet /data/phot/01062 --filter F106,F158
+```
+
+Outputs: `{program}_ext_vet.csv` (one row per extended detection, with the
+verdict and the revisit counts behind it), `_ext_vet_hotspots.csv`,
+`_ext_vet_exposures.csv` (verdict counts, transient magnitude limit, map
+quality) and `_ext_vet_detector.png` (flagged detections on the 18 SCAs).
+
+`roman-zoo-align` picks the CSV up from `analysis/ext_vet/` and marks flagged
+tiles D / P / S / T; `--drop-artifacts` leaves them out of the reference anchors.
+
+Only a dither separates sky from detector. Repeats at the same pointing (in
+any filter) land on the same pixels to ~0.2 px, so what they share ends up
+`same_pixel`, and the tool warns when no check could run.
+
+## `roman-zoo-force` — Forced Cutouts in Every Exposure That Covers a Source
+
+roman-phot cuts zoo stamps only where it detected a source, so a galaxy seen in
+F062 but not in F158 has no F158 tile. `roman-zoo-force` picks targets from the
+`roman-ext-vet` CSV (default: the brightest 100 whose detections are all
+`confirmed`, `same_pixel`, `blend_split`, `single` or `unseen_faint`), finds every exposure +
+SCA that covers each one, and re-streams **only those SCA files** from MAST. At
+each target position, whether it was detected there or not, it cuts a stamp and
+measures a forced 0.5″ aperture flux (a core flux for "is anything there", not a
+total) and the fraction of the aperture the pipeline DQ flags as `JUMP_DET`
+(cosmic ray), `PERSISTENCE`, `HOT`/`WARM`, saturated or unusable.
+
+```bash
+roman-zoo-force /data/phot/01062 --plan                     # SCA files it would stream
+roman-zoo-force /data/phot/01062 --n-objects 100            # -> 01062/analysis/forced/
+roman-zoo-force /data/phot/01062 --verdicts transient       # look at what ext-vet flagged
+roman-zoo-align --program 1062 --forced                     # blink zoos from the forced stamps
+```
+
+Outputs: `{program}_forced.csv` (target × exposure: status, forced flux/SNR/mag,
+detected in the catalogs or not, DQ fractions), `_forced_targets.csv`,
+`_forced_zoo_pNN.png` (rows = targets, columns = exposures by filter, one
+stretch per row so a non-detection looks as empty as it is), and a
+`{exp_label}_forced_stamps.fits` per exposure in the roman-zoo-stamps layout.
+
+Cost follows the number of distinct SCA files, not targets: the brightest
+targets are spread over the focal plane, so 30 targets in 8 exposures meant 84
+files. With `--workers 4`, 36 files took about 3 minutes. A worker killed for
+memory makes it rebuild the pool one worker smaller and retry what was left.
+
 ---
 
 ## `roman-metadata` — Export ASDF Metadata to CSV

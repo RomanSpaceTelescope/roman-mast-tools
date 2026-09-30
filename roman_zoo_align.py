@@ -8,6 +8,10 @@ every exposure's PNG. Blink or GIF the PNGs to hunt for variability.
 
 Output: `s3-nexus/{prog:05d}/analysis/zoos/{exp_label}_aligned_zoo.png`
 (and an aligned `_aligned_grid.fits` with the raw stamp cube for DS9).
+
+If roman-ext-vet has run (`analysis/ext_vet/*_ext_vet.csv`), tiles whose
+detection it flags get a corner letter: D detector-fixed, P persistence,
+S screened as an artifact in another exposure, T transient. `--drop-artifacts` leaves flagged sources out of the anchors.
 """
 from __future__ import annotations
 
@@ -36,13 +40,16 @@ def _program_dir(program: int, nexus: str) -> str:
     return os.path.join(nexus, f'{program:05d}')
 
 
-def _discover_stamp_files(prog_dir: str) -> list[tuple[str, str]]:
-    """Return [(exp_label, path)] for every zoo_stamps.fits under exposures/."""
-    pattern = os.path.join(prog_dir, 'exposures', '*', '*_zoo_stamps.fits')
+def _discover_stamp_files(prog_dir: str, forced: bool = False) -> list[tuple[str, str]]:
+    """Return [(exp_label, path)] for every zoo_stamps.fits under exposures/,
+    or with `forced` every roman-zoo-force stamp file under analysis/forced/."""
+    suffix = '_forced_stamps.fits' if forced else '_zoo_stamps.fits'
+    pattern = (os.path.join(prog_dir, 'analysis', 'forced', f'*{suffix}') if forced
+               else os.path.join(prog_dir, 'exposures', '*', f'*{suffix}'))
     paths = sorted(glob.glob(pattern))
     out = []
     for path in paths:
-        label = os.path.basename(path).replace('_zoo_stamps.fits', '')
+        label = os.path.basename(path).replace(suffix, '')
         out.append((label, path))
     return out
 
@@ -171,7 +178,26 @@ def _resample(stamp: np.ndarray, tile: int) -> np.ndarray:
     return zoom(filled, s, order=1)[:tile, :tile]
 
 
-def _render_zoo(tiles, ref_cat, out_path, title, ncols, tile_px):
+# roman-ext-vet verdict -> (corner letter, colour); same colours as its plot.
+_VET_MARK = {'detector': ('D', '#3987e5'), 'persistence': ('P', '#d95926'),
+             'screened': ('S', '#c98500'), 'transient': ('T', '#199e70')}
+
+
+def _tile_verdicts(vet, label, cat, rows):
+    """roman-ext-vet verdict for catalog rows `rows` (-1 = no tile) of one
+    exposure's stamps catalog; '' where unknown or not vetted."""
+    out = np.full(len(rows), '', dtype='U16')
+    if vet is None or len(cat) == 0:
+        return out
+    ok = np.asarray(rows) >= 0
+    if ok.any():
+        r = np.asarray(rows)[ok]
+        out[ok] = vet(label, np.asarray(cat['sca'])[r].astype(int),
+                      np.asarray(cat['x'], float)[r], np.asarray(cat['y'], float)[r])
+    return out
+
+
+def _render_zoo(tiles, ref_cat, out_path, title, ncols, tile_px, verdicts=None):
     import matplotlib.pyplot as plt
 
     plt.rcParams['font.family'] = 'serif'
@@ -207,6 +233,11 @@ def _render_zoo(tiles, ref_cat, out_path, title, ncols, tile_px):
         ax.text(c * tile_px + 2, (nrows - 1 - r) * tile_px + 2, lab,
                 color='white', fontsize=4.5, va='bottom', ha='left',
                 family='monospace')
+        mark = _VET_MARK.get(verdicts[k]) if verdicts is not None else None
+        if mark:
+            ax.text((c + 1) * tile_px - 2, (nrows - r) * tile_px - 2, mark[0],
+                    color=mark[1], fontsize=6, fontweight='bold', va='top', ha='right',
+                    family='monospace')
     for k in range(1, ncols):
         ax.axvline(k * tile_px - 0.5, color='#111111', lw=0.6)
     for k in range(1, nrows):
@@ -513,6 +544,15 @@ def _build_parser() -> argparse.ArgumentParser:
                         'field) to render (default all).')
     p.add_argument('--list', action='store_true',
                    help='Print exposures with field assignments then exit.')
+    p.add_argument('--forced', action='store_true',
+                   help='Use roman-zoo-force stamps (analysis/forced/): every '
+                        'covered target has a tile, detected or not.')
+    p.add_argument('--vet', default='auto',
+                   help='roman-ext-vet CSV used to mark flagged tiles (D/P/T). '
+                        '"auto" looks in analysis/ext_vet/; "none" turns it off.')
+    p.add_argument('--drop-artifacts', action='store_true',
+                   help='Leave anchors that roman-ext-vet flags (detector, '
+                        'persistence, transient) out of the reference set.')
     p.add_argument('--save-fits', action='store_true',
                    help='Also write per-exposure aligned FITS (DS9 cube + '
                         'GRID image). Off by default; PNG is always written.')
@@ -525,10 +565,12 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv=None):
     args = _build_parser().parse_args(argv)
     prog_dir = _program_dir(args.program, args.nexus_dir)
-    entries = _discover_stamp_files(prog_dir)
+    entries = _discover_stamp_files(prog_dir, forced=args.forced)
     if not entries:
-        print(f'No zoo_stamps.fits files found under {prog_dir}/exposures/. '
-              f'Run roman-phot first.', file=sys.stderr)
+        where = 'analysis/forced/' if args.forced else 'exposures/'
+        print(f'No stamp files found under {prog_dir}/{where}. Run '
+              f'{"roman-zoo-force" if args.forced else "roman-phot"} first.',
+              file=sys.stderr)
         return 1
     entries = _sort_by_mjd(entries)
     labels = [e[0] for e in entries]
@@ -554,8 +596,23 @@ def main(argv=None):
     if args.list:
         return 0
 
-    out_dir = os.path.join(prog_dir, 'analysis', 'zoos')
+    out_dir = os.path.join(prog_dir, 'analysis', 'zoos_forced' if args.forced else 'zoos')
     os.makedirs(out_dir, exist_ok=True)
+
+    vet = None
+    if args.vet != 'none':
+        from roman_ext_vet import VetLookup, find_vet_csv, ARTIFACT_VERDICTS
+        vet_path = find_vet_csv(prog_dir) if args.vet == 'auto' else args.vet
+        if vet_path:
+            vet = VetLookup(vet_path)
+            _log(f'marking tiles from {vet_path}')
+        elif args.vet != 'auto':
+            print(f'ERROR: --vet {args.vet} not found', file=sys.stderr)
+            return 2
+    if args.drop_artifacts and vet is None:
+        print('ERROR: --drop-artifacts needs a roman-ext-vet CSV (run roman-ext-vet '
+              'first, or pass --vet)', file=sys.stderr)
+        return 2
 
     only = None
     if args.only:
@@ -574,12 +631,20 @@ def main(argv=None):
                   f'{len(field)} for field {cid + 1}', file=sys.stderr)
             return 2
         _, ref_label, ref_path = field[args.reference - 1]
-        # Reference cube: only load the top-N stamps we'll actually use.
+        # Reference cube: only load the top-N stamps we'll actually use,
+        # after leaving out the anchors roman-ext-vet flags (--drop-artifacts).
         ref_cat_full, _, _ = read_zoo_stamps_fits(ref_path, load_stamps=False)
-        keep = min(args.n_objects, len(ref_cat_full)) if args.n_objects else len(ref_cat_full)
-        ref_cat = ref_cat_full[:keep]
-        _, ref_stamps, _ = read_zoo_stamps_fits(
-            ref_path, indices=np.arange(keep))
+        rows = np.arange(len(ref_cat_full))
+        if args.drop_artifacts:
+            v = _tile_verdicts(vet, ref_label, ref_cat_full, rows)
+            flagged = np.isin(v, ARTIFACT_VERDICTS)
+            _log(f'{field_tag}: dropping {int(flagged.sum())} flagged anchors '
+                 f'({", ".join(f"{n} {int((v == n).sum())}" for n in ARTIFACT_VERDICTS)})')
+            rows = rows[~flagged]
+        if args.n_objects:
+            rows = rows[:args.n_objects]
+        ref_cat = ref_cat_full[rows]
+        _, ref_stamps, _ = read_zoo_stamps_fits(ref_path, indices=rows)
         _log(f'{field_tag}: reference={ref_label} ({len(ref_cat)} anchors, '
              f'{len(field)} exposures in this field)')
 
@@ -617,6 +682,7 @@ def main(argv=None):
                          for k in range(len(ref_cat))]
                 wcses = list(ref_wcses)
                 n_hit = len(tiles)
+                verdicts = _tile_verdicts(vet, label, ref_cat, np.arange(len(ref_cat)))
             else:
                 # Two-pass: crossmatch on ra/dec only, then load just the
                 # matched stamps. Otherwise every full 300-MB cube pinned
@@ -647,6 +713,7 @@ def main(argv=None):
                     tiles = [None] * len(idx)
                     wcses = [None] * len(idx)
                 n_hit = int(np.sum(idx >= 0))
+                verdicts = _tile_verdicts(vet, label, cat, idx)
             _log(f'  [{local_idx}/{len(field)}] {label} ({filt}): matched '
                  f'{n_hit}/{len(ref_cat)}')
 
@@ -655,7 +722,7 @@ def main(argv=None):
                      f'{n_hit} matched @ {args.match_arcsec:.2f}"')
             png_path = os.path.join(png_dir, f'{label}_aligned_zoo.png')
             _render_zoo(tiles, ref_cat, png_path, title=title,
-                         ncols=ncols_eff, tile_px=args.tile)
+                         ncols=ncols_eff, tile_px=args.tile, verdicts=verdicts)
             if args.save_fits:
                 os.makedirs(fits_dir, exist_ok=True)
                 fits_path = os.path.join(fits_dir,
