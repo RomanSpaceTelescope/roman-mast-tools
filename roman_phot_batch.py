@@ -255,7 +255,7 @@ def cmd_plan(argv):
                     help='Forward --snr-threshold to roman-phot (apply SNR threshold). Equivalent to passing '
                          '"-- --snr-threshold".')
     args = ap.parse_args(argv)
-    if args.gaia and '--gaia' not in phot_args:
+    if '--gaia' not in phot_args:
         phot_args.append('--gaia')
     if args.snr_threshold is not None and '--snr-threshold' not in phot_args:
         phot_args.append('--snr-threshold {}'.format(args.snr_threshold))

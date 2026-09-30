@@ -3868,8 +3868,8 @@ def build_parser():
     ap.add_argument('--no-zoo', action='store_true',
                     help='Skip the extended-source zoo PNGs ({exp}_extended_zoo_pNN.png: '
                          'a stamp of every extended source, brightest first, 400 per page).')
-    ap.add_argument('--zoo-max', type=int, default=0, metavar='N',
-                    help='Zoo only the N brightest extended sources (default: 0 = all)')
+    ap.add_argument('--zoo-max', type=int, default=10000, metavar='N',
+                    help='Zoo only the N brightest extended sources (default: 10000; 0 = all)')
     ap.add_argument('--legacy-phot', action='store_true',
                     help='Use the old DAOStarFinder + polynomial background pipeline '
                          '(photometry.py) instead of the two-pass segmentation pipeline. '
