@@ -36,6 +36,8 @@ import os
 import sys
 import time
 
+import threading
+
 import numpy as np
 
 import roman_ext_vet as vet_mod
@@ -46,6 +48,7 @@ _DEFAULT_VERDICTS = ('confirmed', 'same_pixel', 'blend_split', 'single', 'unseen
 _DQ = {'DO_NOT_USE': 1, 'SATURATED': 2, 'JUMP_DET': 4, 'PERSISTENCE': 32,
        'HOT': 2048, 'WARM': 4096}
 _BAD = _DQ['DO_NOT_USE'] | _DQ['SATURATED']
+_MISSIONS_LOCK = threading.Lock()
 
 
 def _log(msg):
@@ -124,7 +127,7 @@ def plan(exps, targets, stamp_hw):
 
 
 # ---------------------------------------------------------------------------
-# One SCA (runs in a worker process)
+# One SCA (runs in a download thread)
 # ---------------------------------------------------------------------------
 
 def _cut(img, xi, yi, hw, fill):
@@ -184,10 +187,20 @@ def forced_phot(data, err, dq, x, y, r_ap, r_in, r_out, scale=1.0):
     return out
 
 
+def _missions(server, fresh=False):
+    """The one MAST login every download thread shares (MAST mints an
+    independent pre-signed URL per read, so sharing is safe). `fresh` logs
+    in again. Locked so the threads don't all log in at once."""
+    import roman_phot
+    with _MISSIONS_LOCK:
+        return roman_phot._worker_missions(server, fresh=fresh)
+
+
 def force_one_sca(label, sca, ra, dec, *, stamp_hw, r_ap, r_in, r_out, server=None,
-                  retries=2, quiet=True):
-    """Stream one SCA and measure every target on it. Returns a small dict
-    (stamps + numbers), or None if the SCA could not be streamed."""
+                  retries=2):
+    """Stream one SCA and measure every target on it (runs in a download
+    thread). Returns a small dict (stamps + numbers), or None if the SCA
+    could not be streamed."""
     import roman_fits
     import roman_phot
     from astropy.wcs import WCS
@@ -195,20 +208,18 @@ def force_one_sca(label, sca, ra, dec, *, stamp_hw, r_ap, r_in, r_out, server=No
 
     filename = cal_filename(label, sca)
     dm = None
-    with roman_phot._quiet_fds(quiet):
-        for attempt in range(retries + 1):
-            try:
-                missions = roman_phot._worker_missions(
-                    server, fresh=(attempt > 0 and attempt == retries))
-                _, dm = roman_fits._stream_one_sca(sca, filename, missions, {})
-            except Exception as exc:
-                print(f'[roman_zoo_force] {filename}: {type(exc).__name__}: {exc}',
-                      file=sys.stderr)
-                dm = None
-            if dm is not None:
-                break
-            if attempt < retries:
-                time.sleep(2.0 * (attempt + 1))
+    for attempt in range(retries + 1):
+        try:
+            missions = _missions(server, fresh=(attempt > 0 and attempt == retries))
+            _, dm = roman_fits._stream_one_sca(sca, filename, missions, {})
+        except Exception as exc:
+            print(f'[roman_zoo_force] {filename}: {type(exc).__name__}: {exc}',
+                  file=sys.stderr)
+            dm = None
+        if dm is not None:
+            break
+        if attempt < retries:
+            time.sleep(2.0 * (attempt + 1))
     if dm is None:
         return None
     try:
@@ -246,12 +257,6 @@ def force_one_sca(label, sca, ra, dec, *, stamp_hw, r_ap, r_in, r_out, server=No
         rows.append(forced_phot(data, err, dq, x[k], y[k], r_ap, r_in, r_out, scale=conv))
     return dict(label=label, sca=sca, x=x, y=y, lin=lin, stamps=stamps, dq=dqst, rows=rows,
                 filter=meta['filter_name'], start=meta['start_time'], photcal=meta['photcal'])
-
-
-def _worker_init():
-    # BLAS threads per worker, as roman-phot does.
-    for v in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS'):
-        os.environ[v] = '1'
 
 
 # ---------------------------------------------------------------------------
@@ -550,8 +555,10 @@ def build_parser():
     g.add_argument('--detect-radius', type=float, default=0.5, metavar='ARCSEC',
                    help='A catalog entry this close counts as "detected"')
     g = ap.add_argument_group('streaming')
-    g.add_argument('--workers', type=int, default=3,
-                   help='Parallel SCA streams (each holds one SCA, ~0.5 GB)')
+    g.add_argument('--workers', type=int, default=8,
+                   help='Parallel SCA downloads (threads sharing one MAST login; '
+                        'each holds one SCA, ~0.2 GB). The time goes to MAST and '
+                        'the network, so more helps until the bandwidth is full')
     g.add_argument('--server', default=None, help='MAST server (as roman-phot)')
     o = ap.add_argument_group('output')
     o.add_argument('--out-dir', default=None,
@@ -563,9 +570,7 @@ def build_parser():
 
 
 def main(argv=None):
-    from concurrent.futures import ProcessPoolExecutor, as_completed
-    from concurrent.futures.process import BrokenProcessPool
-    import multiprocessing as mp
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     from astropy.table import Table
 
     args = build_parser().parse_args(argv)
@@ -602,41 +607,38 @@ def main(argv=None):
               r_in=args.annulus[0] / vet_mod._PIX_ARCSEC,
               r_out=args.annulus[1] / vet_mod._PIX_ARCSEC, server=args.server)
     results = {}
+    failed = []
     t0 = time.time()
-    ctx = mp.get_context('spawn')
-    pending = dict(tasks)
-    workers = args.workers
-    # A worker killed for memory breaks the whole pool: rebuild it one worker
-    # smaller and resubmit only what didn't finish.
-    for attempt in range(4):
-        with ProcessPoolExecutor(max_workers=workers, mp_context=ctx,
-                                 initializer=_worker_init) as pool:
+    _log(f'streaming {len(tasks)} SCA file(s) with {args.workers} download thread(s)')
+    import roman_phot
+    # Threads, not processes: each file is ~5 s waiting on MAST for the
+    # signed URL plus a few seconds of download, so the work is network-bound
+    # and threads overlap it just as well, share one login and one copy of
+    # the imports, and hold ~0.2 GB each. The fd-level silencing (--quiet)
+    # is process-wide, so it wraps the whole pool rather than each file.
+    with roman_phot._quiet_fds(args.quiet):
+        _missions(args.server)
+        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
             futs = {pool.submit(force_one_sca, exps[i].label, s, targets['ra'][idx],
-                                targets['dec'][idx], quiet=args.quiet, **kw): (i, s)
-                    for (i, s), idx in pending.items()}
-            broken = False
+                                targets['dec'][idx], **kw): (i, s)
+                    for (i, s), idx in tasks.items()}
             for f in as_completed(futs):
                 key = futs[f]
                 name = cal_filename(exps[key[0]].label, key[1])
                 try:
                     results[key] = f.result()
-                except BrokenProcessPool:
-                    broken = True
-                    continue
                 except Exception as exc:
                     _log(f'{name}: {type(exc).__name__}: {exc}')
                     results[key] = None
-                pending.pop(key, None)
+                if results[key] is None:
+                    failed.append(name)
                 if not args.quiet:
-                    _log(f'[{len(results)}/{len(tasks)}] {name}'
-                         f'{"" if results[key] is not None else "  FAILED"}')
-        if not broken or not pending:
-            break
-        workers = max(1, workers - 1)
-        _log(f'worker pool died (out of memory?); retrying {len(pending)} SCA file(s) '
-             f'with {workers} worker(s)')
-    for key in pending:
-        results[key] = None
+                    n, dt = len(results), time.time() - t0
+                    _log(f'[{n}/{len(tasks)}] {name}'
+                         f'{"" if results[key] is not None else "  FAILED"}'
+                         f'  ({dt / n:.1f} s/file, ~{(len(tasks) - n) * dt / n / 60:.0f} min left)')
+    for name in sorted(failed):
+        _log(f'FAILED: {name}')
     n_fail = sum(r is None for r in results.values())
     _log(f'streamed {len(results) - n_fail}/{len(results)} SCA files in '
          f'{time.time() - t0:.0f}s')
