@@ -1567,8 +1567,33 @@ def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None
     y_range = y_hi - y_lo
     offset_data = 100 / round(300 * fig_w / 14.0) * y_range / fig_height_inches
 
-    # Build title with RA, DEC, exp_start on first line, pitch/roll on second
     title_text = title or 'Roman WFI'
+    lines = _mosaic_title_lines(ra=ra, dec=dec, exp_start=exp_start,
+                                pitch=pitch, roll=roll)
+    if lines:
+        title_text += '\n' + '\n'.join(lines)
+
+    ax.text(0.5 * (x_hi + x_lo), y_hi - offset_data,
+            title_text,
+            color='white', fontsize=12, ha='center', va='top',
+            transform=ax.transData, family='serif')
+
+    ax.axis('off')
+    fig.tight_layout()
+    _add_watermark(fig)
+    fig.savefig(out_path, dpi=fig_dpi, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    if not quiet:
+        print(f'[roman_phot] image mosaic -> {out_path}', file=sys.stderr)
+
+
+def _mosaic_title_lines(*, ra=None, dec=None, exp_start=None, pitch=None,
+                        roll=None):
+    """Metadata lines under the image-mosaic title (also used by roman-color).
+
+    RA/DEC/start, then ecliptic + galactic l/b, then pitch/roll; a line is
+    left out when none of its values are known.
+    """
     lines = []
 
     # First line: RA, DEC, exp_start
@@ -1609,22 +1634,7 @@ def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None
             line2_info.append(f'Roll: {roll:.3f}°')
         if line2_info:
             lines.append('  |  '.join(line2_info))
-
-    if lines:
-        title_text += '\n' + '\n'.join(lines)
-
-    ax.text(0.5 * (x_hi + x_lo), y_hi - offset_data,
-            title_text,
-            color='white', fontsize=12, ha='center', va='top',
-            transform=ax.transData, family='serif')
-
-    ax.axis('off')
-    fig.tight_layout()
-    _add_watermark(fig)
-    fig.savefig(out_path, dpi=fig_dpi, facecolor=fig.get_facecolor())
-    plt.close(fig)
-    if not quiet:
-        print(f'[roman_phot] image mosaic -> {out_path}', file=sys.stderr)
+    return lines
 
 
 _GAIA_COLS = [
