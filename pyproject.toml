@@ -49,8 +49,9 @@ roman-phot-batch = "roman_phot_batch:main"
 roman-telem = "roman_telem:main"
 roman-color = "roman_color:main"
 roman-zoo-align = "roman_zoo_align:main"
+roman-catalog = "roman_catalog:main"
 
 
 
 [tool.setuptools]
-py-modules = ["roman_mast", "roman_fits", "roman_metadata", "roman_view_sca", "roman_phot", "roman_telem", "roman_telem_plot", "roman_telem_mast", "roman_telem_cars", "roman_telem_ice", "photometry", "roman_color", "roman_photometry", "roman_pointext_demo", "roman_phot_batch", "roman_epsf", "roman_zoo_stamps", "roman_zoo_align"]
+py-modules = ["roman_mast", "roman_fits", "roman_metadata", "roman_view_sca", "roman_phot", "roman_telem", "roman_telem_plot", "roman_telem_mast", "roman_telem_cars", "roman_telem_ice", "photometry", "roman_color", "roman_photometry", "roman_pointext_demo", "roman_phot_batch", "roman_epsf", "roman_zoo_stamps", "roman_zoo_align", "roman_catalog"]

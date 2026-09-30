@@ -1563,6 +1563,44 @@ _GAIA_COLS = [
 _GAIA_PAGE_SIZE = 5000
 
 
+def query_gaia_region(ra_deg, dec_deg, radius_deg, *, g_limit=21.0):
+    """Gaia DR3 cone search via MAST, paged; returns an astropy Table of _GAIA_COLS."""
+    from astropy.coordinates import SkyCoord
+    from astropy.table import Table, vstack
+    import astropy.units as u
+    from astroquery.mast import Catalogs
+
+    coords = SkyCoord(ra=ra_deg, dec=dec_deg, unit='deg')
+    # astroquery 2026.x defaults the catalog to 'dbo.gaia_source', which
+    # MAST rejects for this collection; older releases don't take the
+    # keyword. Try the explicit name first.
+    cat_kw = [{'catalog': 'gaiadr3.gaia_source'}, {}]
+
+    def _query(offset):
+        while True:
+            try:
+                return Catalogs.query_region(
+                    coords, radius=radius_deg * u.deg, collection='gaiadr3',
+                    select_cols=_GAIA_COLS, limit=_GAIA_PAGE_SIZE, offset=offset,
+                    phot_g_mean_mag=f'<{g_limit}', **cat_kw[0])
+            except Exception:
+                if len(cat_kw) == 1:
+                    raise
+                cat_kw.pop(0)
+
+    pages = []
+    offset = 0
+    while True:
+        page = _query(offset)
+        if len(page) == 0:
+            break
+        pages.append(page)
+        if len(page) < _GAIA_PAGE_SIZE:
+            break
+        offset += _GAIA_PAGE_SIZE
+    return vstack(pages) if pages else Table(names=_GAIA_COLS)
+
+
 def fetch_gaia_for_sca(wcs_hdr, image_shape, *, g_limit=21.0, cache_path=None,
                        start_time=None, quiet=False):
     """Fetch Gaia DR3 sources for a single SCA footprint via MAST.
@@ -1586,9 +1624,7 @@ def fetch_gaia_for_sca(wcs_hdr, image_shape, *, g_limit=21.0, cache_path=None,
     from astropy.wcs import WCS
     from astropy.coordinates import SkyCoord
     from astropy.time import Time
-    from astropy.table import Table, vstack
-    import astropy.units as u
-    from astroquery.mast import Catalogs
+    from astropy.table import Table
 
     if wcs_hdr is None:
         return None
@@ -1618,35 +1654,8 @@ def fetch_gaia_for_sca(wcs_hdr, image_shape, *, g_limit=21.0, cache_path=None,
 
     if gcat is None:
         try:
-            coords = SkyCoord(ra=center_sky.ra.deg, dec=center_sky.dec.deg, unit='deg')
-            pages = []
-            offset = 0
-            # astroquery 2026.x defaults the catalog to 'dbo.gaia_source', which
-            # MAST rejects for this collection; older releases don't take the
-            # keyword. Try the explicit name first.
-            cat_kw = [{'catalog': 'gaiadr3.gaia_source'}, {}]
-
-            def _query(offset):
-                while True:
-                    try:
-                        return Catalogs.query_region(
-                            coords, radius=radius_deg * u.deg, collection='gaiadr3',
-                            select_cols=_GAIA_COLS, limit=_GAIA_PAGE_SIZE, offset=offset,
-                            phot_g_mean_mag=f'<{g_limit}', **cat_kw[0])
-                    except Exception:
-                        if len(cat_kw) == 1:
-                            raise
-                        cat_kw.pop(0)
-
-            while True:
-                page = _query(offset)
-                if len(page) == 0:
-                    break
-                pages.append(page)
-                if len(page) < _GAIA_PAGE_SIZE:
-                    break
-                offset += _GAIA_PAGE_SIZE
-            gcat = vstack(pages) if pages else Table(names=_GAIA_COLS)
+            gcat = query_gaia_region(center_sky.ra.deg, center_sky.dec.deg, radius_deg,
+                                     g_limit=g_limit)
             # Drop rows missing proper-motion data (needed for epoch propagation).
             pm_ok = (np.isfinite(np.asarray(gcat['pmra'],  dtype=float)) &
                      np.isfinite(np.asarray(gcat['pmdec'], dtype=float)))
