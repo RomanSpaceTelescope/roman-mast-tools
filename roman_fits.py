@@ -2472,8 +2472,10 @@ Examples:
                    help='Reprojected stacks: grow each output SCA by PX pixels '
                         'on every side so gap-filling dithers fill the chip '
                         'gaps. Neighbouring padded SCAs overlap, so sources '
-                        'near a gap appear in both. Default 0 (the reference '
-                        'SCA footprint only).')
+                        'near a gap appear in both. roman-phot --stack-dir '
+                        'still writes catalogs for padded SCAs, but its '
+                        'background maps assume the 4088-px detector grid and '
+                        'fail. Default 0 (the reference SCA footprint only).')
     p.add_argument('--no-stack-register', action='store_true',
                    help='Reprojected stacks: trust the WCS. By default each '
                         'input SCA is cross-correlated against the reference '
