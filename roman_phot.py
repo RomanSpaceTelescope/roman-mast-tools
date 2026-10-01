@@ -2963,6 +2963,15 @@ def _stack_dir_header(stack_dir):
     }
 
 
+def _header_float(hdr, key):
+    """Header value as float, or None if missing / not a number."""
+    try:
+        val = float(hdr.get(key))
+    except (TypeError, ValueError):
+        return None
+    return val if np.isfinite(val) else None
+
+
 def _stack_sci_hdu(hdul):
     """The image HDU of a --stack sca_NN.fits: the primary uncompressed,
     the first extension when tile-compressed."""
@@ -3001,8 +3010,10 @@ def load_stack_dir(stack_dir):
         detector = hdr.get('DETECTOR') or f'WFI{sca_num:02d}'
         filter_name = (hdr.get('FILTER') or 'UNKNOWN').upper()
         start_time = hdr.get('DATE-BEG') or '2027-01-01T00:00:00'
-        photcal = hdr.get('PHOTMJSR')
-        pixel_area = hdr.get('PIXAR_SR')
+        # roman-fits writes every meta keyword as a string (str(val)), so
+        # these arrive as e.g. '0.000123'; the MJy/sr conversion needs floats.
+        photcal = _header_float(hdr, 'PHOTMJSR')
+        pixel_area = _header_float(hdr, 'PIXAR_SR')
         out[sca_num] = {
             'data': data, 'dq': dq, 'err': err,
             'detector': str(detector), 'photcal': photcal,

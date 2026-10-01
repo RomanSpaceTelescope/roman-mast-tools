@@ -21,8 +21,8 @@ For every input SCA whose footprint overlaps it:
    and bilinearly upsampled, which is exact for a rotation + shift and good
    to ~1e-3 px for Roman's distortion.
 2. Resample with normalized bilinear interpolation: A = interp(m·d),
-   B = interp(m), where m is the per-pixel mask weight (1 clean, 0.25 soft
-   DQ flag, 0 DO_NOT_USE / non-finite). A / B is the input's value there.
+   B = interp(m), where m is 1 for clean pixels and 0 for any DQ flag or
+   non-finite value. A / B is the input's value there.
 3. Optional registration: the resampled input is cross-correlated against
    the reference exposure on the same output SCA, and resampled again with
    the measured shift when the measurement is reliable. This absorbs WCS
@@ -60,7 +60,6 @@ SCA_SIZE = 4088
 # into a worst-case image shift.
 FIELD_RADIUS_ARCSEC = 1800.0
 _DO_NOT_USE = 1
-_SOFT_WEIGHT = 0.25        # same tap the same-SCA stack gives soft DQ flags
 _COARSE_STEP = 32          # pixel spacing of the gwcs evaluation grid
 
 
@@ -183,7 +182,7 @@ class _Input:
     exp: Any
     sca: int
     data: np.ndarray        # float32, 0 where mask is 0
-    mask: np.ndarray        # float32 mask weight m (1 / 0.25 / 0)
+    mask: np.ndarray        # float32 mask m: 1 clean, 0 flagged / non-finite
     var: np.ndarray         # float32 err², 0 where unknown
     weight: float           # scalar W
     gwcs: Any
@@ -206,8 +205,13 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree):
     except (AttributeError, KeyError):
         err = None
     finite = np.isfinite(data)
-    hard = ((dq & _DO_NOT_USE) != 0) | ~finite
-    mask = np.where(hard, 0.0, np.where(dq != 0, _SOFT_WEIGHT, 1.0)).astype(np.float32)
+    # Any DQ bit drops the pixel. Unlike the same-SCA stack (which gives
+    # soft flags a quarter weight because every input sees the same bad
+    # pixel), a dither puts a detector defect on different sky in each
+    # exposure, so the others fill it. Quarter-weighting HOT/WARM pixels
+    # (~1 % of an SCA) left thousands of sharp spikes in a 5-exposure stack.
+    hard = (dq != 0) | ~finite
+    mask = np.where(hard, 0.0, 1.0).astype(np.float32)
     data = np.where(hard, 0.0, data).astype(np.float32)
     if err is not None:
         var = np.where(hard | ~np.isfinite(err), 0.0, err * err).astype(np.float32)

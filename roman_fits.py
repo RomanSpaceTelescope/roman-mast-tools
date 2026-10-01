@@ -2429,8 +2429,11 @@ Examples:
                         '`roman-phot --stack-dir`.')
     p.add_argument('--stack-weight', choices=['ivar', 'uniform'], default='ivar',
                    help="Weighting for --stack. 'ivar' (default) = inverse "
-                        "variance from the err array, DQ-masked. 'uniform' = "
-                        "plain mean with DQ masking.")
+                        "variance from the err array, DQ-masked (reprojected "
+                        "stacks: one weight per input SCA, 1 / median err² "
+                        "over clean pixels, so a star's own Poisson noise "
+                        "doesn't pull its interpolated peak down). 'uniform' "
+                        "= plain mean with DQ masking.")
     p.add_argument('--group-by', metavar='FIELDS',
                    help='Comma-separated field(s) to partition the matched '
                         'exposures into independent stack groups. Each group '
