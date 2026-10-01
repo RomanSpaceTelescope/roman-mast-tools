@@ -265,6 +265,13 @@ def _stream_one_sca(sca: int, filename: str, missions, timings=None,
             return sca, _attempt()
         except Exception as e:
             last_exc = e
+            # 404 = the SCA file genuinely isn't on MAST (missing / not yet
+            # processed). Not transient — retrying just wastes time.
+            msg = str(e)
+            if '404' in msg or 'Not Found' in msg:
+                _log(f"SCA {sca:02d} ({filename}) not available on MAST "
+                     f"(404); skipping without retry")
+                return sca, None
             if attempt < retries:
                 delay = 2.0 * (2 ** attempt)   # 2s, 4s, 8s
                 _log(f"transient error streaming SCA {sca:02d} ({filename}) "
