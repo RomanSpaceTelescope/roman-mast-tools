@@ -129,10 +129,16 @@ DEFAULT_COLUMNS = [
 #                   `l2` = per-SCA exposures; `p_visit_coadd` = mosaic tiles.
 #                   Kinds only get synthesized for rows of the matching family,
 #                   so we never invent a `_cal.asdf` for a coadd row.
+#   query_product_type — optional: the MAST `product_type` to search when
+#                   only this kind is requested, if it differs from the
+#                   family. MAST indexes every per-SCA exposure under
+#                   `UNCAL`, but only exposures the pipeline took to L2
+#                   under `l2` — darks (WFI_IM_DARK) exist only as `UNCAL`.
 #   description   — one-line human summary for --list-kinds and help text.
 PRODUCT_KINDS = {
     # --- per-SCA products (product_type='l2') ---
     'uncal': {'suffix': '_uncal', 'ext': '.asdf',    'product_type': 'l2',
+              'query_product_type': 'UNCAL',
               'description': 'L1 uncalibrated ramp'},
     'cal':   {'suffix': '_cal',   'ext': '.asdf',    'product_type': 'l2',
               'description': 'L2 calibrated rate image'},
@@ -206,6 +212,28 @@ def _kinds_product_types(kind_names):
     e.g. ['coadd', 'segm'] → {'p_visit_coadd'};  ['cal', 'coadd'] → both.
     """
     return {PRODUCT_KINDS[k]['product_type'] for k in kind_names}
+
+
+def _kind_query_product_type(name):
+    """MAST `product_type` to search for this kind alone (see PRODUCT_KINDS)."""
+    spec = PRODUCT_KINDS[name]
+    return spec.get('query_product_type', spec['product_type'])
+
+
+def _pinned_product_type(kind_names):
+    """Server-side `product_type` for these kinds, or None if they span families.
+
+    One family → that family's type, except when every kind shares a
+    `query_product_type` (uncal alone → 'UNCAL', which also finds the darks
+    that never reach L2). Mixed per-SCA kinds (e.g. cal + uncal) stay on 'l2'.
+    """
+    families = _kinds_product_types(kind_names)
+    if len(families) != 1:
+        return None
+    query_types = {_kind_query_product_type(k) for k in kind_names}
+    if len(query_types) == 1:
+        return query_types.pop()
+    return next(iter(families))
 
 
 def is_coadd_only(kind_names):
@@ -973,9 +1001,11 @@ def list_data(
     ----------
     program, pass_, detector, visit_id, exposure, optical_element, exposure_type
         Filter criteria (see module docstring).
-    product_type : 'l2' | 'p_visit_coadd' | None
+    product_type : 'l2' | 'UNCAL' | 'p_visit_coadd' | None
         Server-side filter on which row family MAST returns. Left unset,
         both per-SCA (`l2`) and mosaic-tile (`p_visit_coadd`) rows come back.
+        'UNCAL' is every per-SCA exposure with an L1 file, including the
+        ones with no L2 (darks); uncal-only kinds pick it automatically.
     sca_only : bool
         Shortcut for product_type='l2'.
     data_level : 1 | 2 | 'gw' | None
@@ -1026,14 +1056,18 @@ def list_data(
     if days is not None and start_date is not None:
         raise ValueError("Specify at most one of 'days' and 'start_date'")
 
+    kind_names = _resolve_kinds(kinds, data_level)
+
     if sca_only:
-        if product_type not in (None, 'l2'):
+        # Per-SCA rows only. uncal alone searches 'UNCAL' (still per-SCA) so
+        # exposures with no L2, like darks, aren't dropped.
+        sca_type = ('UNCAL' if _pinned_product_type(kind_names) == 'UNCAL'
+                    else 'l2')
+        if product_type not in (None, 'l2', sca_type):
             raise ValueError(
                 f"sca_only=True conflicts with product_type={product_type!r}"
             )
-        product_type = 'l2'
-
-    kind_names = _resolve_kinds(kinds, data_level)
+        product_type = product_type or sca_type
 
     # MAST does not honor `visit_id` as a server-side filter for coadd rows
     # (their visit_id column is empty/masked). If the user asks for coadd
@@ -1069,9 +1103,8 @@ def list_data(
     # Without this, MAST returns rows from both families and its 5000-row cap
     # can silently drop the rows the caller actually wanted.
     if product_type is None:
-        families = _kinds_product_types(kind_names)
-        if len(families) == 1:
-            product_type = next(iter(families))
+        product_type = _pinned_product_type(kind_names)
+        if product_type is not None:
             _log(f"Kinds {kind_names} all belong to product_type={product_type!r}; "
                  f"pinning server-side to avoid the 5000-row cap dropping matches.")
 
@@ -1214,7 +1247,8 @@ def _synthesize_products(results, kind_names):
             spec = PRODUCT_KINDS[k]
             # Only emit this kind for rows of the matching family; if we
             # didn't get product_type back for some reason, be permissive.
-            if has_pt and row_pt != spec['product_type']:
+            if has_pt and row_pt not in (spec['product_type'],
+                                         _kind_query_product_type(k)):
                 continue
             filenames.append(f"{fsn}{spec['suffix']}{spec['ext']}")
 
@@ -1698,8 +1732,9 @@ def add_list_data_args(parser):
     parser.add_argument('--exposure-type',   default=None,
                         help='Exposure type, e.g. WFI_IMAGE')
     parser.add_argument('--product-type',    default=None,
-                        help="MAST product_type: 'l2' (raw per-SCA) or "
-                             "'p_visit_coadd' (mosaic tile)")
+                        help="MAST product_type: 'l2' (raw per-SCA), "
+                             "'UNCAL' (per-SCA with an L1 file, incl. darks "
+                             "that have no L2) or 'p_visit_coadd' (mosaic tile)")
     parser.add_argument('--sca-only',        action='store_true',
                         help='Shortcut for --product-type l2 (raw per-SCA files only)')
     parser.add_argument('--data-level',      default='2',

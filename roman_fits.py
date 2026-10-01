@@ -185,6 +185,9 @@ def _parse_dq_flags_spec(spec: str) -> list:
 # sink wants uncertainty maps — each one is another ~17-67 MB per SCA
 # (×18 SCAs), so we leave them out until something needs them.
 _MATERIALIZE_ATTRS = ('data', 'dq', 'err')
+# L1 ramps (ScienceRawModel) also carry reference-pixel arrays the refpix
+# step reads. Absent on L2 models, so this costs nothing there.
+_L1_MATERIALIZE_ATTRS = ('amp33', 'reference_read', 'reference_amp33')
 
 
 def _materialize_dm(dm) -> None:
@@ -200,7 +203,7 @@ def _materialize_dm(dm) -> None:
     Writes materialized ndarrays back onto the dm in place when the model
     accepts it, so `dm.data` etc. keep working transparently.
     """
-    for attr in _MATERIALIZE_ATTRS:
+    for attr in _MATERIALIZE_ATTRS + _L1_MATERIALIZE_ATTRS:
         try:
             arr = getattr(dm, attr, None)
         except (AttributeError, KeyError):
@@ -222,18 +225,25 @@ def _materialize_dm(dm) -> None:
 
 
 def _stream_one_sca(sca: int, filename: str, missions, timings=None,
-                    retries: int = 3):
+                    retries: int = 3, l1=None):
     """Worker: open one SCA, wrap it, materialize its arrays. Thread-safe.
 
     Returns (sca, dm) on success, (sca, None) on failure. Failures are
     logged here so the pool doesn't swallow them silently. If `timings` is a
-    dict, per-step wall seconds (read_product/open/materialize/sip) land in it.
+    dict, per-step wall seconds (read_product/open/materialize/sip, plus
+    calibrate with `l1`) land in it.
 
     Transient MAST failures (HTTP 400 Bad Request / 429 rate-limit / 5xx /
     fsspec's opaque FileNotFoundError wrapping any of those) are retried
     with exponential backoff. The default `retries=3` adds attempts at
     +2s, +4s, +8s on top of the first try.
+
+    `l1`: None, or a tuple of extra romancal steps to skip (() = pipeline
+    defaults). When set, an L1 ramp is run through `roman_l1.calibrate`
+    and the L2 model is returned. Only one SCA streams + calibrates at a
+    time (`roman_l1.slot()`), since the pipeline needs several GB.
     """
+    import contextlib
     import time
     t = {} if timings is None else timings
 
@@ -246,46 +256,68 @@ def _stream_one_sca(sca: int, filename: str, missions, timings=None,
         _materialize_dm(dm)
         t3 = time.perf_counter()
         t.update(read_product=t1 - t0, open=t2 - t1, materialize=t3 - t2)
-        # Compute SIP WCS while the ASDF file is still open — gwcs.to_fits_sip
-        # needs the live tree and will fail silently once the pre-signed URL
-        # expires. roman_datamodels blocks setattr on private attrs, so stash
-        # the header in a WeakKeyDictionary side-channel instead.
-        try:
-            from roman_view_sca import _compute_sip_wcs
-            attach_sip_wcs(dm, _compute_sip_wcs(dm))
-        except Exception as e:
-            _log(f"WARNING: SIP WCS failed for SCA {sca:02d}: {type(e).__name__}: {e}")
-            attach_sip_wcs(dm, None)
-        t['sip'] = time.perf_counter() - t3
         return dm
 
-    last_exc = None
-    for attempt in range(retries + 1):
-        try:
-            return sca, _attempt()
-        except Exception as e:
-            last_exc = e
-            # 404 = the SCA file genuinely isn't on MAST (missing / not yet
-            # processed). Not transient — retrying just wastes time.
-            msg = str(e)
-            if '404' in msg or 'Not Found' in msg:
-                _log(f"SCA {sca:02d} ({filename}) not available on MAST "
-                     f"(404); skipping without retry")
+    def _stream():
+        last_exc = None
+        for attempt in range(retries + 1):
+            try:
+                return _attempt()
+            except Exception as e:
+                last_exc = e
+                # 404 = the SCA file genuinely isn't on MAST (missing / not yet
+                # processed). Not transient — retrying just wastes time.
+                msg = str(e)
+                if '404' in msg or 'Not Found' in msg:
+                    _log(f"SCA {sca:02d} ({filename}) not available on MAST "
+                         f"(404); skipping without retry")
+                    return None
+                if attempt < retries:
+                    delay = 2.0 * (2 ** attempt)   # 2s, 4s, 8s
+                    _log(f"transient error streaming SCA {sca:02d} ({filename}) "
+                         f"attempt {attempt + 1}/{retries + 1}: "
+                         f"{type(e).__name__}: {e}; retrying in {delay:.0f}s")
+                    time.sleep(delay)
+        _log(f"ERROR streaming SCA {sca:02d} ({filename}) after "
+             f"{retries + 1} attempts: {type(last_exc).__name__}: {last_exc}")
+        return None
+
+    if l1 is not None:
+        import roman_l1
+        slot = roman_l1.slot()
+    else:
+        slot = contextlib.nullcontext()
+    with slot:
+        dm = _stream()
+        if dm is None:
+            return sca, None
+        if l1 is not None:
+            try:
+                dm = roman_l1.calibrate(dm, skip=l1, label=f"SCA {sca:02d}",
+                                        timings=t)
+            except Exception as e:
+                _log(f"ERROR calibrating SCA {sca:02d} ({filename}) L1 → L2: "
+                     f"{type(e).__name__}: {e}")
                 return sca, None
-            if attempt < retries:
-                delay = 2.0 * (2 ** attempt)   # 2s, 4s, 8s
-                _log(f"transient error streaming SCA {sca:02d} ({filename}) "
-                     f"attempt {attempt + 1}/{retries + 1}: "
-                     f"{type(e).__name__}: {e}; retrying in {delay:.0f}s")
-                time.sleep(delay)
-    _log(f"ERROR streaming SCA {sca:02d} ({filename}) after "
-         f"{retries + 1} attempts: {type(last_exc).__name__}: {last_exc}")
-    return sca, None
+
+    # Compute SIP WCS while the ASDF file is still open — gwcs.to_fits_sip
+    # needs the live tree and will fail silently once the pre-signed URL
+    # expires. roman_datamodels blocks setattr on private attrs, so stash
+    # the header in a WeakKeyDictionary side-channel instead.
+    t3 = time.perf_counter()
+    try:
+        from roman_view_sca import _compute_sip_wcs
+        attach_sip_wcs(dm, _compute_sip_wcs(dm))
+    except Exception as e:
+        _log(f"WARNING: SIP WCS failed for SCA {sca:02d}: {type(e).__name__}: {e}")
+        attach_sip_wcs(dm, None)
+    t['sip'] = time.perf_counter() - t3
+    return sca, dm
 
 
 def stream_materialized(exposure: Exposure, missions, *, scas=None,
                         show_progress=True, max_workers: int = 8,
-                        timings: Optional[dict] = None) -> dict:
+                        timings: Optional[dict] = None, l1=None) -> dict:
     """Stream every SCA of `exposure` in parallel and pre-load arrays inline.
 
     Like `roman_mast.stream_exposure`, but (a) interleaves the S3 open with
@@ -308,6 +340,11 @@ def stream_materialized(exposure: Exposure, missions, *, scas=None,
     timings : dict, optional
         If given, filled with {sca: {read_product, open, materialize, sip}}
         wall seconds.
+
+    l1 : tuple of str, optional
+        Calibrate L1 ramps to L2 with romancal, skipping these extra steps
+        (``()`` = the pipeline's own choice). See `roman_l1`. SCAs then go
+        through one at a time whatever `max_workers` is.
 
     Returns
     -------
@@ -335,6 +372,8 @@ def stream_materialized(exposure: Exposure, missions, *, scas=None,
         pairs = list(zip(exposure.scas, exposure.filenames))
 
     workers = max(1, min(max_workers, len(pairs)))
+    if l1 is not None:
+        workers = 1   # calibration runs one SCA at a time anyway
     _log(f"Streaming exposure visit_id={exposure.visit_id} "
          f"exp={exposure.exposure} ({len(pairs)} SCA files, "
          f"{workers} workers, materializing inline)")
@@ -352,13 +391,14 @@ def stream_materialized(exposure: Exposure, missions, *, scas=None,
         # debug when a machine misbehaves under threading.
         iterator = tqdm(pairs, desc="Streaming SCAs", disable=not show_progress)
         for sca, filename in iterator:
-            _, dm = _stream_one_sca(sca, filename, missions, _t(sca))
+            _, dm = _stream_one_sca(sca, filename, missions, _t(sca), l1=l1)
             dm_dict[sca] = dm
         return dm_dict
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [
-            pool.submit(_stream_one_sca, sca, filename, missions, _t(sca))
+            pool.submit(_stream_one_sca, sca, filename, missions, _t(sca),
+                        l1=l1)
             for sca, filename in pairs
         ]
         iterator = tqdm(
@@ -398,6 +438,7 @@ def stack_exposures_same_sca(
     show_progress: bool = True,
     interpolate: bool = True,
     interp_sigma: float = 1.0,
+    l1=None,
 ) -> dict:
     """Stack N exposures by same-SCA — streams one exposure at a time.
 
@@ -411,6 +452,8 @@ def stack_exposures_same_sca(
       - 'ivar'   : weight = 1 / err² where err > 0 and DQ == 0; else 0.
                    Falls back to 'uniform' for any SCA whose `err` is missing.
       - 'uniform': weight = 1 where DQ == 0; else 0. Combine = plain mean.
+
+    `l1` is passed to `stream_materialized` (calibrate L1 ramps first).
 
     Returns {sca: carrier_dm} where carrier_dm is the first contributing
     exposure's DataModel with `.data` replaced by the stacked image and
@@ -442,7 +485,7 @@ def stack_exposures_same_sca(
              f"exp={exp.exposure}")
         dm_dict = stream_materialized(
             exp, missions, scas=scas, max_workers=max_workers,
-            show_progress=show_progress,
+            show_progress=show_progress, l1=l1,
         )
         try:
             for sca, dm in dm_dict.items():
@@ -1081,6 +1124,7 @@ _META_KEYWORDS = [
     ('exposure.effective_exposure_time', 'EXPTIME',  'Effective exposure time [s]'),
     ('instrument.detector',              'DETECTOR', 'Detector name'),
     ('instrument.optical_element',       'FILTER',   'Optical element / filter'),
+    ('exposure.type',                    'EXP_TYPE', 'Exposure type'),
 ]
 
 
@@ -2115,6 +2159,7 @@ def _cli():
     from roman_mast import (
         add_list_data_args, list_data_from_args, print_summary,
     )
+    import roman_l1
 
     p = argparse.ArgumentParser(
         description="Stream Roman WFI SCAs into FITS files or DS9 (WCS mosaic).",
@@ -2157,6 +2202,11 @@ Examples:
   # Only some SCAs
   python roman_fits.py --program 1039 --execution-plan 2 --pass 4 --observation 7 --sca-only \\
       --exposures 1 --scas 1-6 --to fits
+
+  # Darks have no L2 on MAST: stream the L1 ramp and run romancal locally
+  # (needs romancal; first run per detector downloads ~2 GB from CRDS)
+  python roman_fits.py --program 1039 --pass 1 --observation 1 \\
+      --from-l1 --scas 1 --to fits
 """,
     )
 
@@ -2275,6 +2325,20 @@ Examples:
                    help="Weighting for --stack. 'ivar' (default) = inverse "
                         "variance from the err array, DQ-masked. 'uniform' = "
                         "plain mean with DQ masking.")
+    p.add_argument('--from-l1', action='store_true',
+                   help='Start from the L1 (_uncal) ramps and make the L2 '
+                        'rate images locally with romancal\'s exposure '
+                        'pipeline (the steps the Roman pipeline runs for '
+                        'that exposure type; source_catalog/tweakreg '
+                        'skipped). For exposures MAST has no L2 for, e.g. '
+                        'darks. Implies --data-level 1. Needs romancal + '
+                        'CRDS access (CRDS_SERVER_URL defaults to '
+                        f'{roman_l1.CRDS_SERVER_DEFAULT}). One SCA at a time, ~1.5 min '
+                        'and several GB of RAM each.')
+    p.add_argument('--l1-skip', default=None, metavar='STEP[,STEP]',
+                   help='With --from-l1: also skip these romancal steps, '
+                        "e.g. 'dark_current' to keep the dark signal, "
+                        "'refpix' to save memory.")
     p.add_argument('--no-stack-interpolate', action='store_true',
                    help='Skip Gaussian-kernel interpolation over pixels that '
                         'were DQ-flagged in every contributing exposure. By '
@@ -2292,6 +2356,18 @@ Examples:
             dq_flags_parsed = _parse_dq_flags_spec(args.dq_flags)
         except ValueError as e:
             p.error(str(e))
+
+    l1 = None
+    if args.from_l1:
+        if args.coadd or args.kinds:
+            p.error('--from-l1 picks the L1 files itself; drop --coadd/--kinds')
+        args.data_level = '1'
+        try:
+            l1 = roman_l1.parse_skip(args.l1_skip)
+        except (ImportError, ValueError) as e:
+            p.error(str(e))
+    elif args.l1_skip:
+        p.error('--l1-skip needs --from-l1')
 
     # Propagate --coadd into the kinds/product-type before the MAST query.
     if getattr(args, 'coadd', False) and not getattr(args, 'kinds', None):
@@ -2380,7 +2456,7 @@ Examples:
         stacked = stack_exposures_same_sca(
             exps, res.missions, scas=scas,
             max_workers=args.workers, weight=args.stack_weight,
-            interpolate=not args.no_stack_interpolate,
+            interpolate=not args.no_stack_interpolate, l1=l1,
         )
         try:
             if args.to == 'fits':
@@ -2450,7 +2526,7 @@ Examples:
         # data arrays into memory as soon as it's opened, so sinks running
         # tens of seconds later never re-hit the 60 s pre-signed S3 URL.
         dm_dict = stream_materialized(
-            exp, res.missions, scas=scas, max_workers=args.workers,
+            exp, res.missions, scas=scas, max_workers=args.workers, l1=l1,
         )
         try:
             if write_metadata:

@@ -214,7 +214,28 @@ roman-fits --program 1039 --execution-plan 2 --pass 4 --observation 7 --sca-only
 
 # Coadd tiles (product_type=p_visit_coadd) instead of per-SCA exposures
 roman-fits --program 1039 --execution-plan 2 --pass 4 --observation 7 --coadd --exposures 1 --to fits
+
+# Darks have no L2 on MAST: stream the L1 ramp, make L2 locally with romancal
+roman-fits --program 1050 --pass 1 --observation 1 --from-l1 --scas 1 --to fits
 ```
+
+### Starting from L1 (`--from-l1`)
+
+MAST has no `_cal` file for darks (`WFI_IM_DARK`); they exist only as L1
+`_uncal` ramps. `--from-l1` (in `roman-fits` and `roman-color`) streams the
+L1 ramp and runs romancal's exposure pipeline on it in memory, with the steps
+the Roman pipeline picks for that exposure type (`source_catalog` and
+`tweakreg` are skipped). The result is a normal L2 rate image (DN/s, DQ, WCS),
+so every output mode, `--stack` and `--gray` work as usual.
+
+- `--l1-skip STEP[,STEP]` skips more steps, e.g. `dark_current` to keep the
+  dark signal, or `refpix` to save memory.
+- Needs `romancal` and CRDS. `CRDS_SERVER_URL` defaults to
+  `https://roman-crds.stsci.edu` and `CRDS_PATH` to `~/crds_cache`. The first
+  run on a detector downloads ~2.1 GB of reference files for it.
+- One SCA at a time, ~1.5 min each. Memory grows with ramp length: a
+  6-resultant ramp needs ~3.5 GB without refpix, longer ramps and refpix need
+  more.
 
 ### Output layout
 
@@ -242,6 +263,7 @@ Each run drops **one folder per exposure** under `--out-dir` (default cwd):
 - `--no-dq-overlay` — skip the DQ bad-pixel overlay in DS9
 - `--workers N` — concurrent SCA streams (default 8)
 - `--coadd` — stream coadd mosaic tiles instead of per-SCA exposures
+- `--from-l1`, `--l1-skip` — make L2 from the L1 ramps with romancal (see above)
 
 ### Python API
 

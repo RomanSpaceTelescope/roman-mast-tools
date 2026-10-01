@@ -63,6 +63,12 @@ the SCA outlines + labels and an asinh colorbar. PNG only (no FITS, DS9):
 
     roman-color --gray F062 --exposure 4 --program 1043 --mosaic
     roman-color --gray filter=F062,exposure=4 --program 1043 --sca 7
+
+Darks have no L2 on MAST; --from-l1 streams the L1 ramps and runs romancal
+locally (one SCA at a time, ~1.5 min each):
+
+    roman-color --gray DARK --exposure 1 --program 1039 --pass 1 \\
+        --observation 1 --sca 1 --from-l1
 """
 from __future__ import annotations
 
@@ -300,12 +306,13 @@ def fetch_sca(spec: dict, sca: int):
     _log_filenames(first, [sca],
                    tag=f'exp={int(first.exposure)} '
                        f'filter={first.optical_element}')
+    l1 = spec.get('l1')
     if len(exps) == 1:
         dm_dict = stream_materialized(first, missions, scas=[sca],
-                                      max_workers=1)
+                                      max_workers=1, l1=l1)
     else:
         dm_dict = stack_exposures_same_sca(exps, missions, scas=[sca],
-                                           max_workers=1)
+                                           max_workers=1, l1=l1)
     dm = dm_dict.get(sca)
     if dm is None:
         raise RuntimeError(f'SCA {sca} missing for exp={int(first.exposure)}')
@@ -340,12 +347,13 @@ def fetch_exposure(spec: dict, scas, max_workers: int = 8):
     _log_filenames(exp, scas,
                    tag=f'exp={int(exp.exposure)} '
                        f'filter={exp.optical_element}')
+    l1 = spec.get('l1')
     if len(exps) == 1:
         dm_dict = stream_materialized(exp, missions, scas=scas,
-                                      max_workers=max_workers)
+                                      max_workers=max_workers, l1=l1)
     else:
         dm_dict = stack_exposures_same_sca(
-            exps, missions, scas=scas, max_workers=max_workers,
+            exps, missions, scas=scas, max_workers=max_workers, l1=l1,
         )
     per_sca = {}
     try:
@@ -1189,7 +1197,7 @@ def _gray_title(exp, sca=None):
     return exp_label, '\n'.join([head] + lines)
 
 
-def _stream_sca_data(exps, missions, scas, workers):
+def _stream_sca_data(exps, missions, scas, workers, l1=None):
     """({sca: float32 image}, unit) for one or more exposures.
 
     For a single exposure, one stream_materialized call per SCA on a
@@ -1199,7 +1207,8 @@ def _stream_sca_data(exps, missions, scas, workers):
     For N > 1 exposures the exposures are stacked same-SCA via
     `stack_exposures_same_sca` (sequential across exposures, parallel across
     SCAs within each). Scaled to MJy/sr when the file carries
-    photometry.conversion_megajanskys, else left in DN/s.
+    photometry.conversion_megajanskys, else left in DN/s. `l1`: calibrate
+    L1 ramps first (see `roman_fits.stream_materialized`).
     """
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1215,7 +1224,7 @@ def _stream_sca_data(exps, missions, scas, workers):
 
     if len(exps) > 1:
         dm_dict = stack_exposures_same_sca(
-            exps, missions, scas=scas, max_workers=workers,
+            exps, missions, scas=scas, max_workers=workers, l1=l1,
         )
         try:
             data, units = {}, set()
@@ -1237,7 +1246,7 @@ def _stream_sca_data(exps, missions, scas, workers):
 
     def _one(sca):
         dm_dict = stream_materialized(exp, missions, scas=[sca],
-                                      max_workers=1)
+                                      max_workers=1, l1=l1)
         try:
             dm = dm_dict.get(sca)
             if dm is None:
@@ -1272,7 +1281,8 @@ def run_gray(spec, *, sca=None, workers=4, out_dir=None, config=None,
     exp = exps[0]
     _log_filenames(exp, scas, tag=f'gray exp={int(exp.exposure)} '
                                   f'filter={exp.optical_element}')
-    data, unit = _stream_sca_data(exps, missions, scas, workers)
+    data, unit = _stream_sca_data(exps, missions, scas, workers,
+                                  l1=spec.get('l1'))
     if not data:
         raise RuntimeError('--gray: no SCA data streamed')
     exp_label, title = _gray_title(exp, sca)
@@ -1426,7 +1436,34 @@ def main():
                          'required just to get files: if DS9 is unavailable '
                          'after --save-png / --save-fits were written, the '
                          'run warns and exits cleanly anyway.')
+    ap.add_argument('--from-l1', action='store_true',
+                    help='Start from the L1 (_uncal) ramps and make L2 rate '
+                         'images locally with romancal (see roman-fits '
+                         '--from-l1), e.g. for darks, which have no L2 on '
+                         'MAST. One SCA at a time, ~1.5 min each.')
+    ap.add_argument('--l1-skip', default=None, metavar='STEP[,STEP]',
+                    help="With --from-l1: also skip these romancal steps, "
+                         "e.g. 'dark_current' to keep the dark signal.")
     args = ap.parse_args()
+
+    l1 = None
+    if args.from_l1:
+        if args.from_cache:
+            ap.error('--from-l1 does not apply with --from-cache')
+        try:
+            import roman_l1
+            l1 = roman_l1.parse_skip(args.l1_skip)
+        except (ImportError, ValueError) as e:
+            ap.error(str(e))
+    elif args.l1_skip:
+        ap.error('--l1-skip needs --from-l1')
+
+    def _with_l1(spec):
+        # L1 files + the calibration options travel in the spec; 'l1' isn't
+        # a list_data filter, so _resolve_exposure ignores it.
+        if l1 is not None:
+            spec.update(data_level=1, l1=l1)
+        return spec
 
     if args.gray is not None:
         if args.filters or args.blue or args.green or args.red:
@@ -1448,7 +1485,7 @@ def main():
             gray = f'filter={gray},exposure={args.exposure}'
         elif 'exposure=' not in gray and args.exposure is not None:
             gray += f',exposure={args.exposure}'
-        spec = parse_spec(gray)
+        spec = _with_l1(parse_spec(gray))
         for k, v in (('program', args.program), ('pass_', args.pass_),
                      ('execution_plan', args.execution_plan),
                      ('segment', args.segment),
@@ -1510,7 +1547,7 @@ def main():
     def _merge(spec_str):
         spec = parse_spec(spec_str)
         # Per-layer values override the globals.
-        return {**globals_, **spec}
+        return _with_l1({**globals_, **spec})
 
     specs = {'blue': _merge(args.blue),
              'green': _merge(args.green),
