@@ -36,6 +36,19 @@ Used by `--plot-groups`/`--select-groups` in `roman-telem` to filter and label s
 
 - After adding/removing a top-level `.py` module used as a script or import target, update `py-modules` in `pyproject.toml`, then run `pip install -e .` to pick up the change (editable installs don't auto-discover new modules).
 
+## Pull request descriptions
+
+Write PRs for a reader who knows the science but not the code: plain words, short sentences, no internal function names unless needed. Use these sections, in this order (skip one only if it truly doesn't apply):
+
+1. **In one sentence**: the problem, and what the PR does about it. Two or three sentences at most.
+2. **What's new**: one short numbered subsection per tool/feature. Say what it does and why you'd use it, not how it's coded. Use a table when listing options or labels (column: "what it means").
+3. **Does it work?**: what it was tested on (program, exposures) and the key results as a few bullets with numbers. Say what was checked by eye or against real data, and what turned out differently than expected.
+4. **Things to know**: limits, costs (time, memory, downloads) and caveats, one bullet each.
+5. **Possible follow-ups (not in this PR)**: ideas found along the way, so they don't get lost.
+6. **How to try it**: a short code block with the few commands someone would actually run, each with a comment.
+
+End with the `🤖 Generated with [Claude Code](https://claude.com/claude-code)` line. No session links (see the workspace rules). PR #23 is the reference example.
+
 ## MAST EDB constraints
 
 - `--server mast` (default) hits `mast.stsci.edu`; `--server int` hits `mastint.stsci.edu` (internal/test server).
