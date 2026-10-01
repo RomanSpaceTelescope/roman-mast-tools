@@ -126,7 +126,7 @@ while ((ran < MAX_ISSUES)); do
   if ((dry_run)); then note "#$n" "would run"; continue; fi
 
   # Claim first, so no other queue (or person looking at the issue) starts it.
-  gh issue edit "$n" --add-label "$LABEL-working" --remove-label "$LABEL" >/dev/null ||
+  gh issue edit "$n" --add-label "$LABEL-working" --remove-label "$LABEL,$LABEL-failed" >/dev/null ||
     { note "#$n" "FAILED: could not claim (label edit)"; continue; }
 
   wt="$REPO_DIR/.claude/worktrees/issue-$n"
