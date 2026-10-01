@@ -593,14 +593,11 @@ def _stream_one_coadd(filename: str, missions) -> tuple:
 
     Returns (filename, dm) on success, (filename, None) on failure.
     """
-    try:
-        af = missions.read_product(filename)
-        dm = rdm.open(af)
+    def _attempt():
+        dm = rdm.open(missions.read_product(filename))
         _materialize_dm(dm)
-        return filename, dm
-    except Exception as e:
-        _log(f"ERROR streaming coadd {filename}: {type(e).__name__}: {e}")
-        return filename, None
+        return dm
+    return filename, _retry_stream(f"coadd {filename}", _attempt)
 
 
 def stream_coadd(
@@ -679,11 +676,15 @@ def stream_coadd(
 def _build_coadd_header(dm, sip_degree: int) -> fits.Header:
     """Return a FITS header for one coadd tile — SIP WCS + metadata keywords.
 
-    Mirrors `_build_sca_header` but without SCA-specific fields. Falls back
-    gracefully if the model carries a standard FITS WCS rather than gwcs.
+    Mirrors `_build_sca_header` but without SCA-specific fields. L3 skycell
+    tiles get their exact TAN grid (no SIP fit needed); anything else falls
+    back to the SIP approximation or a standard FITS WCS.
     """
     wcs = getattr(getattr(dm, 'meta', None), 'wcs', None)
-    if wcs is not None and hasattr(wcs, 'to_fits_sip'):
+    grid = _coadd_grid(dm) if wcs is not None else None
+    if grid is not None:
+        hdr = _grid_wcs(grid['params'], 1, *grid['origin']).to_header()
+    elif wcs is not None and hasattr(wcs, 'to_fits_sip'):
         try:
             bb = getattr(wcs, 'bounding_box', None)
             hdr = wcs.to_fits_sip(bounding_box=bb, degree=sip_degree)
@@ -703,6 +704,19 @@ def _build_coadd_header(dm, sip_degree: int) -> fits.Header:
         except AttributeError:
             pass
 
+    if grid is not None:
+        meta = _coadd_tile_meta(dm)
+        hdr['BUNIT'] = ('MJy/sr', 'L3 coadd surface brightness')
+        for key, card, comment in (
+                ('skycell', 'SKYCELL', 'Roman skycell name'),
+                ('filter', 'FILTER', 'Optical element'),
+                ('time_first', 'DATE-BEG', 'First input exposure'),
+                ('time_last', 'DATE-END', 'Last input exposure'),
+                ('max_exptime', 'MAXEXPT', 'Max per-pixel exposure time [s]')):
+            if key in meta:
+                v = meta[key]
+                hdr[card] = (float(v) if key == 'max_exptime' else str(v), comment)
+        hdr['NINPUTS'] = (len(meta.get('members', [])), 'L2 input files')
     return hdr
 
 
@@ -905,6 +919,490 @@ def write_mosaic_fits(
     _log(f"wrote {path}  ({data.shape[0]}x{data.shape[1]}, {size_mb:.0f} MB, "
          f"{'RICE_1' if compress else 'uncompressed'})")
     return path
+
+
+# ---------------------------------------------------------------------------
+# L3 visit coadds — pick skycell tiles, stitch them, quick-look PNG
+# ---------------------------------------------------------------------------
+#
+# A visit coadd on MAST is ~100 skycell tiles (5000x5000 px, 0.055"/px,
+# MJy/sr), not one image. Tiles of one projection cell share a TAN pixel
+# grid and overlap by 200 px, so a stitched view is an integer-offset paste
+# — no resampling. Tiles from a second projection cell (a visit straddling
+# a cell edge) are reprojected onto the first cell's grid.
+
+_SKYCELL_NPIX = 5000
+_SKYCELL_HALF_DEG = 0.5 * _SKYCELL_NPIX * 0.055 / 3600.0
+# Memory budget for one stitched view (binned tiles + canvas). The dev
+# container has ~4 GB free; a whole visit at bin 1 would be ~10 GB.
+_COADD_MAX_GB = 2.5
+
+
+def _tile_covers(tile, ra, dec, radius_deg=0.0) -> bool:
+    """True if `tile` (CoaddTile with a centre) lies within `radius_deg` of
+    (ra, dec): a box test in the tile's local tangent plane. Skycells are
+    north-up to within a few degrees, hence the 5 % slack."""
+    if tile.ra is None or tile.dec is None:
+        return False
+    dra = (ra - tile.ra + 180.0) % 360.0 - 180.0
+    dx = abs(dra * np.cos(np.radians(tile.dec)))
+    dy = abs(dec - tile.dec)
+    lim = 1.05 * _SKYCELL_HALF_DEG + radius_deg
+    return dx <= lim and dy <= lim
+
+
+def select_coadd_tiles(groups, *, indices=None, skycells=None, near=None,
+                       radius_arcmin=0.0):
+    """Narrow coadd groups to the tiles to stream.
+
+    indices   : 1-based group numbers (as printed by --list), or None = all.
+    skycells  : skycell names or fnmatch patterns ('292p46x5*'), or None.
+    near      : (ra, dec) in degrees — keep tiles covering that point, or
+                within `radius_arcmin` of it.
+    Returns [(group, [tiles])], dropping groups left with no tiles.
+    """
+    import fnmatch
+
+    if indices is not None:
+        bad = [i for i in indices if i < 1 or i > len(groups)]
+        if bad:
+            raise ValueError(f"--groups {bad} out of range 1..{len(groups)}")
+        groups = [groups[i - 1] for i in indices]
+    out = []
+    for g in groups:
+        tiles = list(g.tiles)
+        if skycells:
+            tiles = [t for t in tiles
+                     if any(fnmatch.fnmatch(t.skycell, p) for p in skycells)]
+        if near is not None:
+            tiles = [t for t in tiles
+                     if _tile_covers(t, near[0], near[1], radius_arcmin / 60.0)]
+        if tiles:
+            out.append((g, tiles))
+    return out
+
+
+def coadd_extent_px(tiles) -> tuple:
+    """(width, height) in native pixels of the sky the tiles cover: span of
+    tile centres plus one tile. A planning estimate (before streaming)."""
+    pts = [(t.ra, t.dec) for t in tiles if t.ra is not None and t.dec is not None]
+    if not pts:
+        return _SKYCELL_NPIX, _SKYCELL_NPIX
+    ra, dec = np.array(pts, dtype=float).T
+    dra = (ra - ra[0] + 180.0) % 360.0 - 180.0
+    scale = 2 * _SKYCELL_HALF_DEG / _SKYCELL_NPIX
+    return (int(np.ptp(dra) * np.cos(np.radians(np.median(dec))) / scale)
+            + _SKYCELL_NPIX,
+            int(np.ptp(dec) / scale) + _SKYCELL_NPIX)
+
+
+def coadd_auto_bin(tiles, max_side: int = 8192) -> int:
+    """Smallest binning that keeps a stitched view of `tiles` under
+    `max_side` pixels on its long side."""
+    return max(1, int(np.ceil(max(coadd_extent_px(tiles)) / max_side)))
+
+
+def _coadd_grid(dm):
+    """Exact TAN grid of one coadd tile, read from its gwcs.
+
+    Returns dict(cell=hashable projection-cell key, params=(crval, cdelt,
+    pc, lonpole), origin=(Ox, Oy)) where tile pixel (0, 0) is pixel
+    (Ox, Oy) of the cell grid, or None if the tile's WCS is not a plain
+    FITS-imaging transform (then we can't paste it on a grid).
+    """
+    try:
+        t = dm.meta.wcs.forward_transform
+        crpix = np.asarray(t.crpix.value, dtype=float).ravel()
+        crval = tuple(float(v) for v in np.asarray(t.crval.value).ravel())
+        cdelt = tuple(float(v) for v in np.asarray(t.cdelt.value).ravel())
+        pc = tuple(float(v) for v in np.asarray(t.pc.value).ravel())
+        lonpole = getattr(t, 'lon_pole', None)
+        lonpole = 180.0 if lonpole is None else float(np.asarray(
+            getattr(lonpole, 'value', lonpole)))
+        # astropy's TAN model is Pix2Sky_Gnomonic (prj_code 'TAN').
+        if getattr(t.projection, 'prj_code', None) != 'TAN':
+            return None
+    except Exception as e:
+        _log(f"coadd WCS not readable as a TAN grid: {type(e).__name__}: {e}")
+        return None
+    # Cell pixel index p = tile pixel + O, with the tangent point at
+    # p = -0.5 on every tile of the cell (MAST: crpix = -O - 0.5).
+    o = -crpix - 0.5
+    if np.any(np.abs(o - np.round(o)) > 1e-6):
+        return None
+    cell = (tuple(round(v, 9) for v in crval), tuple(round(v, 14) for v in cdelt),
+            tuple(round(v, 9) for v in pc), round(lonpole, 6))
+    return {'cell': cell, 'params': (crval, cdelt, pc, lonpole),
+            'origin': (int(round(o[0])), int(round(o[1])))}
+
+
+def _grid_wcs(params, b: int, j0x: int, j0y: int):
+    """astropy WCS of a cell grid binned by `b`, whose pixel 0 is binned
+    index (j0x, j0y). Binned pixel j covers cell pixels [j*b, (j+1)*b)."""
+    from astropy.wcs import WCS
+    crval, cdelt, pc, lonpole = params
+    w = WCS(naxis=2)
+    w.wcs.ctype = ['RA---TAN', 'DEC--TAN']
+    w.wcs.crval = list(crval)
+    w.wcs.cdelt = [c * b for c in cdelt]
+    w.wcs.pc = np.reshape(pc, (2, 2))
+    w.wcs.lonpole = lonpole
+    # Tangent point sits at cell pixel -0.5 → binned 0-based index
+    # -0.5/b - (b-1)/(2b) = -0.5, minus the canvas start; +1 for FITS.
+    w.wcs.crpix = [0.5 - j0x, 0.5 - j0y]
+    w.wcs.cunit = ['deg', 'deg']
+    w.wcs.radesys = 'ICRS'
+    return w
+
+
+def _bin_on_grid(arr, origin, b: int):
+    """Block-average `arr` (tile pixels) onto the cell grid binned by `b`.
+
+    Blocks are aligned to the cell grid, not the tile edge, so every tile of
+    a cell bins onto the same pixels. Returns (binned, (j0x, j0y)). NaN-aware:
+    a block keeps the mean of its finite pixels.
+    """
+    ox, oy = origin
+    j0x, j0y = ox // b, oy // b
+    if b == 1:
+        return arr, (j0x, j0y)
+    px, py = ox - j0x * b, oy - j0y * b
+    ny, nx = arr.shape
+    h, w = -(-(ny + py) // b) * b, -(-(nx + px) // b) * b
+    buf = np.full((h, w), np.nan, dtype=np.float32)
+    buf[py:py + ny, px:px + nx] = arr
+    ok = np.isfinite(buf)
+    np.copyto(buf, 0.0, where=~ok)
+    total = buf.reshape(h // b, b, w // b, b).sum(axis=(1, 3))
+    n = ok.reshape(h // b, b, w // b, b).sum(axis=(1, 3))
+    del buf, ok
+    # Sum / count rather than np.nanmean: no all-NaN warnings from the
+    # worker threads, and half the temporaries.
+    with np.errstate(invalid='ignore', divide='ignore'):
+        binned = (total / n).astype(np.float32)
+    return binned, (j0x, j0y)
+
+
+def _coadd_tile_meta(dm) -> dict:
+    """The few tile-level facts the stitched header and PNG title use."""
+    out = {}
+    m = dm.meta
+    for key, path in (('filter', 'instrument.optical_element'),
+                      ('exptime', 'coadd_info.exposure_time'),
+                      ('max_exptime', 'coadd_info.max_exposure_time'),
+                      ('time_first', 'coadd_info.time_first'),
+                      ('time_last', 'coadd_info.time_last'),
+                      ('members', 'resample.members'),
+                      ('skycell', 'wcsinfo.skycell_name')):
+        try:
+            v = m
+            for a in path.split('.'):
+                v = v[a]
+            out[key] = v
+        except Exception:
+            pass
+    if 'members' in out:
+        out['members'] = [str(x) for x in out['members']]
+    return out
+
+
+def _retry_stream(label: str, attempt, retries: int = 3):
+    """Run `attempt()`; retry transient MAST failures (2 s, 4 s, 8 s) the way
+    `_stream_one_sca` does, give up at once on 404. None on failure."""
+    import time
+    for i in range(retries + 1):
+        try:
+            return attempt()
+        except Exception as e:
+            msg = str(e)
+            if '404' in msg or 'Not Found' in msg:
+                _log(f"{label} not available on MAST (404); skipping")
+                return None
+            if i < retries:
+                delay = 2.0 * (2 ** i)
+                _log(f"transient error streaming {label} attempt "
+                     f"{i + 1}/{retries + 1}: {type(e).__name__}: {e}; "
+                     f"retrying in {delay:.0f}s")
+                time.sleep(delay)
+            else:
+                _log(f"ERROR streaming {label} after {retries + 1} attempts: "
+                     f"{type(e).__name__}: {e}")
+    return None
+
+
+def _stream_coadd_tile_binned(filename: str, missions, b: int):
+    """Worker: stream one coadd tile, keep only its binned science array.
+
+    Reads `data` alone (not err/weight/context, each another 100 MB) and
+    drops the full-resolution array before returning, so a worker holds one
+    tile at a time.
+    """
+    def _attempt():
+        af = missions.read_product(filename)
+        dm = rdm.open(af)
+        try:
+            grid = _coadd_grid(dm)
+            if grid is None:
+                _log(f"WARNING: {filename}: WCS is not a skycell TAN grid; "
+                     f"skipping it in the stitched view")
+                return {'filename': filename, 'grid': None}
+            meta = _coadd_tile_meta(dm)
+            binned, j0 = _bin_on_grid(
+                np.asarray(dm.data[...], dtype=np.float32), grid['origin'], b)
+            if b == 1:
+                binned = binned.copy()   # don't keep the ASDF block alive
+        finally:
+            dm.close()
+        return {'filename': filename, 'grid': grid, 'binned': binned,
+                'j0': j0, 'meta': meta}
+    return _retry_stream(f"coadd {filename}", _attempt)
+
+
+def stitch_coadd_tiles(filenames, missions, *, bin: int = 1,
+                       max_workers: int = 4, show_progress: bool = True,
+                       max_gb: float = _COADD_MAX_GB):
+    """Stream coadd tiles and paste them into one image on their sky grid.
+
+    Parameters
+    ----------
+    filenames : list of str
+        ``_coadd.asdf`` files, typically one `CoaddGroup` (one visit, one
+        filter) or a few of its tiles.
+    bin : int
+        Block-average factor (1 = native 0.055"/px). The whole visit at
+        bin 1 is ~47k px square, so use `coadd_auto_bin` for overviews.
+    max_workers : int
+        Concurrent tile streams; each holds one 100 MB tile while binning.
+    max_gb : float
+        Refuse (ValueError) if the binned tiles would need more memory than
+        this — they are all held until the canvas size is known.
+
+    Returns
+    -------
+    (image, wcs, info)
+        float32 image with NaN where no tile has data; its astropy TAN WCS
+        (exact, no SIP); and a dict (n_tiles, filter, exptime range,
+        time_first/last, n_inputs, bin, files that failed).
+    """
+    from collections import Counter
+    from concurrent.futures import ThreadPoolExecutor
+
+    try:
+        from tqdm.auto import tqdm
+    except ImportError:  # pragma: no cover
+        def tqdm(iterable, **_):
+            return iterable
+
+    filenames = list(filenames)
+    if not filenames:
+        raise ValueError("stitch_coadd_tiles: no files given")
+    b = max(1, int(bin))
+    need_gb = len(filenames) * (_SKYCELL_NPIX / b) ** 2 * 4 / 1e9
+    if need_gb > max_gb:
+        raise ValueError(
+            f"{len(filenames)} tiles at bin {b} need ~{need_gb:.1f} GB "
+            f"(limit {max_gb:g} GB): pick fewer tiles or a larger --bin")
+
+    workers = max(1, min(max_workers, len(filenames)))
+    _log(f"Stitching {len(filenames)} coadd tile(s) at bin {b} "
+         f"({workers} workers)")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        tiles = list(tqdm(
+            pool.map(lambda fn: _stream_coadd_tile_binned(fn, missions, b),
+                     filenames),
+            total=len(filenames), desc="Streaming coadd tiles",
+            disable=not show_progress))
+    failed = [fn for fn, t in zip(filenames, tiles) if t is None]
+    tiles = [t for t in tiles if t is not None and t['grid'] is not None]
+    if not tiles:
+        raise RuntimeError("No coadd tile could be streamed")
+
+    # Paste on the grid most tiles share; reproject the rest onto it.
+    main_cell = Counter(t['grid']['cell'] for t in tiles).most_common(1)[0][0]
+    params = next(t['grid']['params'] for t in tiles
+                  if t['grid']['cell'] == main_cell)
+    abs_wcs = _grid_wcs(params, b, 0, 0)   # pixel = absolute binned index
+    boxes = []
+    for t in tiles:
+        h, w = t['binned'].shape
+        if t['grid']['cell'] == main_cell:
+            x0, y0 = t['j0']
+            t['box'] = (x0, y0, x0 + w, y0 + h)
+        else:
+            own = _grid_wcs(t['grid']['params'], b, *t['j0'])
+            cx = np.array([-0.5, w - 0.5, w - 0.5, -0.5])
+            cy = np.array([-0.5, -0.5, h - 0.5, h - 0.5])
+            px, py = abs_wcs.world_to_pixel(own.pixel_to_world(cx, cy))
+            t['box'] = (int(np.floor(px.min() + 0.5)), int(np.floor(py.min() + 0.5)),
+                        int(np.ceil(px.max() + 0.5)), int(np.ceil(py.max() + 0.5)))
+            t['own_wcs'] = own
+        boxes.append(t['box'])
+    bx = np.array(boxes)
+    X0, Y0 = int(bx[:, 0].min()), int(bx[:, 1].min())
+    W, H = int(bx[:, 2].max()) - X0, int(bx[:, 3].max()) - Y0
+    canvas_gb = W * H * 5 / 1e9
+    if canvas_gb + need_gb > max_gb:
+        raise ValueError(
+            f"stitched image would be {W}x{H} px at bin {b} (~{canvas_gb:.1f} "
+            f"GB on top of {need_gb:.1f} GB of tiles; limit {max_gb:g} GB): "
+            f"use a larger --bin or fewer tiles")
+
+    # Mean over overlapping tiles. The 200 px skycell margins carry the same
+    # resampled data; a second projection cell covers the same sky again.
+    image = np.zeros((H, W), dtype=np.float32)    # running sum, then mean
+    count = np.zeros((H, W), dtype=np.uint8)
+
+    def _add(arr, x0, y0):
+        h, w = arr.shape
+        ok = np.isfinite(arr)
+        sl = (slice(y0 - Y0, y0 - Y0 + h), slice(x0 - X0, x0 - X0 + w))
+        image[sl][ok] += arr[ok]
+        count[sl][ok] += 1
+
+    n_reproj = 0
+    for t in tiles:
+        x0, y0, x1, y1 = t['box']
+        if 'own_wcs' not in t:
+            _add(t.pop('binned'), x0, y0)
+            continue
+        # Reproject in row strips: reproject_interp's float64 coordinate
+        # grids are ~40 bytes per output pixel.
+        from reproject import reproject_interp
+        src = (t.pop('binned'), t['own_wcs'])
+        step = max(1, 4_000_000 // max(x1 - x0, 1))
+        for r0 in range(y0, y1, step):
+            r1 = min(r0 + step, y1)
+            arr, _ = reproject_interp(src, _grid_wcs(params, b, x0, r0),
+                                      shape_out=(r1 - r0, x1 - x0))
+            _add(arr.astype(np.float32), x0, r0)
+        n_reproj += 1
+    empty = count == 0
+    np.divide(image, count, out=image, where=~empty)
+    image[empty] = np.nan
+
+    metas = [t['meta'] for t in tiles]
+    members = sorted({m for md in metas for m in md.get('members', [])})
+    times = sorted(str(md[k]) for md in metas
+                   for k in ('time_first', 'time_last') if k in md)
+    exptimes = [float(md['max_exptime']) for md in metas if 'max_exptime' in md]
+    info = {
+        'n_tiles': len(tiles), 'bin': b, 'failed': failed,
+        'n_reprojected': n_reproj,
+        'filter': next((md['filter'] for md in metas if 'filter' in md), None),
+        'n_inputs': len(members), 'members': members,
+        'time_first': times[0] if times else None,
+        'time_last': times[-1] if times else None,
+        'max_exptime': max(exptimes) if exptimes else None,
+        'skycells': [md.get('skycell') for md in metas],
+    }
+    _log(f"Stitched {len(tiles)} tile(s) → {W}x{H} px at bin {b} "
+         f"({b * 0.055:.3g}\"/px)"
+         + (f", {n_reproj} reprojected from another projection cell"
+            if n_reproj else "")
+         + (f"; {len(failed)} failed" if failed else ""))
+    return image, _grid_wcs(params, b, X0, Y0), info
+
+
+def coadd_mosaic_header(info: dict) -> dict:
+    """Extra FITS cards for a stitched coadd (for `write_mosaic_fits`)."""
+    cards = {
+        'BUNIT': ('MJy/sr', 'L3 coadd surface brightness'),
+        'FILTER': (str(info.get('filter') or ''), 'Optical element'),
+        'NTILES': (info['n_tiles'], 'Skycell tiles stitched'),
+        'BINNING': (info['bin'], 'Block-average factor vs 0.055"/px'),
+        'NINPUTS': (info['n_inputs'], 'Distinct L2 input files'),
+    }
+    if info.get('time_first'):
+        cards['DATE-BEG'] = (str(info['time_first']), 'First input exposure')
+    if info.get('time_last'):
+        cards['DATE-END'] = (str(info['time_last']), 'Last input exposure')
+    if info.get('max_exptime') is not None:
+        cards['MAXEXPT'] = (float(info['max_exptime']),
+                            'Max per-pixel exposure time [s]')
+    return cards
+
+
+def write_coadd_png(image, wcs, path: str, *, title: str = '',
+                    lo: Optional[float] = None, hi: Optional[float] = None,
+                    max_side: int = 8192):
+    """Grayscale quick-look PNG of a stitched coadd, roman-color's style.
+
+    North up, east left (flipped from the array when the grid runs the
+    other way). Default stretch: asinh from the sigma-clipped sky - 1 sigma
+    to the 99.5th percentile of finite pixels. Block-averaged further if
+    needed to stay under `max_side` px (the stretch makes float64 copies).
+    """
+    from astropy.stats import sigma_clipped_stats
+    from roman_color import _block_mean, _gray_sca_png
+
+    extra = int(np.ceil(max(image.shape) / max_side))
+    if extra > 1:
+        _log(f"coadd PNG: block-averaging {extra}x more to stay under "
+             f"{max_side} px")
+        image = _block_mean(image, extra)
+
+    finite = image[np.isfinite(image)]
+    if finite.size == 0:
+        raise ValueError("write_coadd_png: image has no finite pixels")
+    sample = finite[::max(1, finite.size // 2_000_000)]
+    _, med, std = sigma_clipped_stats(sample)
+    if lo is None:
+        lo = float(med - std)
+    if hi is None:
+        hi = float(np.percentile(sample, 99.5))
+        if hi <= lo:
+            hi = float(med + 25 * std)
+    _log(f"coadd PNG stretch: sky={med:.4g} rms={std:.4g} → "
+         f"limits [{lo:.4g}, {hi:.4g}] MJy/sr (asinh)")
+    # _gray_sca_png puts row 0 at the bottom; flip columns when RA grows
+    # with x so east ends up on the left.
+    cd = wcs.pixel_scale_matrix
+    arr = image[:, ::-1] if cd[0, 0] > 0 else image
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    _gray_sca_png(arr, lo, hi, path, png_bin=1, title=title, unit='MJy/sr',
+                  tool='roman-fits')
+    _log(f"wrote {path}")
+    return path
+
+
+def coadd_title(group, info: dict) -> str:
+    """Two-line PNG title: what the coadd is, then what went into it."""
+    head = (f"Program {group.program}  EP {group.execution_plan}  "
+            f"pass {group.pass_}  seg {group.segment}  obs {group.observation}  "
+            f"visit {group.visit}  {info.get('filter') or group.optical_element}"
+            f"  — L3 visit coadd")
+    ra, dec = group.ra, group.dec
+    when = str(info.get('time_first') or '')[:19]
+    line2 = (f"{info['n_tiles']} skycell tile(s), {info['n_inputs']} L2 inputs"
+             + (f", up to {info['max_exptime']:.0f} s" if info.get('max_exptime') else '')
+             + (f"  RA {ra:.4f}  Dec {dec:+.4f}" if ra is not None else '')
+             + (f"  {when}" if when else '')
+             + f"  bin {info['bin']} ({info['bin'] * 0.055:.3g}\"/px)  N up, E left")
+    return head + "\n" + line2
+
+
+def coadd_to_ds9(image, wcs, *, ds9_target: Optional[str] = None,
+                 ds9_frame: Optional[int] = None):
+    """Load one stitched coadd into DS9 (a single image, exact TAN WCS)."""
+    if pyds9 is None:
+        raise ImportError(
+            "pyds9 is required for --to ds9. Install with `pip install pyds9` "
+            "(and make sure DS9 itself is running: `ds9 &`).")
+    d = pyds9.DS9(target=ds9_target) if ds9_target else pyds9.DS9()
+    buf = io.BytesIO()
+    fits.PrimaryHDU(data=image, header=wcs.to_header()).writeto(buf)
+    if ds9_frame is not None:
+        d.set(f'frame {ds9_frame}')
+    else:
+        d.set('frame delete all')
+        d.set('frame new')
+    d.set('fits', buf.getvalue())
+    d.set('cmap gray')
+    d.set('scale asinh')
+    d.set('scale mode 99.5')
+    d.set('zoom to fit')
+    _log(f"Loaded stitched coadd ({image.shape[1]}x{image.shape[0]}) into DS9")
+    return d
 
 
 def to_ds9_coadd(
@@ -2204,6 +2702,83 @@ def _check_group_homogeneity(members, label, *, allow_mixed_filter):
                  f"(same-SCA stack assumes matched pointing; proceeding)")
 
 
+def _run_coadd(args, res, selection):
+    """--coadd output: per-tile FITS, or one stitched image per visit coadd
+    (FITS + PNG, PNG only, or DS9)."""
+    if not selection:
+        print("No coadd tiles match — nothing to stream. "
+              "Check --list for groups and skycell names.")
+        return
+    files = {g.label: [fn for t in tiles for fn in t.filenames
+                       if fn.endswith('_coadd.asdf')]
+             for g, tiles in selection}
+    n_files = sum(len(v) for v in files.values())
+    if n_files == 0:
+        print("Only catalog / segmentation files selected (--kinds); "
+              "roman-fits displays the _coadd.asdf images. "
+              "Add 'coadd' to --kinds.")
+        return
+    if n_files > args.max_tiles:
+        raise SystemExit(
+            f"{n_files} coadd tiles selected (limit --max-tiles "
+            f"{args.max_tiles}). Narrow with --groups / --skycells / --near, "
+            f"or raise --max-tiles.")
+
+    root = os.path.join(args.out_dir or '.', 'coadd')
+    for g, tiles in selection:
+        fns = files[g.label]
+        if not fns:
+            continue
+        out_dir = os.path.join(root, g.label)
+        _log(f"{g.label}: {len(fns)} of {g.n_tiles} tile(s)")
+        if args.to == 'fits':
+            # A few tiles at a time: each is 100 MB per array in memory.
+            step = max(1, args.workers)
+            for i in range(0, len(fns), step):
+                dm_dict = stream_coadd(fns[i:i + step], res.missions,
+                                       max_workers=args.workers)
+                try:
+                    to_fits_files_coadd(dm_dict, out_dir=out_dir,
+                                        compress=args.compress,
+                                        sip_degree=args.sip_degree)
+                finally:
+                    close_streams(dm_dict)
+            continue
+
+        sel_tiles = [t for t in tiles
+                     if any(fn.endswith('_coadd.asdf') for fn in t.filenames)]
+        b = (coadd_auto_bin(sel_tiles) if str(args.bin).lower() == 'auto'
+             else int(args.bin))
+        # Check memory before downloading anything (stitch re-checks with
+        # the exact canvas once the tiles are in).
+        w, h = coadd_extent_px(sel_tiles)
+        est_gb = (len(fns) * (_SKYCELL_NPIX / b) ** 2 * 4
+                  + (w / b) * (h / b) * 5) / 1e9
+        if est_gb > _COADD_MAX_GB:
+            _log(f"{g.label}: {len(fns)} tiles at --bin {b} would need "
+                 f"~{est_gb:.1f} GB (limit {_COADD_MAX_GB:g}); try --bin "
+                 f"{coadd_auto_bin(sel_tiles)} or fewer tiles. Skipping.")
+            continue
+        try:
+            image, wcs, info = stitch_coadd_tiles(
+                fns, res.missions, bin=b, max_workers=args.workers)
+        except (ValueError, RuntimeError) as e:
+            _log(f"{g.label}: {e}")
+            continue
+        stem = os.path.join(out_dir, f"{g.label}_bin{b}")
+        if args.to == 'mosaic':
+            write_mosaic_fits(stem + '.fits', image, wcs,
+                              extra=coadd_mosaic_header(info),
+                              compress=args.compress)
+        if args.to in ('mosaic', 'png'):
+            write_coadd_png(image, wcs, stem + '.png',
+                            title=coadd_title(g, info))
+        if args.to == 'ds9':
+            coadd_to_ds9(image, wcs, ds9_target=args.ds9_target,
+                         ds9_frame=args.ds9_frame)
+        del image
+
+
 def _cli():
     import argparse
     import warnings
@@ -2254,6 +2829,26 @@ Examples:
   # Only some SCAs
   python roman_fits.py --program 1039 --execution-plan 2 --pass 4 --observation 7 --sca-only \\
       --exposures 1 --scas 1-6 --to fits
+
+L3 visit coadds (--coadd): MAST cuts each visit + filter into ~100 skycell
+tiles (5000x5000 px at 0.055"/px, MJy/sr). --list shows one row per visit +
+filter; --groups / --skycells / --near pick tiles. --to mosaic|png|ds9
+stitch the tiles into one image (exact, no resampling; --bin auto keeps it
+under 8192 px). --to fits writes one FITS per tile, as on MAST.
+
+    <out-dir>/coadd/r{program}_p_v{visit}_{filter}/
+        r..._{skycell}_{filter}_coadd.fits        (--to fits)
+        r..._{filter}_bin{N}.fits / .png          (--to mosaic; png only: --to png)
+
+  # What L3 coadds exist for program 1043 pass 1?
+  python roman_fits.py --program 1043 --pass 1 --coadd --list
+
+  # Whole visit coadd of group 1 as a quick-look PNG + stitched FITS
+  python roman_fits.py --program 1043 --pass 1 --coadd --groups 1 --to mosaic
+
+  # Full resolution around one position (tiles covering a 2' radius)
+  python roman_fits.py --program 1043 --pass 1 --coadd --groups 1 \\
+      --near 294.30 46.10 --radius 2 --bin 1 --to mosaic
 """,
     )
 
@@ -2270,9 +2865,14 @@ Examples:
     p.add_argument('--scas', default=None,
                    help="Restrict to a subset of SCAs, e.g. '4' or '1-6' or "
                         "'1,3,5'. Default: every SCA the exposure has.")
-    p.add_argument('--to', choices=['fits', 'ds9'], default='fits',
+    p.add_argument('--to', choices=['fits', 'ds9', 'mosaic', 'png'],
+                   default='fits',
                    help="Output mode. 'fits' writes per-SCA FITS files; "
                         "'ds9' streams into a running DS9 as a WCS mosaic. "
+                        "With --coadd: 'fits' = one FITS per skycell tile, "
+                        "'mosaic' = the selected tiles stitched into one FITS "
+                        "+ quick-look PNG per visit coadd, 'png' = the PNG "
+                        "only, 'ds9' = the stitched image in DS9. "
                         "Default: fits.")
     p.add_argument('--out-dir', default=None,
                    help="Root directory for all per-exposure exports. Each "
@@ -2361,6 +2961,29 @@ Examples:
                    help='Stream coadd mosaic tiles (product_type=p_visit_coadd) '
                         'instead of per-SCA exposures. Implies --kinds coadd '
                         'if --kinds is not already set.')
+    p.add_argument('--groups', default=None,
+                   help="--coadd: which visit coadds (visit + filter) to use, "
+                        "by the '#' column of --list: '1', '1,3', '2-5'. "
+                        "Default: every group the query returns.")
+    p.add_argument('--skycells', default=None,
+                   help="--coadd: keep only these skycell tiles, comma-"
+                        "separated names or patterns, e.g. "
+                        "'292p46x55y68' or '292p46x5*'.")
+    p.add_argument('--near', nargs=2, type=float, metavar=('RA', 'DEC'),
+                   default=None,
+                   help="--coadd: keep only tiles covering this position "
+                        "(degrees), or within --radius of it.")
+    p.add_argument('--radius', type=float, default=0.0,
+                   help="--coadd: radius in arcmin for --near (default 0: "
+                        "just the tile(s) containing the position).")
+    p.add_argument('--bin', default='auto',
+                   help="--coadd --to mosaic/png/ds9: block-average factor "
+                        "(1 = native 0.055\"/px). 'auto' (default) keeps the "
+                        "stitched image under 8192 px on its long side.")
+    p.add_argument('--max-tiles', type=int, default=200,
+                   help="--coadd: refuse to stream more than this many tiles "
+                        "in one run (default 200; one visit coadd is ~100 "
+                        "tiles of ~33 MB each).")
     p.add_argument('--stack', action='store_true',
                    help='Co-add the selected exposures by same-SCA (requires '
                         'matched pointing/orient per SCA — no reprojection). '
@@ -2425,10 +3048,37 @@ Examples:
         except ValueError:
             pass
 
+    if args.to in ('mosaic', 'png') and not getattr(args, 'coadd', False):
+        p.error(f"--to {args.to} is for L3 coadds; add --coadd "
+                f"(per-SCA exposures: use roman-color --gray for a PNG)")
+    bin_arg = str(args.bin).strip().lower()
+    if bin_arg != 'auto' and not (bin_arg.isdigit() and int(bin_arg) >= 1):
+        p.error(f"--bin must be 'auto' or a positive integer, got {args.bin!r}")
+
     res = list_data_from_args(args)
+
+    coadd_sel = None
+    if getattr(args, 'coadd', False):
+        from roman_mast import parse_int_spec
+        skycells = ([x.strip() for x in args.skycells.split(',') if x.strip()]
+                    if args.skycells else None)
+        try:
+            coadd_sel = select_coadd_tiles(
+                res.coadd_groups, indices=parse_int_spec(args.groups),
+                skycells=skycells, near=args.near,
+                radius_arcmin=args.radius)
+        except ValueError as e:
+            p.error(str(e))
 
     if args.list:
         print_summary(res, max_rows=args.max_rows)
+        if coadd_sel is not None and (args.groups or args.skycells or args.near):
+            from roman_mast import print_coadd_tiles
+            n = sum(len(t) for _, t in coadd_sel)
+            print(f"\n  Selected: {n} tile(s) in {len(coadd_sel)} group(s)")
+            for g, tiles in coadd_sel:
+                print(f"\n  {g.label}  ({len(tiles)} of {g.n_tiles} tiles)")
+                print_coadd_tiles(tiles, max_rows=args.max_rows)
         # When --stack is also set, show what each stack will combine so the
         # user can sanity-check the grouping before actually streaming.
         if getattr(args, 'stack', False):
@@ -2458,35 +3108,9 @@ Examples:
                           f"{m.optical_element or '?'}")
         return
 
-    # --coadd: stream mosaic tiles directly, bypassing the per-SCA exposure loop.
+    # --coadd: L3 skycell tiles, one visit coadd (visit + filter) at a time.
     if getattr(args, 'coadd', False):
-        if not res.filenames:
-            print("No coadd files found — nothing to stream.")
-            return
-        root = args.out_dir or '.'
-        coadd_out = os.path.join(root, 'coadd') if args.to == 'fits' else None
-        dm_dict = stream_coadd(
-            res.filenames, res.missions, max_workers=args.workers,
-        )
-        try:
-            if args.to == 'fits':
-                to_fits_files_coadd(
-                    dm_dict,
-                    out_dir=coadd_out,
-                    compress=args.compress,
-                    sip_degree=args.sip_degree,
-                )
-            else:  # ds9
-                to_ds9_coadd(
-                    dm_dict,
-                    sip_degree=args.sip_degree,
-                    dq_overlay=not args.no_dq_overlay,
-                    dq_flags=dq_flags_parsed,
-                    ds9_target=args.ds9_target,
-                    ds9_frame=args.ds9_frame,
-                )
-        finally:
-            close_streams(dm_dict)
+        _run_coadd(args, res, coadd_sel)
         return
 
     if res.n_exposures == 0:
