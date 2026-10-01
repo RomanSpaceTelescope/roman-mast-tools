@@ -4,7 +4,7 @@ Only read files I specify, and if you feel you need to read another file ALWAYS 
 
 - `.claude/skills/mast-tools-issue/SKILL.md` — `/mast-tools-issue <N>`: work one GitHub issue end to end in `.claude/worktrees/issue-<N>`, push branch `issue-<N>`, open a PR (questions for the issue author go in the PR). The skill states what the routine may and may not do; those rules replace "ask first" / "OK in the current session" only while it runs.
 - `scripts/claude_issue_queue.sh` — the queue: open issues labeled `claude` **by the person running it** (checked against the issue's label history), oldest first, one fresh headless session each (`--dry-run`, or pass issue numbers). Done = `issue-<N>` exists on origin. Reports in `~/.claude/issue-queue/roman-mast-tools/summary.log`.
-- `scripts/claude_issue_nightly.sh` — runs the queue at 02:00 America/New_York (`RUN_AT`, `RUN_TZ`) from origin/master each night; start once per container with `nohup ... &`.
+- `scripts/claude_issue_schedule.sh` — runs the queue at 02:00, 12:00 and 17:00 America/New_York (`RUN_AT`, `RUN_TZ`), using the queue script from origin/master; start once per container with `setsid nohup ... &`.
 - Optional local guard (not committed): a PreToolUse hook in `.claude/settings.local.json` that blocks pushes to master/main, force/delete pushes and `gh pr merge`. The queue passes that file to each session with `--settings` when it exists.
 
 ## Orientation skill and command

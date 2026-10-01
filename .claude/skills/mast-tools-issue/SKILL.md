@@ -1,13 +1,14 @@
 ---
 name: mast-tools-issue
-description: Work one roman-mast-tools GitHub issue end to end — read it, implement in its own worktree, test, check on real data, push an issue-<N> branch and open a PR with open questions in it. Run by hand as `/mast-tools-issue <N>`, or unattended by scripts/claude_issue_queue.sh (nightly).
+description: Work one roman-mast-tools GitHub issue end to end — read it, implement in its own worktree, test, check on real data, push an issue-<N> branch and open a PR with open questions in it. Run by hand as `/mast-tools-issue <N>`, or unattended by scripts/claude_issue_queue.sh on a schedule.
 ---
 
 # Work issue #<N> on roman-mast-tools
 
-The argument is the issue number. Often nobody is watching: the queue script
-runs this at night, one issue per fresh session. Work it through to a PR
-without stopping to ask. Put every question in the PR instead.
+The argument is the issue number. Usually nobody is watching: the queue script
+runs this on a schedule, often at night, one issue per fresh session. Work
+it through to a PR without stopping to ask. Put every question in the PR
+instead.
 
 ## What this routine may and may not do
 
