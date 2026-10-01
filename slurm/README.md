@@ -91,6 +91,17 @@ wait in the queue. An exposure that reaches MAST after it has left the
 window is never picked up. To backfill, run
 `slurm/submit.sh --start-date 2026-09-01 ...` once by hand.
 
+MAST can list an exposure before all of its SCA files can be downloaded, so
+each cycle asks MAST which files exist (only for exposures not already done
+or claimed, about 1 s each) and leaves an exposure until all 18 SCAs are
+there. The plan log names each one it is waiting for. A few exposures never
+get all 18 (4 of 976 in the two weeks to 1 October 2026), so once an
+exposure ended more than `--partial-after` hours ago (default 24) it runs
+with the SCAs it has. Keep that shorter than `--days`. `--partial-after never`
+waits for ever; `--no-enumerate-products` skips the MAST check and trusts the
+metadata rows. With `-- --scas 1-6` (or `--detector`), only those SCAs need
+to be there.
+
 roman-phot options go after `--` and apply to every cycle. Changing them
 (or the code) later doesn't redo exposures that are already done. To redo
 them, see [Reprocessing](#reprocessing).
