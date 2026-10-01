@@ -351,6 +351,17 @@ def stream_materialized(exposure: Exposure, missions, *, scas=None,
 # Same-SCA stack across N exposures (memory-efficient coadd)
 # ---------------------------------------------------------------------------
 
+
+# Only DO_NOT_USE (bit 0) is treated as hard-bad in the stack. Every other
+# bit — JUMP_DET (cosmic rays), SATURATED, PERSISTENCE, HOT/WARM, etc. — is
+# tolerated: if the pixel is good on at least one other exposure that
+# contribution carries, and if it isn't, we fall back to a plain mean of the
+# flagged values rather than NaN'ing the output. Flagging every bit as bad
+# (dq != 0) was too aggressive — a single cosmic-ray hit on a well-dithered
+# pixel would leave a hole in the stack.
+_DO_NOT_USE = 1
+
+
 def stack_exposures_same_sca(
     exposures,
     missions,
@@ -418,7 +429,17 @@ def stack_exposures_same_sca(
                     dq = np.asarray(dm.dq[...])
                 except (AttributeError, KeyError):
                     dq = np.zeros_like(data, dtype=np.int32)
-                good = (dq == 0) & np.isfinite(data)
+                # Hard-bad: pixels flagged DO_NOT_USE (saturated-and-unrecoverable,
+                # ref-pixel, no-flat, etc.) or non-finite data. Every other bit
+                # (JUMP_DET, PERSISTENCE, HOT, WARM, …) is tolerated — penalized
+                # via a lower weight below, not NaN'd outright.
+                hard_bad = ((dq & _DO_NOT_USE) != 0) | ~np.isfinite(data)
+                good = ~hard_bad
+                # Soft-flagged pixels (JUMP_DET etc. but not DO_NOT_USE) get a
+                # 1/4-weight tap when ivar isn't informative, so if there's a
+                # clean exposure for the same pixel it dominates; otherwise the
+                # flagged values still average rather than leaving a hole.
+                soft_bad = (dq != 0) & ~hard_bad
 
                 w = None
                 if weight == 'ivar':
@@ -427,11 +448,15 @@ def stack_exposures_same_sca(
                         with np.errstate(divide='ignore', invalid='ignore'):
                             w = np.where((err > 0) & np.isfinite(err),
                                          1.0 / (err * err), 0.0)
+                        # Non-DO_NOT_USE flags: trust the pipeline's err less
+                        # (ramp fitter can't model what it flagged) → quarter weight.
+                        w = np.where(soft_bad, w * 0.25, w)
                         w = np.where(good, w, 0.0)
                     except (AttributeError, KeyError):
                         w = None
                 if w is None:
-                    w = good.astype(np.float64)
+                    w = np.where(good, 1.0, 0.0)
+                    w = np.where(soft_bad, 0.25, w)
 
                 if sca not in sum_wd:
                     sum_wd[sca] = np.zeros_like(data, dtype=np.float64)
@@ -446,7 +471,11 @@ def stack_exposures_same_sca(
                     carrier[sca] = dm
                     dm_dict[sca] = None  # don't close this one
 
-                sum_wd[sca] += w * data
+                # np.where to zero out NaN contributions before adding so a
+                # non-finite data pixel doesn't poison the running sum via
+                # 0*NaN = NaN.
+                clean_data = np.where(good, data, 0.0)
+                sum_wd[sca] += w * clean_data
                 sum_w[sca] += w
                 n_contrib[sca] += 1
                 dq_or[sca] |= dq.astype(np.int32)
@@ -460,6 +489,11 @@ def stack_exposures_same_sca(
             data = np.where(sum_w[sca] > 0,
                             sum_wd[sca] / sum_w[sca], np.nan)
         data = data.astype(np.float32)
+        n_nan = int(np.sum(~np.isfinite(data)))
+        if n_nan:
+            frac = n_nan / data.size
+            _log(f"  SCA {sca:02d}: {n_nan:,} / {data.size:,} pixels "
+                 f"({frac*100:.2f}%) have no valid contribution → NaN")
         # Final DQ: pixels with zero accumulated weight are "bad on every
         # exposure" → OR of inputs. Pixels with any good contribution are
         # cleared to 0 so sinks (DQ overlay, DS9 mask) treat them as good.
