@@ -370,6 +370,8 @@ def stack_exposures_same_sca(
     max_workers: int = 8,
     weight: str = 'ivar',
     show_progress: bool = True,
+    interpolate: bool = True,
+    interp_sigma: float = 1.0,
 ) -> dict:
     """Stack N exposures by same-SCA — streams one exposure at a time.
 
@@ -405,6 +407,7 @@ def stack_exposures_same_sca(
     sum_wd: dict = {}         # Σ w·data           (float64)
     sum_w: dict = {}          # Σ w                (float64)
     n_contrib: dict = {}      # count of exposures that contributed per SCA
+    n_clean: dict = {}        # per-pixel count of exposures with dq==0 (int16)
     dq_or: dict = {}          # bitwise-OR of input DQs (int32), for provenance
     carrier: dict = {}        # first contributing dm per SCA (kept until end)
 
@@ -462,6 +465,7 @@ def stack_exposures_same_sca(
                     sum_wd[sca] = np.zeros_like(data, dtype=np.float64)
                     sum_w[sca] = np.zeros_like(data, dtype=np.float64)
                     n_contrib[sca] = 0
+                    n_clean[sca] = np.zeros(data.shape, dtype=np.int16)
                     dq_or[sca] = np.zeros_like(dq, dtype=np.int32)
                     # Keep this exposure's dm as the WCS/header carrier.
                     # We detach it from dm_dict so close_streams below won't
@@ -478,6 +482,11 @@ def stack_exposures_same_sca(
                 sum_wd[sca] += w * clean_data
                 sum_w[sca] += w
                 n_contrib[sca] += 1
+                # Per-pixel tally of exposures that were FULLY clean (no DQ
+                # bits set and finite). Pixels where this stays 0 after all
+                # exposures are the ones every input flagged — these are the
+                # outliers to interpolate over.
+                n_clean[sca] += ((dq == 0) & np.isfinite(data)).astype(np.int16)
                 dq_or[sca] |= dq.astype(np.int32)
         finally:
             close_streams(dm_dict)
@@ -489,15 +498,47 @@ def stack_exposures_same_sca(
             data = np.where(sum_w[sca] > 0,
                             sum_wd[sca] / sum_w[sca], np.nan)
         data = data.astype(np.float32)
-        n_nan = int(np.sum(~np.isfinite(data)))
-        if n_nan:
-            frac = n_nan / data.size
-            _log(f"  SCA {sca:02d}: {n_nan:,} / {data.size:,} pixels "
-                 f"({frac*100:.2f}%) have no valid contribution → NaN")
-        # Final DQ: pixels with zero accumulated weight are "bad on every
-        # exposure" → OR of inputs. Pixels with any good contribution are
-        # cleared to 0 so sinks (DQ overlay, DS9 mask) treat them as good.
-        dq_final = np.where(sum_w[sca] > 0, 0, dq_or[sca]).astype(np.int32)
+        # Mark pixels for interpolation: zero weight (nothing contributed) OR
+        # every contributing exposure had some DQ bit set at this pixel. The
+        # second case is the one that was leaving negative-slope artifacts in
+        # the stack — the pixel averaged soft-flagged values across all
+        # exposures with no clean reference to anchor it.
+        bad = (sum_w[sca] <= 0) | (n_clean[sca] == 0)
+        n_bad = int(np.sum(bad))
+        if interpolate and n_bad:
+            try:
+                from astropy.convolution import (Gaussian2DKernel,
+                                                 interpolate_replace_nans)
+                data = np.where(bad, np.nan, data).astype(np.float32)
+                kernel = Gaussian2DKernel(x_stddev=interp_sigma)
+                # Gaussian σ=1 → 9x9 default kernel; iterate twice so clumps
+                # of ≥5-pixel bad regions still fill in from neighbors.
+                data = interpolate_replace_nans(data, kernel)
+                remaining = int(np.sum(~np.isfinite(data)))
+                if remaining:
+                    data = interpolate_replace_nans(data, kernel)
+                    remaining = int(np.sum(~np.isfinite(data)))
+                data = data.astype(np.float32)
+                _log(f"  SCA {sca:02d}: interpolated over {n_bad:,} / "
+                     f"{data.size:,} pixels ({n_bad / data.size * 100:.2f}%)"
+                     + (f"; {remaining:,} still NaN (isolated clumps)"
+                        if remaining else ""))
+            except ImportError:
+                _log("WARNING: astropy.convolution unavailable; leaving "
+                     f"{n_bad:,} bad pixels as NaN on SCA {sca:02d}")
+        elif n_bad:
+            frac = n_bad / data.size
+            _log(f"  SCA {sca:02d}: {n_bad:,} / {data.size:,} pixels "
+                 f"({frac*100:.2f}%) flagged bad → NaN (interpolate=False)")
+        # Final DQ: a pixel is clean in the stack if ANY input exposure had
+        # it clean (n_clean > 0). Everything else keeps the OR of input DQ
+        # bits — but if we interpolated, the data is now a legitimate
+        # neighbor-based fill, so clear its DQ too (and leave only the
+        # pixels we couldn't fill flagged).
+        if interpolate and n_bad:
+            dq_final = np.where(np.isfinite(data), 0, dq_or[sca]).astype(np.int32)
+        else:
+            dq_final = np.where(n_clean[sca] > 0, 0, dq_or[sca]).astype(np.int32)
 
         dm = carrier[sca]
         try:
@@ -2208,6 +2249,12 @@ Examples:
                    help="Weighting for --stack. 'ivar' (default) = inverse "
                         "variance from the err array, DQ-masked. 'uniform' = "
                         "plain mean with DQ masking.")
+    p.add_argument('--no-stack-interpolate', action='store_true',
+                   help='Skip Gaussian-kernel interpolation over pixels that '
+                        'were DQ-flagged in every contributing exposure. By '
+                        'default --stack fills these so persistent-hot/warm/'
+                        'persistence pixels don\'t show as outliers in the '
+                        'coadd; add this flag to leave them as NaN instead.')
 
     args = p.parse_args()
 
@@ -2307,6 +2354,7 @@ Examples:
         stacked = stack_exposures_same_sca(
             exps, res.missions, scas=scas,
             max_workers=args.workers, weight=args.stack_weight,
+            interpolate=not args.no_stack_interpolate,
         )
         try:
             if args.to == 'fits':
