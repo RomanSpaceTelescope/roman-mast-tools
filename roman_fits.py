@@ -1081,6 +1081,10 @@ _META_KEYWORDS = [
     ('exposure.effective_exposure_time', 'EXPTIME',  'Effective exposure time [s]'),
     ('instrument.detector',              'DETECTOR', 'Detector name'),
     ('instrument.optical_element',       'FILTER',   'Optical element / filter'),
+    # Photometry calibration — kept on disk so roman-phot can rerun on a
+    # stacked FITS without re-querying MAST for the per-SCA zero point.
+    ('photometry.conversion_megajanskys', 'PHOTMJSR', 'DN/s -> MJy/sr conversion'),
+    ('photometry.pixel_area',             'PIXAR_SR', 'Nominal pixel area [sr]'),
 ]
 
 
@@ -2107,6 +2111,99 @@ def _resolve_exposure_keys(res, spec):
     return indices
 
 
+def _phot_output_root(quiet=False):
+    """Resolve the same `output_root` roman-phot uses, so stacks land in
+    the same `<root>/<program>/exposures/<label>/` tree as per-exposure
+    photometry outputs. Falls back to cwd if config.ini is missing or
+    unwritable, matching roman-phot's own fallback."""
+    try:
+        from roman_phot import load_config
+    except Exception as e:
+        _log(f"could not import roman_phot.load_config ({e}); "
+             f"stack output root defaulting to cwd")
+        return os.getcwd()
+    return load_config(quiet=quiet)
+
+
+# --group-by keys. Map user-facing names (what they type) → Exposure attr.
+_GROUP_BY_FIELDS = {
+    'program': 'program',
+    'execution_plan': 'execution_plan',
+    'pass': 'pass_',       # 'pass' is a Python keyword; attr has trailing _
+    'segment': 'segment',
+    'observation': 'observation',
+    'visit': 'visit',
+    'visit_id': 'visit_id',
+    'exposure': 'exposure',
+    'optical_element': 'optical_element',
+    'filter': 'optical_element',   # alias
+    'detector': 'detector',
+}
+
+
+def _group_exposures(exps, group_by):
+    """Partition exposures by a tuple of fields. Returns [(label, [exps]), ...]
+    preserving the input order of first appearance per group."""
+    if not group_by:
+        return [('all', list(exps))]
+    attrs = []
+    for key in group_by:
+        if key not in _GROUP_BY_FIELDS:
+            raise ValueError(
+                f"unknown --group-by field {key!r}; valid: "
+                f"{sorted(_GROUP_BY_FIELDS)}"
+            )
+        attrs.append((key, _GROUP_BY_FIELDS[key]))
+
+    groups: dict = {}
+    for exp in exps:
+        key = tuple(getattr(exp, attr) for _, attr in attrs)
+        groups.setdefault(key, []).append(exp)
+
+    def fmt_val(name, val):
+        if val is None:
+            return f'{name}_na'
+        if name in ('observation', 'visit', 'exposure', 'pass', 'segment',
+                    'execution_plan', 'program'):
+            return f'{name}{int(val):03d}' if name != 'program' else f'prog{int(val):05d}'
+        return f'{name}_{val}'
+
+    out = []
+    for key, members in groups.items():
+        label = '_'.join(fmt_val(name, v) for (name, _attr), v in zip(attrs, key))
+        out.append((label, members))
+    return out
+
+
+def _check_group_homogeneity(members, label, *, allow_mixed_filter):
+    """Error on mixed filters (unless allowed); warn on boresight drift."""
+    filters = {m.optical_element for m in members}
+    if len(filters) > 1:
+        msg = (f"group {label!r} spans multiple optical_elements "
+               f"({sorted(f or 'None' for f in filters)})")
+        if not allow_mixed_filter:
+            raise ValueError(
+                msg + '; pass --allow-mixed-filter to stack anyway'
+            )
+        _log(f"WARNING: {msg} — stacking anyway (--allow-mixed-filter)")
+
+    coords = [(m.ra_v1, m.dec_v1) for m in members
+              if m.ra_v1 is not None and m.dec_v1 is not None]
+    if len(coords) >= 2:
+        ras = [c[0] for c in coords]
+        decs = [c[1] for c in coords]
+        # ~1 arcsec in degrees; dithers are usually larger (several arcsec).
+        # Anything above this is worth surfacing — stacking without
+        # reprojection assumes near-identical pointing.
+        tol_deg = 1.0 / 3600.0
+        if max(ras) - min(ras) > tol_deg or max(decs) - min(decs) > tol_deg:
+            dra = (max(ras) - min(ras)) * 3600.0
+            ddec = (max(decs) - min(decs)) * 3600.0
+            _log(f"WARNING: group {label!r} boresight spans "
+                 f"ΔRA={dra:.1f}\" ΔDec={ddec:.1f}\" "
+                 f"(same-SCA stack assumes matched pointing; proceeding)")
+
+
 def _cli():
     import argparse
     import warnings
@@ -2275,6 +2372,19 @@ Examples:
                    help="Weighting for --stack. 'ivar' (default) = inverse "
                         "variance from the err array, DQ-masked. 'uniform' = "
                         "plain mean with DQ masking.")
+    p.add_argument('--group-by', metavar='FIELDS',
+                   help='Comma-separated field(s) to partition the matched '
+                        'exposures into independent stack groups. Each group '
+                        'produces its own output directory. Valid fields: '
+                        'program, execution_plan, pass, segment, observation, '
+                        'visit, visit_id, exposure, optical_element (alias: '
+                        'filter), detector. Example: `--exposure 1 '
+                        '--group-by observation` → one stack per observation '
+                        'of exposure 1. No effect without --stack.')
+    p.add_argument('--allow-mixed-filter', action='store_true',
+                   help='Permit a --stack group whose members span different '
+                        'optical_elements. By default this is an error '
+                        '(stacking across filters is almost always a mistake).')
     p.add_argument('--no-stack-interpolate', action='store_true',
                    help='Skip Gaussian-kernel interpolation over pixels that '
                         'were DQ-flagged in every contributing exposure. By '
@@ -2319,6 +2429,33 @@ Examples:
 
     if args.list:
         print_summary(res, max_rows=args.max_rows)
+        # When --stack is also set, show what each stack will combine so the
+        # user can sanity-check the grouping before actually streaming.
+        if getattr(args, 'stack', False):
+            try:
+                indices = _resolve_exposure_keys(res, args.exposures)
+            except ValueError as e:
+                print(f"\n[--stack preview] cannot resolve --exposures: {e}")
+                return
+            all_exps = [res.select(i) for i in indices]
+            group_by = None
+            if getattr(args, 'group_by', None):
+                group_by = [s.strip() for s in args.group_by.split(',') if s.strip()]
+            try:
+                groups = _group_exposures(all_exps, group_by)
+            except ValueError as e:
+                print(f"\n[--stack preview] {e}")
+                return
+            gb_desc = (f" by {','.join(group_by)}" if group_by else "")
+            print(f"\n--stack preview: {len(all_exps)} exposure(s) → "
+                  f"{len(groups)} group(s){gb_desc}")
+            for label, members in groups:
+                filters = sorted({(m.optical_element or '?') for m in members})
+                print(f"  {label}: {len(members)} exposure(s) "
+                      f"[{','.join(filters)}]")
+                for m in members:
+                    print(f"    - visit_id={m.visit_id} exp={m.exposure:04d} "
+                          f"{m.optical_element or '?'}")
         return
 
     # --coadd: stream mosaic tiles directly, bypassing the per-SCA exposure loop.
@@ -2363,44 +2500,82 @@ Examples:
         from roman_mast import parse_int_spec
         scas = parse_int_spec(args.scas)
 
-    # --stack: co-add the selected exposures same-SCA, dispatch once.
+    # --stack: co-add the selected exposures same-SCA. If --group-by is given,
+    # partition them first and emit one stack per group.
     if getattr(args, 'stack', False):
-        if len(indices) < 2:
-            _log(f"WARNING: --stack with only {len(indices)} exposure(s); "
-                 "proceeding (stack of 1 is just a pass-through).")
-        exps = [res.select(i) for i in indices]
-        first = exps[0]
-        root = args.out_dir or '.'
-        exp_dir = os.path.join(
-            root,
-            f'v{first.visit_id}_stack{len(exps):02d}',
-        )
-        os.makedirs(exp_dir, exist_ok=True)
+        all_exps = [res.select(i) for i in indices]
+        group_by = None
+        if getattr(args, 'group_by', None):
+            group_by = [s.strip() for s in args.group_by.split(',') if s.strip()]
+        groups = _group_exposures(all_exps, group_by)
+        # When --out-dir is given, honor it verbatim (flat: one dir per group
+        # directly under it). Otherwise mirror roman-phot's layout:
+        #   <output_root>/<program>/exposures/<stack_label>/
+        # so `roman-phot --stack-dir` and downstream merge tools see stacks
+        # the same way they see per-exposure outputs.
+        if args.out_dir:
+            root = args.out_dir
+            use_program_layout = False
+        else:
+            root = _phot_output_root(quiet=False)
+            use_program_layout = True
 
-        stacked = stack_exposures_same_sca(
-            exps, res.missions, scas=scas,
-            max_workers=args.workers, weight=args.stack_weight,
-            interpolate=not args.no_stack_interpolate,
-        )
-        try:
-            if args.to == 'fits':
-                to_fits_files(
-                    stacked, first,
-                    out_dir=exp_dir,
-                    compress=args.compress,
-                    sip_degree=args.sip_degree,
-                )
-            else:  # ds9
-                to_ds9(
-                    stacked, first,
-                    sip_degree=args.sip_degree,
-                    dq_overlay=not args.no_dq_overlay,
-                    dq_flags=dq_flags_parsed,
-                    ds9_target=args.ds9_target,
-                    ds9_frame=args.ds9_frame,
-                )
-        finally:
-            close_streams(stacked)
+        if args.to == 'ds9' and len(groups) > 1:
+            raise SystemExit(
+                '[roman_fits] ERROR: --group-by with multiple groups is not '
+                'supported for --to ds9 (would need N DS9 frames); use '
+                '--to fits.'
+            )
+
+        _log(f"--stack: {len(all_exps)} exposure(s) → {len(groups)} group(s)"
+             + (f" by {','.join(group_by)}" if group_by else ""))
+
+        for label, exps in groups:
+            if len(exps) < 2:
+                _log(f"WARNING: group {label!r} has only {len(exps)} exposure(s); "
+                     "proceeding (stack of 1 is just a pass-through).")
+            _check_group_homogeneity(
+                exps, label, allow_mixed_filter=args.allow_mixed_filter,
+            )
+            first = exps[0]
+            # Dir name: visit prefix + group tag (when grouping) + stackNN.
+            if group_by:
+                stack_label = f'v{first.visit_id}_{label}_stack{len(exps):02d}'
+            else:
+                stack_label = f'v{first.visit_id}_stack{len(exps):02d}'
+            if use_program_layout:
+                program = (f'{first.program:05d}' if first.program is not None
+                           else first.visit_id[:5])
+                exp_dir = os.path.join(root, program, 'exposures', stack_label)
+            else:
+                exp_dir = os.path.join(root, stack_label)
+            os.makedirs(exp_dir, exist_ok=True)
+            _log(f"  group {label!r}: {len(exps)} exposure(s) → {exp_dir}")
+
+            stacked = stack_exposures_same_sca(
+                exps, res.missions, scas=scas,
+                max_workers=args.workers, weight=args.stack_weight,
+                interpolate=not args.no_stack_interpolate,
+            )
+            try:
+                if args.to == 'fits':
+                    to_fits_files(
+                        stacked, first,
+                        out_dir=exp_dir,
+                        compress=args.compress,
+                        sip_degree=args.sip_degree,
+                    )
+                else:  # ds9 (only reachable when len(groups) == 1)
+                    to_ds9(
+                        stacked, first,
+                        sip_degree=args.sip_degree,
+                        dq_overlay=not args.no_dq_overlay,
+                        dq_flags=dq_flags_parsed,
+                        ds9_target=args.ds9_target,
+                        ds9_frame=args.ds9_frame,
+                    )
+            finally:
+                close_streams(stacked)
         return
 
     write_metadata = not args.no_metadata
