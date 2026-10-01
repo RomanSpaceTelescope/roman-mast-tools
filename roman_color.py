@@ -671,10 +671,21 @@ def _build_channel_mef(sca_layers, ref_hdrs, channel: str,
     return data
 
 
-def _asinh_scale(arr, lo, hi):
-    """Match DS9's asinh: normalize to [0, 1] then apply the asinh stretch."""
+GRAY_STRETCH = 'asinh'  # module-level knob: 'asinh' | 'sqrt' | 'log'
+
+
+def _asinh_scale(arr, lo, hi, stretch=None):
+    """Normalize `arr` to [0, 1], then apply `stretch`. Defaults to the
+    module-level GRAY_STRETCH (set by --gray-stretch): 'asinh' (DS9-like,
+    Q=10), 'sqrt' (gamma=0.5), or 'log' (log10(1+9x); most aggressive at
+    the low end)."""
     x = (arr - lo) / max(hi - lo, 1e-12)
     x = np.clip(np.nan_to_num(x, nan=0.0), 0.0, 1.0)
+    s = stretch or GRAY_STRETCH
+    if s == 'sqrt':
+        return np.sqrt(x)
+    if s == 'log':
+        return np.log10(1.0 + 9.0 * x)  # maps [0,1] -> [0,1]
     return np.arcsinh(10.0 * x) / np.arcsinh(10.0)
 
 
@@ -1042,7 +1053,7 @@ def _fit_text(draw, text, size, max_w, max_h=None):
 def _draw_colorbar(im, draw, lo, hi, unit, *, x0, y0, width, fs):
     """Horizontal asinh colorbar at (x0, y0): gray ramp linear in data value,
     tick labels and `unit` underneath, `fs` = label font size in px."""
-    from PIL import Image
+    from PIL import Image, ImageDraw as _ImageDraw
     from matplotlib.ticker import MaxNLocator
     width = int(width)
     bar_h = max(int(0.6 * fs), 2)
@@ -1054,15 +1065,45 @@ def _draw_colorbar(im, draw, lo, hi, unit, *, x0, y0, width, fs):
     draw.rectangle([x0 - lw, y0 - lw, x0 + width - 1 + lw, y0 + bar_h - 1 + lw],
                    outline=_GRAY_EDGE, width=lw)
     font = _pil_font(fs)
-    for t in MaxNLocator(5).tick_values(lo, hi):
-        if not lo <= t <= hi:
-            continue
-        x = x0 + (t - lo) / max(hi - lo, 1e-12) * (width - 1)
+    # Ticks equispaced along the ramp (5 stops in stretched space). Invert
+    # the active stretch to get the data value at each stop, then label.
+    s = GRAY_STRETCH
+    ys = np.linspace(0.0, 1.0, 5)
+    if s == 'sqrt':
+        xs = ys ** 2
+    elif s == 'log':
+        xs = (10.0 ** ys - 1.0) / 9.0
+    else:
+        xs = np.sinh(ys * np.arcsinh(10.0)) / 10.0
+    # Rotated (45 deg) tick labels: render each to its own image, rotate,
+    # paste with the top-centre of the rotated stamp under the tick. This
+    # avoids overlap when labels are wide relative to the bar.
+    max_label_h = 0
+    for y_frac, x_frac in zip(ys, xs):
+        t = lo + x_frac * (hi - lo)
+        x = x0 + y_frac * (width - 1)
         draw.line([x, y0 + bar_h, x, y0 + bar_h + 0.3 * fs], fill=255,
                   width=lw)
-        draw.text((x, y0 + bar_h + 0.4 * fs), f'{t + 0.0:.3g}', fill=255,
-                  font=font, anchor='ma')
-    draw.text((x0 + width / 2, y0 + bar_h + 1.6 * fs), unit, fill=255,
+        label = f'{t + 0.0:.3g}'
+        _, tt, tw, tb = font.getbbox(label)
+        lw_px = max(int(tw) + 2, 1)
+        lh_px = max(int(tb - tt) + 2, 1)
+        stamp = Image.new('L', (lw_px, lh_px), 0)
+        sd = _ImageDraw.Draw(stamp)
+        sd.text((0, -tt), label, fill=255, font=font)
+        rot = stamp.rotate(45, resample=Image.BILINEAR, expand=True)
+        rw, rh = rot.size
+        # PIL's rotate() is CCW; with expand=True the rotated stamp's
+        # bbox has the original top-right of the text near its top edge.
+        # Placing the stamp's top-right just under the tick makes the
+        # label read down-and-left from the tick (right-justified against
+        # the tick, tilting away below the bar).
+        px = int(round(x - rw + 0.35 * fs))
+        py = int(round(y0 + bar_h + 0.2 * fs))
+        im.paste(rot, (px, py), rot)
+        max_label_h = max(max_label_h, rh)
+    unit_y = y0 + bar_h + 0.4 * fs + max_label_h + 0.2 * fs
+    draw.text((x0 + width / 2, unit_y), unit, fill=255,
               font=font, anchor='ma')
 
 
@@ -1155,7 +1196,7 @@ def _gray_sca_png(arr, lo, hi, png_path, *, png_bin=1, title='', unit=''):
     _, t, _, b = probe.multiline_textbbox((0, 0), title, font=font,
                                           spacing=spacing)
     head_h = int(b - t + 1.5 * fs)
-    foot_h = int(3.6 * fs)
+    foot_h = int(5.2 * fs)
 
     im = Image.new('L', (w, head_h + h + foot_h), _GRAY_BG)
     im.paste(Image.fromarray(tile, mode='L'), (0, head_h))
@@ -1260,13 +1301,81 @@ def _stream_sca_data(exps, missions, scas, workers):
     return data, (units.pop() if len(units) == 1 else 'mixed units')
 
 
+def _lookup_phot_bkg(exp_label, program, config, unit, *, sca=None):
+    """Read an existing roman-phot `{exp_label}_summary.csv` and return
+    (bkg_med, bkg_rms, per_sca) with per_sca = {sca_num: bkg_level_mjysr}
+    for every finite row (empty when `sca` is set: only that row's stats).
+    None when the file is missing, the columns are absent, or `unit` is
+    not MJy/sr. Program is `first['visit_id'][:5]`."""
+    from roman_phot import load_config, _is_writable_root
+    root = None
+    if config:
+        import configparser
+        cp = configparser.ConfigParser()
+        cp.read(config)
+        cand = cp.get('paths', 'output_root', fallback=None) if 'paths' in cp else None
+        if cand:
+            cand = os.path.expandvars(os.path.expanduser(cand))
+            if _is_writable_root(cand):
+                root = cand
+    if root is None:
+        try:
+            root = load_config(quiet=True)
+        except Exception:
+            root = None
+    if not root:
+        return None
+    path = os.path.join(root, program, 'exposures', exp_label,
+                        f'{exp_label}_summary.csv')
+    if not os.path.exists(path):
+        return None
+    if unit != 'MJy/sr':
+        print(f'[rgb] gray: found {path} but data is in {unit}; not using '
+              'roman-phot background', file=sys.stderr)
+        return None
+    try:
+        from astropy.table import Table
+        t = Table.read(path, format='ascii.csv')
+    except Exception as e:
+        print(f'[rgb] gray: could not read {path}: {e}', file=sys.stderr)
+        return None
+    if 'bkg_level_mjysr' not in t.colnames or 'bkg_rms' not in t.colnames:
+        return None
+    per_sca = {}
+    if sca is not None and 'sca' in t.colnames:
+        row = t[t['sca'] == sca]
+        if len(row) == 0:
+            return None
+        med = float(row['bkg_level_mjysr'][0])
+        rms = float(row['bkg_rms'][0])
+    else:
+        med_arr = np.asarray(t['bkg_level_mjysr'], dtype=float)
+        rms_arr = np.asarray(t['bkg_rms'], dtype=float)
+        med = float(np.nanmedian(med_arr)) if np.isfinite(med_arr).any() else float('nan')
+        rms = float(np.nanmedian(rms_arr)) if np.isfinite(rms_arr).any() else float('nan')
+        if 'sca' in t.colnames:
+            for r in t:
+                v = float(r['bkg_level_mjysr'])
+                if np.isfinite(v) and v > 0:
+                    per_sca[int(r['sca'])] = v
+    if not (np.isfinite(med) and np.isfinite(rms)):
+        return None
+    print(f'[rgb] gray: using roman-phot background from {path}: '
+          f'bkg={med:.4g}  rms={rms:.4g}  (per-SCA: {len(per_sca)})',
+          file=sys.stderr)
+    return med, rms, per_sca
+
+
 def run_gray(spec, *, sca=None, workers=4, out_dir=None, config=None,
-             save_png=None, png_bin=1):
+             save_png=None, png_bin=1, hi_pct=99.5, lo_sigma=1.0,
+             hi_mjysr=None):
     """Stream one exposure (all 18 SCAs, or just `sca`) and write it as a
-    grayscale PNG with a roman-phot style title. One asinh stretch
-    (median - LOW_SIGMA, median + GAIN_SIGMA['gray'] rms) pooled over the
-    SCAs. `save_png` is a path (absolute or relative to the output dir) or
-    None for {exp_label}_gray_mosaic.png / _gray_scaNN.png."""
+    grayscale PNG with a roman-phot style title. When a matching roman-phot
+    `{exp_label}_summary.csv` already exists, the stretch is (bkg + 2*rms,
+    99.5th percentile of streamed pixels) — clip sky at ~2sigma below, let
+    the source distribution set the top. Otherwise the pooled sigma-clipped
+    stats of the streamed pixels with GAIN_SIGMA['gray']. `save_png` is a path (absolute or relative to the
+    output dir) or None for {exp_label}_gray_mosaic.png / _gray_scaNN.png."""
     scas = [sca] if sca is not None else ALL_SCAS
     exps, missions, _ = _resolve_exposure(spec)
     exp = exps[0]
@@ -1275,7 +1384,9 @@ def run_gray(spec, *, sca=None, workers=4, out_dir=None, config=None,
     data, unit = _stream_sca_data(exps, missions, scas, workers)
     if not data:
         raise RuntimeError('--gray: no SCA data streamed')
-    exp_label, title = _gray_title(exp, sca)
+    from roman_phot import _exposure_names
+    exp_label, _, program = _exposure_names(SimpleNamespace(exp=exp, pairs=None))
+    _, title = _gray_title(exp, sca)
 
     if out_dir:
         out_dir = os.path.abspath(out_dir)
@@ -1290,7 +1401,43 @@ def run_gray(spec, *, sca=None, workers=4, out_dir=None, config=None,
             else f'{exp_label}_gray_mosaic.png')
     png_path = _resolve_png_path(save_png or _AUTO_PNG, out_dir, auto)
 
-    lo, hi = _stretch_per_channel({'gray': list(data.values())})['gray']
+    phot_bkg = _lookup_phot_bkg(exp_label, program, config, unit, sca=sca)
+    if phot_bkg is not None:
+        med, rms, per_sca_bkg = phot_bkg
+        # Flat-field visually: scale each SCA so its mean background lands
+        # on the common `med`. Purely cosmetic — makes the mosaic read as
+        # one exposure instead of an 18-panel patchwork.
+        if per_sca_bkg and sca is None:
+            n_scaled = 0
+            for s, arr in data.items():
+                b = per_sca_bkg.get(s)
+                if b and np.isfinite(b) and b > 0:
+                    data[s] = arr * (med / b)
+                    n_scaled += 1
+            print(f'[rgb] gray: flat-fielded {n_scaled}/{len(data)} SCAs '
+                  f'to common bkg={med:.4g}', file=sys.stderr)
+        # High end from the actual pixel distribution (99.5th percentile),
+        # so the bright end is set by how the sources actually populate
+        # this exposure — not by an N-sigma multiple that saturates most
+        # of the range to white when sources are common.
+        samples = np.concatenate([
+            arr[np.isfinite(arr)].ravel()[::8] for arr in data.values()])
+        if hi_mjysr is not None:
+            hi = float(hi_mjysr)
+            hi_desc = f'{hi_mjysr:g} MJy/sr (override)'
+        else:
+            hi = float(np.percentile(samples, hi_pct))
+            hi_desc = f'{hi_pct:g}th percentile'
+        lo = float(med + lo_sigma * rms)
+        if hi <= lo:  # unusually source-poor field: fall back to N-sigma
+            hi = float(med + GAIN_SIGMA['gray'] * rms)
+            hi_desc = f'{GAIN_SIGMA["gray"]:g}*sigma fallback'
+        print(f'[rgb] gray: stretch from roman-phot bkg: '
+              f'limits=[{lo:.4g}, {hi:.4g}] '
+              f'(bkg + {lo_sigma:g}*sigma .. {hi_desc})',
+              file=sys.stderr)
+    else:
+        lo, hi = _stretch_per_channel({'gray': list(data.values())})['gray']
     if sca is not None:
         _gray_sca_png(data[sca], lo, hi, png_path, png_bin=png_bin,
                       title=title, unit=unit)
@@ -1376,6 +1523,26 @@ def main():
                          '--save-png PATH sets the file name. PNG only: no '
                          'FITS, no DS9. Mutually exclusive with '
                          '--filters/--blue/--green/--red.')
+    ap.add_argument('--gray-hi-pct', type=float, default=99.5,
+                    metavar='P',
+                    help='Upper stretch limit for --gray as the P-th '
+                         'percentile of the streamed pixels (default 99.5). '
+                         'Only used when a roman-phot summary CSV is found '
+                         'and --gray-hi-mjysr is not given.')
+    ap.add_argument('--gray-hi-mjysr', type=float, default=None,
+                    metavar='V',
+                    help='Override the --gray upper stretch limit with V '
+                         'MJy/sr instead of using --gray-hi-pct.')
+    ap.add_argument('--gray-lo-sigma', type=float, default=1.0,
+                    metavar='K',
+                    help='Low stretch limit for --gray as bkg + K * bkg_rms '
+                         '(default 1). Only used when a roman-phot summary '
+                         'CSV is found.')
+    ap.add_argument('--gray-stretch', default='asinh',
+                    choices=('asinh', 'sqrt', 'log'),
+                    help='Intensity stretch for --gray (default asinh). '
+                         'sqrt (gamma=0.5) and log lift the low end more, '
+                         'exacerbating faint-source contrast.')
     ap.add_argument('--red', default=None,
                     help='Red-layer spec, e.g. '
                          'observation=9,exposure=2  or  filter=F184,exposure=2')
@@ -1456,12 +1623,17 @@ def main():
                      ('visit', args.visit)):
             if v is not None:
                 spec.setdefault(k, v)
+        global GRAY_STRETCH
+        GRAY_STRETCH = args.gray_stretch
         run_gray(spec, sca=None if args.mosaic else args.sca,
                  workers=args.workers or 4, out_dir=args.out_dir,
                  config=args.config,
                  save_png=None if args.save_png == _AUTO_PNG
                  else args.save_png,
-                 png_bin=args.png_bin or 1)
+                 png_bin=args.png_bin or 1,
+                 hi_pct=args.gray_hi_pct,
+                 lo_sigma=args.gray_lo_sigma,
+                 hi_mjysr=args.gray_hi_mjysr)
         return
 
     # --filters shorthand: synthesize --blue/--green/--red from filter names.
@@ -1516,6 +1688,23 @@ def main():
              'green': _merge(args.green),
              'red': _merge(args.red)}
 
+    def _png_dir(out_dir_arg):
+        """Base directory for auto-named PNGs: the program dir when a program
+        number is shared across all three channels, else the FITS out_dir."""
+        if out_dir_arg:
+            return os.path.abspath(out_dir_arg)
+        progs = {spec.get('program') for spec in specs.values()
+                 if spec.get('program') is not None}
+        if len(progs) == 1:
+            prog = next(iter(progs))
+            d = _default_out_dir(f'{int(prog):05d}', args.config)
+            os.makedirs(d, exist_ok=True)
+            return d
+        # fall back: reuse whatever out_dir will be for this invocation
+        if args.mosaic:
+            return _default_out_dir(_spec_dir_name(specs) + '_mosaic', args.config)
+        return _default_out_dir(_spec_dir_name(specs, sca=args.sca), args.config)
+
     if args.mosaic:
         out_dir = (os.path.abspath(args.out_dir) if args.out_dir
                    else _default_out_dir(_spec_dir_name(specs) + '_mosaic', args.config))
@@ -1524,7 +1713,7 @@ def main():
         run_mosaic(
             specs, out_dir, workers=args.workers or 8,
             from_cache=args.from_cache,
-            save_png=_resolve_png_path(args.save_png, out_dir,
+            save_png=_resolve_png_path(args.save_png, _png_dir(args.out_dir),
                                        'rgb_mosaic.png'),
             save_fits=args.save_fits,
             no_ds9=args.no_ds9,
@@ -1541,7 +1730,7 @@ def main():
                else _default_out_dir(_spec_dir_name(specs, sca=sca), args.config))
     os.makedirs(out_dir, exist_ok=True)
     print(f'[rgb] output dir: {out_dir}', file=sys.stderr)
-    png_path = _resolve_png_path(args.save_png, out_dir,
+    png_path = _resolve_png_path(args.save_png, _png_dir(args.out_dir),
                                  f'rgb_sca{sca:02d}.png')
 
     layers = {}

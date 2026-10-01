@@ -109,7 +109,7 @@ def _read_csv(path, names=None):
 
 
 def find_exposures(paths, *, filters=None, execution_plan=None, pass_=None, segment=None,
-                   observation=None, visit=None):
+                   observation=None, visit=None, after=None):
     """ExposureCatalogs for every roman-phot exposure folder that matches the filters."""
     from roman_mast import parse_visit_id
     want = {'execution_plan': execution_plan, 'pass': pass_, 'segment': segment,
@@ -142,6 +142,8 @@ def find_exposures(paths, *, filters=None, execution_plan=None, pass_=None, segm
             t = _read_csv(meta, ['exp_start'])
             if len(t) and 'exp_start' in t.colnames and not np.ma.is_masked(t['exp_start'][0]):
                 e.start = str(t['exp_start'][0])
+        if after is not None and (e.start is None or e.start < after):
+            continue
         exps.append(e)
     # Filter, then time: the per-exposure columns come out grouped by filter.
     exps.sort(key=lambda e: (e.filter, e.start or '', e.label))
@@ -431,7 +433,7 @@ def _gaia_recovery(exps, det, src, gi, gra, gdec, gmag, cell_arcsec=30.0):
 
 def build_catalog(exps, det, *, match_radius=0.25, gaia=True, gaia_radius=0.3,
                   gaia_radius_bright=1.0, gaia_g_limit=21.0, gaia_cache_dir=None,
-                  id_prefix='ROMAN', quiet=False):
+                  id_prefix='ROMAN', max_sources=None, quiet=False):
     """Cross-match the detections; return (catalog, detections, exposures) Tables."""
     from astropy.table import MaskedColumn, Table
 
@@ -534,22 +536,45 @@ def build_catalog(exps, det, *, match_radius=0.25, gaia=True, gaia_radius=0.3,
         cat[f'{f}_nobs'] = nobs
         cat[f'{f}_chi2nu'] = chi2nu
         cat['n_filters'] += nobs > 0
-    for i, e in enumerate(exps):
-        m = det['exp'] == i
-        flux = np.full(n_src, np.nan)
-        err = np.full(n_src, np.nan)
-        flux[src[m]] = det['flux'][m]
-        err[src[m]] = det['flux_err'][m]
-        cat[f'{e.key}_flux'] = flux
-        cat[f'{e.key}_flux_err'] = err
-    for c in cat.colnames:
-        if c.endswith(('_flux', '_flux_err')):
-            cat[c].unit = 'uJy'
-    cat.meta['comments'] = [f'match_radius_arcsec={match_radius}',
-                            f'gaia_radius_arcsec={gaia_radius} (bright stars '
-                            f'{gaia_radius_bright}) gaia_epoch={epoch}']
 
-    # Long-format detections, for tracing any catalog value back to its exposure.
+    # Cap catalog size: keep the brightest N sources (by peak per-filter flux).
+    # This dominates memory when the per-exposure flux columns are allocated.
+    if max_sources is not None and n_src > max_sources:
+        peak = np.full(n_src, -np.inf)
+        for f in dict.fromkeys(exp_filter):
+            fv = np.asarray(cat[f'{f}_flux'], float)
+            fv = np.where(np.isfinite(fv), fv, -np.inf)
+            peak = np.maximum(peak, fv)
+        keep_src = np.argsort(-peak, kind='stable')[:max_sources]
+        keep_src.sort()
+        new_idx = np.full(n_src, -1, np.int64)
+        new_idx[keep_src] = np.arange(len(keep_src))
+        # Subset detections to those pointing at kept sources, remap src.
+        det_keep = new_idx[src] >= 0
+        for k in list(det.keys()):
+            det[k] = det[k][det_keep]
+        src = new_idx[src][det_keep]
+        sep = sep[det_keep]
+        xyz = xyz[det_keep]
+        det_filter = det_filter[det_keep]
+        use = use[det_keep]
+        # Subset all the per-source arrays and the cat table.
+        cat = cat[keep_src]
+        s_ra = s_ra[keep_src]
+        s_dec = s_dec[keep_src]
+        s_xyz = s_xyz[keep_src]
+        n_det = n_det[keep_src]
+        kind_n = kind_n[keep_src]
+        star_frac = star_frac[keep_src]
+        names = names[keep_src]
+        gi = gi[keep_src]
+        has = has[keep_src]
+        n_src = len(keep_src)
+        if not quiet:
+            _log(f'kept brightest {n_src} sources (--max-sources)')
+
+    # Long-format detections, built now so we can free the big per-detection
+    # arrays before allocating 2 * n_exp * n_src per-exposure columns.
     dmag, dmag_err = _mag(det['flux'], det['flux_err'])
     dets = Table()
     dets['roman_source_id'] = names[src]
@@ -570,9 +595,7 @@ def build_catalog(exps, det, *, match_radius=0.25, gaia=True, gaia_radius=0.3,
     dets['flux_method'] = det['method']
     dets['in_mean'] = use
 
-    # Per-exposure astrometry: detections vs merged positions (sources seen
-    # at least twice) and vs Gaia (star detections with a Gaia match). A
-    # mean offset near the match radius means the WCS is not good enough.
+    # Per-exposure astrometry vs merged positions (before we drop det['ra']/dec).
     n_e = len(exps)
     multi = n_det[src] > 1
     vs_src = _median_offsets(det['ra'], det['dec'], s_ra[src], s_dec[src], det['exp'], n_e, multi)
@@ -582,24 +605,51 @@ def build_catalog(exps, det, *, match_radius=0.25, gaia=True, gaia_radius=0.3,
         gidx = np.where(has, gi, 0)[src]
         vs_gaia = _median_offsets(det['ra'], det['dec'], gra[gidx], gdec[gidx], det['exp'], n_e,
                                   star_det)
+    rec = np.full((n_e, 2), np.nan)
+    if g is not None:
+        rec = _gaia_recovery(exps, det, src, gi, gra, gdec,
+                             np.asarray(np.ma.filled(g['phot_g_mean_mag'], np.nan), float))
+
+    # Per-exposure detection counts by kind (needed for the exposures table below).
+    counts = np.bincount(det['exp'] * len(KINDS) + det['kind'],
+                         minlength=n_e * len(KINDS)).reshape(n_e, len(KINDS))
+
+    # Free the big per-detection arrays we no longer need; only exp/flux/flux_err
+    # are used by the per-exposure column loop below.
+    d_exp = det['exp']
+    d_flux = det['flux'].astype(np.float32)
+    d_flux_err = det['flux_err'].astype(np.float32)
+    del det, dmag, dmag_err, sep, xyz, s_xyz, det_filter, use, star_frac, kind_n, sums
+    import gc
+    gc.collect()
+
+    for i, e in enumerate(exps):
+        m = d_exp == i
+        flux = np.full(n_src, np.nan, np.float32)
+        err = np.full(n_src, np.nan, np.float32)
+        flux[src[m]] = d_flux[m]
+        err[src[m]] = d_flux_err[m]
+        cat[f'{e.key}_flux'] = flux
+        cat[f'{e.key}_flux_err'] = err
+    for c in cat.colnames:
+        if c.endswith(('_flux', '_flux_err')):
+            cat[c].unit = 'uJy'
+    cat.meta['comments'] = [f'match_radius_arcsec={match_radius}',
+                            f'gaia_radius_arcsec={gaia_radius} (bright stars '
+                            f'{gaia_radius_bright}) gaia_epoch={epoch}']
+
     ex = Table()
     ex['exp_label'] = [e.label for e in exps]
     ex['filter'] = [e.filter for e in exps]
     ex['exp_start'] = [e.start or '' for e in exps]
     ex['column'] = [e.key for e in exps]
-    counts = np.bincount(det['exp'] * len(KINDS) + det['kind'],
-                         minlength=n_e * len(KINDS)).reshape(n_e, len(KINDS))
     ex['n_det'] = counts.sum(1)
     for k, kind in enumerate(KINDS):
         ex[f'n_{kind}'] = counts[:, k]
-    ex['n_multi'] = np.bincount(det['exp'], multi.astype(float), minlength=n_e).astype(int)
+    ex['n_multi'] = np.bincount(d_exp, multi.astype(float), minlength=n_e).astype(int)
     ex['dra_mas_vs_merged'], ex['ddec_mas_vs_merged'] = vs_src[:, 0], vs_src[:, 1]
     ex['n_gaia'] = np.nan_to_num(vs_gaia[:, 2]).astype(int)
     ex['dra_mas_vs_gaia'], ex['ddec_mas_vs_gaia'] = vs_gaia[:, 0], vs_gaia[:, 1]
-    rec = np.full((n_e, 2), np.nan)
-    if g is not None:
-        rec = _gaia_recovery(exps, det, src, gi, gra, gdec,
-                             np.asarray(np.ma.filled(g['phot_g_mean_mag'], np.nan), float))
     ex['n_gaia_covered'] = np.nan_to_num(rec[:, 0]).astype(int)
     ex['gaia_recovered_frac'] = rec[:, 1]
     lim = 0.5 * match_radius * 1000.0
@@ -647,6 +697,9 @@ def build_parser():
                     help='List the exposures that would be merged and exit')
     sel = ap.add_argument_group('exposure selection (visit_id fields; N, N-M, N,M,...)')
     sel.add_argument('--filter', default=None, help='Filters to keep, e.g. F158,F106')
+    sel.add_argument('--after', default=None, metavar='ISO_DATE',
+                     help='Keep only exposures with exp_start >= this ISO date/time '
+                          '(e.g. 2026-09-27)')
     for flag, dest in (('--execution-plan', 'execution_plan'), ('--pass', 'pass_'),
                        ('--segment', 'segment'), ('--observation', 'observation'),
                        ('--visit', 'visit')):
@@ -654,6 +707,10 @@ def build_parser():
     m = ap.add_argument_group('matching')
     m.add_argument('--match-radius', type=float, default=0.25, metavar='ARCSEC',
                    help='Detections closer than this are the same source (WFI pixel = 0.11")')
+    m.add_argument('--max-sources', type=int, default=10000, metavar='N',
+                   help='Keep only the N brightest sources (by peak per-filter flux); '
+                        'caps memory when the per-exposure flux columns are allocated. '
+                        '0 = no limit.')
     m.add_argument('--no-gaia', dest='gaia', action='store_false', help='Skip the Gaia DR3 match')
     m.add_argument('--gaia-radius', type=float, default=0.3, metavar='ARCSEC')
     m.add_argument('--gaia-radius-bright', type=float, default=1.0, metavar='ARCSEC',
@@ -680,7 +737,7 @@ def main(argv=None):
     spec = {k: (set(parse_int_spec(getattr(args, k))) if getattr(args, k) else None)
             for k in ('execution_plan', 'pass_', 'segment', 'observation', 'visit')}
     filters = [f.strip() for f in args.filter.split(',')] if args.filter else None
-    exps = find_exposures(args.paths, filters=filters, **spec)
+    exps = find_exposures(args.paths, filters=filters, after=args.after, **spec)
     if not exps:
         _log('no roman-phot exposure folders with catalogs found')
         return 1
@@ -712,7 +769,9 @@ def main(argv=None):
         gaia_radius=args.gaia_radius, gaia_radius_bright=args.gaia_radius_bright,
         gaia_g_limit=args.gaia_g_limit,
         gaia_cache_dir=args.gaia_cache_dir or os.path.join(out_dir, 'gaia_cache'),
-        id_prefix=args.id_prefix, quiet=args.quiet)
+        id_prefix=args.id_prefix,
+        max_sources=(args.max_sources if args.max_sources and args.max_sources > 0 else None),
+        quiet=args.quiet)
 
     write_table(cat, os.path.join(out_dir, f'{name}_catalog.{args.format}'), args.format,
                 args.quiet)

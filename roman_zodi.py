@@ -43,6 +43,8 @@ ROMAN_BANDS = {
     'F158': (1.387, 1.784),
     'F184': (1.684, 2.005),
     'F213': (1.964, 2.312),
+    'PRISM': (0.75, 1.8),  # not a real filter, but for completeness
+    'GRISM': (1.0, 1.93),  # not a real filter, but for completeness
 }
 
 MODEL_NAME = 'dirbe'
