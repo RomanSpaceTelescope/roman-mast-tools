@@ -580,9 +580,11 @@ def _group_exposures(results, data_level, filtered=None):
         return []
 
     suffix, ext = DATA_LEVEL_FILE.get(data_level, ('_cal', '.asdf'))
-    # Build allowlist from the authoritative filtered set when available.
-    allowed = (set(filtered['filename']) if filtered is not None
-               and len(filtered) > 0 else None)
+    # Build allowlist from the authoritative filtered set when available. An
+    # empty authoritative list means no files yet, not "allow everything".
+    allowed = None
+    if filtered is not None:
+        allowed = set(filtered['filename']) if len(filtered) > 0 else set()
 
     def _get(row, col, default=None):
         if col not in results.colnames:
@@ -1136,26 +1138,7 @@ def list_data(
                     "(second MAST round-trip; slow on wide searches)"):
             products = missions.get_unique_product_list(results)
         _log(f"get_unique_product_list returned {len(products)} unique products")
-
-        suffixes = sorted({PRODUCT_KINDS[k]['suffix'] for k in kind_names})
-        with _timed(f"filter_products(file_suffix={suffixes})"):
-            filtered = missions.filter_products(products, file_suffix=suffixes)
-        _log(f"filter_products kept {len(filtered)} of {len(products)} products")
-
-        # filter_products matches the file_suffix column exactly; for coadd
-        # products that column may be absent or unpopulated on MAST's side.
-        # Fall back to matching the suffix against the filename directly.
-        if len(filtered) == 0 and len(products) > 0:
-            _log("filter_products returned 0 — falling back to filename-suffix match")
-            import numpy as _np
-            mask = _np.array([
-                any(str(fn).endswith(f"{s}{e}")
-                    for k in kind_names
-                    for s, e in [(PRODUCT_KINDS[k]['suffix'], PRODUCT_KINDS[k]['ext'])])
-                for fn in products['filename']
-            ])
-            filtered = products[mask]
-            _log(f"filename-suffix fallback kept {len(filtered)} of {len(products)} products")
+        filtered = _filter_products_by_kinds(missions, products, kind_names)
 
         return DataResults(
             search=search, data_level=data_level,
@@ -1175,6 +1158,63 @@ def list_data(
         results=results, products=None, filtered=filtered,
         missions=missions, kind_names=kind_names,
     )
+
+
+def _filter_products_by_kinds(missions, products, kind_names):
+    """Keep the products whose suffix is one of `kind_names`."""
+    suffixes = sorted({PRODUCT_KINDS[k]['suffix'] for k in kind_names})
+    with _timed(f"filter_products(file_suffix={suffixes})"):
+        filtered = missions.filter_products(products, file_suffix=suffixes)
+    _log(f"filter_products kept {len(filtered)} of {len(products)} products")
+
+    # filter_products matches the file_suffix column exactly; for coadd
+    # products that column may be absent or unpopulated on MAST's side.
+    # Fall back to matching the suffix against the filename directly.
+    if len(filtered) == 0 and len(products) > 0:
+        _log("filter_products returned 0 — falling back to filename-suffix match")
+        import numpy as _np
+        mask = _np.array([
+            any(str(fn).endswith(f"{s}{e}")
+                for k in kind_names
+                for s, e in [(PRODUCT_KINDS[k]['suffix'], PRODUCT_KINDS[k]['ext'])])
+            for fn in products['filename']
+        ])
+        filtered = products[mask]
+        _log(f"filename-suffix fallback kept {len(filtered)} of {len(products)} products")
+    return filtered
+
+
+def verify_exposures(res, exposures):
+    """Re-check `exposures` (from a fast-path `res`) against MAST's product list.
+
+    Same answer as `enumerate_products=True`, but MAST only enumerates the
+    rows of these exposures (~1 s each) instead of every row the search
+    matched (~2 min for one day of data). Returns new Exposure objects, in
+    input order, keeping only the SCAs whose file MAST can actually serve;
+    an exposure with none comes back with empty `scas`.
+    """
+    import dataclasses
+    import numpy as _np
+
+    if not exposures:
+        return []
+    keys = {e.key for e in exposures}
+    rows = res.results
+    keep = _np.zeros(len(rows), dtype=bool)
+    for i, fsn in enumerate(rows['fileSetName']):
+        m = _FILESET_RE.match(str(fsn))
+        keep[i] = bool(m) and (m.group('visit_id'), int(m.group('exposure'))) in keys
+    sub = rows[keep]
+
+    found = {}
+    if len(sub):
+        with _timed(f"get_unique_product_list on {len(sub)} rows "
+                    f"({len(exposures)} exposure(s))"):
+            products = res.missions.get_unique_product_list(sub)
+        filtered = _filter_products_by_kinds(res.missions, products, res.kind_names)
+        found = {e.key: e for e in _group_exposures(sub, res.data_level, filtered=filtered)}
+    return [found.get(e.key) or dataclasses.replace(e, scas=[], filenames=[])
+            for e in exposures]
 
 
 # ---------------------------------------------------------------------------

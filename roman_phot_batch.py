@@ -19,6 +19,11 @@ unattended (see slurm/submit.sh):
     # 4. Warm the shared STPSF aperture-correction cache once, up front.
     roman-phot-batch warm-cache --filters F062,F087,F106,F129,F158,F184,F213,F146
 
+In MAST mode, plan only lists an exposure once MAST can serve a file for
+every SCA it needs (all 18 by default), checked with MAST's product list for
+the exposures not already done or claimed. One still short of SCAs
+--partial-after hours (default 24) after it ended runs with what it has.
+
 An exposure counts as done when its {exp_label}_timing.json exists (written
 after every output, so a killed task leaves it absent and the exposure is
 re-planned next cycle). With --no-timing, {exp_label}_summary.csv is used.
@@ -203,6 +208,95 @@ def _claimed_labels(runs_root, this_manifest, stale_hours):
     return claimed
 
 
+def _needed_scas(args, phot_ns):
+    """SCAs an exposure must have before it is run: all 18, cut down by
+    roman-phot --scas and plan --detector."""
+    from roman_mast import parse_int_spec, _norm_detector
+    needed = set(range(1, 19))
+    if phot_ns.scas:
+        needed &= set(parse_int_spec(phot_ns.scas))
+    if args.detector:
+        needed &= {int(_norm_detector(args.detector)[3:])}
+    return needed
+
+
+def _hours_or_never(value):
+    if str(value).lower() in ('never', 'none'):
+        return None
+    return float(value)
+
+
+def _hours_since_end(exp, now):
+    from astropy.time import Time
+    t = exp.exposure_end_time or exp.exposure_start_time
+    if t is None:
+        return None
+    try:
+        return (now - Time(str(t), scale='utc').unix) / 3600
+    except ValueError:
+        return None
+
+
+def _gate_complete(res, candidates, needed, *, verify=True, partial_after=None,
+                   limit=None, now=None):
+    """Split MAST candidates into (ready, waiting).
+
+    Ready: every SCA in `needed` has a file, per MAST's product list when
+    `verify`, else per the metadata rows. Exposures already short of metadata
+    rows wait without a MAST call. With `partial_after` (hours), an exposure
+    that ended longer ago than that runs with the SCAs it has. Ready jobs carry
+    the verified Exposure, so the worker only streams files that exist.
+    """
+    from roman_mast import verify_exposures
+    now = time.time() if now is None else now
+
+    def stale(exp):
+        if partial_after is None:
+            return False
+        age = _hours_since_end(exp, now)
+        return age is not None and age > partial_after
+
+    todo, waiting = [], []
+    for label, job in candidates:
+        if needed <= set(job.exp.scas) or stale(job.exp):
+            todo.append((label, job))
+        else:
+            waiting.append((label, job.exp))
+
+    ready = []
+    # With --limit, verify a limit-sized batch at a time and stop when full.
+    step = limit or max(1, len(todo))
+    for i in range(0, len(todo), step):
+        batch = todo[i:i + step]
+        exps = [job.exp for _, job in batch]
+        if verify:
+            exps = verify_exposures(res, exps)
+        for (label, _), exp in zip(batch, exps):
+            have = needed & set(exp.scas)
+            if have == needed:
+                ready.append((label, roman_phot.ExposureJob(exp=exp)))
+            elif have and stale(exp):
+                print(f'[batch] {label}: running with {len(have)} of {len(needed)} '
+                      f'SCA(s), missing {sorted(needed - have)} '
+                      f'(ended {_hours_since_end(exp, now):.1f} h ago)', file=sys.stderr)
+                ready.append((label, roman_phot.ExposureJob(exp=exp)))
+            else:
+                waiting.append((label, exp))
+        if limit and len(ready) >= limit:
+            break
+
+    waiting.sort(key=lambda w: w[0])
+    for label, exp in waiting[:20]:
+        age = _hours_since_end(exp, now)
+        age = f', ended {age:.1f} h ago' if age is not None else ''
+        print(f'[batch] waiting: {label} has {len(needed & set(exp.scas))} of '
+              f'{len(needed)} SCA(s), missing {sorted(needed - set(exp.scas))}{age}',
+              file=sys.stderr)
+    if len(waiting) > 20:
+        print(f'[batch] waiting: ... and {len(waiting) - 20} more', file=sys.stderr)
+    return ready, waiting
+
+
 def cmd_plan(argv):
     from roman_mast import add_list_data_args
 
@@ -247,6 +341,19 @@ def cmd_plan(argv):
                     help='Ignore claims from unfinished runs older than this (default 24).')
     ap.add_argument('--limit', type=int, default=None,
                     help='Plan at most this many exposures (oldest first).')
+    ap.add_argument('--no-enumerate-products', dest='enumerate_products',
+                    action='store_false',
+                    help='MAST mode: trust the metadata rows instead of asking MAST '
+                         'which files it can serve. Default is to ask, but only for '
+                         'exposures not already done or claimed (~1 s each).')
+    ap.add_argument('--partial-after', type=_hours_or_never, default=24.0,
+                    metavar='HOURS',
+                    help='MAST mode: an exposure waits until every SCA it needs '
+                         '(all 18, or --scas / --detector) has a file on MAST, then '
+                         'runs once it ended more than HOURS ago with the SCAs it '
+                         'has (default 24; a few exposures never get all 18). '
+                         '"never" waits for ever.')
+    ap.set_defaults(enumerate_products=True)
     ap.add_argument('--gaia', action='store_true',
                     help='Forward --gaia to roman-phot (overlay Gaia DR3 sources on '
                          'per-SCA PNGs and cache the query). Equivalent to passing '
@@ -292,13 +399,17 @@ def cmd_plan(argv):
         from roman_mast import list_data_from_args
         mode = 'mast'
         args.sca_only = True
+        # The product-list check runs below, on the candidates only: over a
+        # whole --days window it costs minutes, mostly on exposures already done.
+        verify = args.enumerate_products
+        args.enumerate_products = False
         res = list_data_from_args(args)
         jobs = [roman_phot.ExposureJob(exp=e) for e in roman_phot.select_exposures(res, args)]
 
     runs_root = args.runs_root or os.path.dirname(os.path.dirname(os.path.abspath(args.manifest)))
     claimed = _claimed_labels(runs_root, args.manifest, args.stale_hours)
 
-    items, n_done, n_claimed = [], 0, 0
+    candidates, n_done, n_claimed = [], 0, 0
     for job in jobs:
         _, exp_label = roman_phot.exposure_output_dir(job, output_root)
         if is_done(job, output_root, timing, redo_before):
@@ -307,6 +418,22 @@ def cmd_plan(argv):
         if exp_label in claimed:
             n_claimed += 1
             continue
+        candidates.append((exp_label, job))
+
+    waiting = []
+    if mode == 'mast':
+        if (args.days is not None and args.partial_after is not None
+                and args.partial_after >= args.days * 24):
+            print(f'[batch] WARNING: --partial-after {args.partial_after:g} h is not '
+                  f'shorter than --days {args.days:g}; an exposure that never gets '
+                  f'all its SCAs leaves the search window before it runs',
+                  file=sys.stderr)
+        candidates, waiting = _gate_complete(
+            res, candidates, _needed_scas(args, phot_ns), verify=verify,
+            partial_after=args.partial_after, limit=args.limit)
+
+    items = []
+    for exp_label, job in candidates:
         item = {'exp_label': exp_label}
         if job.exp is not None:
             item['mast'] = _exposure_to_dict(job.exp)
@@ -329,7 +456,8 @@ def cmd_plan(argv):
     }
     write_manifest(args.manifest, header, items)
     print(f'[batch] {len(jobs)} exposure(s) found: {len(items)} to run, {n_done} already '
-          f'done, {n_claimed} claimed by unfinished runs -> {args.manifest}', file=sys.stderr)
+          f'done, {n_claimed} claimed by unfinished runs, {len(waiting)} waiting for '
+          f'SCAs -> {args.manifest}', file=sys.stderr)
     if redo_before is not None:
         print(f'[batch] reprocessing outputs finished before {header["redo_before"]}; '
               f'to resume this reprocess later, plan again with '
