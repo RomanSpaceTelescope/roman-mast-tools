@@ -2955,7 +2955,7 @@ def _stack_dir_header(stack_dir):
     if not files:
         return {'n_sca': 0}
     with _fits.open(files[0][1], memmap=False) as hdul:
-        hdr = hdul[1].header if len(hdul) > 1 and hdul[1].data is not None else hdul[0].header
+        hdr = _stack_sci_hdu(hdul).header
     return {
         'visit_id': hdr.get('VISITID'),
         'filter': hdr.get('FILTER'),
@@ -2963,14 +2963,21 @@ def _stack_dir_header(stack_dir):
     }
 
 
+def _stack_sci_hdu(hdul):
+    """The image HDU of a --stack sca_NN.fits: the primary uncompressed,
+    the first extension when tile-compressed."""
+    return hdul[0] if hdul[0].data is not None else hdul[1]
+
+
 def load_stack_dir(stack_dir):
     """Load every sca_NN.fits in a --stack output dir into arrays+metadata.
 
     Returns `{sca_num: dict}` where each dict has the keys consumed by
     `phot_one_sca_from_arrays`: data, dq, err, detector, photcal,
-    filter_name, start_time, pixel_area, wcs_hdr. `err` and `dq` are
-    always None (the on-disk stack doesn't carry them); _phot_sca_core
-    synthesizes `err` and tolerates `dq=None`.
+    filter_name, start_time, pixel_area, wcs_hdr. Reprojected stacks carry
+    ERR and DQ extensions, which are used; same-SCA stacks don't, so `err`
+    and `dq` are None there (_phot_sca_core synthesizes `err` and tolerates
+    `dq=None`).
     """
     from astropy.io import fits as _fits
     files = _stack_sca_files(stack_dir)
@@ -2981,9 +2988,14 @@ def load_stack_dir(stack_dir):
         with _fits.open(path, memmap=False) as hdul:
             # to_fits_files writes the image to hdul[0] uncompressed, or hdul[1]
             # compressed. Pick whichever HDU actually has data.
-            hdu = hdul[0] if hdul[0].data is not None else hdul[1]
+            hdu = _stack_sci_hdu(hdul)
             data = np.asarray(hdu.data, dtype=np.float32)
             hdr = hdu.header
+            names = [h.name for h in hdul]
+            err = (np.asarray(hdul['ERR'].data, dtype=np.float32)
+                   if 'ERR' in names else None)
+            dq = (np.asarray(hdul['DQ'].data, dtype=np.uint32)
+                  if 'DQ' in names else None)
         # The whole header is a FITS SIP WCS — pass it through unchanged.
         wcs_hdr = hdr
         detector = hdr.get('DETECTOR') or f'WFI{sca_num:02d}'
@@ -2992,7 +3004,7 @@ def load_stack_dir(stack_dir):
         photcal = hdr.get('PHOTMJSR')
         pixel_area = hdr.get('PIXAR_SR')
         out[sca_num] = {
-            'data': data, 'dq': None, 'err': None,
+            'data': data, 'dq': dq, 'err': err,
             'detector': str(detector), 'photcal': photcal,
             'filter_name': str(filter_name), 'start_time': str(start_time),
             'pixel_area': pixel_area, 'wcs_hdr': wcs_hdr,
@@ -3006,7 +3018,7 @@ def phot_exposure_stack(stack_arrays, *, phot_kwargs=None, bkg_kwargs=None,
     """Run photometry on a `{sca: arrays_dict}` loaded from a --stack dir.
 
     Mirrors `phot_exposure_mast` but takes pre-loaded arrays instead of
-    DataModels. The on-disk stack has no err/dq; _phot_sca_core
+    DataModels. Same-SCA stacks have no err/dq; _phot_sca_core
     synthesizes err and tolerates missing dq.
     """
     phot_kwargs = phot_kwargs or {}
@@ -3891,10 +3903,11 @@ def build_parser():
         '--stack-dir', metavar='PATH',
         help='Directory of stacked per-SCA FITS written by '
              '`roman-fits --stack` (contains sca_NN.fits). Runs photometry '
-             'on the stack as if it were a single exposure. The on-disk '
-             'stack has no ERR/DQ layers; err is synthesized and dq is '
-             'treated as all-zero. Mutually exclusive with --uri-file and '
-             'the MAST query flags.',
+             'on the stack as if it were a single exposure. Reprojected '
+             'stacks carry ERR and DQ extensions, which are used; same-SCA '
+             'stacks have neither, so err is synthesized and dq is treated '
+             'as all-zero. Mutually exclusive with --uri-file and the MAST '
+             'query flags.',
     )
     ap.add_argument(
         '--per-sca', action='store_true',
