@@ -6,7 +6,7 @@ Command-line and Python API for retrieving Roman Space Telescope telemetry
 (mnemonics) from the MAST Engineering Database, with optional plotting via
 `roman_telem_plot`.
 
-Wraps `mast_eng_db_query.MASTEngDBQuery` and adds:
+Contains the EDB query class `MASTEngDBQuery` and adds:
     * Positional group names as the shortest query form:
           roman-telem rcs_pd
           roman-telem bank1_leds bank2_leds --days 7
@@ -260,10 +260,13 @@ class MASTEngDBQuery:
 def save_edb_data(df: pd.DataFrame,
                   output_path: str,
                   file_format: str = 'csv'):
+    # The combined (wide) table keeps its times in the ObsTime index, so
+    # write a named index; per-mnemonic tables carry their own time column.
+    keep_index = df.index.name is not None
     if file_format == 'csv':
-        df.to_csv(output_path, index=False)
+        df.to_csv(output_path, index=keep_index)
     elif file_format == 'parquet':
-        df.to_parquet(output_path, index=False)
+        df.to_parquet(output_path, index=keep_index)
     elif file_format == 'hdf5':
         df.to_hdf(output_path, key='data', mode='w')
     elif file_format == 'pickle':

@@ -1,6 +1,7 @@
-# roman_phot configuration file
-# Copy this to your home directory as ~/.roman_phot_config.ini
-# or specify a custom path with the --config flag
+# Output-root configuration for roman-phot and roman-color.
+# Copy this to ~/config.ini or ./config.ini (searched in that order),
+# or pass it with --config FILE. Without one, outputs go to the current folder.
+# roman-phot then writes <output_root>/<PPPPP>/exposures/<exp_label>/...
 
 [paths]
 # Base output directory - customize this for your system

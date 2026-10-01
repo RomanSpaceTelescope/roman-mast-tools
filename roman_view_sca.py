@@ -7,18 +7,22 @@ DS9 must already be running before you call this script (for --display ds9).
 
 Usage
 -----
-    # Via roman_mast query (requires MAST auth token):
+    # Via a MAST query (needs MAST_API_TOKEN). There is no --visit-id here;
+    # pin the visit with the separate fields (at most 4 of them).
     # List matching exposures:
-    conda run -n roman-mast-tools python roman_view_sca.py --program 1039 --execution-plan 2 --pass 4 --observation 7 --list
+    roman-view-sca --program 1062 --pass 1 --observation 5 --visit 1 --list
 
-    # View SCA 1 from first matching exposure in DS9:
-    conda run -n roman-mast-tools python roman_view_sca.py --program 1039 --execution-plan 2 --pass 4 --observation 7 --sca 1
+    # SCA 10 of exposure 1 in DS9:
+    roman-view-sca --program 1062 --pass 1 --observation 5 --visit 1 --exposure 1 --sca 10
 
-    # View SCA 11 from exposure 1 with photometry:
-    conda run -n roman-mast-tools python roman_view_sca.py \\
-        --program 1039 --execution-plan 2 --pass 4 --observation 7 --exposure 1 --sca 11 --phot --phot-out phot.csv
+    # Same in matplotlib, with a quick photometry table; keep the arrays in ./cache:
+    roman-view-sca --program 1062 --pass 1 --observation 5 --visit 1 --exposure 1 --sca 10 \\
+        --display mpl --phot --phot-out phot.csv --cache-dir ./cache
 
-    # Direct S3 streaming (anonymous access):
+    # A local ASDF file (folder + file name):
+    roman-view-sca --display mpl ./data r0106201001001005001_0001_wfi10_f158_cal.asdf
+
+    # Pre-launch simulated tutorial data on public S3 (no token needed):
     python roman_view_sca.py \\
         s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \\
         r0003201001001001004_0001_wfi11_f106_cal.asdf
@@ -28,11 +32,11 @@ Usage
         s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \\
         r0003201001001001004_0001_wfi11_f106_cal.asdf
 
-    # Suppress channel dividers, keep section grid:
-    python roman_view_sca.py s3://... r0003...asdf --no-channels
+    # Channel dividers and section grid (both off by default):
+    roman-view-sca --display mpl --channels --grid ./data r0106201001001005001_0001_wfi10_f158_cal.asdf
 
     # Connect to a named DS9 instance:
-    python roman_view_sca.py --program 1039 --execution-plan 2 --pass 4 --observation 7 --sca 1 --ds9 myds9
+    roman-view-sca --program 1062 --pass 1 --observation 5 --visit 1 --sca 10 --ds9 myds9
 
     # Background subtraction only (no photometry) — shows model + residuals figure:
     python roman_view_sca.py --display mpl --bkg \\
@@ -725,7 +729,7 @@ def main():
 
     # Roman MAST filters (when not using uri + filename)
     ap.add_argument('--program', type=int, default=None, metavar='N',
-                    help='APT program ID (e.g. 1039)')
+                    help='APT program ID (e.g. 1062)')
     ap.add_argument('--pass', type=int, default=None, metavar='N', dest='pass_',
                     help='Pass within the execution plan (e.g. 4)')
     ap.add_argument('--execution-plan', type=int, default=None, metavar='N',

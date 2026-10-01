@@ -2135,28 +2135,27 @@ Every run drops one folder per exposure under --out-dir (default cwd):
 
 Examples:
   # See what's available (no output yet)
-  python roman_fits.py --program 1039 --execution-plan 2 --pass 4 --observation 7 --sca-only --list
+  roman-fits --visit-id 0106201001001005001 --list
 
-  # Write one exposure to disk as 18 FITS files under /tmp/wfi/v..._exp01/
-  python roman_fits.py --program 1039 --execution-plan 2 --pass 4 --observation 7 --sca-only \\
-      --exposures 1 --to fits --out-dir /tmp/wfi
+  # Two SCAs of exposure 1 as FITS under /tmp/wfi/v0106201001001005001_exp01/
+  roman-fits --visit-id 0106201001001005001 --exposures 1 --scas 1,10 --out-dir /tmp/wfi
 
-  # Same, RICE compressed (folder in cwd)
-  python roman_fits.py --program 1039 --execution-plan 2 --pass 4 --observation 7 --sca-only \\
-      --exposures 1 --to fits --compress
+  # All 18 SCAs, RICE compressed
+  roman-fits --visit-id 0106201001001005001 --exposures 1 --compress --out-dir /tmp/wfi
 
-  # Multiple exposures — one v..._expNN/ folder each under --out-dir
-  python roman_fits.py --program 1039 --execution-plan 2 --pass 4 --observation 7 --sca-only \\
-      --exposures 1-4 --to fits --out-dir /tmp/wfi
+  # Both exposures of the visit: one v..._expNN/ folder each
+  roman-fits --visit-id 0106201001001005001 --exposures 1-2 --out-dir /tmp/wfi
+
+  # Co-add the two repeats SCA by SCA (same pointing)
+  roman-fits --visit-id 0106201001001005001 --exposures 1-2 --stack --out-dir /tmp/wfi
 
   # Stream to DS9 (needs `ds9 &` running and pyds9 installed); catalog
   # parquets + .reg land in <cwd>/v..._exp01/catalog/
-  python roman_fits.py --program 1039 --execution-plan 2 --pass 4 --observation 7 --sca-only \\
-      --exposures 1 --to ds9
+  roman-fits --visit-id 0106201001001005001 --exposures 1 --to ds9
 
-  # Only some SCAs
-  python roman_fits.py --program 1039 --execution-plan 2 --pass 4 --observation 7 --sca-only \\
-      --exposures 1 --scas 1-6 --to fits
+FITS files hold the cal data in DN/s with a SIP WCS header (no DQ/err);
+multiply by meta.photometry.conversion_megajanskys (metadata CSV) for MJy/sr.
+Docs: docs/reference/data-access.md.
 """,
     )
 

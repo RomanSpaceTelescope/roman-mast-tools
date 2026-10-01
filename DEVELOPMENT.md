@@ -1,92 +1,88 @@
-# Development Workflow for roman_view_sca.py
+# Development notes
 
-## Quick Start: Work Locally with Cached Data
+How to work on the code. For using the tools, see the [README](README.md)
+and [docs/](docs/README.md).
 
-To avoid re-streaming from S3 every time you change code, download a sample ASDF file once and work locally.
-
-### 1. Download and Cache a Sample File
-
-```bash
-conda run -n roman-mast-tools python cache_sca.py \
-    s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \
-    r0003201001001001004_0001_wfi11_f106_cal.asdf
-```
-
-This downloads the file to `./cache/` (default). To use a different cache directory:
+## Setup
 
 ```bash
-conda run -n roman-mast-tools python cache_sca.py \
-    s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \
-    r0003201001001001004_0001_wfi11_f106_cal.asdf \
-    --cache-dir ~/roman_dev_cache
+pip install -e .[dev,profile]
 ```
 
-The script will print the command you should use next.
+Editable installs pick up edits at once. After adding a top-level module
+or a console script:
 
-### 2. Develop Locally
+1. Add it to `py-modules` and/or `[project.scripts]` in `pyproject.toml`.
+2. Run `pip install -e .` again.
+3. Add a line to the file map in `CLAUDE.md` and to the tools table in
+   `README.md`; document it under `docs/reference/`.
 
-Once cached, iterate quickly on code changes using the local copy:
+To run a branch checked out somewhere else (e.g. a git worktree) with an
+existing environment, put that checkout first on the path:
 
 ```bash
-# Display with matplotlib (fast iteration)
-conda run -n roman-mast-tools python roman_view_sca.py \
-    ./cache/ r0003201001001001004_0001_wfi11_f106_cal.asdf \
-    --display mpl
-
-# With photometry overlay
-conda run -n roman-mast-tools python roman_view_sca.py \
-    ./cache/ r0003201001001001004_0001_wfi11_f106_cal.asdf \
-    --display mpl --phot --phot-out phot.csv
-
-# With channel dividers
-conda run -n roman-mast-tools python roman_view_sca.py \
-    ./cache/ r0003201001001001004_0001_wfi11_f106_cal.asdf \
-    --display mpl --channels --grid
+PYTHONPATH=$PWD python -c "import roman_phot; print(roman_phot.__file__)"   # check
+PYTHONPATH=$PWD roman-phot ...                                              # console scripts too
 ```
 
-### 3. Cache Multiple SCAs (Optional)
+## Where things are
 
-For broader testing, cache files from different SCAs or filters:
+[docs/reference/internals.md](docs/reference/internals.md) lists every
+module, how streaming works, the optional dependencies, and the other
+scripts and notebooks.
+
+## Iterating without re-streaming
+
+Streaming one SCA takes 5–15 s. For repeated runs on the same data:
+
+- `roman-view-sca --cache-dir ./cache ...` saves the streamed arrays
+  (`.npz`) and reads them back next time.
+- `roman-phot --remake-mosaics <exp_label>_mosaic_data.npz` redraws the
+  background mosaics without redoing photometry.
+- `roman-color ... --from-cache` reuses the aligned FITS in `--out-dir`.
+- `roman-fits --to fits` once, then work from the FITS files. They hold
+  data in DN/s and a SIP WCS.
+- The program-level tools (`roman-catalog`, `roman-ext-vet`,
+  `roman-zoo-align`) read only CSV/FITS on disk and run in seconds.
+- `roman-telem --ice-monitor --ice-cache-dir DIR` caches finished passes.
+
+Without a MAST token, the pre-launch **simulated** tutorial set is still on
+public S3 (checked 2026-10-01):
 
 ```bash
-# SCA 11, F106
-conda run -n roman-mast-tools python cache_sca.py \
-    s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \
-    r0003201001001001004_0001_wfi11_f106_cal.asdf --cache-dir ~/roman_dev_cache
-
-# SCA 14, F212
-conda run -n roman-mast-tools python cache_sca.py \
-    s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \
-    r0003201001001001004_0001_wfi14_f212_cal.asdf --cache-dir ~/roman_dev_cache
+python cache_sca.py s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \
+    r0003201001001001004_0001_wfi11_f106_cal.asdf             # -> ./cache/
+roman-view-sca --display mpl ./cache r0003201001001001004_0001_wfi11_f106_cal.asdf --phot
+bash download_all_scas.sh                                     # all 18 SCAs (~3.4 GB)
+roman-phot --uri-file tutorial_exposure_uris.txt              # S3 URI list, no token
 ```
 
-Then switch between them during development:
+`roman-view-sca` treats any `uri` that doesn't start with `s3://` as a local
+folder.
 
-```bash
-conda run -n roman-mast-tools python roman_view_sca.py \
-    ~/roman_dev_cache/ r0003201001001001004_0001_wfi14_f212_cal.asdf --display mpl
-```
+## Testing
 
-## How It Works
+There is no automated test suite in the repository. Changes are checked on
+real data:
 
-- **`stream_sca(uri, filename)`** now detects local vs. S3 paths automatically:
-  - If `uri` starts with `/` (local path): opens the file directly with `open()`
-  - Otherwise: treats it as an S3 URI and uses `s3fs.S3FileSystem(anon=True)`
+- **Photometry and classification.** Compare catalogs and `summary.csv`
+  against `master` on the same exposure and SCAs. The notebooks in
+  `notebooks/` (e.g. `bright_stars_extended_sources.ipynb`,
+  `star_galaxy_separation.ipynb`) are the reference for expected behaviour.
+- **Program tools.** Use an exposure set with a good WCS (1062 EP1,
+  2026-09-29) and look at the PNGs.
+- **Memory.** On machines with ≤ 8 GB use `roman-phot --workers 1–2` and few
+  SCAs, and run one heavy job at a time. Render processes are the first to
+  be killed (see [workflows/photometry.md](docs/workflows/photometry.md)).
 
-- **`cache_sca.py`** is a lightweight wrapper around `s3fs.get()` for one-time downloads
+## Documentation
 
-- No changes to photometry, display, or region logic—all improvements apply to both local and S3 use
+- `README.md`: front page, tools table, quick start.
+- `docs/workflows/`: step-by-step walk-throughs on real data, with real
+  output.
+- `docs/reference/`: every tool's options, outputs and behaviour.
+- `slurm/README.md`: batch processing.
 
-## Testing End-to-End
-
-Once you're satisfied with local changes, verify against live S3 (reference workflow):
-
-```bash
-# Live S3 (as in the existing tutorial)
-conda run -n roman-mast-tools python roman_view_sca.py \
-    s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \
-    r0003201001001001004_0001_wfi11_f106_cal.asdf \
-    --display mpl --phot
-```
-
-This confirms your changes work with real S3 streaming as well.
+When a tool's options or outputs change, update its page in
+`docs/reference/`, and any workflow that shows its output. Keep the `--help`
+epilog examples runnable against current MAST data.

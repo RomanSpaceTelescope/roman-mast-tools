@@ -1,4 +1,14 @@
-# Temporary MAST I&T workaround
+# Temporary MAST I&T workaround (historical)
+
+> **Status, 2026-10-01: history only.** Production MAST (`mast.stsci.edu`) is
+> live, holds the commissioning data, and is the default (`MAST_SERVER = None`).
+> `mastint.stsci.edu` is internal to STScI and times out from outside, so a
+> hang there means "wrong server", not "bad token". The `--server` flag and
+> the HTTPS adapter below are still in the code and do nothing unless you
+> point at another server. The revert steps at the end have not been
+> applied. Program 114 / 120 data mentioned here is not on production MAST.
+> `roman-mast` has no `--list` flag (listing is the default), so drop it from
+> the CLI example below.
 
 **Context:** MAST OPS was cleared in preparation for launch. The MAST Integration & Test
 (I&T) instance (`mastint.stsci.edu`) retains a copy of selected commissioning datasets
