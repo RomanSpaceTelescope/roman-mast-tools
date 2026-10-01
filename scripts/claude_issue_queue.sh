@@ -25,6 +25,7 @@ MAX_ISSUES=${MAX_ISSUES:-5}           # per run
 MAX_ATTEMPTS=${MAX_ATTEMPTS:-2}
 STATE_DIR=${STATE_DIR:-$HOME/.claude/issue-queue/roman-mast-tools}
 SETTINGS=${SETTINGS:-$REPO_DIR/.claude/settings.local.json}
+SKILL_FILE=${SKILL_FILE:-$(cd "$(dirname "$0")/.." && pwd)/.claude/skills/mast-tools-issue/SKILL.md}
 
 dry_run=0
 explicit=()
@@ -100,9 +101,15 @@ for n in "${queue[@]}"; do
   [[ -f $SETTINGS ]] && settings_args=(--settings "$SETTINGS")
   model_args=()
   [[ -n ${CLAUDE_MODEL:-} ]] && model_args=(--model "$CLAUDE_MODEL")
+  # Normally the skill comes with master; before that (testing a change to
+  # it), point the session at this script's copy instead.
+  prompt="/mast-tools-issue $n"
+  if [[ ! -f $wt/.claude/skills/mast-tools-issue/SKILL.md ]]; then
+    prompt="Read $SKILL_FILE and follow it for issue #$n."
+  fi
 
   (cd "$wt" && timeout --kill-after=60 "$TIME_LIMIT" \
-    claude -p "/mast-tools-issue $n" --permission-mode bypassPermissions \
+    claude -p "$prompt" --permission-mode bypassPermissions \
       "${settings_args[@]}" "${model_args[@]}") >"$log" 2>&1 </dev/null
   rc=$?
   ran=$((ran + 1))
