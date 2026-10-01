@@ -3,17 +3,23 @@
 # Code session running the mast-tools-issue skill
 # (.claude/skills/mast-tools-issue/SKILL.md).
 #
-# Queue = open issues labeled $LABEL, oldest first, where the label was added
-# by the person running this ($APPROVER). An issue leaves the queue once
-# branch issue-<N> exists on origin (i.e. the routine pushed it), or after
-# $MAX_ATTEMPTS failed tries.
+# Labels carry the state, on GitHub, so every machine and person sees it:
+#   claude          approved: added by the person running the queue ($APPROVER)
+#   claude-working  claimed by a queue run (set before any work starts)
+#   claude-done     PR opened
+#   claude-failed   no PR; re-add `claude` to approve another try
+# An issue is worked at most once per approval. It is also skipped while it is
+# assigned to someone other than $APPROVER, has an open PR that mentions it,
+# or already has an issue-<N> branch on origin.
 #
 #   scripts/claude_issue_queue.sh            # work the queue
 #   scripts/claude_issue_queue.sh --dry-run  # show what would run
-#   scripts/claude_issue_queue.sh 31 34      # work these issues (no label check)
+#   scripts/claude_issue_queue.sh 31 34      # work these issues now (no `claude` label needed)
 #
-# Reports land in $STATE_DIR: summary.log (one line per issue per run) and
-# issue-<N>.<timestamp>.log (Claude's final message / errors).
+# The list is re-read after every issue, so issues labeled mid-run are picked
+# up in the same run (up to $MAX_ISSUES). Reports land in $STATE_DIR:
+# summary.log (one line per issue) and issue-<N>.<timestamp>.log (the
+# session's final message / errors).
 set -uo pipefail
 
 # Main checkout, even when this script runs from a worktree.
@@ -21,8 +27,9 @@ REPO_DIR=${REPO_DIR:-$(dirname "$(git -C "$(dirname "$0")" rev-parse --path-form
 LABEL=${LABEL:-claude}
 APPROVER=${APPROVER:-$(gh api user -q .login)}
 TIME_LIMIT=${TIME_LIMIT:-3h}          # per issue
-MAX_ISSUES=${MAX_ISSUES:-5}           # per run
-MAX_ATTEMPTS=${MAX_ATTEMPTS:-2}
+MAX_ISSUES=${MAX_ISSUES:-10}          # per run
+CLAUDE_MODEL=${CLAUDE_MODEL:-opus}
+CLAUDE_BIN=${CLAUDE_BIN:-claude}       # e.g. CLAUDE_BIN=true to test the label flow
 STATE_DIR=${STATE_DIR:-$HOME/.claude/issue-queue/roman-mast-tools}
 SETTINGS=${SETTINGS:-$REPO_DIR/.claude/settings.local.json}
 SKILL_FILE=${SKILL_FILE:-$(cd "$(dirname "$0")/.." && pwd)/.claude/skills/mast-tools-issue/SKILL.md}
@@ -45,8 +52,17 @@ cd "$REPO_DIR" || exit 1
 git fetch -q origin || { echo "git fetch failed" >&2; exit 1; }
 GH_REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner) || exit 1
 export GH_REPO
+for l in "$LABEL-working:fbca04:Claude issue routine is working this" \
+         "$LABEL-done:0e8a16:Claude issue routine opened a PR" \
+         "$LABEL-failed:d93f0b:Claude issue routine got no PR; re-add $LABEL to retry"; do
+  IFS=: read -r name color desc <<<"$l"
+  gh label create "$name" --color "$color" --description "$desc" >/dev/null 2>&1 || true
+done
 
-note() { printf '%s\t%s\t%s\n' "$(date -Iseconds)" "$1" "$2" | tee -a "$STATE_DIR/summary.log"; }
+note() {
+  local line; line=$(printf '%s\t%s\t%s' "$(date -Iseconds)" "$1" "$2")
+  echo "$line"; ((dry_run)) || echo "$line" >>"$STATE_DIR/summary.log"
+}
 
 # Who added the label most recently.
 labeler() {
@@ -54,37 +70,64 @@ labeler() {
     -q ".[] | select(.event==\"labeled\" and .label.name==\"$LABEL\") | .actor.login" | tail -n 1
 }
 
-if ((${#explicit[@]})); then
-  queue=("${explicit[@]}")
-else
-  mapfile -t queue < <(gh issue list --label "$LABEL" --state open --limit 200 \
-    --json number,createdAt -q 'sort_by(.createdAt)[] | .number')
-fi
+# Why issue $1 must not be worked now (empty = OK). Needs a fresh view: $2 = 1
+# when the `claude` label is required (queue mode).
+blocker() {
+  local n=$1 need_label=$2 info state is_pr labels assignees
+  info=$(gh api "repos/$GH_REPO/issues/$n" \
+    -q '"\(.state)\t\(has("pull_request"))\t\([.labels[].name]|join(","))\t\([.assignees[].login]|join(","))"') || { echo "cannot read issue"; return; }
+  IFS=$'\t' read -r state is_pr labels assignees <<<"$info"
+  [[ $is_pr == false ]] || { echo "#$n is a pull request, not an issue"; return; }
+  [[ $state == open ]] || { echo "issue is $state"; return; }
+  [[ ,$labels, == *,$LABEL-working,* ]] && { echo "already claimed ($LABEL-working)"; return; }
+  if ((need_label)); then
+    [[ ,$labels, == *,$LABEL,* ]] || { echo "no longer labeled $LABEL"; return; }
+    local who; who=$(labeler "$n")
+    [[ $who == "$APPROVER" ]] || { echo "label added by ${who:-unknown}, not $APPROVER"; return; }
+  fi
+  for a in ${assignees//,/ }; do
+    [[ $a == "$APPROVER" ]] || { echo "assigned to $a"; return; }
+  done
+  if git ls-remote --exit-code --heads origin "issue-$n" >/dev/null 2>&1; then
+    echo "issue-$n already on origin $(gh pr list --head "issue-$n" --state all --json url -q '.[0].url')"; return
+  fi
+  local pr
+  pr=$(gh pr list --state open --limit 200 --json url,body,closingIssuesReferences \
+    -q "[.[] | select(([.closingIssuesReferences[].number] | index($n)) or (.body | test(\"#$n\\\\b\")))][0].url // empty")
+  [[ -n $pr ]] && { echo "open PR mentions it: $pr"; return; }
+}
+
+# Next issue to work, oldest first, into $NEXT (empty = none). Notes each
+# skip once per run. Not called in $(...): it must update `seen`.
+declare -A seen=()
+next_issue() {
+  NEXT=""
+  local list n why
+  if ((${#explicit[@]})); then
+    list="${explicit[*]}"
+  else
+    list=$(gh issue list --label "$LABEL" --state open --limit 200 \
+      --json number,createdAt -q 'sort_by(.createdAt)[] | .number' | tr '\n' ' ')
+  fi
+  for n in $list; do
+    [[ -n ${seen[$n]:-} ]] && continue
+    seen[$n]=1
+    why=$(blocker "$n" $((${#explicit[@]} == 0)))
+    if [[ -n $why ]]; then note "#$n" "skipped: $why"; continue; fi
+    NEXT=$n; return
+  done
+}
 
 ran=0
-for n in "${queue[@]}"; do
-  ((ran >= MAX_ISSUES)) && { note "#$n" "deferred (MAX_ISSUES=$MAX_ISSUES reached)"; continue; }
+while ((ran < MAX_ISSUES)); do
+  next_issue
+  n=$NEXT
+  [[ -n $n ]] || break
+  if ((dry_run)); then note "#$n" "would run"; continue; fi
 
-  if ! ((${#explicit[@]})); then
-    who=$(labeler "$n")
-    [[ $who == "$APPROVER" ]] || { note "#$n" "skipped: label added by ${who:-unknown}, not $APPROVER"; continue; }
-  fi
-  if git ls-remote --exit-code --heads origin "issue-$n" >/dev/null 2>&1; then
-    pr=$(gh pr list --head "issue-$n" --state all --json url -q '.[0].url')
-    ((${#explicit[@]})) && note "#$n" "skipped: issue-$n already on origin ${pr:-(no PR)}"
-    continue
-  fi
-  attempts_file="$STATE_DIR/issue-$n.attempts"
-  attempts=$(cat "$attempts_file" 2>/dev/null || echo 0)
-  if ((attempts >= MAX_ATTEMPTS)) && ! ((${#explicit[@]})); then
-    note "#$n" "skipped: $attempts failed attempts (run it by number to retry)"
-    continue
-  fi
-
-  if ((dry_run)); then
-    note "#$n" "would run (attempt $((attempts + 1)))"
-    continue
-  fi
+  # Claim first, so no other queue (or person looking at the issue) starts it.
+  gh issue edit "$n" --add-label "$LABEL-working" --remove-label "$LABEL" >/dev/null ||
+    { note "#$n" "FAILED: could not claim (label edit)"; continue; }
 
   wt="$REPO_DIR/.claude/worktrees/issue-$n"
   if [[ ! -d $wt ]]; then
@@ -92,15 +135,13 @@ for n in "${queue[@]}"; do
       git worktree add -q "$wt" "issue-$n"
     else
       git worktree add -q -b "issue-$n" "$wt" origin/master
-    fi || { note "#$n" "FAILED: could not create worktree"; continue; }
+    fi || { note "#$n" "FAILED: could not create worktree"
+            gh issue edit "$n" --add-label "$LABEL-failed" --remove-label "$LABEL-working" >/dev/null; continue; }
   fi
 
-  echo $((attempts + 1)) >"$attempts_file"
   log="$STATE_DIR/issue-$n.$(date +%Y%m%dT%H%M%S).log"
   settings_args=()
   [[ -f $SETTINGS ]] && settings_args=(--settings "$SETTINGS")
-  model_args=()
-  [[ -n ${CLAUDE_MODEL:-} ]] && model_args=(--model "$CLAUDE_MODEL")
   # Normally the skill comes with master; before that (testing a change to
   # it), point the session at this script's copy instead.
   prompt="/mast-tools-issue $n"
@@ -108,21 +149,24 @@ for n in "${queue[@]}"; do
     prompt="Read $SKILL_FILE and follow it for issue #$n."
   fi
 
+  # --strict-mcp-config with no --mcp-config: no MCP servers / connectors.
   (cd "$wt" && timeout --kill-after=60 "$TIME_LIMIT" \
-    claude -p "$prompt" --permission-mode bypassPermissions \
-      "${settings_args[@]}" "${model_args[@]}") >"$log" 2>&1 </dev/null
+    "$CLAUDE_BIN" -p "$prompt" --model "$CLAUDE_MODEL" --permission-mode bypassPermissions \
+      --strict-mcp-config "${settings_args[@]}") >"$log" 2>&1 </dev/null
   rc=$?
   ran=$((ran + 1))
 
   pr=$(gh pr list --head "issue-$n" --state all --json url,isDraft \
     -q '.[0] | if . then .url + (if .isDraft then " (draft)" else "" end) else "" end')
   if [[ -n $pr ]]; then
-    rm -f "$attempts_file"
+    gh issue edit "$n" --add-label "$LABEL-done" --remove-label "$LABEL-working" >/dev/null
     note "#$n" "PR $pr"
-  elif ((rc == 124)); then
-    note "#$n" "TIMEOUT after $TIME_LIMIT, no PR; see $log"
   else
-    note "#$n" "no PR (exit $rc); see $log"
+    gh issue edit "$n" --add-label "$LABEL-failed" --remove-label "$LABEL-working" >/dev/null
+    unpushed=$(git -C "$wt" rev-list --count origin/master..HEAD 2>/dev/null || echo 0)
+    why="exit $rc"; ((rc == 124)) && why="TIMEOUT after $TIME_LIMIT"
+    note "#$n" "no PR ($why, $unpushed local commit(s) not pushed in $wt); see $log"
   fi
 done
-((${#queue[@]})) || note "-" "queue empty"
+((ran >= MAX_ISSUES)) && note "-" "stopped at MAX_ISSUES=$MAX_ISSUES; the rest wait for the next run"
+((ran || dry_run)) || note "-" "nothing to run"

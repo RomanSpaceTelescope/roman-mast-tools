@@ -7,7 +7,8 @@
 #
 # Each run uses the queue script from origin/master, so merged changes to the
 # queue take effect without restarting this loop. A second copy exits at once.
-# A run that is still going at the next slot simply makes that slot get skipped.
+# Runs never overlap: the loop waits for each run to end, and slots that pass
+# meanwhile are skipped (the queue keeps working new issues within a run).
 # Logs: $STATE_DIR/schedule.log (plus the queue's own summary.log).
 set -uo pipefail
 
@@ -47,7 +48,8 @@ main() {
 
     echo "$(date -Iseconds) queue run starting"
     if git -C "$repo" fetch -q origin &&
-       git -C "$repo" show origin/master:scripts/claude_issue_queue.sh >"$state_dir/queue.sh"; then
+       git -C "$repo" show origin/master:scripts/claude_issue_queue.sh >"$state_dir/queue.sh.new" &&
+       mv "$state_dir/queue.sh.new" "$state_dir/queue.sh"; then
       REPO_DIR=$repo STATE_DIR=$state_dir bash "$state_dir/queue.sh"
       echo "$(date -Iseconds) queue run finished (exit $?)"
     else
