@@ -3,21 +3,23 @@
 # Code session running the mast-tools-issue skill
 # (.claude/skills/mast-tools-issue/SKILL.md).
 #
+# Approval: the issue is assigned to the person running the queue
+# ($APPROVER), or that person added the `claude` label.
 # Labels carry the state, on GitHub, so every machine and person sees it:
-#   claude          approved: added by the person running the queue ($APPROVER)
+#   claude          approved (needed only to retry, or for issues not assigned to you)
 #   claude-working  claimed by a queue run (set before any work starts)
 #   claude-done     PR opened
-#   claude-failed   no PR; re-add `claude` to approve another try
+#   claude-failed   no PR; add `claude` to approve another try
+#   claude-skip     never pick this up from the queue (e.g. you're working it yourself)
 # An issue is worked at most once per approval. It is also skipped while it is
-# assigned to someone other than $APPROVER, has an open PR that closes or
-# refs it (Closes/Fixes/Resolves/Refs #N),
-# or already has an issue-<N> branch on origin.
+# assigned to anyone besides $APPROVER, has an open PR that closes or refs it
+# (Closes/Fixes/Resolves/Refs #N), or already has an issue-<N> branch on origin.
 #
 #   scripts/claude_issue_queue.sh            # work the queue
 #   scripts/claude_issue_queue.sh --dry-run  # show what would run
-#   scripts/claude_issue_queue.sh 31 34      # work these issues now (no `claude` label needed)
+#   scripts/claude_issue_queue.sh 31 34      # work these issues now (no approval needed)
 #
-# The list is re-read after every issue, so issues labeled mid-run are picked
+# The list is re-read after every issue, so issues approved mid-run are picked
 # up in the same run (up to $MAX_ISSUES). Reports land in $STATE_DIR:
 # summary.log (one line per issue) and issue-<N>.<timestamp>.log (the
 # session's final message / errors).
@@ -46,8 +48,10 @@ for a in "$@"; do
 done
 
 mkdir -p "$STATE_DIR"
-exec 9>"$STATE_DIR/lock"
-flock -n 9 || { echo "another queue run is active; exiting"; exit 0; }
+if ! ((dry_run)); then
+  exec 9>"$STATE_DIR/lock"
+  flock -n 9 || { echo "another queue run is active; exiting"; exit 0; }
+fi
 
 cd "$REPO_DIR" || exit 1
 git fetch -q origin || { echo "git fetch failed" >&2; exit 1; }
@@ -55,7 +59,8 @@ GH_REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner) || exit 1
 export GH_REPO
 for l in "$LABEL-working:fbca04:Claude issue routine is working this" \
          "$LABEL-done:0e8a16:Claude issue routine opened a PR" \
-         "$LABEL-failed:d93f0b:Claude issue routine got no PR; re-add $LABEL to retry"; do
+         "$LABEL-failed:d93f0b:Claude issue routine got no PR; re-add $LABEL to retry" \
+         "$LABEL-skip:cccccc:Claude issue routine must not pick this up"; do
   IFS=: read -r name color desc <<<"$l"
   gh label create "$name" --color "$color" --description "$desc" >/dev/null 2>&1 || true
 done
@@ -72,19 +77,26 @@ labeler() {
 }
 
 # Why issue $1 must not be worked now (empty = OK). Needs a fresh view: $2 = 1
-# when the `claude` label is required (queue mode).
+# in queue mode, where it needs an approval (assigned to us, or our label).
 blocker() {
-  local n=$1 need_label=$2 info state is_pr labels assignees
+  local n=$1 need_approval=$2 info state is_pr labels assignees
   info=$(gh api "repos/$GH_REPO/issues/$n" \
-    -q '"\(.state)\t\(has("pull_request"))\t\([.labels[].name]|join(","))\t\([.assignees[].login]|join(","))"') || { echo "cannot read issue"; return; }
-  IFS=$'\t' read -r state is_pr labels assignees <<<"$info"
+    -q '"\(.state)|\(has("pull_request"))|\([.labels[].name]|join(","))|\([.assignees[].login]|join(","))"') || { echo "cannot read issue"; return; }
+  IFS='|' read -r state is_pr labels assignees <<<"$info"   # not tab: empty fields would collapse
   [[ $is_pr == false ]] || { echo "#$n is a pull request, not an issue"; return; }
   [[ $state == open ]] || { echo "issue is $state"; return; }
   [[ ,$labels, == *,$LABEL-working,* ]] && { echo "already claimed ($LABEL-working)"; return; }
-  if ((need_label)); then
-    [[ ,$labels, == *,$LABEL,* ]] || { echo "no longer labeled $LABEL"; return; }
-    local who; who=$(labeler "$n")
-    [[ $who == "$APPROVER" ]] || { echo "label added by ${who:-unknown}, not $APPROVER"; return; }
+  if ((need_approval)); then
+    [[ ,$labels, == *,$LABEL-skip,* ]] && { echo "opted out ($LABEL-skip)"; return; }
+    if [[ ,$labels, == *,$LABEL,* ]]; then
+      local who; who=$(labeler "$n")
+      [[ $who == "$APPROVER" || ,$assignees, == *,$APPROVER,* ]] ||
+        { echo "label added by ${who:-unknown}, not $APPROVER"; return; }
+    else
+      [[ ,$labels, == *,$LABEL-done,* ]] && { echo "already done ($LABEL-done)"; return; }
+      [[ ,$labels, == *,$LABEL-failed,* ]] && { echo "failed before; add $LABEL to retry"; return; }
+      [[ ,$assignees, == *,$APPROVER,* ]] || { echo "not assigned to $APPROVER or labeled $LABEL"; return; }
+    fi
   fi
   for a in ${assignees//,/ }; do
     [[ $a == "$APPROVER" ]] || { echo "assigned to $a"; return; }
@@ -107,8 +119,11 @@ next_issue() {
   if ((${#explicit[@]})); then
     list="${explicit[*]}"
   else
-    list=$(gh issue list --label "$LABEL" --state open --limit 200 \
-      --json number,createdAt -q 'sort_by(.createdAt)[] | .number' | tr '\n' ' ')
+    # Labeled `claude`, plus assigned to us and not already handled.
+    list=$( { gh issue list --label "$LABEL" --state open --limit 200 --json number,createdAt
+              gh issue list --assignee "$APPROVER" --state open --limit 200 --json number,createdAt \
+                --search "-label:$LABEL-done -label:$LABEL-failed -label:$LABEL-working -label:$LABEL-skip"
+            } | jq -rs 'add | unique_by(.number) | sort_by(.createdAt)[] | .number' | tr '\n' ' ')
   fi
   for n in $list; do
     [[ -n ${seen[$n]:-} ]] && continue

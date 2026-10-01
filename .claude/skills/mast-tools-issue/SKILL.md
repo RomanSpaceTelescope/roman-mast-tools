@@ -14,8 +14,9 @@ instead.
 
 These rules apply only while this routine runs. They override the usual
 "ask before reading files" and "no push without OK in the current session"
-rules, because the person running it approved the issue in advance, either by
-adding the `claude` label or by naming the issue number.
+rules, because the person running it approved the issue in advance: it is
+assigned to them, or they added the `claude` label, or they named the issue
+number.
 
 May:
 - read any file in this repo, plus the personal memory notes below
