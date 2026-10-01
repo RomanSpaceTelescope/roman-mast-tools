@@ -9,7 +9,8 @@
 #   claude-done     PR opened
 #   claude-failed   no PR; re-add `claude` to approve another try
 # An issue is worked at most once per approval. It is also skipped while it is
-# assigned to someone other than $APPROVER, has an open PR that mentions it,
+# assigned to someone other than $APPROVER, has an open PR that closes or
+# refs it (Closes/Fixes/Resolves/Refs #N),
 # or already has an issue-<N> branch on origin.
 #
 #   scripts/claude_issue_queue.sh            # work the queue
@@ -93,8 +94,8 @@ blocker() {
   fi
   local pr
   pr=$(gh pr list --state open --limit 200 --json url,body,closingIssuesReferences \
-    -q "[.[] | select(([.closingIssuesReferences[].number] | index($n)) or (.body | test(\"#$n\\\\b\")))][0].url // empty")
-  [[ -n $pr ]] && { echo "open PR mentions it: $pr"; return; }
+    -q "[.[] | select(([.closingIssuesReferences[].number] | index($n)) or (.body | test(\"(?i)\\\\b(close[sd]?|fix(e[sd])?|resolve[sd]?|refs?)[: ]+#$n\\\\b\")))][0].url // empty")
+  [[ -n $pr ]] && { echo "open PR closes/refs it: $pr"; return; }
 }
 
 # Next issue to work, oldest first, into $NEXT (empty = none). Notes each
