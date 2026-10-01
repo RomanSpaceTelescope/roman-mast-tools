@@ -348,6 +348,142 @@ def stream_materialized(exposure: Exposure, missions, *, scas=None,
 
 
 # ---------------------------------------------------------------------------
+# Same-SCA stack across N exposures (memory-efficient coadd)
+# ---------------------------------------------------------------------------
+
+def stack_exposures_same_sca(
+    exposures,
+    missions,
+    *,
+    scas=None,
+    max_workers: int = 8,
+    weight: str = 'ivar',
+    show_progress: bool = True,
+) -> dict:
+    """Stack N exposures by same-SCA — streams one exposure at a time.
+
+    Each exposure's SCAs are streamed in parallel (via `stream_materialized`),
+    folded into per-SCA running sum/weight accumulators, then released before
+    the next exposure is streamed. Peak RAM ≈ one exposure's dm_dict (~1.5 GB
+    for 18 SCAs) + the accumulators (~0.9 GB per SCA set × 2 for data +
+    weight), independent of N.
+
+    Weighting:
+      - 'ivar'   : weight = 1 / err² where err > 0 and DQ == 0; else 0.
+                   Falls back to 'uniform' for any SCA whose `err` is missing.
+      - 'uniform': weight = 1 where DQ == 0; else 0. Combine = plain mean.
+
+    Returns {sca: carrier_dm} where carrier_dm is the first contributing
+    exposure's DataModel with `.data` replaced by the stacked image and
+    `.dq` replaced by (dq_first & 0 where any contributor was clean else
+    bitwise OR of all contributors' DQ). SIP WCS header on the carrier
+    is left intact (taken from the first exposure) so downstream sinks
+    (`to_fits_files`, `to_ds9`) consume it unchanged.
+    """
+    exposures = list(exposures)
+    if not exposures:
+        raise ValueError("stack_exposures_same_sca: no exposures given")
+
+    if weight not in ('ivar', 'uniform'):
+        raise ValueError(f"weight must be 'ivar' or 'uniform', got {weight!r}")
+
+    _log(f"Stacking {len(exposures)} exposure(s) same-SCA "
+         f"(weight={weight}, max_workers={max_workers})")
+
+    # Accumulators keyed by SCA.
+    sum_wd: dict = {}         # Σ w·data           (float64)
+    sum_w: dict = {}          # Σ w                (float64)
+    n_contrib: dict = {}      # count of exposures that contributed per SCA
+    dq_or: dict = {}          # bitwise-OR of input DQs (int32), for provenance
+    carrier: dict = {}        # first contributing dm per SCA (kept until end)
+
+    for i, exp in enumerate(exposures):
+        _log(f"  [{i + 1}/{len(exposures)}] visit_id={exp.visit_id} "
+             f"exp={exp.exposure}")
+        dm_dict = stream_materialized(
+            exp, missions, scas=scas, max_workers=max_workers,
+            show_progress=show_progress,
+        )
+        try:
+            for sca, dm in dm_dict.items():
+                if dm is None:
+                    continue
+                try:
+                    data = np.asarray(dm.data[...], dtype=np.float64)
+                except Exception as e:
+                    _log(f"  SCA {sca:02d}: no data on exposure "
+                         f"{exp.visit_id}/{exp.exposure}: {e}")
+                    continue
+                try:
+                    dq = np.asarray(dm.dq[...])
+                except (AttributeError, KeyError):
+                    dq = np.zeros_like(data, dtype=np.int32)
+                good = (dq == 0) & np.isfinite(data)
+
+                w = None
+                if weight == 'ivar':
+                    try:
+                        err = np.asarray(dm.err[...], dtype=np.float64)
+                        with np.errstate(divide='ignore', invalid='ignore'):
+                            w = np.where((err > 0) & np.isfinite(err),
+                                         1.0 / (err * err), 0.0)
+                        w = np.where(good, w, 0.0)
+                    except (AttributeError, KeyError):
+                        w = None
+                if w is None:
+                    w = good.astype(np.float64)
+
+                if sca not in sum_wd:
+                    sum_wd[sca] = np.zeros_like(data, dtype=np.float64)
+                    sum_w[sca] = np.zeros_like(data, dtype=np.float64)
+                    n_contrib[sca] = 0
+                    dq_or[sca] = np.zeros_like(dq, dtype=np.int32)
+                    # Keep this exposure's dm as the WCS/header carrier.
+                    # We detach it from dm_dict so close_streams below won't
+                    # free the AsdfFile out from under us — materialize_dm
+                    # already copied .data into a numpy array, so the dm is
+                    # self-contained for subsequent header reads.
+                    carrier[sca] = dm
+                    dm_dict[sca] = None  # don't close this one
+
+                sum_wd[sca] += w * data
+                sum_w[sca] += w
+                n_contrib[sca] += 1
+                dq_or[sca] |= dq.astype(np.int32)
+        finally:
+            close_streams(dm_dict)
+
+    # Finalize: write stacked data+dq back onto the carrier dms.
+    stacked: dict = {}
+    for sca in sorted(carrier):
+        with np.errstate(divide='ignore', invalid='ignore'):
+            data = np.where(sum_w[sca] > 0,
+                            sum_wd[sca] / sum_w[sca], np.nan)
+        data = data.astype(np.float32)
+        # Final DQ: pixels with zero accumulated weight are "bad on every
+        # exposure" → OR of inputs. Pixels with any good contribution are
+        # cleared to 0 so sinks (DQ overlay, DS9 mask) treat them as good.
+        dq_final = np.where(sum_w[sca] > 0, 0, dq_or[sca]).astype(np.int32)
+
+        dm = carrier[sca]
+        try:
+            dm.data = data
+        except Exception:
+            pass
+        try:
+            dm.dq = dq_final
+        except Exception:
+            pass
+        stacked[sca] = dm
+
+    _log(f"Stacked {len(stacked)} SCA(s) over {len(exposures)} exposure(s) "
+         f"(contrib range: "
+         f"{min(n_contrib.values()) if n_contrib else 0}–"
+         f"{max(n_contrib.values()) if n_contrib else 0})")
+    return stacked
+
+
+# ---------------------------------------------------------------------------
 # Coadd mosaic streaming
 # ---------------------------------------------------------------------------
 
@@ -2027,6 +2163,17 @@ Examples:
                    help='Stream coadd mosaic tiles (product_type=p_visit_coadd) '
                         'instead of per-SCA exposures. Implies --kinds coadd '
                         'if --kinds is not already set.')
+    p.add_argument('--stack', action='store_true',
+                   help='Co-add the selected exposures by same-SCA (requires '
+                        'matched pointing/orient per SCA — no reprojection). '
+                        'Streams one exposure at a time into per-SCA running '
+                        'sum/weight accumulators, so peak RAM is independent '
+                        'of the number of exposures. Writes one FITS set '
+                        '(or DS9 mosaic) representing the stack.')
+    p.add_argument('--stack-weight', choices=['ivar', 'uniform'], default='ivar',
+                   help="Weighting for --stack. 'ivar' (default) = inverse "
+                        "variance from the err array, DQ-masked. 'uniform' = "
+                        "plain mean with DQ masking.")
 
     args = p.parse_args()
 
@@ -2108,6 +2255,45 @@ Examples:
     if args.scas is not None:
         from roman_mast import parse_int_spec
         scas = parse_int_spec(args.scas)
+
+    # --stack: co-add the selected exposures same-SCA, dispatch once.
+    if getattr(args, 'stack', False):
+        if len(indices) < 2:
+            _log(f"WARNING: --stack with only {len(indices)} exposure(s); "
+                 "proceeding (stack of 1 is just a pass-through).")
+        exps = [res.select(i) for i in indices]
+        first = exps[0]
+        root = args.out_dir or '.'
+        exp_dir = os.path.join(
+            root,
+            f'v{first.visit_id}_stack{len(exps):02d}',
+        )
+        os.makedirs(exp_dir, exist_ok=True)
+
+        stacked = stack_exposures_same_sca(
+            exps, res.missions, scas=scas,
+            max_workers=args.workers, weight=args.stack_weight,
+        )
+        try:
+            if args.to == 'fits':
+                to_fits_files(
+                    stacked, first,
+                    out_dir=exp_dir,
+                    compress=args.compress,
+                    sip_degree=args.sip_degree,
+                )
+            else:  # ds9
+                to_ds9(
+                    stacked, first,
+                    sip_degree=args.sip_degree,
+                    dq_overlay=not args.no_dq_overlay,
+                    dq_flags=dq_flags_parsed,
+                    ds9_target=args.ds9_target,
+                    ds9_frame=args.ds9_frame,
+                )
+        finally:
+            close_streams(stacked)
+        return
 
     write_metadata = not args.no_metadata
     _log(f"Dispatching {len(indices)} exposure(s) → {args.to}"

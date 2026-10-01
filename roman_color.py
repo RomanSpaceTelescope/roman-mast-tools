@@ -80,9 +80,10 @@ from astropy.stats import sigma_clipped_stats
 from scipy.ndimage import shift as ndi_shift
 from scipy.signal import fftconvolve
 
-from roman_mast import list_data, close_streams
+from roman_mast import list_data, close_streams, parse_int_spec
 from roman_fits import (
-    stream_materialized, mosaic_grid, stitch_mosaic, write_mosaic_fits,
+    stream_materialized, stack_exposures_same_sca,
+    mosaic_grid, stitch_mosaic, write_mosaic_fits,
     _write_hdulist,
 )
 
@@ -149,10 +150,19 @@ def _spec_dir_name(specs: dict, *, sca: int | None = None) -> str:
                             spec.get('filter', 'UNK'))).upper()
 
     def _shared(key):
-        vals = {spec.get(key) for spec in specs.values() if key in spec}
-        if len(vals) == 1:
-            v = next(iter(vals))
-            return v if v is not None else None
+        vals = []
+        for spec in specs.values():
+            if key not in spec:
+                continue
+            v = spec[key]
+            # tuple-ify lists so set-equality works for exposure=1,3,5
+            vals.append(tuple(v) if isinstance(v, list) else v)
+        unique = set(vals)
+        if len(unique) == 1:
+            v = next(iter(unique))
+            if isinstance(v, tuple):
+                return list(v)
+            return v
         return None  # differ across channels — omit
 
     parts = []
@@ -161,7 +171,10 @@ def _spec_dir_name(specs: dict, *, sca: int | None = None) -> str:
         parts.append(f'pass{int(pass_):03d}')
     expn = _shared('exposure')
     if expn is not None:
-        parts.append(f'exp{int(expn):02d}')
+        if isinstance(expn, (list, tuple)):
+            parts.append('exp' + '-'.join(f'{int(e):02d}' for e in expn))
+        else:
+            parts.append(f'exp{int(expn):02d}')
 
     filters = (f"B{_flt(specs['blue'])}-"
                f"G{_flt(specs['green'])}-"
@@ -210,7 +223,13 @@ def parse_spec(spec: str) -> dict:
             k = 'pass_'
         if k == 'filter':
             k = 'optical_element'
-        if k in INT_KEYS or (k == 'pass_'):
+        if k == 'exposure':
+            # Accept 'N', 'a,b,c', or 'a-b' → list of ints. Single values
+            # stay as a plain int for backward compatibility; lists trigger
+            # the stack path downstream.
+            nums = parse_int_spec(v)
+            v = nums[0] if len(nums) == 1 else nums
+        elif k in INT_KEYS or (k == 'pass_'):
             v = int(v)
         out[k] = v
     if 'exposure' not in out:
@@ -219,8 +238,16 @@ def parse_spec(spec: str) -> dict:
 
 
 def _resolve_exposure(spec: dict):
-    """Query MAST and return (exposure, missions, filters_used)."""
-    exposure_number = int(spec['exposure'])
+    """Query MAST and return (exposures, missions, filters_used).
+
+    `exposures` is a list of one or more Exposure objects — length > 1 only
+    when the spec's ``exposure=`` value was a list (e.g. 'exposure=1-4'),
+    in which case callers co-add them same-SCA via
+    `roman_fits.stack_exposures_same_sca`.
+    """
+    exp_val = spec['exposure']
+    exposure_numbers = [int(exp_val)] if isinstance(exp_val, int) \
+        else [int(n) for n in exp_val]
     filters = {k: v for k, v in spec.items()
                if k != 'exposure' and (k in FILTER_KEYS or k == 'pass_')}
 
@@ -228,22 +255,28 @@ def _resolve_exposure(spec: dict):
     if res.n_exposures == 0:
         raise RuntimeError(f'No exposures returned for {filters}')
 
-    matches = [c for c in res.exposures if int(c.exposure) == exposure_number]
-    if not matches:
-        avail = sorted({int(e.exposure) for e in res.exposures})
-        raise RuntimeError(
-            f'{filters}: no exposure {exposure_number}; available: {avail}'
-        )
-    if len(matches) > 1:
-        print(f'[rgb] WARNING: {filters} exposure={exposure_number} matches '
-              f'{len(matches)} exposures; picking the first '
-              f'(observation={getattr(matches[0], "observation", "?")})',
-              file=sys.stderr)
-    exp = matches[0]
-    print(f'[rgb] {filters}  exposure={exposure_number}  '
-          f'filter={exp.optical_element}  visit_id={exp.visit_id}',
+    exps = []
+    for num in exposure_numbers:
+        matches = [c for c in res.exposures if int(c.exposure) == num]
+        if not matches:
+            avail = sorted({int(e.exposure) for e in res.exposures})
+            raise RuntimeError(
+                f'{filters}: no exposure {num}; available: {avail}'
+            )
+        if len(matches) > 1:
+            print(f'[rgb] WARNING: {filters} exposure={num} matches '
+                  f'{len(matches)} exposures; picking the first '
+                  f'(observation={getattr(matches[0], "observation", "?")})',
+                  file=sys.stderr)
+        exps.append(matches[0])
+
+    first = exps[0]
+    tag = ','.join(str(n) for n in exposure_numbers)
+    print(f'[rgb] {filters}  exposure={tag}  '
+          f'filter={first.optical_element}  visit_id={first.visit_id}'
+          + (f'  (stacking {len(exps)} exposures)' if len(exps) > 1 else ''),
           file=sys.stderr)
-    return exp, res.missions, filters
+    return exps, res.missions, filters
 
 
 def _log_filenames(exp, scas, tag: str):
@@ -256,15 +289,26 @@ def _log_filenames(exp, scas, tag: str):
 
 
 def fetch_sca(spec: dict, sca: int):
-    """Return (data, wcs_header, filter_name, obs, expn, visit_id)."""
-    exp, missions, _ = _resolve_exposure(spec)
-    exposure_number = int(spec['exposure'])
-    _log_filenames(exp, [sca],
-                   tag=f'exp={exposure_number} filter={exp.optical_element}')
-    dm_dict = stream_materialized(exp, missions, scas=[sca], max_workers=1)
+    """Return (data, wcs_header, filter_name, obs, expn, visit_id).
+
+    When the spec requests multiple exposures (``exposure=1-4`` etc.), the
+    data is the inverse-variance-weighted same-SCA stack of those exposures;
+    header/filter/obs/visit_id come from the first contributing exposure.
+    """
+    exps, missions, _ = _resolve_exposure(spec)
+    first = exps[0]
+    _log_filenames(first, [sca],
+                   tag=f'exp={int(first.exposure)} '
+                       f'filter={first.optical_element}')
+    if len(exps) == 1:
+        dm_dict = stream_materialized(first, missions, scas=[sca],
+                                      max_workers=1)
+    else:
+        dm_dict = stack_exposures_same_sca(exps, missions, scas=[sca],
+                                           max_workers=1)
     dm = dm_dict.get(sca)
     if dm is None:
-        raise RuntimeError(f'SCA {sca} missing for exp={exposure_number}')
+        raise RuntimeError(f'SCA {sca} missing for exp={int(first.exposure)}')
     try:
         data = np.asarray(dm.data[...], dtype=np.float32)
         try:
@@ -274,11 +318,11 @@ def fetch_sca(spec: dict, sca: int):
             pass
         gwcs = dm.meta.wcs
         wcs_hdr = gwcs.to_fits_sip(bounding_box=gwcs.bounding_box, degree=4)
-        filt = str(exp.optical_element)
+        filt = str(first.optical_element)
     finally:
         close_streams(dm_dict)
-    obs = int(getattr(exp, 'observation', 0) or 0)
-    return data, wcs_hdr, filt, obs, exposure_number, exp.visit_id
+    obs = int(getattr(first, 'observation', 0) or 0)
+    return data, wcs_hdr, filt, obs, int(first.exposure), first.visit_id
 
 
 def fetch_exposure(spec: dict, scas, max_workers: int = 8):
@@ -287,13 +331,22 @@ def fetch_exposure(spec: dict, scas, max_workers: int = 8):
     Returns a dict keyed by SCA number:
         {sca: {'data': ndarray, 'hdr': fits.Header}}
     plus a metadata dict with filter/obs/exp/visit_id (identical across SCAs).
+
+    When the spec requests multiple exposures, each SCA's `data` is the
+    inverse-variance-weighted same-SCA stack over the requested exposures.
     """
-    exp, missions, _ = _resolve_exposure(spec)
+    exps, missions, _ = _resolve_exposure(spec)
+    exp = exps[0]
     _log_filenames(exp, scas,
                    tag=f'exp={int(exp.exposure)} '
                        f'filter={exp.optical_element}')
-    dm_dict = stream_materialized(exp, missions, scas=scas,
-                                  max_workers=max_workers)
+    if len(exps) == 1:
+        dm_dict = stream_materialized(exp, missions, scas=scas,
+                                      max_workers=max_workers)
+    else:
+        dm_dict = stack_exposures_same_sca(
+            exps, missions, scas=scas, max_workers=max_workers,
+        )
     per_sca = {}
     try:
         for sca, dm in dm_dict.items():
@@ -1136,16 +1189,51 @@ def _gray_title(exp, sca=None):
     return exp_label, '\n'.join([head] + lines)
 
 
-def _stream_sca_data(exp, missions, scas, workers):
-    """({sca: float32 image}, unit) for one exposure, data array only.
+def _stream_sca_data(exps, missions, scas, workers):
+    """({sca: float32 image}, unit) for one or more exposures.
 
-    One stream_materialized call per SCA on a `workers`-thread pool, each
-    closed as soon as its science array is copied out, so at most `workers`
-    full datamodels (data + err + dq + variances, ~0.4 GB each) are resident
-    instead of all 18 at once. Scaled to MJy/sr when the file carries
+    For a single exposure, one stream_materialized call per SCA on a
+    `workers`-thread pool, each closed as soon as its science array is
+    copied out (peak RAM = workers × ~0.4 GB).
+
+    For N > 1 exposures the exposures are stacked same-SCA via
+    `stack_exposures_same_sca` (sequential across exposures, parallel across
+    SCAs within each). Scaled to MJy/sr when the file carries
     photometry.conversion_megajanskys, else left in DN/s.
     """
     from concurrent.futures import ThreadPoolExecutor
+
+    if not isinstance(exps, (list, tuple)):
+        exps = [exps]
+
+    def _apply_photcal(dm, arr):
+        try:
+            return arr * float(dm.meta.photometry.conversion_megajanskys), \
+                'MJy/sr'
+        except (AttributeError, KeyError, TypeError):
+            return arr, 'DN/s'
+
+    if len(exps) > 1:
+        dm_dict = stack_exposures_same_sca(
+            exps, missions, scas=scas, max_workers=workers,
+        )
+        try:
+            data, units = {}, set()
+            for sca in scas:
+                dm = dm_dict.get(sca)
+                if dm is None:
+                    print(f'[rgb] WARNING: SCA {sca} stream returned None',
+                          file=sys.stderr)
+                    continue
+                arr = np.asarray(dm.data[...], dtype=np.float32)
+                arr, unit = _apply_photcal(dm, arr)
+                data[sca] = arr
+                units.add(unit)
+            return data, (units.pop() if len(units) == 1 else 'mixed units')
+        finally:
+            close_streams(dm_dict)
+
+    exp = exps[0]
 
     def _one(sca):
         dm_dict = stream_materialized(exp, missions, scas=[sca],
@@ -1155,12 +1243,8 @@ def _stream_sca_data(exp, missions, scas, workers):
             if dm is None:
                 return sca, None, None
             data = np.asarray(dm.data[...], dtype=np.float32)
-            try:
-                data = data * float(
-                    dm.meta.photometry.conversion_megajanskys)
-                return sca, data, 'MJy/sr'
-            except (AttributeError, KeyError, TypeError):
-                return sca, data, 'DN/s'
+            data, unit = _apply_photcal(dm, data)
+            return sca, data, unit
         finally:
             close_streams(dm_dict)
 
@@ -1184,10 +1268,11 @@ def run_gray(spec, *, sca=None, workers=4, out_dir=None, config=None,
     SCAs. `save_png` is a path (absolute or relative to the output dir) or
     None for {exp_label}_gray_mosaic.png / _gray_scaNN.png."""
     scas = [sca] if sca is not None else ALL_SCAS
-    exp, missions, _ = _resolve_exposure(spec)
+    exps, missions, _ = _resolve_exposure(spec)
+    exp = exps[0]
     _log_filenames(exp, scas, tag=f'gray exp={int(exp.exposure)} '
                                   f'filter={exp.optical_element}')
-    data, unit = _stream_sca_data(exp, missions, scas, workers)
+    data, unit = _stream_sca_data(exps, missions, scas, workers)
     if not data:
         raise RuntimeError('--gray: no SCA data streamed')
     exp_label, title = _gray_title(exp, sca)
@@ -1270,10 +1355,14 @@ def main():
                          'Synthesizes --blue filter=F062,exposure=N etc. '
                          'Requires --exposure (or exposure= in each spec). '
                          'Mutually exclusive with explicit --blue/--green/--red.')
-    ap.add_argument('--exposure', type=int, default=None, metavar='N',
+    ap.add_argument('--exposure', default=None, metavar='N',
                     help='Global exposure number inherited by all three layers '
                          '(override per-layer via the spec). Required when '
-                         '--filters is used.')
+                         '--filters is used. Accepts a list ("1,3,5") or '
+                         'range ("1-4") to co-add those exposures same-SCA '
+                         '(inverse-variance weighted, DQ-masked) before '
+                         'display — streamed one exposure at a time so peak '
+                         'RAM is independent of the stack depth.')
     ap.add_argument('--gray', default=None, metavar='FILTER|SPEC',
                     help='Grayscale mode: one exposure in one filter as a '
                          'full-resolution grayscale PNG titled like '
