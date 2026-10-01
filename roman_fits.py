@@ -221,16 +221,23 @@ def _materialize_dm(dm) -> None:
             pass
 
 
-def _stream_one_sca(sca: int, filename: str, missions, timings=None):
+def _stream_one_sca(sca: int, filename: str, missions, timings=None,
+                    retries: int = 3):
     """Worker: open one SCA, wrap it, materialize its arrays. Thread-safe.
 
     Returns (sca, dm) on success, (sca, None) on failure. Failures are
     logged here so the pool doesn't swallow them silently. If `timings` is a
     dict, per-step wall seconds (read_product/open/materialize/sip) land in it.
+
+    Transient MAST failures (HTTP 400 Bad Request / 429 rate-limit / 5xx /
+    fsspec's opaque FileNotFoundError wrapping any of those) are retried
+    with exponential backoff. The default `retries=3` adds attempts at
+    +2s, +4s, +8s on top of the first try.
     """
     import time
     t = {} if timings is None else timings
-    try:
+
+    def _attempt():
         t0 = time.perf_counter()
         af = missions.read_product(filename)
         t1 = time.perf_counter()
@@ -250,11 +257,23 @@ def _stream_one_sca(sca: int, filename: str, missions, timings=None):
             _log(f"WARNING: SIP WCS failed for SCA {sca:02d}: {type(e).__name__}: {e}")
             attach_sip_wcs(dm, None)
         t['sip'] = time.perf_counter() - t3
-        return sca, dm
-    except Exception as e:
-        _log(f"ERROR streaming SCA {sca:02d} ({filename}): "
-             f"{type(e).__name__}: {e}")
-        return sca, None
+        return dm
+
+    last_exc = None
+    for attempt in range(retries + 1):
+        try:
+            return sca, _attempt()
+        except Exception as e:
+            last_exc = e
+            if attempt < retries:
+                delay = 2.0 * (2 ** attempt)   # 2s, 4s, 8s
+                _log(f"transient error streaming SCA {sca:02d} ({filename}) "
+                     f"attempt {attempt + 1}/{retries + 1}: "
+                     f"{type(e).__name__}: {e}; retrying in {delay:.0f}s")
+                time.sleep(delay)
+    _log(f"ERROR streaming SCA {sca:02d} ({filename}) after "
+         f"{retries + 1} attempts: {type(last_exc).__name__}: {last_exc}")
+    return sca, None
 
 
 def stream_materialized(exposure: Exposure, missions, *, scas=None,
