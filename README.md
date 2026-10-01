@@ -589,7 +589,7 @@ roman-catalog-plots /data/phot/01062/catalog/01062_catalog.csv --out-dir plots -
 | `{prefix}_repeat.png` | Each star detection minus the star's mean, with the observed scatter and the scatter its errors predict (needs `{prefix}_detections.csv`) |
 | `{prefix}_gaia.png` | Roman minus Gaia RP vs Gaia G−RP for matched stars, with a running median; the value at G−RP = 0.8 is a zeropoint check |
 | `{prefix}_sky.png` | Source density and number of filters across the footprint |
-| `{prefix}_summary.csv` | Per filter: sources, stars, galaxies, area, count peak, 5σ / 10σ magnitudes (also with errors rescaled to the observed repeat scatter), repeat floor (mmag), faint-star error scale, Gaia RP offset and scatter |
+| `{prefix}_summary.csv` | Per filter: sources, stars, galaxies, area, count peak, 5σ / 10σ magnitudes (also with errors rescaled to the observed repeat scatter), repeat floor (mmag, scatter of one detection about the mean), faint-star error scale, Gaia RP offset and scatter |
 | `{prefix}_repeat_exposures.csv` | Per exposure: median offset and scatter of its bright stars from their means (exposure-to-exposure zeropoint check) |
 
 Colors use every filter's mag error < `--max-mag-err` (0.2, SNR 5). Magnitudes

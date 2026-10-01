@@ -506,8 +506,10 @@ def repeatability(cat, det, filters):
     For a detection i of a source with mean F (error S) over n >= 2
     detections, f_i - F has variance sigma_i^2 - S^2 (F includes f_i), so
     pull = (f_i - F) / sqrt(sigma_i^2 - S^2) should have unit scatter if the
-    errors are right. Returns {f: dict of arrays} with only stars' detections
-    that went into the mean.
+    errors are right. 'scale' = sigma_i / sqrt(sigma_i^2 - S^2) turns
+    f_i - F into a per-detection scatter (sqrt(n / (n-1)) for equal errors).
+    Returns {f: dict of arrays} with only stars' detections that went into
+    the mean.
     """
     order = np.argsort(cat['id'])
     pos = np.searchsorted(cat['id'], det['id'], sorter=order)
@@ -526,16 +528,19 @@ def repeatability(cat, det, filters):
             dmag = -2.5 * np.log10(fi / F)
             pull = (fi - F) / np.sqrt(var)
             exp_err = SIGMA_TO_MAGERR * np.sqrt(var) / F
+            scale = si / np.sqrt(var)
         out[f] = {'mag': cat[f]['mag'][k][keep], 'mag_err': cat[f]['err'][k][keep],
                   'dmag': dmag[keep], 'pull': pull[keep], 'exp_err': exp_err[keep],
+                  'scale': scale[keep],
                   'exp_label': det['exp_label'][m][keep], 'sca': det['sca'][m][keep],
                   'bright': (cat['n_bright_star'][k] > 0)[keep]}
     return out
 
 
 def repeat_stats(rep, *, floor_err=0.01, faint_err=(0.02, 0.2)):
-    """Per filter: the floor (robust sigma of dmag in mmag, stars with mean mag_err <
-    floor_err and no saturated detection) and the error scale (robust sigma of the
+    """Per filter: the floor (robust sigma of one detection about the mean, dmag x
+    scale, in mmag, stars with mean mag_err < floor_err and no saturated
+    detection) and the error scale (robust sigma of the
     pull for faint stars, faint_err[0] <= mean mag_err < faint_err[1], where the
     photon noise should dominate)."""
     stats = {}
@@ -543,7 +548,7 @@ def repeat_stats(rep, *, floor_err=0.01, faint_err=(0.02, 0.2)):
         hi = (r['mag_err'] < floor_err) & ~r['bright']
         faint = (r['mag_err'] >= faint_err[0]) & (r['mag_err'] < faint_err[1])
         stats[f] = {'n_repeat': len(r['dmag']), 'n_floor': int(hi.sum()),
-                    'floor_mmag': 1000 * robust_sigma(r['dmag'][hi]),
+                    'floor_mmag': 1000 * robust_sigma((r['dmag'] * r['scale'])[hi]),
                     'pull_sigma': robust_sigma(r['pull'][faint])}
     return stats
 
@@ -555,9 +560,6 @@ def plot_repeat(rep, stats, filters, path, *, title):
     for ax, f in zip(axes, filters):
         r = rep[f]
         ax.set_title(_F(f), fontsize=10)
-        if len(r['dmag']) < 20:
-            _note(ax, 'fewer than 20 repeat\ndetections of stars')
-            continue
         lo, hi = np.percentile(r['mag'], [0.2, 99.8])
         h, xe, ye = np.histogram2d(r['mag'], r['dmag'], bins=(80, 80),
                                    range=((lo, hi), (-0.3, 0.3)))
@@ -577,7 +579,7 @@ def plot_repeat(rep, stats, filters, path, *, title):
         ax.set_xlabel(f'{_F(f)} mean (AB)', fontsize=9)
         ax.set_ylabel('detection - mean (mag)', fontsize=9)
         st = stats[f]
-        _note(ax, f'floor {st["floor_mmag"]:.1f} mmag (N={st["n_floor"]})\n'
+        _note(ax, f'floor {st["floor_mmag"]:.1f} mmag per detection (N={st["n_floor"]})\n'
                   f'faint pull σ {st["pull_sigma"]:.2f}')
     _finish(fig, plt, path, f'{title}: repeatability of stars (detections in the mean)',
             legend=_legend(plt, [(_INK, 'observed ±1σ (robust)', '', '-'),
@@ -679,7 +681,8 @@ def plot_sky(cat, filters, path, *, title):
     cov = np.zeros((len(ye) - 1, len(xe) - 1))
     np.maximum.at(cov, (iy, ix), nf[ok])
     import matplotlib.colors as mcolors
-    cmap = _density_cmap(_GALAXY)
+    # Skip the dark end of the ramp so one-filter cells stand out from empty ones.
+    cmap = mcolors.ListedColormap(_density_cmap(_GALAXY)(np.linspace(0.3, 1.0, 256)))
     norm = mcolors.BoundaryNorm(np.arange(0.5, len(filters) + 1.5), cmap.N)
     im = ax.pcolormesh(xe, ye, np.ma.masked_equal(cov, 0), cmap=cmap, norm=norm,
                        rasterized=True)
@@ -798,12 +801,20 @@ def main(argv=None):
         else:
             rep = repeatability(cat, load_detections(det_path), filters)
             stats = repeat_stats(rep)
-            plot_repeat(rep, stats, filters, out('repeat.png'), title=title)
+            # Only filters with repeats: one exposure per pointing gives none.
+            fr = [f for f in filters if len(rep[f]['dmag']) >= 20]
+            if len(fr) < len(filters):
+                _log(f'no repeat detections of stars in '
+                     f'{",".join(_F(f) for f in filters if f not in fr)}')
+            if fr:
+                plot_repeat(rep, stats, fr, out('repeat.png'), title=title)
             rows = repeat_by_exposure(rep)
             if rows:
-                Table(rows=rows, names=('exp_label', 'filter', 'n_stars', 'median_dmag_mmag',
-                                        'sigma_dmag_mmag')).write(
-                    out('repeat_exposures.csv'), format='ascii.csv', overwrite=True)
+                t = Table(rows=rows, names=('exp_label', 'filter', 'n_stars', 'median_dmag_mmag',
+                                            'sigma_dmag_mmag'))
+                for c in ('median_dmag_mmag', 'sigma_dmag_mmag'):
+                    t[c].info.format = '.2f'
+                t.write(out('repeat_exposures.csv'), format='ascii.csv', overwrite=True)
 
     gofs = gaia_offsets(cat, filters)
     if 'gaia' in only:
