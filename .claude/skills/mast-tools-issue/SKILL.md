@@ -20,7 +20,7 @@ adding the `claude` label or by naming the issue number.
 May:
 - read any file in this repo, plus the personal memory notes below
 - create the branch `issue-<N>`, commit to it, push it to `origin`
-- open **one** PR from `issue-<N>` into `master`, and edit that PR's description
+- open **one** PR from `issue-<N>` into `master`, edit its description, and mark it ready (`gh pr ready`)
 - run tests and real-data checks (MAST downloads included)
 
 May not:
@@ -102,6 +102,19 @@ reproducer, a diagnosis with numbers, or the part that is clear.
   machine has hit out-of-memory crashes running jobs in parallel. Compare
   against the `master` output where that makes sense.
 - Look at plots and images you produce (open the PNG) before calling them good.
+- **Never end your turn to wait.** When run by the queue, the session ends
+  as soon as you reply without a tool call, and background jobs and
+  monitors die with it. Nothing will wake you up again. Wait for long jobs
+  in the foreground: start the job in the background with output going to
+  a log, then make repeated foreground checks such as
+  `timeout 540 bash -c 'until grep -qE "done|Traceback" LOG; do sleep 30; done'; tail -5 LOG`
+  until it finishes. If the jobs won't fit in the time limit (3 h for the
+  whole issue), cut them down to one filter, one exposure or a few SCAs,
+  and say so in the PR.
+- Push early. Once the code works, push the branch and open the PR (as a
+  draft if checks are still running), then update the description when
+  results come in. That way a timeout or crash still leaves the work on
+  GitHub.
 
 ## 4. Commit, push, PR
 
