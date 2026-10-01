@@ -1,4 +1,11 @@
-Only read files I specify, and if you feel you need to read another file ALWAYS ask first
+Only read files I specify, and if you feel you need to read another file ALWAYS ask first (exception: the issue routine below, which runs unattended).
+
+## Issue routine (unattended)
+
+- `.claude/skills/mast-tools-issue/SKILL.md` — `/mast-tools-issue <N>`: work one GitHub issue end to end in `.claude/worktrees/issue-<N>`, push branch `issue-<N>`, open a PR (questions for the issue author go in the PR). The skill states what the routine may and may not do; those rules replace "ask first" / "OK in the current session" only while it runs.
+- `scripts/claude_issue_queue.sh` — the queue: open issues **assigned to the person running it**, or labeled `claude` by them (checked against the label history), oldest first, one fresh headless session each (Opus, no MCP connectors; `--dry-run`, or pass issue numbers). State lives in labels so it is visible and works across machines: `claude-working` (claimed before work starts) → `claude-done` / `claude-failed` (no automatic retry; add `claude` to retry); `claude-skip` keeps an assigned issue out of the queue. Also skips issues assigned to someone else, with an open PR mentioning them, or with `issue-<N>` already on origin. Re-reads the list after each issue, up to `MAX_ISSUES` (10) per run. If a run is killed mid-issue, remove `claude-working` by hand. Reports in `~/.claude/issue-queue/roman-mast-tools/summary.log`; `scripts/claude_issue_watch.sh N [-f]` shows what a session is doing.
+- `scripts/claude_issue_schedule.sh` — runs the queue at 02:00, 12:00 and 17:00 America/New_York (`RUN_AT`, `RUN_TZ`), using the queue script from origin/master; start once per container with `setsid nohup ... &`.
+- Optional local guard (not committed): a PreToolUse hook in `.claude/settings.local.json` that blocks pushes to master/main, force/delete pushes and `gh pr merge`. The queue passes that file to each session with `--settings` when it exists.
 
 ## Orientation skill and command
 
