@@ -55,6 +55,14 @@ resampling). --png-bin N sets the resolution: N x N detector pixels are
 averaged into one PNG pixel. Default 1 for --sca (full 4088x4088) and 4
 for --mosaic; --mosaic --png-bin 1 is the full-resolution focal plane.
 
+RGB PNGs carry a title where --gray puts it (top-centre gap of the focal
+plane, or a band above a single SCA / the --png-wcs grid): one line per
+channel with the visit, exposure(s), filter, exposure time and the
+channel's weight, then RA/DEC/start, ecliptic + galactic l/b and
+pitch/roll of the blue exposure (the alignment reference). The weight is
+the channel's stretch scale 1/(hi - lo), normalised so R + G + B = 1: the
+higher it is, the brighter a given MJy/sr shows up in that colour.
+
 Grayscale, one filter: --gray FILTER (or a full spec) writes one exposure
 as a grayscale PNG at full resolution (--png-bin 1 by default in both
 modes), titled like roman-phot's image mosaics: visit/exposure/filter/
@@ -70,6 +78,7 @@ import argparse
 import datetime
 import io
 import os
+import re
 import sys
 import warnings
 from types import SimpleNamespace
@@ -289,11 +298,12 @@ def _log_filenames(exp, scas, tag: str):
 
 
 def fetch_sca(spec: dict, sca: int):
-    """Return (data, wcs_header, filter_name, obs, expn, visit_id).
+    """Return (data, wcs_header, filter_name, obs, expn, visit_id, exps).
 
     When the spec requests multiple exposures (``exposure=1-4`` etc.), the
     data is the inverse-variance-weighted same-SCA stack of those exposures;
     header/filter/obs/visit_id come from the first contributing exposure.
+    `exps` lists every contributing Exposure (for the PNG title).
     """
     exps, missions, _ = _resolve_exposure(spec)
     first = exps[0]
@@ -322,7 +332,7 @@ def fetch_sca(spec: dict, sca: int):
     finally:
         close_streams(dm_dict)
     obs = int(getattr(first, 'observation', 0) or 0)
-    return data, wcs_hdr, filt, obs, int(first.exposure), first.visit_id
+    return data, wcs_hdr, filt, obs, int(first.exposure), first.visit_id, exps
 
 
 def fetch_exposure(spec: dict, scas, max_workers: int = 8):
@@ -330,7 +340,8 @@ def fetch_exposure(spec: dict, scas, max_workers: int = 8):
 
     Returns a dict keyed by SCA number:
         {sca: {'data': ndarray, 'hdr': fits.Header}}
-    plus a metadata dict with filter/obs/exp/visit_id (identical across SCAs).
+    plus a metadata dict with filter/obs/exp/visit_id (identical across SCAs)
+    and `exps`, the contributing Exposure objects.
 
     When the spec requests multiple exposures, each SCA's `data` is the
     inverse-variance-weighted same-SCA stack over the requested exposures.
@@ -370,6 +381,7 @@ def fetch_exposure(spec: dict, scas, max_workers: int = 8):
         'obs': int(getattr(exp, 'observation', 0) or 0),
         'exp': int(exp.exposure),
         'visit_id': exp.visit_id,
+        'exps': exps,
     }
     return per_sca, meta
 
@@ -563,25 +575,38 @@ def _write_pil_png(im, png_path: str):
           f'{buf.tell() / 1e6:.0f} MB)', file=sys.stderr)
 
 
-def _sca_png(layers, png_path: str, *, png_bin: int = 1):
+def _png_limits(layers) -> dict:
+    """{channel: (lo, hi)} for the single-SCA PNG, from `_sca_limits`."""
+    return {channel: _sca_limits(layers[channel]['aligned'], channel,
+                                 tag='png ')
+            for channel in ('red', 'green', 'blue')}
+
+
+def _sca_png(layers, limits, png_path: str, *, png_bin: int = 1,
+             title=None):
     """Render the three aligned single-SCA layers to an RGB PNG.
 
-    Same per-channel asinh limits as the DS9 push (`_sca_limits`), array
-    row 0 at the bottom like DS9's default display and the mosaic PNGs.
-    Written pixel-exact: `png_bin`=1 gives the full 4088 x 4088 SCA,
-    larger values block-average by that factor before the stretch.
+    Same per-channel asinh limits as the DS9 push (`_sca_limits`, passed
+    in as `limits`), array row 0 at the bottom like DS9's default display
+    and the mosaic PNGs. Written pixel-exact: `png_bin`=1 gives the full
+    4088 x 4088 SCA, larger values block-average by that factor before the
+    stretch. With `title`, a band above the SCA holds it (as --gray).
     Needs only `layers[channel]['aligned']`, so it works for both the
     streamed and the --from-cache layer dicts.
     """
     rgb = None
     for idx, channel in enumerate(('red', 'green', 'blue')):
-        arr = layers[channel]['aligned']
-        lo, hi = _sca_limits(arr, channel, tag='png ')
-        tile = _block_mean(arr, png_bin)
+        lo, hi = limits[channel]
+        tile = _block_mean(layers[channel]['aligned'], png_bin)
         if rgb is None:
             rgb = np.zeros(tile.shape + (3,), dtype=np.uint8)
         rgb[:, :, idx] = 255 * _asinh_scale(tile, lo, hi) + 0.5
-    _write_rgb_png(np.flipud(rgb), png_path)
+    if not title:
+        _write_rgb_png(np.flipud(rgb), png_path)
+        return
+    im, _, _ = _with_title_band(np.flipud(rgb), title, 0.022 * rgb.shape[1],
+                                bg=(0, 0, 0), fill=(255, 255, 255))
+    _write_pil_png(im, png_path)
 
 
 def _push_ds9(push, *args, file_outputs: bool, **kwargs) -> bool:
@@ -719,7 +744,8 @@ def _focal_plane_canvas(decimate: int, pad_mm: float = 0.0):
     )
 
 
-def _focal_plane_png(sca_layers, limits, png_path, *, decimate=4):
+def _focal_plane_png(sca_layers, limits, png_path, *, decimate=4,
+                     title=None):
     """Render the RGB mosaic in the fixed WFI focal-plane layout (no WCS).
 
     Each SCA is block-averaged by `decimate`, stretched with the shared
@@ -729,11 +755,13 @@ def _focal_plane_png(sca_layers, limits, png_path, *, decimate=4):
     165 mm), so the frame has no blank corners from the roll angle, is the
     same orientation every time (+X focal-plane to the left, +Y up, same
     convention as roman_phot's mosaics), and peak memory is one decimated
-    tile rather than three full-focal-plane arrays.
+    tile rather than three full-focal-plane arrays. With `title`, the
+    canvas gets --gray's 5 mm pad and the title sits in the same top-centre
+    gap.
     """
     from roman_phot import _WFI_SCA_LAYOUT
 
-    g = _focal_plane_canvas(decimate)
+    g = _focal_plane_canvas(decimate, pad_mm=_FP_PAD_MM if title else 0.0)
     width, height = g.width, g.height
     canvas = np.zeros((height, width, 3), dtype=np.uint8)
 
@@ -758,12 +786,20 @@ def _focal_plane_png(sca_layers, limits, png_path, *, decimate=4):
 
     print(f'[rgb] focal-plane layout: {n_tiles} SCAs, decimate={decimate}',
           file=sys.stderr)
-    _write_rgb_png(canvas, png_path)
+    if not title:
+        _write_rgb_png(canvas, png_path)
+        return
+    from PIL import Image, ImageDraw
+    im = Image.fromarray(canvas, mode='RGB')
+    del canvas
+    _draw_gap_title(ImageDraw.Draw(im), g, title, _TITLE_FRAC * g.width,
+                    fill=(255, 255, 255))
+    _write_pil_png(im, png_path)
 
 
 def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
                      png_path=None, channel_meta=None, png_wcs=False,
-                     png_bin=4):
+                     png_bin=4, title=None):
     """Stitch each channel's per-SCA aligned arrays into one focal-plane image.
 
     All three channels land on the same celestial grid (derived from blue's
@@ -777,7 +813,8 @@ def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
         from `_focal_plane_png`, which needs no reprojection.
 
     Either PNG is written pixel-exact after block-averaging by `png_bin`
-    (1 = native resolution).
+    (1 = native resolution). `title` goes in the focal-plane gap, or in a
+    band above the WCS-grid PNG.
 
     Channels are processed one at a time and dropped before the next so
     only one ~0.8 GB full-focal-plane array is resident.
@@ -785,7 +822,8 @@ def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
     if png_path is not None and not png_wcs:
         # Default PNG: fixed focal-plane tiling. Cheap, and no blank corners
         # from putting a rolled focal plane on a north-up sky grid.
-        _focal_plane_png(sca_layers, limits, png_path, decimate=png_bin)
+        _focal_plane_png(sca_layers, limits, png_path, decimate=png_bin,
+                         title=title)
         png_path = None
     if fits_dir is None and png_path is None:
         return
@@ -843,7 +881,14 @@ def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
         # Astropy WCS puts DEC increasing in array Y; flip vertically so
         # the PNG is north-up like DS9's default.
         print(f'[rgb] WCS grid PNG, bin={png_bin}', file=sys.stderr)
-        _write_rgb_png(np.flipud(rgb), png_path)
+        if not title:
+            _write_rgb_png(np.flipud(rgb), png_path)
+            return
+        im, _, _ = _with_title_band(np.flipud(rgb), title,
+                                    _TITLE_FRAC * rgb.shape[1],
+                                    bg=(0, 0, 0), fill=(255, 255, 255))
+        del rgb
+        _write_pil_png(im, png_path)
 
 
 def _run_ds9_mosaic(sca_layers, limits, ref_hdrs, out_dir=None):
@@ -900,6 +945,7 @@ def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
         sca_layers = {}
         ref_hdrs = {}
         pool = {'red': [], 'green': [], 'blue': []}
+        cached = {}  # channel -> one of its cached FITS, for the title
         for sca in ALL_SCAS:
             layers_sca = {}
             hdr_ref = None
@@ -912,6 +958,7 @@ def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
                     print(f'[rgb] mosaic --from-cache: no {channel} FITS for '
                           f'SCA {sca:02d}', file=sys.stderr)
                     continue
+                cached.setdefault(channel, matches[0])
                 with fits.open(matches[0]) as hdul:
                     layers_sca[channel] = np.asarray(hdul[0].data,
                                                      dtype=np.float32)
@@ -931,7 +978,8 @@ def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
         _stitch_channels(sca_layers, limits, ref_hdrs,
                          fits_dir=out_dir if save_fits else None,
                          png_path=save_png, png_wcs=png_wcs,
-                         png_bin=png_bin)
+                         png_bin=png_bin,
+                         title=save_png and _rgb_title(cached, limits))
         if not no_ds9:
             _push_ds9(_run_ds9_mosaic, sca_layers, limits, ref_hdrs,
                       out_dir=out_dir,
@@ -1003,10 +1051,12 @@ def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
 
     # One stretch shared across all SCAs so the mosaic looks uniform.
     limits = _stretch_per_channel(pool)
+    title = save_png and _rgb_title(
+        {ch: m['exps'] for ch, m in channel_meta.items()}, limits)
     _stitch_channels(sca_layers, limits, ref_hdrs,
                      fits_dir=out_dir if save_fits else None,
                      png_path=save_png, channel_meta=channel_meta,
-                     png_wcs=png_wcs, png_bin=png_bin)
+                     png_wcs=png_wcs, png_bin=png_bin, title=title)
     if not no_ds9:
         _push_ds9(_run_ds9_mosaic, sca_layers, limits, ref_hdrs,
                   out_dir=out_dir, file_outputs=bool(save_png or save_fits))
@@ -1114,6 +1164,42 @@ def _draw_watermark(im, draw, fs):
               fill=_GRAY_LABEL, font=_pil_font(fs, mono=True), anchor='rd')
 
 
+def _draw_gap_title(draw, g, title, fs, fill=255):
+    """Title on focal-plane canvas `g` (padded by _FP_PAD_MM): the gap
+    between SCAs 4 and 13, from the top of the frame down to just above
+    the SCA 1/10 labels. `fs` is the largest font size in px."""
+    from roman_phot import _WFI_SCA_LAYOUT
+    gap_x = _WFI_SCA_LAYOUT[13][0] - _WFI_SCA_LAYOUT[4][0] - 2 * g.half
+    top_mm = g.y_hi - 0.5 * _FP_PAD_MM
+    bot_mm = _WFI_SCA_LAYOUT[1][1] + g.half + 0.5 + 2 * fs * g.mm_per_px
+    font, spacing = _fit_text(draw, title, fs,
+                              0.95 * gap_x / g.mm_per_px,
+                              (top_mm - bot_mm) / g.mm_per_px)
+    draw.multiline_text(g.px(0.0, top_mm), title, fill=fill, font=font,
+                        anchor='ma', align='center', spacing=spacing)
+
+
+def _with_title_band(tile, title, fs, *, bg, fill, foot_h=0):
+    """PIL image of `tile` (2-D 'L' or (H, W, 3) 'RGB' uint8) under a band
+    holding `title`, plus `foot_h` px of `bg` below it. Returns
+    (image, draw, band height)."""
+    from PIL import Image, ImageDraw
+    h, w = tile.shape[:2]
+    mode = 'RGB' if tile.ndim == 3 else 'L'
+    probe = ImageDraw.Draw(Image.new('L', (1, 1)))
+    font, spacing = _fit_text(probe, title, fs, 0.95 * w)
+    _, t, _, b = probe.multiline_textbbox((0, 0), title, font=font,
+                                          spacing=spacing)
+    head_h = int(b - t + 1.5 * fs)
+    im = Image.new(mode, (w, head_h + h + foot_h), bg)
+    im.paste(Image.fromarray(np.ascontiguousarray(tile), mode=mode),
+             (0, head_h))
+    draw = ImageDraw.Draw(im)
+    draw.multiline_text((w / 2, 0.75 * fs), title, fill=fill, font=font,
+                        anchor='ma', align='center', spacing=spacing)
+    return im, draw, head_h
+
+
 def _gray_focal_plane_png(sca_data, lo, hi, png_path, *, decimate=1,
                           title='', unit=''):
     """Grayscale focal-plane PNG in roman-phot's image-mosaic style.
@@ -1157,16 +1243,7 @@ def _gray_focal_plane_png(sca_data, lo, hi, png_path, *, decimate=1,
                   fill=_GRAY_LABEL if has else _GRAY_LABEL_EMPTY,
                   font=label_font, anchor='md')
 
-    # Title: the gap between SCAs 4 and 13, from the top of the frame down
-    # to just above the SCA 1/10 labels.
-    gap_x = _WFI_SCA_LAYOUT[13][0] - _WFI_SCA_LAYOUT[4][0] - 2 * g.half
-    top_mm = g.y_hi - 0.5 * _FP_PAD_MM
-    bot_mm = _WFI_SCA_LAYOUT[1][1] + g.half + 0.5 + 2 * fs * g.mm_per_px
-    font, spacing = _fit_text(draw, title, fs,
-                              0.95 * gap_x / g.mm_per_px,
-                              (top_mm - bot_mm) / g.mm_per_px)
-    draw.multiline_text(g.px(0.0, top_mm), title, fill=255, font=font,
-                        anchor='ma', align='center', spacing=spacing)
+    _draw_gap_title(draw, g, title, fs)
 
     # Colorbar: the empty corner below SCA 9, outside SCA 6.
     x_in = _WFI_SCA_LAYOUT[6][0] - g.half          # SCA 6's -X edge
@@ -1185,37 +1262,23 @@ def _gray_focal_plane_png(sca_data, lo, hi, png_path, *, decimate=1,
 def _gray_sca_png(arr, lo, hi, png_path, *, png_bin=1, title='', unit=''):
     """Grayscale single-SCA PNG: the SCA (row 0 at the bottom, as DS9 and
     `_sca_png`) under a roman-phot style title band, colorbar beneath."""
-    from PIL import Image, ImageDraw
-
     tile = (255 * np.flipud(_asinh_scale(_block_mean(arr, png_bin), lo, hi))
             + 0.5).astype(np.uint8)
     h, w = tile.shape
     fs = 0.022 * w
-    probe = ImageDraw.Draw(Image.new('L', (1, 1)))
-    font, spacing = _fit_text(probe, title, fs, 0.95 * w)
-    _, t, _, b = probe.multiline_textbbox((0, 0), title, font=font,
-                                          spacing=spacing)
-    head_h = int(b - t + 1.5 * fs)
-    foot_h = int(5.2 * fs)
-
-    im = Image.new('L', (w, head_h + h + foot_h), _GRAY_BG)
-    im.paste(Image.fromarray(tile, mode='L'), (0, head_h))
+    im, draw, head_h = _with_title_band(tile, title, fs, bg=_GRAY_BG,
+                                        fill=255, foot_h=int(5.2 * fs))
     del tile
-    draw = ImageDraw.Draw(im)
-    draw.multiline_text((w / 2, 0.75 * fs), title, fill=255, font=font,
-                        anchor='ma', align='center', spacing=spacing)
     _draw_colorbar(im, draw, lo, hi, unit, fs=0.8 * fs, width=0.5 * w,
                    x0=0.25 * w, y0=head_h + h + 0.5 * fs)
     _draw_watermark(im, draw, fs * 5 / 12)
     _write_pil_png(im, png_path)
 
 
-def _gray_title(exp, sca=None):
-    """(exp_label, title) for --gray: roman-phot's exposure title line plus
-    its RA/DEC/start, ecliptic/galactic and pitch/roll lines."""
-    from roman_phot import _exposure_names, _mosaic_title_lines
-    exp_label, exp_title, _ = _exposure_names(SimpleNamespace(exp=exp,
-                                                             pairs=None))
+def _pointing_lines(exp):
+    """roman-phot's RA/DEC/start, ecliptic/galactic and pitch/roll title
+    lines for one exposure."""
+    from roman_phot import _mosaic_title_lines
     pitch = roll = None
     try:
         from roman_mast import compute_pitch_roll
@@ -1224,10 +1287,82 @@ def _gray_title(exp, sca=None):
         print(f'[rgb] WARNING: could not compute pitch/roll: {e}',
               file=sys.stderr)
     start = str(exp.exposure_start_time) if exp.exposure_start_time else None
+    return _mosaic_title_lines(ra=exp.ra_v1, dec=exp.dec_v1,
+                               exp_start=start, pitch=pitch, roll=roll)
+
+
+def _gray_title(exp, sca=None):
+    """(exp_label, title) for --gray: roman-phot's exposure title line plus
+    its RA/DEC/start, ecliptic/galactic and pitch/roll lines."""
+    from roman_phot import _exposure_names
+    exp_label, exp_title, _ = _exposure_names(SimpleNamespace(exp=exp,
+                                                             pairs=None))
     head = exp_title + (f'  WFI{sca:02d}' if sca is not None else '')
-    lines = _mosaic_title_lines(ra=exp.ra_v1, dec=exp.dec_v1,
-                                exp_start=start, pitch=pitch, roll=roll)
-    return exp_label, '\n'.join([head] + lines)
+    return exp_label, '\n'.join([head] + _pointing_lines(exp))
+
+
+def _channel_weights(limits) -> dict:
+    """Relative weight of each RGB channel. The asinh stretch maps
+    [lo, hi] to [0, 1], so a channel's data is scaled by 1 / (hi - lo);
+    normalised so the weights sum to 1."""
+    inv = {ch: 1.0 / max(hi - lo, 1e-12) for ch, (lo, hi) in limits.items()}
+    total = sum(inv.values())
+    return {ch: v / total for ch, v in inv.items()}
+
+
+# Cached aligned FITS name, see cache_name().
+_CACHE_RE = re.compile(r'_obs(\d+)_exp(\d+)_(.+)_sca\d+\.fits$')
+
+
+def _channel_desc(src) -> str:
+    """'WFI <visit>  Exp: NNNN  Fxxx  T s' (roman-phot's exposure title) for
+    the exposures stacked into one channel; for --from-cache, `src` is the
+    cached FITS path and only filter / observation / exposure are known."""
+    if isinstance(src, str):
+        m = _CACHE_RE.search(os.path.basename(src))
+        if not m:
+            return os.path.basename(src)
+        obs, expn, filt = m.groups()
+        return f'{filt}  Obs: {int(obs)}  Exp: {int(expn):04d}  (cached)'
+    exps = list(src)
+    first = exps[0]
+    if len({e.visit_id for e in exps}) == 1:
+        ids = (f'WFI {first.visit_id}  Exp: '
+               + ','.join(f'{int(e.exposure):04d}' for e in exps))
+    else:
+        ids = 'WFI ' + ', '.join(f'{e.visit_id} Exp: {int(e.exposure):04d}'
+                                 for e in exps)
+    t = first.exposure_time
+    if t is None:
+        exptime = ''
+    elif len(exps) > 1:
+        exptime = f'  {len(exps)}×{float(t):.1f}s'
+    else:
+        exptime = f'  {float(t):.1f}s'
+    return f'{ids}  {first.optical_element or "?"}{exptime}'
+
+
+def _rgb_title(sources, limits, *, sca=None) -> str:
+    """Title for an RGB PNG: one line per channel (R, G, B) naming the
+    exposure(s) in it and the channel's weight (`_channel_weights`), then
+    the pointing lines of the blue exposure, which the other channels are
+    aligned to.
+
+    `sources[channel]` is the list of Exposures stacked into that channel,
+    or for --from-cache the path of one of its cached aligned FITS.
+    """
+    weights = _channel_weights(limits)
+    blue = sources.get('blue')
+    pointing = (_pointing_lines(blue[0])
+                if isinstance(blue, (list, tuple)) and blue else [])
+    head = ('RGB composite' + (f'  WFI{sca:02d}' if sca is not None else '')
+            + ('  (pointing: B)' if pointing else ''))
+    lines = [head]
+    for ch, tag in (('red', 'R'), ('green', 'G'), ('blue', 'B')):
+        if sources.get(ch) is not None and ch in weights:
+            lines.append(f'{tag}: {_channel_desc(sources[ch])}  '
+                         f'weight {weights[ch]:.2f}')
+    return '\n'.join(lines + pointing)
 
 
 def _stream_sca_data(exps, missions, scas, workers):
@@ -1569,7 +1704,8 @@ def main():
                          'no PATH it is rgb_sca<NN>.png / rgb_mosaic.png in '
                          '--out-dir. With --mosaic the 18 SCAs are tiled in '
                          'the fixed WFI focal-plane layout (no reprojection) '
-                         'unless --png-wcs is given.')
+                         'unless --png-wcs is given. Titled with the three '
+                         'exposures and their channel weights.')
     ap.add_argument('--png-bin', type=int, default=None, metavar='N',
                     help='Resolution of the --save-png image: block-average '
                          'N x N detector pixels into one PNG pixel. The PNG '
@@ -1767,10 +1903,15 @@ def main():
                 data = np.asarray(hdul[0].data, dtype=np.float32)
                 hdr = hdul[0].header
             layers[channel] = {'aligned': data, 'hdr': hdr,
-                               'obs': obs, 'exp': expn, 'filter': filt}
+                               'obs': obs, 'exp': expn, 'filter': filt,
+                               'path': candidate}
         blue = layers['blue']
         if png_path:
-            _sca_png(layers, png_path, png_bin=png_bin)
+            limits = _png_limits(layers)
+            _sca_png(layers, limits, png_path, png_bin=png_bin,
+                     title=_rgb_title({ch: lyr['path']
+                                       for ch, lyr in layers.items()},
+                                      limits, sca=sca))
         if not args.no_ds9:
             _push_ds9(_run_ds9, layers, blue, file_outputs=bool(png_path))
         print('[rgb] done (cache).', file=sys.stderr)
@@ -1778,9 +1919,10 @@ def main():
 
     # Stream all three layers.
     for channel, spec in specs.items():
-        data, hdr, filt, obs, expn, visit_id = fetch_sca(spec, sca)
+        data, hdr, filt, obs, expn, visit_id, exps = fetch_sca(spec, sca)
         layers[channel] = {'data': data, 'hdr': hdr, 'filter': filt,
-                           'obs': obs, 'exp': expn, 'visit_id': visit_id}
+                           'obs': obs, 'exp': expn, 'visit_id': visit_id,
+                           'exps': exps}
 
     # Pure pixel-space alignment. Roman commissioning WCS isn't trustworthy
     # yet (the whole point of this stack is helping calibrate it), so we
@@ -1803,7 +1945,11 @@ def main():
 
     # PNG before DS9, so a missing DS9 can't cost us the file.
     if png_path:
-        _sca_png(layers, png_path, png_bin=png_bin)
+        limits = _png_limits(layers)
+        _sca_png(layers, limits, png_path, png_bin=png_bin,
+                 title=_rgb_title({ch: lyr['exps']
+                                   for ch, lyr in layers.items()},
+                                  limits, sca=sca))
     pushed = False
     if not args.no_ds9:
         pushed = _push_ds9(_run_ds9, layers, blue,
