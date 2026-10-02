@@ -908,7 +908,7 @@ Examples:
   roman-mosaic --program 1084 --filter F158 --near 264.3 73.05 --radius 5 --north-up
 
   # View the full-resolution tiles in DS9
-  ds9 -mosaicimage wcs <label>/tiles/*.fits      (or open them one by one)
+  ds9 -mosaic wcs <label>/tiles/*.fits
 """)
     add_list_data_args(p)
     p.add_argument('--exposures', default=None,
