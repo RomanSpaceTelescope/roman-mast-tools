@@ -153,29 +153,36 @@ def plot_dashboard(df, out_path, program=None, obs_prefix=None):
     else:
         _no_data(ax, "3) Source-type fractions")
 
-    # (4) Measured vs predicted zodi (MJy/sr) ------------------------------
-    # Both bkg_fit_mjysr (measured sky, roman-phot bkg fit) and zodi_mjysr
-    # (zodipy prediction) live on the same scale, so we can plot them side
-    # by side per filter. Falls back to the old bkg_fit_median / bkg_level
-    # view if zodi columns are absent.
+    # (4) Measured vs predicted sky (MJy/sr) ------------------------------
+    # bkg_fit_mjysr (measured sky, roman-phot bkg fit), zodi_mjysr (zodipy
+    # zodi) and rbt_mjysr (STScI Roman Background Tool: zodi + galactic light
+    # + thermal) live on the same scale, so we can plot them side by side per
+    # filter. Falls back to the old bkg_fit_median / bkg_level view if the
+    # prediction columns are absent.
     ax = axes[1, 0]
-    if has(df, "bkg_fit_mjysr") or has(df, "zodi_mjysr"):
-        if has(df, "bkg_fit_mjysr"):
-            ax.bar(x - 0.2, col(df, "bkg_fit_mjysr"), width=0.4,
-                   label="measured (MJy/sr)", color="tab:blue")
-        if has(df, "zodi_mjysr"):
-            ax.bar(x + 0.2, col(df, "zodi_mjysr"), width=0.4,
-                   label="zodipy prediction (MJy/sr)", color="tab:green")
+    if has(df, "bkg_fit_mjysr") or has(df, "zodi_mjysr") or has(df, "rbt_mjysr"):
+        bars = [(c, lab, color) for c, lab, color in (
+            ("bkg_fit_mjysr", "measured (MJy/sr)", "tab:blue"),
+            ("zodi_mjysr", "zodipy zodi (MJy/sr)", "tab:green"),
+            ("rbt_mjysr", "rbt total sky (MJy/sr)", "tab:orange")) if has(df, c)]
+        w = 0.8 / len(bars)
+        for i, (c, lab, color) in enumerate(bars):
+            ax.bar(x + (i - (len(bars) - 1) / 2) * w, col(df, c), width=w,
+                   label=lab, color=color)
         ax.set_ylabel("MJy/sr")
-        if has(df, "bkg_over_zodi"):
+        if has(df, "bkg_over_zodi") or has(df, "bkg_over_rbt"):
             axr = ax.twinx()
-            axr.plot(x, col(df, "bkg_over_zodi"), "k^--", label="measured / zodi")
+            if has(df, "bkg_over_zodi"):
+                axr.plot(x, col(df, "bkg_over_zodi"), "k^--", label="measured / zodipy")
+            if has(df, "bkg_over_rbt"):
+                axr.plot(x, col(df, "bkg_over_rbt"), "s:", color="tab:red",
+                         label="measured / rbt")
             axr.axhline(1.0, color="gray", lw=0.5, ls=":")
-            axr.set_ylabel("bkg / zodi")
+            axr.set_ylabel("measured / predicted")
             _merge_legends(ax, axr)
         else:
             ax.legend(fontsize=8)
-        ax.set_title("4) Measured vs predicted sky (zodi)")
+        ax.set_title("4) Measured vs predicted sky (zodipy, rbt)")
         _xticks(ax, x, filters)
     elif has(df, "bkg_fit_median") or has(df, "bkg_level") or has(df, "bkg_rms"):
         if has(df, "bkg_fit_median"):

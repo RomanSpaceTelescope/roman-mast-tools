@@ -22,6 +22,8 @@ Usage
     #   r0103900004001001007_0001/mosaic_data.npz      (with --bkg-mosaic)
     #   r0103900004001001007_0001/zodi_mosaic.png      (predicted zodi, MJy/sr; --no-zodi skips)
     #   r0103900004001001007_0001/bkg_over_zodi_mosaic.png  (measured background / predicted zodi)
+    #   r0103900004001001007_0001/rbt_mosaic.png       (rbt predicted sky, MJy/sr; --no-rbt skips)
+    #   r0103900004001001007_0001/bkg_over_rbt_mosaic.png   (measured background / rbt prediction)
     #   r0103900004001001007_0001/sca{NN}.csv          (with --per-sca)
 
     # Photometry tuning:
@@ -1374,21 +1376,10 @@ def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
     return binned_fit, binned_residual
 
 
-def predict_zodi_maps(results, superpixel, quiet=False):
-    """Predicted zodiacal light (MJy/sr) on the background-map superpixel grid.
-
-    One zodipy call covers every superpixel centre of every SCA (same filter
-    and time), so the maps line up cell-for-cell with bkg_map_fit. Sets
-    r['zodi_mjysr'] (SCA median) and r['bkg_fit_mjysr'] (measured, from
-    bkg_map_fit) on each result. Returns ({sca: map}, info) or ({}, None) when
-    zodipy is missing or nothing has a WCS.
-    """
-    import roman_zodi
-    if not roman_zodi.available():
-        if not quiet:
-            print('[roman_phot] zodipy not installed; skipping zodi prediction '
-                  '(pip install zodipy)', file=sys.stderr)
-        return {}, None
+def _superpixel_sky(results, superpixel):
+    """RA/Dec (deg) of every background-map superpixel centre, per SCA with a
+    WCS: (ras, decs, results-with-WCS), so predictions line up cell-for-cell
+    with bkg_map_fit."""
     from astropy.wcs import WCS
 
     # Superpixel centres in science-array pixels; bins follow the 4096 grid
@@ -1407,6 +1398,32 @@ def predict_zodi_maps(results, superpixel, quiet=False):
         ras.append(sky.ra.deg)
         decs.append(sky.dec.deg)
         scas.append(r)
+    return ras, decs, scas
+
+
+def _set_bkg_fit_mjysr(r):
+    """r['bkg_fit_mjysr']: measured sky (MJy/sr), median of bkg_map_fit."""
+    bkg, conv = r.get('bkg_map_fit'), r.get('conversion_megajanskys')
+    if bkg is not None and conv and np.isfinite(bkg).any():
+        r['bkg_fit_mjysr'] = float(np.nanmedian(bkg)) * conv
+
+
+def predict_zodi_maps(results, superpixel, quiet=False):
+    """Predicted zodiacal light (MJy/sr) on the background-map superpixel grid.
+
+    One zodipy call covers every superpixel centre of every SCA (same filter
+    and time), so the maps line up cell-for-cell with bkg_map_fit. Sets
+    r['zodi_mjysr'] (SCA median) and r['bkg_fit_mjysr'] (measured, from
+    bkg_map_fit) on each result. Returns ({sca: map}, info) or ({}, None) when
+    zodipy is missing or nothing has a WCS.
+    """
+    import roman_zodi
+    if not roman_zodi.available():
+        if not quiet:
+            print('[roman_phot] zodipy not installed; skipping zodi prediction '
+                  '(pip install zodipy)', file=sys.stderr)
+        return {}, None
+    ras, decs, scas = _superpixel_sky(results, superpixel)
     if not scas:
         return {}, None
     ref = scas[0]
@@ -1418,9 +1435,7 @@ def predict_zodi_maps(results, superpixel, quiet=False):
     for r, m in zip(scas, vals):
         maps[r['sca']] = m
         r['zodi_mjysr'] = float(np.nanmedian(m)) if np.isfinite(m).any() else float('nan')
-        bkg, conv = r.get('bkg_map_fit'), r.get('conversion_megajanskys')
-        if bkg is not None and conv and np.isfinite(bkg).any():
-            r['bkg_fit_mjysr'] = float(np.nanmedian(bkg)) * conv
+        _set_bkg_fit_mjysr(r)
     return maps, info
 
 
@@ -1437,11 +1452,60 @@ def _zodi_summary(results, info):
             'zodi_extrap_frac': info['extrap_frac']}
 
 
+_RBT_PARTS = ('zodi', 'ism', 'thermal')
+
+
+def predict_rbt_maps(results, superpixel, quiet=False):
+    """Predicted total sky background (MJy/sr) from the STScI Roman Background
+    Tool cache (roman_rbt: zodi + in-field galactic light + telescope thermal)
+    on the same superpixel grid as predict_zodi_maps. Sets r['rbt_mjysr'] and
+    r['rbt_{zodi,ism,thermal}_mjysr'] (SCA medians) and r['bkg_fit_mjysr'].
+    Returns ({sca: total map}, info) or ({}, None) when nothing has a WCS.
+    """
+    import roman_rbt
+    ras, decs, scas = _superpixel_sky(results, superpixel)
+    if not scas:
+        return {}, None
+    ref = scas[0]
+    comps, info = roman_rbt.rbt_mjysr(np.stack(ras), np.stack(decs), ref['start_time'],
+                                      ref.get('filter', 'UNKNOWN'))
+    if not np.isfinite(comps['total']).any():   # dark, or no band to predict
+        return {}, info
+    maps = {}
+    for i, r in enumerate(scas):
+        m = comps['total'][i]
+        maps[r['sca']] = m
+        for key, arr in (('rbt_mjysr', m),
+                         *((f'rbt_{k}_mjysr', comps[k][i]) for k in _RBT_PARTS)):
+            r[key] = float(np.nanmedian(arr)) if np.isfinite(arr).any() else float('nan')
+        _set_bkg_fit_mjysr(r)
+    return maps, info
+
+
+def _rbt_summary(results, info):
+    """Exposure-level rbt columns for the metadata CSV (medians over SCAs)."""
+    if info is None:
+        return None
+
+    def med(key):
+        v = np.array([r.get(key, np.nan) for r in results], float)
+        return float(np.nanmedian(v)) if np.isfinite(v).any() else None
+
+    tot = np.array([r.get('rbt_mjysr', np.nan) for r in results], float)
+    meas = np.array([r.get('bkg_fit_mjysr', np.nan) for r in results], float)
+    ratio = meas / tot
+    return {'rbt_exp_mjysr': med('rbt_mjysr'),
+            **{f'rbt_{k}_exp_mjysr': med(f'rbt_{k}_mjysr') for k in _RBT_PARTS},
+            'bkg_over_rbt_exp': float(np.nanmedian(ratio)) if np.isfinite(ratio).any() else None,
+            'rbt_model': info['model'], 'rbt_day': info['day']}
+
+
 def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
                                  pitch=None, roll=None, exp_label=None, zodi=None,
-                                 quiet=False):
+                                 rbt=None, quiet=False):
     """Write a small per-exposure metadata CSV: RA/DEC, ecliptic, galactic, time,
-    pitch, roll and the focal-plane zodi prediction (`zodi`, see _zodi_summary)."""
+    pitch, roll and the focal-plane zodi and rbt predictions (`zodi`, `rbt`,
+    see _zodi_summary / _rbt_summary)."""
     import csv
     row = {'exp_label': exp_label,
            'exp_start': str(exp_start).split('.')[0] if exp_start is not None else '',
@@ -1451,8 +1515,12 @@ def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
            'pitch_deg': pitch, 'roll_deg': roll,
            # Always present so the batch run index keeps one schema.
            'zodi_exp_mjysr': None, 'bkg_over_zodi_exp': None, 'zodi_filter': None,
-           'zodi_model': None, 'zodi_extrap_frac': None}
+           'zodi_model': None, 'zodi_extrap_frac': None,
+           'rbt_exp_mjysr': None, 'rbt_zodi_exp_mjysr': None, 'rbt_ism_exp_mjysr': None,
+           'rbt_thermal_exp_mjysr': None, 'bkg_over_rbt_exp': None, 'rbt_model': None,
+           'rbt_day': None}
     row.update(zodi or {})
+    row.update(rbt or {})
     if ra is not None and dec is not None:
         try:
             from astropy.coordinates import SkyCoord
@@ -3163,6 +3231,11 @@ def build_summary(results, sca_maps_full_fit=None):
                 'zodi_mjysr':  (_z := r.get('zodi_mjysr', float('nan'))),
                 'bkg_fit_mjysr': (_m := r.get('bkg_fit_mjysr', float('nan'))),
                 'bkg_over_zodi': _m / _z if _z and _z == _z else float('nan'),
+                # STScI Roman Background Tool total (zodi + galactic light +
+                # thermal) and its parts; set by predict_rbt_maps.
+                'rbt_mjysr':   (_t := r.get('rbt_mjysr', float('nan'))),
+                **{f'rbt_{k}_mjysr': r.get(f'rbt_{k}_mjysr', float('nan')) for k in _RBT_PARTS},
+                'bkg_over_rbt': _m / _t if _t and _t == _t else float('nan'),
                 'n_sources':   n_sources,
                 'n_point':     n_point,
                 'n_extended':  n_ext,
@@ -3230,9 +3303,10 @@ def build_summary(results, sca_maps_full_fit=None):
 # ---------------------------------------------------------------------------
 
 def save_mosaic_data(sca_maps_fit, sca_maps_residual, sca_maps_full_fit, sca_maps_full_residual,
-                     out_path, quiet=False, zodi_maps=None):
-    """Save background maps (and predicted zodi maps, MJy/sr) to a compressed .npz file."""
+                     out_path, quiet=False, zodi_maps=None, rbt_maps=None):
+    """Save background maps (and predicted zodi / rbt maps, MJy/sr) to a compressed .npz file."""
     arrays = {f'zodi_{sca_num:02d}': arr for sca_num, arr in (zodi_maps or {}).items()}
+    arrays.update({f'rbt_{sca_num:02d}': arr for sca_num, arr in (rbt_maps or {}).items()})
     for sca_num, arr in sca_maps_fit.items():
         if arr is not None:
             arrays[f'bkg_fit_{sca_num:02d}'] = arr
@@ -3614,6 +3688,26 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                   + (f'; measured background / zodi = {ratio:.3g}' if ratio is not None else ''),
                   file=sys.stderr)
 
+        rbt_maps, rbt_info = {}, None
+        if not getattr(args, 'no_rbt', False):
+            with _stage(timer, 'rbt'):
+                try:
+                    rbt_maps, rbt_info = predict_rbt_maps(results, args.bkg_superpixel,
+                                                          quiet=args.quiet)
+                except Exception as exc:
+                    print(f'[roman_phot] WARNING: rbt background prediction failed: {exc}',
+                          file=sys.stderr)
+        rbt_meta = _rbt_summary(results, rbt_info)
+        if rbt_meta and rbt_meta['rbt_exp_mjysr'] is not None and not args.quiet:
+            ratio = rbt_meta['bkg_over_rbt_exp']
+            print(f'[roman_phot] predicted background (rbt, day {rbt_meta["rbt_day"]}): '
+                  f'{rbt_meta["rbt_exp_mjysr"]:.4g} MJy/sr = zodi '
+                  f'{rbt_meta["rbt_zodi_exp_mjysr"]:.3g} + galactic '
+                  f'{rbt_meta["rbt_ism_exp_mjysr"]:.3g} + thermal '
+                  f'{rbt_meta["rbt_thermal_exp_mjysr"]:.3g}'
+                  + (f'; measured background / rbt = {ratio:.3g}' if ratio is not None else ''),
+                  file=sys.stderr)
+
         summary = build_summary(results)
         if len(summary) > 0:
             summary.write(p(f'{exp_label}_summary.csv'), format='ascii.csv', overwrite=True)
@@ -3624,7 +3718,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
         _write_exposure_metadata_csv(
             p(f'{exp_label}_metadata.csv'),
             ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll,
-            exp_label=exp_label, zodi=zodi_meta, quiet=args.quiet,
+            exp_label=exp_label, zodi=zodi_meta, rbt=rbt_meta, quiet=args.quiet,
         )
 
     # Per-SCA source overlay PNGs (always written when image_mosaic is enabled)
@@ -3732,7 +3826,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
             save_mosaic_data(sca_maps_fit, sca_maps_residual,
                              sca_maps_full_fit, sca_maps_full_residual,
                              p(f'{exp_label}_mosaic_data.npz'), quiet=args.quiet,
-                             zodi_maps=zodi_maps)
+                             zodi_maps=zodi_maps, rbt_maps=rbt_maps)
         # A corner note quoting the prediction in both units, so the DN/s
         # background mosaics can be read against it directly.
         zodi_note = None
@@ -3745,6 +3839,13 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                 zodi_note += f' ≈ {z / np.median(convs):.3g} DN/s'
             if zodi_meta['zodi_extrap_frac'] > 0:
                 zodi_note += f'\n{zodi_meta["zodi_extrap_frac"]:.0%} of band extrapolated < 1.25 µm'
+        if rbt_meta and rbt_meta['rbt_exp_mjysr'] is not None:
+            t = rbt_meta['rbt_exp_mjysr']
+            convs = [r['conversion_megajanskys'] for r in results if r.get('conversion_megajanskys')]
+            rbt_note = f'rbt (zodi+gal+thermal)\n{t:.3g} MJy/sr'
+            if convs:
+                rbt_note += f' ≈ {t / np.median(convs):.3g} DN/s'
+            zodi_note = f'{zodi_note}\n{rbt_note}' if zodi_note else rbt_note
         # Background mosaics always in DN/s (maps computed before MJy conversion)
         bkg_specs = [
             ('bkg_mosaic_fit', sca_maps_fit, args.bkg_superpixel, 'percentile',
@@ -3794,6 +3895,28 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                                      dict(superpixel=args.bkg_superpixel, stretch_mode='percentile',
                                           title=f'{exp_title} — measured background / predicted zodi',
                                           cbar_label='Measured background / predicted zodi',
+                                          note=zodi_note, **meta_kwargs)))
+        if rbt_maps:
+            # Same for the rbt total sky (zodi + galactic light + thermal):
+            # ~1 if the model explains the whole sky, F184/F213 included.
+            ratio_maps = {}
+            for r in results:
+                t, b, conv = rbt_maps.get(r['sca']), r.get('bkg_map_fit'), r.get('conversion_megajanskys')
+                if t is not None and b is not None and conv and np.isfinite(b).any():
+                    ratio_maps[r['sca']] = b * conv / t
+            zodi_views += ('rbt_mosaic',) + (('bkg_over_rbt_mosaic',) if ratio_maps else ())
+            render_tasks.append(('rbt_mosaic', make_bkg_mosaic_png,
+                                 (rbt_maps, p(f'{exp_label}_rbt_mosaic.png')),
+                                 dict(superpixel=args.bkg_superpixel, stretch_mode='percentile',
+                                      title=f'{exp_title} — predicted background (rbt)',
+                                      cbar_label='Predicted sky, rbt zodi + galactic + thermal (MJy/sr)',
+                                      note=zodi_note, **meta_kwargs)))
+            if ratio_maps:
+                render_tasks.append(('bkg_over_rbt_mosaic', make_bkg_mosaic_png,
+                                     (ratio_maps, p(f'{exp_label}_bkg_over_rbt_mosaic.png')),
+                                     dict(superpixel=args.bkg_superpixel, stretch_mode='percentile',
+                                          title=f'{exp_title} — measured background / rbt prediction',
+                                          cbar_label='Measured background / rbt predicted sky',
                                           note=zodi_note, **meta_kwargs)))
 
         if tables:
@@ -3886,7 +4009,7 @@ def _link_program_views(args, exp_label, program_dir, zodi_views=()):
             (os.path.join('full_residual'),                    'bkg_mosaic', ('full_residual',),      2),
         ]
         if zodi_views:
-            # background/zodi/ -> ../.. (2): predicted zodi + measured/predicted
+            # background/zodi/ -> ../.. (2): predicted zodi / rbt + measured/predicted
             d = os.path.join(bkg_dir, 'zodi')
             os.makedirs(d, exist_ok=True)
             for kind in zodi_views:
@@ -4094,6 +4217,11 @@ def build_parser():
     ap.add_argument('--no-zodi', action='store_true',
                     help='Skip the zodipy zodiacal-light prediction (zodi_mosaic.png, '
                          'bkg_over_zodi_mosaic.png, zodi_* CSV columns)')
+    ap.add_argument('--no-rbt', action='store_true',
+                    help='Skip the STScI Roman Background Tool prediction (rbt_mosaic.png, '
+                         'bkg_over_rbt_mosaic.png, rbt_* CSV columns). It downloads ~0.6 MB '
+                         'per 0.46-deg sky pixel the first time (cache: $ROMAN_RBT_CACHE, '
+                         'default ~/.cache/roman-mast-tools/rbt)')
 
     # Histogram generation
     ap.add_argument('--no-hist', action='store_true',

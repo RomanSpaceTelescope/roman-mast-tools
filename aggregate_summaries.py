@@ -36,10 +36,15 @@ MEAN_COLS = ["bkg_level", "bkg_rms", "bkg_fit_median", "bkg_fit_mean",
              # Zodi columns (added by roman_phot.predict_zodi_maps):
              # per-SCA predicted + measured sky in MJy/sr and their ratio.
              "zodi_mjysr", "bkg_fit_mjysr", "bkg_over_zodi",
+             # STScI Roman Background Tool (roman_phot.predict_rbt_maps):
+             # total predicted sky and its parts, and measured / total.
+             "rbt_mjysr", "rbt_zodi_mjysr", "rbt_ism_mjysr", "rbt_thermal_mjysr",
+             "bkg_over_rbt",
              # Exposure-level (same for every SCA in the exposure; mean is fine).
              "pitch_deg", "roll_deg", "ra_deg", "dec_deg",
              "ecl_lon_deg", "ecl_lat_deg", "gal_l_deg", "gal_b_deg",
-             "zodi_exp_mjysr", "bkg_over_zodi_exp", "zodi_extrap_frac"]
+             "zodi_exp_mjysr", "bkg_over_zodi_exp", "zodi_extrap_frac",
+             "rbt_exp_mjysr", "bkg_over_rbt_exp"]
 MIN_COLS = ["snr_min"]
 MAX_COLS = ["snr_max"]
 
@@ -112,7 +117,7 @@ def load_all(root: Path, obs_prefix: str | None) -> pd.DataFrame:
         df = normalize_columns(df)          # <-- add this line
         for k, v in parse_metadata(f).items():
             df[k] = v
-        # Merge in exposure-level metadata (pitch/roll, ecl/gal, zodi) if
+        # Merge in exposure-level metadata (pitch/roll, ecl/gal, zodi, rbt) if
         # roman-phot wrote one alongside the summary.
         meta_path = f.with_name(f.name.replace("_summary.csv", "_metadata.csv"))
         if meta_path.exists():

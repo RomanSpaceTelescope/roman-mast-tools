@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Plot measured background vs the zodipy prediction as a function of
-spacecraft pitch and roll, panelled by filter.
+"""Plot measured background vs a predicted sky as a function of spacecraft
+pitch and roll, panelled by filter. The prediction is the zodipy zodiacal
+light (default) or, with ``--model rbt``, the STScI Roman Background Tool
+total (zodi + galactic light + thermal).
 
-Reads an aggregate_summaries.py CSV that includes the zodi columns
-(``bkg_fit_mjysr``, ``zodi_mjysr``, ``bkg_over_zodi``) and the exposure-level
+Reads an aggregate_summaries.py CSV that includes the prediction columns
+(``bkg_fit_mjysr``, ``zodi_mjysr`` / ``rbt_mjysr``) and the exposure-level
 ``pitch_deg`` / ``roll_deg`` columns pulled in from each exposure's
 ``_metadata.csv``. One point per exposure: the per-SCA rows are collapsed to
 their median first, so each pitch/roll draws a single value.
@@ -12,6 +14,7 @@ Usage:
     python plot_bkg_vs_zodi.py aggregated_summary.csv
     python plot_bkg_vs_zodi.py aggregated_summary.csv --metric ratio -o out.png
     python plot_bkg_vs_zodi.py aggregated_summary.csv --metric diff
+    python plot_bkg_vs_zodi.py aggregated_summary.csv --model rbt
 """
 from __future__ import annotations
 
@@ -31,13 +34,20 @@ def _num(df, col):
     return pd.to_numeric(df[col], errors="coerce") if col in df.columns else None
 
 
-def _per_exposure(df: pd.DataFrame) -> pd.DataFrame:
-    """One row per exposure: median over SCAs of the zodi columns, first
-    value of pitch/roll (constant across SCAs)."""
+# --model -> (predicted column, short name for labels)
+MODELS = {"zodipy": ("zodi_mjysr", "zodipy"),
+          "rbt": ("rbt_mjysr", "rbt")}
+
+
+def _per_exposure(df: pd.DataFrame, model: str = "zodipy") -> pd.DataFrame:
+    """One row per exposure: median over SCAs of the measured and predicted
+    sky, first value of pitch/roll (constant across SCAs). The prediction
+    lands in `zodi_mjysr` whichever model it came from."""
+    pred = MODELS[model][0]
     if "exposure_id" not in df.columns:
         raise SystemExit("CSV has no 'exposure_id' column; was it produced "
                          "by aggregate_summaries.py?")
-    needed = ("bkg_fit_mjysr", "zodi_mjysr", "pitch_deg", "roll_deg", "filter")
+    needed = ("bkg_fit_mjysr", pred, "pitch_deg", "roll_deg", "filter")
     missing = [c for c in needed if c not in df.columns]
     if missing:
         raise SystemExit(f"CSV missing required columns: {missing}. "
@@ -48,7 +58,7 @@ def _per_exposure(df: pd.DataFrame) -> pd.DataFrame:
                 pitch_deg=("pitch_deg", "first"),
                 roll_deg=("roll_deg", "first"),
                 bkg_fit_mjysr=("bkg_fit_mjysr", "median"),
-                zodi_mjysr=("zodi_mjysr", "median"))
+                zodi_mjysr=(pred, "median"))
     agg["ratio"] = agg["bkg_fit_mjysr"] / agg["zodi_mjysr"]
     agg["diff"] = agg["bkg_fit_mjysr"] - agg["zodi_mjysr"]
     return agg
@@ -66,9 +76,10 @@ def _infer_program(csv_path: Path):
     return m.group(1) if m else None
 
 
-def _ylabel(metric: str) -> str:
-    return {"ratio": "measured / zodi",
-            "diff": "measured − zodi (MJy/sr)",
+def _ylabel(metric: str, model: str = "zodipy") -> str:
+    name = MODELS[model][1]
+    return {"ratio": f"measured / {name}",
+            "diff": f"measured − {name} (MJy/sr)",
             "measured": "measured sky (MJy/sr)"}[metric]
 
 
@@ -79,8 +90,8 @@ def _yvals(d: pd.DataFrame, metric: str) -> pd.Series:
 
 
 def plot(df: pd.DataFrame, out_path: Path, *, metric: str = "ratio",
-         program: str | None = None):
-    exp = _per_exposure(df)
+         program: str | None = None, model: str = "zodipy"):
+    exp = _per_exposure(df, model)
     filters = _ordered_filters(exp)
     n = len(filters)
     if n == 0:
@@ -88,7 +99,7 @@ def plot(df: pd.DataFrame, out_path: Path, *, metric: str = "ratio",
 
     fig, axes = plt.subplots(2, n, figsize=(3.6 * n + 0.6, 7.2),
                              sharey=True, squeeze=False)
-    title = "Measured background vs zodipy prediction"
+    title = f"Measured background vs {MODELS[model][1]} prediction"
     if program:
         title += f"  —  Program {program}"
     title += f"  (metric: {metric})"
@@ -133,8 +144,8 @@ def plot(df: pd.DataFrame, out_path: Path, *, metric: str = "ratio",
             if row_i == 1:
                 ax.set_xlabel(xlabel)
             if col_i == 0:
-                ax.set_ylabel(f"{xlabel.split()[0]}:  {_ylabel(metric)}"
-                              if row_i == 0 else _ylabel(metric))
+                ax.set_ylabel(f"{xlabel.split()[0]}:  {_ylabel(metric, model)}"
+                              if row_i == 0 else _ylabel(metric, model))
         # Panel annotation: N exposures and median ratio.
         n_exp = int(np.isfinite(y).sum())
         if n_exp:
@@ -154,14 +165,18 @@ def main(argv=None):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("csv", type=Path,
                     help="Per-SCA aggregated CSV from aggregate_summaries.py "
-                         "(must include zodi_* and pitch_deg/roll_deg).")
+                         "(must include zodi_* or rbt_* and pitch_deg/roll_deg).")
     ap.add_argument("-o", "--output", type=Path, default=None,
                     help="Output image path (default: <csv stem>_bkg_vs_zodi.png).")
     ap.add_argument("--metric", choices=("ratio", "diff", "measured"),
                     default="ratio",
-                    help="Y-axis: 'ratio' = measured/zodi (default), "
-                         "'diff' = measured-zodi (MJy/sr), "
+                    help="Y-axis: 'ratio' = measured/predicted (default), "
+                         "'diff' = measured-predicted (MJy/sr), "
                          "'measured' = raw measured sky (MJy/sr).")
+    ap.add_argument("--model", choices=tuple(MODELS), default="zodipy",
+                    help="Prediction to compare with: 'zodipy' zodiacal light "
+                         "(default) or 'rbt' STScI Roman Background Tool total "
+                         "sky (zodi + galactic light + thermal).")
     ap.add_argument("--program", type=str, default=None,
                     help="Program number for the title (inferred from path "
                          "if omitted).")
@@ -170,9 +185,10 @@ def main(argv=None):
     if not args.csv.exists():
         sys.exit(f"CSV not found: {args.csv}")
     df = pd.read_csv(args.csv)
+    tag = "zodi" if args.model == "zodipy" else args.model
     out = args.output or args.csv.with_name(
-        args.csv.stem + f"_bkg_vs_zodi_{args.metric}.png")
-    plot(df, out, metric=args.metric,
+        args.csv.stem + f"_bkg_vs_{tag}_{args.metric}.png")
+    plot(df, out, metric=args.metric, model=args.model,
          program=args.program or _infer_program(args.csv))
 
 
