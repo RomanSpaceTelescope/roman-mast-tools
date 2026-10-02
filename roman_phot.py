@@ -423,10 +423,13 @@ DEFAULT_PHOT_PARAMS = dict(
 )
 
 
-def _apply_pointext_params(phot_kwargs):
+def _apply_pointext_params(phot_kwargs, point_kernel=None):
     """Set roman_pointext_demo's module-level tunables from phot_kwargs.
 
-    Returns a callable that restores the previous values.
+    `point_kernel` (a library ePSF at native sampling) replaces the pass-1
+    Gaussian; the pass-1 threshold is scaled so pure noise crosses it as
+    often as with the --fwhm Gaussian. Returns a callable that restores the
+    previous values.
     """
     import roman_pointext_demo as _rpd
     d = DEFAULT_PHOT_PARAMS
@@ -447,6 +450,9 @@ def _apply_pointext_params(phot_kwargs):
         new['DEBLEND_NLEVELS'] = int(phot_kwargs['deblend_nlevels'])
     if phot_kwargs.get('deblend_max_area') is not None:
         new['DEBLEND_MAX_AREA'] = int(phot_kwargs['deblend_max_area'])
+    new['POINT_KERNEL'] = point_kernel
+    if point_kernel is not None:
+        new['DET_NSIGMA_POINT'] *= _rpd.kernel_noise_ratio(point_kernel, new['FWHM_POINT_PIX'])
     old = {k: getattr(_rpd, k) for k in new}
     for k, v in new.items():
         setattr(_rpd, k, v)
@@ -486,6 +492,19 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
                        'stellar_locus', 'ext_screen')}
 
     diag = {'detector': detector, 'filter': filter_name}
+
+    # ePSF library (--epsf-lib): this SCA's 9 zone ePSFs replace the ePSF
+    # built from the exposure's own stars, for detection and PSF photometry.
+    # No library entry for this filter/SCA: fall back to the exposure ePSF.
+    epsf_grid = None
+    if phot_kwargs.get('epsf_lib'):
+        import roman_epsf_lib
+        epsf_grid = roman_epsf_lib.load_grid(phot_kwargs['epsf_lib'], filter_name,
+                                             int(str(detector)[-2:]))
+        diag['epsf_source'] = 'library' if epsf_grid is not None else 'exposure'
+        if epsf_grid is None:
+            print(f'[roman_phot] WARNING: {detector}: no {filter_name} ePSF in library '
+                  f'{phot_kwargs["epsf_lib"]}; using this exposure\'s stars', file=sys.stderr)
 
     # Zeropoint (CRDS; falls back to NaN gracefully). If CRDS raises for any
     # reason — unit-conversion quirks, missing refs, network — proceed with
@@ -533,7 +552,10 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     # constants at call time. Hold the overrides from detection through point
     # photometry: the aperture/annulus radii used to be restored right after
     # classify, so --aper/--annulus-* never reached photometer_points.
-    undo_params = _apply_pointext_params(phot_kwargs)
+    undo_params = _apply_pointext_params(
+        phot_kwargs, point_kernel=(epsf_grid.native_kernel()
+                                   if epsf_grid is not None and phot_kwargs.get('epsf_lib_detect', True)
+                                   else None))
     try:
         # Detection + classification. With measure_fwhm, pass 1 is re-run at
         # the measured PSF width; apertures keep the configured --fwhm.
@@ -562,8 +584,19 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
                                          segm_e=segm_e, stars=res['stars'])
 
         # Effective PSF from the stellar-locus stars (roman_epsf). Failures
-        # are recorded, never fatal: the catalogs don't depend on it.
-        if phot_kwargs.get('epsf', d['epsf']) and fixes['stellar_locus']:
+        # are recorded, never fatal: the catalogs don't depend on it. With a
+        # library the middle zone's ePSF stands in for it (FITS, mosaic,
+        # epsf_* columns); the fit uses all 9 zones.
+        if epsf_grid is not None:
+            zc = epsf_grid.zones[len(epsf_grid.zones) // 2]
+            diag['epsf'] = (epsf_grid.centre(), dict(
+                n_stars=int(epsf_grid.meta.get('NSTARS', 0)),
+                oversampling=epsf_grid.oversampling, size=int(epsf_grid.cube.shape[-1]
+                                                              // epsf_grid.oversampling),
+                fwhm_pix=float(zc['fwhm_pix']), ee50_pix=float(zc['ee50_pix']),
+                ee80_pix=float(zc['ee80_pix']), ellipticity=float(zc['ellipticity']),
+                source='library', library=epsf_grid.path))
+        elif phot_kwargs.get('epsf', d['epsf']) and fixes['stellar_locus']:
             with _stage(timer, 'epsf'):
                 try:
                     import roman_epsf
@@ -572,6 +605,18 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
                     diag['epsf'] = (arr, info)
                 except Exception as exc:
                     diag['epsf'] = (None, {'error': f'{type(exc).__name__}: {exc}'})
+        # Star stamps for an ePSF library (--epsf-lib-add), written by the
+        # main process; independent of which ePSF this run fits with.
+        if phot_kwargs.get('epsf_lib_add') and fixes['stellar_locus']:
+            with _stage(timer, 'epsf_lib_stars'):
+                try:
+                    import roman_epsf_lib
+                    diag['epsf_lib_stars'] = roman_epsf_lib.collect_stars(
+                        merged, bkgd['data_sub'], err, bkgd['full_bad'])
+                except Exception as exc:
+                    print(f'[roman_phot] WARNING: {detector}: ePSF-library stars failed: '
+                          f'{type(exc).__name__}: {exc}', file=sys.stderr)
+        if 'epsf' in diag:
             _info = diag['epsf'][1]
             for k in ('fwhm_pix', 'ee50_pix', 'ee80_pix', 'ellipticity', 'n_stars', 'oversampling'):
                 diag[f'epsf_{k}'] = _info.get(k, float('nan'))
@@ -638,7 +683,8 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     if phot_kwargs.get('psf_phot', d['psf_phot']) and epsf_arr is not None:
         with _stage(timer, 'phot_psf'):
             _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p,
-                                  epsf_arr, epsf_info.get('oversampling'), zp_ab, diag)
+                                  epsf_arr, epsf_info.get('oversampling'), zp_ab, diag,
+                                  grid=epsf_grid)
 
     # Kron photometry on extended sources
     with _stage(timer, 'phot_extended'):
@@ -664,7 +710,7 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
 
 
 def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
-                          oversampling, zp_ab, diag):
+                          oversampling, zp_ab, diag, grid=None):
     """Replace the aperture fluxes of both point tables with ePSF fluxes, in place.
 
     flux_corrected / mag_ab / mag_err become the ePSF flux scaled to the
@@ -672,10 +718,21 @@ def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
     zeropoint is unchanged). The aperture values stay as flux_aper,
     flux_aper_err, mag_aper, mag_aper_err. Rows whose fit fails keep the
     aperture values (flux_method 'aper').
+
+    `grid` (roman_epsf_lib.EPSFGrid, --epsf-lib) fits each star with the
+    library ePSF interpolated to its position instead of epsf_arr. Either
+    way, diag['psf_fit_rows'] gets the fit quality per SCA zone
+    (roman_epsf_lib.fit_quality_rows; {exp}_psf_fit.csv).
     """
     import roman_epsf
+    import roman_epsf_lib
     bad = bkgd['bad_mask'] if bkgd.get('hot_mask') is None else (bkgd['bad_mask'] | bkgd['hot_mask'])
     mask, saturated = roman_epsf.psf_fit_mask(dq, bad)
+    if grid is not None:
+        psf_for = grid.at
+    else:
+        _sampler = roman_epsf.epsf_sampler(epsf_arr, oversampling)
+        psf_for = lambda xs, ys: _sampler  # noqa: E731
     fits_ = {}
     for name, t in (('point', pts_phot), ('bright_star', bs_phot)):
         if t is None or len(t) == 0 or 'x' not in t.colnames:
@@ -683,7 +740,7 @@ def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
         fits_[name] = roman_epsf.psf_photometry(
             t['x'], t['y'], bkgd['data_sub'], err, mask, epsf_arr, oversampling,
             labels=t['source_id'] if 'source_id' in t.colnames else None, segm=segm_p,
-            saturated=saturated, recenter=(name == 'bright_star'))
+            saturated=saturated, recenter=(name == 'bright_star'), psf_for=psf_for)
     if 'point' in fits_:
         r = fits_['point']
         scale, n_cal = roman_epsf.psf_flux_scale(pts_phot['flux_corrected'], pts_phot['snr'],
@@ -693,6 +750,20 @@ def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
     diag['psf_flux_scale'] = scale
     diag['n_psf_scale_stars'] = n_cal
     diag['n_psf_extrapolated'] = 0
+    if 'point' in fits_:
+        try:
+            rows = roman_epsf_lib.fit_quality_rows(
+                bkgd['data_sub'], err, mask, fits_['point'], pts_phot['x'], pts_phot['y'],
+                pts_phot['snr'], psf=psf_for, lib_zones=None if grid is None else grid.zones)
+            diag['psf_fit_rows'] = rows
+            sca_row = rows[-1]
+            diag['psf_fit_chi2r'] = sca_row['chi2r_med']
+            diag['psf_fit_resid'] = sca_row['resid_frac']
+            diag['psf_fit_n_flagged'] = sum(1 for r in rows[:-1]
+                                            if r['flag'] and r['flag'] != 'few_stars')
+        except Exception as exc:
+            print(f"[roman_phot] WARNING: {diag.get('detector')}: PSF fit-quality report "
+                  f"failed: {type(exc).__name__}: {exc}", file=sys.stderr)
     if not np.isfinite(scale):
         print(f"[roman_phot] WARNING: {diag.get('detector')}: only {n_cal} clean stars to "
               f"scale ePSF fluxes; keeping aperture fluxes", file=sys.stderr)
@@ -827,6 +898,8 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
 
     bkg_model = None
     epsf = None
+    epsf_lib_stars = None
+    psf_fit_rows = None
     art_phot = None
     bs_phot = None
     phot_failed = False
@@ -845,6 +918,8 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                 bkg_model = diag.pop('bkg_model', None)
                 diag.pop('intermediates', None)
                 epsf = diag.pop('epsf', None)
+                epsf_lib_stars = diag.pop('epsf_lib_stars', None)
+                psf_fit_rows = diag.pop('psf_fit_rows', None)
                 art_phot = diag.pop('artifact_table', None)
                 bs_phot = diag.pop('bright_star_table', None)
         except Exception as exc:
@@ -942,6 +1017,8 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
         'artifact_table': art_phot,
         'bright_star_table': bs_phot,
         'epsf': epsf,
+        'epsf_lib_stars': epsf_lib_stars,
+        'psf_fit_rows': psf_fit_rows,
         'diag': diag,
         'bkg_map_fit': bkg_map_fit,
         'bkg_map_residual': bkg_map_residual,
@@ -3191,6 +3268,13 @@ def build_summary(results, sca_maps_full_fit=None):
                 'psf_flux_scale': float(diag.get('psf_flux_scale', float('nan'))),
                 'n_psf_scale_stars': int(diag.get('n_psf_scale_stars', 0)),
                 'n_psf_extrapolated': int(diag.get('n_psf_extrapolated', 0)),
+                # Where the ePSF came from ('library' with --epsf-lib, else
+                # 'exposure') and how well it fits this SCA's SNR >= 50 stars
+                # ({exp}_psf_fit.csv has the 9 zones; roman_epsf_lib).
+                'epsf_source': str(diag.get('epsf_source', 'exposure' if diag.get('epsf_n_stars') else '')),
+                'psf_fit_chi2r': float(diag.get('psf_fit_chi2r', float('nan'))),
+                'psf_fit_resid': float(diag.get('psf_fit_resid', float('nan'))),
+                'psf_fit_n_flagged': int(diag.get('psf_fit_n_flagged', 0)),
                 # Fix F: large-window stellar size locus and what the extended
                 # screen changed (roman_pointext_demo.screen_extended).
                 'win_big_locus': float(diag.get('win_big_locus', float('nan'))),
@@ -3682,6 +3766,30 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                              (epsfs, p(f'{exp_label}_epsf_mosaic.png')),
                              dict(title=f'{exp_title} — effective PSF', quiet=args.quiet)))
 
+    # ePSF library (roman_epsf_lib): this exposure's star stamps
+    # (--epsf-lib-add) and the per-zone PSF fit quality ({exp}_psf_fit.csv).
+    if getattr(args, 'epsf_lib_add', None):
+        import roman_epsf_lib
+        with _stage(timer, 'epsf_lib_stars'):
+            n_files = 0
+            for r in results:
+                if r.get('epsf_lib_stars'):
+                    roman_epsf_lib.write_star_file(
+                        args.epsf_lib_add, r['epsf_lib_stars'], exp_label=exp_label,
+                        filter_name=r.get('filter'), sca=r['sca'], detector=r.get('detector'),
+                        start_time=r.get('start_time'), version=_PHOT_VERSION)
+                    n_files += 1
+        if not args.quiet:
+            print(f'[roman_phot] ePSF-library stars: {n_files} SCA file(s) -> '
+                  f'{args.epsf_lib_add}/stars', file=sys.stderr)
+    fit_rows = [dict(sca=r['sca'], detector=r.get('detector'), filter=r.get('filter'),
+                     epsf_source=r['diag'].get('epsf_source', 'exposure'), **row)
+                for r in results for row in (r.get('psf_fit_rows') or [])]
+    if fit_rows:
+        from astropy.table import Table as _Table
+        _Table(rows=fit_rows, names=list(fit_rows[0])).write(
+            p(f'{exp_label}_psf_fit.csv'), format='ascii.csv', overwrite=True)
+
     # Extended-source zoo: every extended source of the exposure, brightest
     # first, 400 per page. Stamps are cut here (the full-res images live in
     # `results`), each page renders in the pool.
@@ -4043,6 +4151,20 @@ def build_parser():
     ap.add_argument('--no-epsf', action='store_true',
                     help='Skip the effective-PSF build (roman_epsf: ~3-5 s per SCA; '
                          '{exp}_sca{NN}_epsf.fits, {exp}_epsf_mosaic.png, epsf_* summary columns).')
+    ap.add_argument('--epsf-lib', metavar='DIR', default=None,
+                    help='Use the ePSF library in DIR (roman-epsf-lib build) instead of an ePSF '
+                         'built from this exposure\'s stars: 9 ePSFs per SCA, interpolated to '
+                         'each star for the PSF fit, and the middle one as the point-source '
+                         'detection kernel. SCAs/filters missing from the library fall back to '
+                         'the exposure ePSF (summary column epsf_source).')
+    ap.add_argument('--no-epsf-lib-detect', action='store_true',
+                    help='With --epsf-lib: keep the --fwhm Gaussian detection kernel; use the '
+                         'library only for the PSF fit.')
+    ap.add_argument('--epsf-lib-add', metavar='DIR', default=None,
+                    help='Save this exposure\'s clean ePSF stars (stellar locus, SNR >= 50, '
+                         'isolated; up to 40 per zone of a 3x3 SCA grid) to the ePSF library in '
+                         'DIR, as DIR/stars/FILTER/scaNN/EXP.fits. Rebuild the library with '
+                         '`roman-epsf-lib build DIR`. Catalogs are unchanged.')
     ap.add_argument('--no-zoo', action='store_true',
                     help='Skip the extended-source zoo PNGs ({exp}_extended_zoo_pNN.png: '
                          'a stamp of every extended source, brightest first, 400 per page).')
@@ -4237,6 +4359,9 @@ def phot_kwargs_from_args(args):
         ext_screen=not (args.no_ext_screen or args.no_stellar_locus or args.legacy_classify),
         epsf=not args.no_epsf,
         psf_phot=not (args.no_psf_phot or args.no_epsf),
+        epsf_lib=args.epsf_lib,
+        epsf_lib_detect=not args.no_epsf_lib_detect,
+        epsf_lib_add=bool(args.epsf_lib_add),
         conc_ext_nsigma=args.conc_ext_nsigma,
         psf_ext_nsigma=args.psf_ext_nsigma,
     )

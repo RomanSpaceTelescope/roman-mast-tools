@@ -103,7 +103,7 @@ def build_epsf(data_sub, x, y, *, err=None, bad=None, size=EPSF_SIZE,
     oversampling = oversampling or auto_oversampling(len(np.atleast_1d(x)))
     from astropy.nddata import NDData, StdDevUncertainty
     from astropy.table import Table
-    from photutils.psf import EPSFBuilder, extract_stars
+    from photutils.psf import extract_stars
     d = np.where(np.isfinite(data_sub), data_sub, 0.0).astype(float)
     mask = ~np.isfinite(data_sub) if bad is None else (bad | ~np.isfinite(data_sub))
     unc = None
@@ -113,6 +113,13 @@ def build_epsf(data_sub, x, y, *, err=None, bad=None, size=EPSF_SIZE,
     nd = NDData(d, mask=mask, uncertainty=unc)
     stars = extract_stars(nd, Table(dict(x=np.asarray(x, float), y=np.asarray(y, float))),
                           size=(size, size))
+    return build_epsf_from_stars(stars, oversampling=oversampling, maxiters=maxiters, size=size)
+
+
+def build_epsf_from_stars(stars, *, oversampling, maxiters=EPSF_MAXITERS, size=EPSF_SIZE):
+    """EPSFBuilder on photutils EPSFStars (from extract_stars, or from saved
+    stamps in an ePSF library); same normalisation and info as build_epsf."""
+    from photutils.psf import EPSFBuilder
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         epsf, fitted = EPSFBuilder(oversampling=oversampling, maxiters=maxiters,
@@ -338,7 +345,7 @@ def _recenter_on_saturation(x, y, saturated, radius=PSF_RECENTER_PIX):
 
 
 def psf_photometry(x, y, data_sub, err, mask, epsf_arr, oversampling, *,
-                   labels=None, segm=None, saturated=None, recenter=False):
+                   labels=None, segm=None, saturated=None, recenter=False, psf_for=None):
     """ePSF flux of every star at (x, y), same model for bright and faint.
 
     A 7x7 box by default; when the core is saturated (a `saturated` pixel in
@@ -349,7 +356,9 @@ def psf_photometry(x, y, data_sub, err, mask, epsf_arr, oversampling, *,
     in ePSF units (sum over the 25 px stamp); `psf_flux_scale` puts it on the
     aperture-corrected scale. `recenter` (bright-star rows) starts each
     star at its saturated cluster (`_recenter_on_saturation`) and fits it
-    in the big box.
+    in the big box. `psf_for(x, y)`, when given, returns the model for the
+    stars at (x, y) (a position-dependent library ePSF,
+    roman_epsf_lib.EPSFGrid.at) and replaces epsf_arr.
 
     Returns a dict of arrays: flux, flux_err, x, y, chi2r, npix, masked
     (fraction of the star's model flux on masked pixels), box, ok.
@@ -362,9 +371,11 @@ def psf_photometry(x, y, data_sub, err, mask, epsf_arr, oversampling, *,
     out['ok'] = np.zeros(n, bool)
     out['box'] = np.zeros(n, int)
     out['npix'] = np.zeros(n, int)
-    if n == 0 or epsf_arr is None:
+    if n == 0 or (epsf_arr is None and psf_for is None):
         return out
-    psf = epsf_sampler(epsf_arr, oversampling)
+    if psf_for is None:
+        _psf = epsf_sampler(epsf_arr, oversampling)
+        psf_for = lambda xs, ys: _psf  # noqa: E731
     lab = None if labels is None else np.asarray(labels).astype(int)
     seg = None if segm is None else np.asarray(getattr(segm, 'data', segm))
     moved = np.zeros(n, bool)
@@ -373,7 +384,8 @@ def psf_photometry(x, y, data_sub, err, mask, epsf_arr, oversampling, *,
     for s in range(0, n, PSF_CHUNK):
         sl = slice(s, s + PSF_CHUNK)
         sub_lab = None if lab is None else lab[sl]
-        r = _fit_box(data_sub, err, mask, x[sl], y[sl], sub_lab, seg, psf, PSF_FIT_HALF, False)
+        r = _fit_box(data_sub, err, mask, x[sl], y[sl], sub_lab, seg,
+                     psf_for(x[sl], y[sl]), PSF_FIT_HALF, False)
         r['box'] = np.full(len(r['flux']), 2 * PSF_FIT_HALF + 1)
         big = ~(r['masked'] <= PSF_BIG_BOX_MASKED)
         if saturated is not None:
@@ -381,8 +393,8 @@ def psf_photometry(x, y, data_sub, err, mask, epsf_arr, oversampling, *,
         big = np.flatnonzero(big | moved[sl])
         if len(big):
             rb = _fit_box(data_sub, err, mask, x[sl][big], y[sl][big],
-                          None if sub_lab is None else sub_lab[big], seg, psf,
-                          PSF_FIT_HALF_SAT, True)
+                          None if sub_lab is None else sub_lab[big], seg,
+                          psf_for(x[sl][big], y[sl][big]), PSF_FIT_HALF_SAT, True)
             for k in rb:
                 r[k][big] = rb[k]
             r['box'][big] = 2 * PSF_FIT_HALF_SAT + 1
@@ -413,9 +425,11 @@ def write_epsf_fits(path, arr, info, *, sca=None, detector=None, filter_name=Non
                  ('FILTER', filter_name), ('OVERSAMP', info.get('oversampling')),
                  ('NSTARS', info.get('n_stars')), ('FWHM', info.get('fwhm_pix')),
                  ('ELLIP', info.get('ellipticity')), ('EE50', info.get('ee50_pix')),
-                 ('EE80', info.get('ee80_pix'))):
+                 ('EE80', info.get('ee80_pix')), ('EPSFSRC', info.get('source', 'exposure'))):
         if v is not None and not (isinstance(v, float) and not np.isfinite(v)):
             h[k] = v
+    if info.get('library'):
+        h['COMMENT'] = f"Middle zone of ePSF library file {info['library']}."
     h['COMMENT'] = 'Effective PSF from roman-phot stellar-locus stars (photutils EPSFBuilder).'
     h['COMMENT'] = 'Oversampled grid; sum over the array / OVERSAMP**2 = 1.'
     fits.PrimaryHDU(arr.astype(np.float32), header=h).writeto(path, overwrite=True)

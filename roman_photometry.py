@@ -539,7 +539,8 @@ def detect_sources_segmentation(data_sub, bkg_rms, bad_mask=None,
                                   deblend_contrast=0.001,
                                   kernel_fwhm=1.5,
                                   error=None,
-                                  deblend_max_area=None):
+                                  deblend_max_area=None,
+                                  kernel=None):
     """
     Detect and deblend sources using photutils.segmentation.
 
@@ -569,6 +570,9 @@ def detect_sources_segmentation(data_sub, bkg_rms, bad_mask=None,
         Segments larger than this many pixels are left un-deblended (the
         deblender's cost grows quadratically with segment size). None or 0
         deblends everything.
+    kernel : 2-D array, optional
+        Smoothing kernel to use instead of the kernel_fwhm Gaussian (e.g. a
+        library ePSF at native sampling: a matched filter). Normalised here.
 
     Returns
     -------
@@ -585,9 +589,12 @@ def detect_sources_segmentation(data_sub, bkg_rms, bad_mask=None,
     if bad_mask is None:
         bad_mask = np.zeros(data_sub.shape, dtype=bool)
 
-    sigma = kernel_fwhm * gaussian_fwhm_to_sigma
-    kernel = Gaussian2DKernel(sigma)
-    kernel.normalize()
+    if kernel is None:
+        sigma = kernel_fwhm * gaussian_fwhm_to_sigma
+        kernel = Gaussian2DKernel(sigma)
+        kernel.normalize()
+    else:
+        kernel = np.asarray(kernel, float) / np.sum(kernel)
 
     # Replace NaNs in data BEFORE convolution so that convolve doesn't try to
     # interpolate across large contiguous masked regions (which triggers a
