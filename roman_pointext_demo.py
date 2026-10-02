@@ -250,6 +250,34 @@ EXT_NOCORE_GINI     = 0.30    # F3: no core = Gini below this and ...
 EXT_NOCORE_OFFSET   = 0.40    #     ... brightest point this far off the light centroid (x size)
 EXT_NOCORE_MIN_AREA = 100     #     ... on a segment this big (smaller: Gini is noise)
 EXT_MULTI_OFFSET    = 0.35    # F4: 2+ peaks and the brightest this far off-centre -> 'multi'
+# Fix G (2026-10-02, issue #45, program 1062 F158): test each extended row
+# against what surrounds it. Fix F looks at a source's own segment, so a
+# piece of something bigger passes when the piece itself looks like a galaxy:
+# G1: a pass-1 row inside a pass-2 segment that already has its own
+#     extended row is a piece of that galaxy (the shredded big spirals that
+#     Fix E4 leaves alone when a knot or CR is among the pieces): ext_flag
+#     'fragment', kept in the catalog but not in the zoo. Pass-2 segments are
+#     too coarse to pass on an artifact verdict: on 1062 half the pieces of
+#     'star_fan' / 'bs_spike' parents were real galaxies.
+# G2: a source on a bright star's diffraction spike ('spider'), however far
+#     out: light continues along the ray from the star on both sides of it,
+#     and not just beside the ray -> artifact ('spike_ray'), unless the
+#     source is much brighter than the spike there (a galaxy the spike
+#     crosses: stays extended, ext_flag 'on_spike').
+SPIKE_REACH         = 8.0     # G2: test sources within this x the star's halo radius
+SPIKE_LEN           = 60      # G2: px of ray sampled on each side of the source, beyond ...
+SPIKE_GAP           = (3.0, 15, 40)   # ... a gap of 3 x semimajor axis, clipped to 15-40 px:
+                              # spikes run on for hundreds of px, galaxies and chains of
+                              # neighbours don't (1062, star moved to a random angle: chance
+                              # spike_ray 5 -> 2, on_spike 22 -> 6, real 20 / 42)
+SPIKE_OFF_PIX       = (5, 6, 7)   # G2: perpendicular offsets of the off-ray samples
+SPIKE_SIDE_NSIG     = 2.5     # G2: excess on each side of the source above this ...
+SPIKE_NSIG          = 5.0     #     ... and on both sides together above this
+SPIKE_MIN_SAMPLES   = 10      # G2: per side
+SPIKE_MAX_CONTRAST  = 5.0     # G2: a source whose centre is brighter than this x the spike
+                              #     there is a real object a spike crosses: kept extended,
+                              #     ext_flag 'on_spike' (1062: spike pieces 0.7-3.6,
+                              #     galaxies and stars on a spike 10-190)
 
 # DQ bits that mark reference-file defects. These can carry SATURATED too,
 # but they are not stars.
@@ -1962,6 +1990,137 @@ def screen_extended(merged, segm_p, segm_e, data_sub, err, bad, fwhm, rms):
     return m, counts
 
 
+def spike_ray_test(data_sub, bad, sx, sy, x, y, gap, r_core):
+    """Fix G2: is (x, y) on a diffraction spike of the star at (sx, sy)?
+
+    Samples the ray from the star through the source, SPIKE_LEN px on each
+    side beyond `gap` (the source's own light) and outside the star's core,
+    in 1 px strips at 0 and +-1 px across the ray, against strips
+    SPIKE_OFF_PIX px to either side at the same radii (so the star's halo
+    cancels). Returns dict(nsig_in, nsig_out, nsig: median excess on the ray
+    in sigma, inner side / outer side / both; level: that excess (image
+    units); contrast: the source's 3x3 mean above the off-ray level, over
+    `level`), NaN where a side has too few clean pixels."""
+    ny, nx = data_sub.shape
+    out = dict(nsig_in=np.nan, nsig_out=np.nan, nsig=np.nan, level=np.nan, contrast=np.nan)
+    d = np.hypot(x - sx, y - sy)
+    if not d > 0:
+        return out
+    c, s = (x - sx) / d, (y - sy) / d
+    step = np.arange(gap, gap + SPIKE_LEN, dtype=float)
+
+    def sample(t, u):
+        t, u = np.meshgrid(t, np.asarray(u, float))
+        xi = np.round(sx + t * c - u * s).astype(int).ravel()
+        yi = np.round(sy + t * s + u * c).astype(int).ravel()
+        ok = (xi >= 0) & (xi < nx) & (yi >= 0) & (yi < ny)
+        v = data_sub[yi[ok], xi[ok]]
+        return v[~bad[yi[ok], xi[ok]] & np.isfinite(v)]
+
+    off_u = np.concatenate([np.asarray(SPIKE_OFF_PIX), -np.asarray(SPIKE_OFF_PIX)])
+    on_all, off_all = [], []
+    for key, t in (('nsig_in', d - step), ('nsig_out', d + step)):
+        t = t[t > r_core + 2]
+        on, off = sample(t, (-1, 0, 1)), sample(t, off_u)
+        if min(len(on), len(off)) < SPIKE_MIN_SAMPLES:
+            continue
+        on_all.append(on)
+        off_all.append(off)
+        out[key] = _median_excess_nsig(on, off)
+    if len(on_all) == 2:
+        on, off = np.concatenate(on_all), np.concatenate(off_all)
+        out['nsig'] = _median_excess_nsig(on, off)
+        out['level'] = float(np.median(on) - np.median(off))
+        xi, yi = int(round(x)), int(round(y))
+        core = data_sub[max(yi - 1, 0):yi + 2, max(xi - 1, 0):xi + 2]
+        core = core[~bad[max(yi - 1, 0):yi + 2, max(xi - 1, 0):xi + 2] & np.isfinite(core)]
+        if core.size and out['level'] > 0:
+            out['contrast'] = float((core.mean() - np.median(off)) / out['level'])
+    return out
+
+
+def _median_excess_nsig(on, off):
+    """(median(on) - median(off)) in units of its error (pixel scatter from
+    the MAD of `off`, error of a median = 1.2533 sigma / sqrt(n))."""
+    mo = np.median(off)
+    sig = 1.4826 * np.median(np.abs(off - mo))
+    if not sig > 0:
+        return np.nan
+    return float((np.median(on) - mo) / (1.2533 * sig * np.hypot(1 / np.sqrt(len(on)),
+                                                              1 / np.sqrt(len(off)))))
+
+
+def screen_context(merged, segm_e, stars, data_sub, bad):
+    """Fix G: re-examine every 'extended' row against its surroundings (see
+    the Fix G notes at the top). G2 (spikes) runs first.
+
+    May change class to 'artifact' (psf_flag 'spike_ray') or set ext_flag
+    'on_spike' / 'fragment'. Returns (merged, dict of counts)."""
+    from scipy.spatial import cKDTree
+    m = merged.copy()
+    n = len(m)
+    counts = {}
+    if n == 0:
+        return m, counts
+    cls = np.asarray(m['class']).astype('U16')
+    psf_flag = (np.asarray(m['psf_flag']).astype('U16') if 'psf_flag' in m.colnames
+                else np.full(n, '', dtype='U16'))
+    ef = (np.asarray(m['ext_flag']).astype('U16') if 'ext_flag' in m.colnames
+          else np.full(n, '', dtype='U16'))
+    din = np.asarray(m['detected_in']).astype(str)
+    x, y = _xy(m).T
+    ok = np.isfinite(x) & np.isfinite(y)
+
+    # G2: spikes. Each extended row against every bright star that reaches it.
+    ext = np.flatnonzero((cls == 'extended') & ok)
+    if stars is not None and len(stars) and len(ext):
+        a = (np.asarray(m['semimajor_axis'], float) if 'semimajor_axis' in m.colnames
+             else np.full(n, np.nan))
+        gap = np.clip(np.nan_to_num(SPIKE_GAP[0] * a, nan=0.0), *SPIKE_GAP[1:])
+        tree = cKDTree(np.column_stack([x[ext], y[ext]]))
+        sx, sy = np.asarray(stars['x'], float), np.asarray(stars['y'], float)
+        rh, rc = np.asarray(stars['r_halo'], float), np.asarray(stars['r_core'], float)
+        hit, on_spike = np.zeros(n, bool), np.zeros(n, bool)
+        for k in range(len(stars)):
+            for j in tree.query_ball_point([sx[k], sy[k]], SPIKE_REACH * rh[k]):
+                i = ext[j]
+                if hit[i] or np.hypot(x[i] - sx[k], y[i] - sy[k]) <= rc[k] + gap[i]:
+                    continue
+                t = spike_ray_test(data_sub, bad, sx[k], sy[k], x[i], y[i], gap[i], rc[k])
+                if (t['nsig_in'] > SPIKE_SIDE_NSIG and t['nsig_out'] > SPIKE_SIDE_NSIG
+                        and t['nsig'] > SPIKE_NSIG):
+                    if t['contrast'] > SPIKE_MAX_CONTRAST:
+                        on_spike[i] = True
+                    else:
+                        hit[i] = True
+        on_spike &= ~hit & (ef == '')
+        cls[hit], psf_flag[hit] = 'artifact', 'spike_ray'
+        ef[on_spike] = 'on_spike'
+        counts['spike_ray'] = int(hit.sum())
+        counts['on_spike'] = int(on_spike.sum())
+
+    # G1: pieces of a pass-2 segment that already has its own extended row
+    # (merge_passes keeps a pass-2 row only when no pass-1 row sits within
+    # MATCH_RADIUS_PIX of its centroid). 'edge' / 'multi' rows stay as they
+    # are: the zoo already skips them, and a 'multi' parent is several objects.
+    if segm_e is not None:
+        se = np.asarray(getattr(segm_e, 'data', segm_e))
+        ny, nx = se.shape
+        xi = np.clip(np.round(np.where(ok, x, 0)).astype(int), 0, nx - 1)
+        yi = np.clip(np.round(np.where(ok, y, 0)).astype(int), 0, ny - 1)
+        whole = (din == 'ext') & (cls == 'extended') & (ef != 'multi')
+        piece = (ok & (cls == 'extended') & (din == 'pt') & ~np.isin(ef, ('edge', 'multi'))
+                 & np.isin(se[yi, xi], np.asarray(m['label'])[whole].astype(int))
+                 & (se[yi, xi] > 0))
+        ef[piece] = 'fragment'
+        counts['fragment'] = int(piece.sum())
+    m['class'] = cls
+    m['is_point'] = cls == 'point'
+    m['psf_flag'] = psf_flag
+    m['ext_flag'] = ef
+    return m, counts
+
+
 def diagnose_bright(merged, stars=None, top=15):
     """STEP 0 diagnostic. Prints why the brightest sources were classified
     as they were. Read-only: does not modify `merged`."""
@@ -2055,7 +2214,7 @@ def diagnose_misclassified(merged, snr_min=30.0, top=25):
 
 
 def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
-                        windowed=True, locus=True, screen=True, stage=None):
+                        windowed=True, locus=True, screen=True, context=True, stage=None):
     """Two-pass detection + classification, with Fixes B-E.
 
     Starts from the FWHM_POINT_PIX module value and restores it on return,
@@ -2063,7 +2222,8 @@ def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
     the batch's STPSF aperture-correction cache stays valid) whatever width
     was measured. All off = the original detect/merge/morphology/
     classify sequence. `stage(name)` returns a timing context manager.
-    `locus` (Fix E) needs `measure_fwhm`; `screen` (Fix F) needs `locus`.
+    `locus` (Fix E) needs `measure_fwhm`; `screen` (Fix F) needs `locus`;
+    `context` (Fix G) needs `screen`.
 
     Returns dict(merged, segm_p, segm_e, n_p, n_e, stars, fwhm_psf,
     fwhm_psf_scatter, n_psf_stars, fwhm_iterations, fwhm_detect,
@@ -2205,6 +2365,11 @@ def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
                                 merged, segm_p, segm_e, data_sub, err, bad,
                                 meas[0], bkgd['rms_med'])
                         out['win_big_locus'] = merged.meta.get('win_big_locus', float('nan'))
+                        if context:
+                            with stage('ext_context'):
+                                merged, ctx = screen_context(merged, segm_e, stars,
+                                                             data_sub, bad)
+                            out['ext_screen'].update(ctx)
         if windowed:
             with stage('windowed_size'):
                 merged['fwhm_win_pix'] = windowed_size(data_sub, bad, *_xy(merged).T)

@@ -63,7 +63,7 @@ def _log(msg):
 # ---------------------------------------------------------------------------
 
 def select_targets(vet_csv, *, verdicts, n_objects, merge_arcsec=0.5, filters=None,
-                   exclude_flags=('edge', 'multi')):
+                   exclude_flags=('edge', 'multi', 'fragment')):
     """Unique sky positions from roman-ext-vet's detections, brightest first.
 
     Each target is the brightest detection not yet claimed, and claims every
@@ -626,7 +626,7 @@ def build_parser():
     ap.add_argument('--verdicts', default=','.join(_DEFAULT_VERDICTS),
                     help='Keep targets whose detections all have one of these verdicts')
     ap.add_argument('--n-objects', type=int, default=100, help='Brightest N targets')
-    ap.add_argument('--exclude-flags', default='edge,multi',
+    ap.add_argument('--exclude-flags', default='edge,multi,fragment',
                     help='Ignore detections with these roman-phot ext_flag values')
     ap.add_argument('--target-filter', default=None,
                     help='Pick targets from detections in these filters only (e.g. F062)')
