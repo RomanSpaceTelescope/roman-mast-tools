@@ -29,6 +29,13 @@ Public surface
         Write one stitched mosaic as a plain (uncompressed by default)
         float32 FITS image with its celestial WCS.
 
+    select_coadd_tiles(groups, skycells=None, near=None, ...)
+    stitch_coadd_tiles(filenames, missions, bin=1, ...)
+    write_coadd_png(image, wcs, path, title='')
+        L3 visit coadds: pick skycell tiles from `DataResults.coadd_groups`,
+        paste them onto their shared sky grid (exact TAN WCS, optional
+        block-average), and render a north-up quick-look PNG.
+
 Both are also exposed as convenience methods `DataResults.to_fits()` and
 `DataResults.to_ds9()` in `roman_mast`, which do the stream + output in
 one call.
@@ -1329,7 +1336,8 @@ def write_coadd_png(image, wcs, path: str, *, title: str = '',
 
     North up, east left (flipped from the array when the grid runs the
     other way). Default stretch: asinh from the sigma-clipped sky - 1 sigma
-    to the 99.5th percentile of finite pixels. Block-averaged further if
+    to the 99.5th percentile of finite pixels (at most sky + 50 sigma).
+    Block-averaged further if
     needed to stay under `max_side` px (the stretch makes float64 copies).
     """
     from astropy.stats import sigma_clipped_stats
@@ -1349,7 +1357,9 @@ def write_coadd_png(image, wcs, path: str, *, title: str = '',
     if lo is None:
         lo = float(med - std)
     if hi is None:
-        hi = float(np.percentile(sample, 99.5))
+        # 99.5th percentile, but no higher than sky + 50 sigma: in sharp,
+        # star-rich fields the percentile lands on stars and the sky goes black.
+        hi = float(min(np.percentile(sample, 99.5), med + 50 * std))
         if hi <= lo:
             hi = float(med + 25 * std)
     _log(f"coadd PNG stretch: sky={med:.4g} rms={std:.4g} → "
@@ -1365,13 +1375,15 @@ def write_coadd_png(image, wcs, path: str, *, title: str = '',
     return path
 
 
-def coadd_title(group, info: dict) -> str:
-    """Two-line PNG title: what the coadd is, then what went into it."""
+def coadd_title(group, info: dict, tiles=None) -> str:
+    """Two-line PNG title: what the coadd is, then what went into it.
+    RA/Dec is the centre of `tiles` (the selection) if given."""
+    from roman_mast import _mean_radec
     head = (f"Program {group.program}  EP {group.execution_plan}  "
             f"pass {group.pass_}  seg {group.segment}  obs {group.observation}  "
             f"visit {group.visit}  {info.get('filter') or group.optical_element}"
             f"  — L3 visit coadd")
-    ra, dec = group.ra, group.dec
+    ra, dec = _mean_radec(tiles) if tiles else (group.ra, group.dec)
     when = str(info.get('time_first') or '')[:19]
     line2 = (f"{info['n_tiles']} skycell tile(s), {info['n_inputs']} L2 inputs"
              + (f", up to {info['max_exptime']:.0f} s" if info.get('max_exptime') else '')
@@ -2772,7 +2784,7 @@ def _run_coadd(args, res, selection):
                               compress=args.compress)
         if args.to in ('mosaic', 'png'):
             write_coadd_png(image, wcs, stem + '.png',
-                            title=coadd_title(g, info))
+                            title=coadd_title(g, info, sel_tiles))
         if args.to == 'ds9':
             coadd_to_ds9(image, wcs, ds9_target=args.ds9_target,
                          ds9_frame=args.ds9_frame)
