@@ -182,7 +182,7 @@ def _cache_path(pix):
     return f'{s[:4]}/sl_pix_{s}.bin'
 
 
-@functools.lru_cache(maxsize=256)
+@functools.lru_cache(maxsize=64)     # ~0.3 MB each; an exposure uses 15-30
 def _pixel(pix):
     """Parse one cache file: (ra, dec, nonzodi spectrum, day->packed index,
     zodi spectra per packed day), all on the cache wavelength grid."""
