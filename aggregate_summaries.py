@@ -32,7 +32,14 @@ SUM_COLS = ["n_sources", "n_point", "n_extended", "n_artifact",
             "n_bright_stars", "n_psf_stars", "n_locus_stars", "epsf_n_stars"]
 MEAN_COLS = ["bkg_level", "bkg_rms", "bkg_fit_median", "bkg_fit_mean",
              "snr_median", "zp_ab", "fwhm_psf", "locus_conc",
-             "epsf_fwhm", "epsf_ee50", "epsf_ee80", "epsf_ellip"]
+             "epsf_fwhm", "epsf_ee50", "epsf_ee80", "epsf_ellip",
+             # Zodi columns (added by roman_phot.predict_zodi_maps):
+             # per-SCA predicted + measured sky in MJy/sr and their ratio.
+             "zodi_mjysr", "bkg_fit_mjysr", "bkg_over_zodi",
+             # Exposure-level (same for every SCA in the exposure; mean is fine).
+             "pitch_deg", "roll_deg", "ra_deg", "dec_deg",
+             "ecl_lon_deg", "ecl_lat_deg", "gal_l_deg", "gal_b_deg",
+             "zodi_exp_mjysr", "bkg_over_zodi_exp", "zodi_extrap_frac"]
 MIN_COLS = ["snr_min"]
 MAX_COLS = ["snr_max"]
 
@@ -105,6 +112,20 @@ def load_all(root: Path, obs_prefix: str | None) -> pd.DataFrame:
         df = normalize_columns(df)          # <-- add this line
         for k, v in parse_metadata(f).items():
             df[k] = v
+        # Merge in exposure-level metadata (pitch/roll, ecl/gal, zodi) if
+        # roman-phot wrote one alongside the summary.
+        meta_path = f.with_name(f.name.replace("_summary.csv", "_metadata.csv"))
+        if meta_path.exists():
+            try:
+                meta_df = pd.read_csv(meta_path, skipinitialspace=True)
+            except Exception as e:  # noqa: BLE001
+                print(f"  ! Could not read {meta_path}: {e}", file=sys.stderr)
+            else:
+                if len(meta_df):
+                    for col_name, val in meta_df.iloc[0].items():
+                        # Don't clobber per-SCA columns of the same name.
+                        if col_name not in df.columns:
+                            df[col_name] = val
         frames.append(df)
     if not frames:
         return pd.DataFrame()

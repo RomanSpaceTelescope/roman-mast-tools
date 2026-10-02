@@ -20,12 +20,15 @@ Usage
     roman-zoo-force /data/phot/01062 --n-objects 100        # -> 01062/analysis/forced/
     roman-zoo-force /data/phot/01062 --verdicts transient   # look at the flagged ones
 
-    # Outputs (prefix = 5-digit program):
-    #   {prefix}_forced.csv              one row per target x covering exposure
-    #   {prefix}_forced_targets.csv      one row per target
-    #   {prefix}_forced_zoo_pNN.png      rows = targets, columns = exposures by filter
-    #   {exp_label}_forced_stamps.fits   per exposure, roman-zoo-stamps layout
-    #                                    (CATALOG + STAMPS, plus DQSTAMPS)
+    # Outputs (prefix = 5-digit program; exposures split by pointing cluster
+    # as in roman-zoo-align — control with --field-split-deg):
+    #   {prefix}_forced.csv                       one row per target x covering exposure
+    #   {prefix}_forced_targets.csv               one row per target
+    #   fieldNN/{prefix}_fieldNN_forced_zoo_pNN.png
+    #                                             rows = targets, columns = exposures
+    #   fieldNN/{exp_label}_forced_stamps.fits    per exposure, roman-zoo-stamps layout
+    #   fieldNN/diff/{filter}_{later}_minus_{earlier}.png
+    #                                             same-filter forced diffs (unless --no-diff)
 
 Needs the roman-phot catalogs (sky->pixel maps from the point sources) and,
 for target selection, roman-ext-vet's CSV. MAST access as for roman-phot.
@@ -347,8 +350,10 @@ def write_stamp_files(out_dir, exps, targets, tasks, results, stamp_hw):
     paths = []
     for i, parts in sorted(by_exp.items()):
         e = exps[i]
-        ids, sca, x, y, st, dq, flux, ferr, lin = [], [], [], [], [], [], [], [], []
+        local_pos, ids, sca, x, y, st, dq, flux, ferr, lin = \
+            [], [], [], [], [], [], [], [], [], []
         for s, idx, res in sorted(parts, key=lambda p: p[0]):
+            local_pos.append(np.asarray(idx, int))
             ids.append(targets['id'][idx])
             sca.append(np.full(len(idx), s, np.int32))
             x.append(res['x'])
@@ -359,8 +364,9 @@ def write_stamp_files(out_dir, exps, targets, tasks, results, stamp_hw):
             ferr.append([r['flux_err'] for r in res['rows']])
             lin.append(res['lin'])
         ids = np.concatenate(ids)
+        local_pos = np.concatenate(local_pos)
         order = np.argsort(ids)      # target order = brightness order
-        tid = ids[order] - 1
+        tid = local_pos[order]
         tbl = Table({'id': ids[order].astype(np.int32),
                      'ra': targets['ra'][tid], 'dec': targets['dec'][tid],
                      'mag_ab': targets['mag'][tid],
@@ -502,6 +508,84 @@ def plot_strips(tab, targets, exps, results, tasks, out_prefix, *, rows_per_page
 
 
 # ---------------------------------------------------------------------------
+# Fields and diffs
+# ---------------------------------------------------------------------------
+
+def cluster_fields(exps, split_deg):
+    """Cluster-id per exposure by pointing (great-circle); same policy as
+    roman-zoo-align: single-link, split beyond `split_deg`. Exposures missing
+    a pointing go in their own cluster."""
+    from roman_zoo_align import _cluster_fields
+    labels = [e.label for e in exps]
+    ras = [getattr(e, 'ra_deg', float('nan')) for e in exps]
+    decs = [getattr(e, 'dec_deg', float('nan')) for e in exps]
+    return _cluster_fields(labels, ras, decs, split_deg)
+
+
+def _tile_wcs_from_lin(lin_row, stamp_hw):
+    """Per-stamp WCS from a (crval1, crval2, cd11, cd12, cd21, cd22) row
+    stored in the forced-stamps CATALOG table."""
+    from roman_zoo_align import _tile_wcs
+    return _tile_wcs(*lin_row, stamp_hw=stamp_hw)
+
+
+def plot_diffs(exps, targets, tasks, results, out_dir, *, stamp_hw, tile_px=64,
+               register='sca'):
+    """Difference zoos per filter within one field: later minus earliest
+    (by exp_start). `exps`, `tasks` and `results` must already be
+    restricted to this field. Uses roman-zoo-align's `_render_diff_zoo`."""
+    from roman_zoo_align import _render_diff_zoo
+    # tiles[t][i] = per-target stamp from exposure i; wcses[t][i] = per-tile WCS.
+    exp_idx = sorted({i for i, _ in tasks})
+    pos = {i: k for k, i in enumerate(exp_idx)}
+    n_t, n_e = len(targets['id']), len(exp_idx)
+    tiles = [[None] * n_e for _ in range(n_t)]
+    wcses = [[None] * n_e for _ in range(n_t)]
+    scas = [[-1] * n_e for _ in range(n_t)]
+    for (i, s), idx in tasks.items():
+        res = results.get((i, s))
+        if res is None:
+            continue
+        c = pos[i]
+        for j, t in enumerate(idx):
+            tiles[t][c] = res['stamps'][j]
+            wcses[t][c] = _tile_wcs_from_lin(res['lin'][j], stamp_hw)
+            scas[t][c] = int(s)
+    # Reference catalog shape expected by _render_diff_zoo (needs 'ra','dec','mag_ab').
+    ref_cat = {'ra': targets['ra'], 'dec': targets['dec'], 'mag_ab': targets['mag']}
+    by_filter = {}
+    for i in exp_idx:
+        by_filter.setdefault(exps[i].filter, []).append(i)
+    paths = []
+    for filt, ids in by_filter.items():
+        if len(ids) < 2:
+            continue
+        ids = sorted(ids, key=lambda i: (exps[i].start or '~', exps[i].label))
+        base_i = ids[0]
+        base_col = pos[base_i]
+        base_tiles = [tiles[t][base_col] for t in range(n_t)]
+        base_wcses = [wcses[t][base_col] for t in range(n_t)]
+        base_scas_t = [scas[t][base_col] for t in range(n_t)]
+        for tgt_i in ids[1:]:
+            c = pos[tgt_i]
+            tgt_tiles = [tiles[t][c] for t in range(n_t)]
+            tgt_wcses = [wcses[t][c] for t in range(n_t)]
+            tgt_scas_t = [scas[t][c] for t in range(n_t)]
+            # Aspect-driven ncols as in roman-zoo-align (16:9).
+            ncols = max(1, int(np.ceil(np.sqrt(max(n_t, 1) * (16 / 9)))))
+            out_name = f'{filt}_{exps[tgt_i].label}_minus_{exps[base_i].label}.png'
+            path = os.path.join(out_dir, out_name)
+            title = f'{filt} — {exps[tgt_i].label} minus {exps[base_i].label} (forced)'
+            _render_diff_zoo(tgt_tiles, base_tiles, ref_cat, path,
+                             title=title, ncols=ncols, tile_px=tile_px,
+                             register=register,
+                             wcses_a=tgt_wcses, wcses_b=base_wcses,
+                             groups=list(zip(tgt_scas_t, base_scas_t)))
+            paths.append(path)
+    return paths
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -517,9 +601,14 @@ def find_exposures(paths, filters=None):
         if not os.path.exists(os.path.join(d, f'{label}_point_sources.csv')):
             continue
         e = vet_mod.Exposure(label=label, path=d, filter=m['filter'].upper())
-        meta = vet_mod._read(os.path.join(d, f'{label}_metadata.csv'), ['exp_start'])
+        meta = vet_mod._read(os.path.join(d, f'{label}_metadata.csv'),
+                             ['exp_start', 'ra_deg', 'dec_deg'])
         if meta is not None and len(meta['exp_start']):
             e.start = str(meta['exp_start'][0])
+        e.ra_deg = (float(meta['ra_deg'][0]) if meta is not None and 'ra_deg' in meta
+                    and len(meta['ra_deg']) else float('nan'))
+        e.dec_deg = (float(meta['dec_deg'][0]) if meta is not None and 'dec_deg' in meta
+                     and len(meta['dec_deg']) else float('nan'))
         exps.append(e)
     exps.sort(key=lambda e: (e.start or '~', e.label))
     return exps
@@ -565,6 +654,16 @@ def build_parser():
                    help='Default: PROGRAM_DIR/analysis/forced')
     o.add_argument('--rows-per-page', type=int, default=25)
     o.add_argument('--no-plot', action='store_true')
+    o.add_argument('--no-diff', action='store_true',
+                   help='Skip difference zoos of forced stamps.')
+    o.add_argument('--field-split-deg', type=float, default=0.35,
+                   help='Split exposures into separate fields when their '
+                        'pointings differ by more than this (default 0.35°, '
+                        'roughly WFI FOV; matches roman-zoo-align).')
+    o.add_argument('--diff-tile', type=int, default=64,
+                   help='Diff zoo tile pixel size after resampling.')
+    o.add_argument('--register', choices=('sca', 'tile', 'none'), default='sca',
+                   help='Diff registration policy (see roman-zoo-align).')
     ap.add_argument('--quiet', action='store_true')
     return ap
 
@@ -662,13 +761,51 @@ def main(argv=None):
         minlength=len(tt) + 1)[1:].astype(int)
     tt.write(os.path.join(out_dir, f'{name}_forced_targets.csv'), format='ascii.csv',
              overwrite=True)
-    stamp_paths = write_stamp_files(out_dir, exps, targets, tasks, results, args.stamp_hw)
+    # Split exposures (and hence tasks) by pointing cluster, same policy as
+    # roman-zoo-align: single-link on the sphere, split beyond --field-split-deg.
+    # Each field gets its own stamp files, strip plot, and diff zoos.
+    cluster_ids = cluster_fields(exps, args.field_split_deg)
+    n_fields = (max(cluster_ids) + 1) if cluster_ids else 0
+    _log(f'{len(exps)} exposures split into {n_fields} field(s) '
+         f'(split={args.field_split_deg}°)')
+    tasks_by_field = {}
+    for (i, s), idx in tasks.items():
+        tasks_by_field.setdefault(cluster_ids[i], {})[(i, s)] = idx
+    total_stamp_paths = 0
+    for cid in sorted(tasks_by_field):
+        f_tasks = tasks_by_field[cid]
+        field_tag = f'field{cid + 1:02d}'
+        field_dir = os.path.join(out_dir, field_tag)
+        os.makedirs(field_dir, exist_ok=True)
+        # Targets covered by at least one task in this field.
+        t_ids = sorted({int(t) for idx in f_tasks.values() for t in idx})
+        if not t_ids:
+            continue
+        sub_targets = {k: (v[t_ids] if hasattr(v, '__getitem__') else v)
+                       for k, v in targets.items()}
+        # Remap task target indices from global to field-local.
+        remap = {g: l for l, g in enumerate(t_ids)}
+        f_tasks_local = {k: np.array([remap[int(t)] for t in idx], int)
+                         for k, idx in f_tasks.items()}
+        stamp_paths = write_stamp_files(field_dir, exps, sub_targets, f_tasks_local,
+                                        results, args.stamp_hw)
+        total_stamp_paths += len(stamp_paths)
+        if not args.no_plot:
+            f_tab = tab[np.isin(np.asarray(tab['target_id']),
+                                np.asarray(sub_targets['id']))]
+            for p in plot_strips(f_tab, sub_targets, exps, results, f_tasks_local,
+                                 os.path.join(field_dir, f'{name}_{field_tag}'),
+                                 rows_per_page=args.rows_per_page):
+                _log(f'wrote {p}')
+        if not args.no_diff:
+            diff_dir = os.path.join(field_dir, 'diff')
+            os.makedirs(diff_dir, exist_ok=True)
+            for p in plot_diffs(exps, sub_targets, f_tasks_local, results, diff_dir,
+                                stamp_hw=args.stamp_hw, tile_px=args.diff_tile,
+                                register=args.register):
+                _log(f'wrote {p}')
     _log(f'wrote {name}_forced.csv, {name}_forced_targets.csv and '
-         f'{len(stamp_paths)} stamp file(s) to {out_dir}')
-    if not args.no_plot:
-        for p in plot_strips(tab, targets, exps, results, tasks, os.path.join(out_dir, name),
-                             rows_per_page=args.rows_per_page):
-            _log(f'wrote {p}')
+         f'{total_stamp_paths} stamp file(s) across {n_fields} field(s) in {out_dir}')
     return 0 if n_fail < len(results) else 1
 
 
