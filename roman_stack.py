@@ -21,8 +21,16 @@ For every input SCA whose footprint overlaps it:
    and bilinearly upsampled, which is exact for a rotation + shift and good
    to ~1e-3 px for Roman's distortion.
 2. Resample with normalized bilinear interpolation: A = interp(m·d),
-   B = interp(m), where m is 1 for clean pixels and 0 for any DQ flag or
-   non-finite value. A / B is the input's value there.
+   B = interp(m), where m is 0 for a bad-pixel DQ bit
+   (`roman_fits.STACK_BAD_BITS`: DO_NOT_USE, DEAD, HOT, WARM, missing
+   calibration) or a non-finite value, and 1 otherwise. A / B is the
+   input's value there. Output pixels with a JUMP_DET pixel among their
+   taps get A, B and C scaled by `roman_fits.STACK_JUMP_WEIGHT` (1e-10):
+   any exposure without the flag there wins, and where every exposure has
+   it (bright star cores are jump-flagged in nearly every exposure) the
+   flagged values are averaged instead of cut out. Static flags such as
+   GW_AFFECTED_DATA or PERSISTENCE, which a small dither can't move off
+   the same sky, are not masked.
 3. Optional registration: the resampled input is cross-correlated against
    the reference exposure on the same output SCA, and resampled again with
    the measured shift when the measurement is reliable. This absorbs WCS
@@ -182,7 +190,8 @@ class _Input:
     exp: Any
     sca: int
     data: np.ndarray        # float32, 0 where mask is 0
-    mask: np.ndarray        # float32 mask m: 1 clean, 0 flagged / non-finite
+    mask: np.ndarray        # float32 mask m: 1 usable, 0 bad / non-finite
+    jump: np.ndarray        # uint8, 1 where JUMP_DET (and not bad)
     var: np.ndarray         # float32 err², 0 where unknown
     weight: float           # scalar W
     gwcs: Any
@@ -193,7 +202,7 @@ class _Input:
 
 def _reduce_dm(dm, exp, sca, weight_mode, sip_degree):
     """Pull data / mask / variance / gwcs / header out of a streamed SCA."""
-    from roman_fits import _sca_header_from_sip, get_sip_wcs
+    from roman_fits import _sca_header_from_sip, get_sip_wcs, stack_dq_classes
 
     data = np.asarray(dm.data[...], dtype=np.float32)
     try:
@@ -204,23 +213,22 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree):
         err = np.asarray(dm.err[...], dtype=np.float32)
     except (AttributeError, KeyError):
         err = None
-    finite = np.isfinite(data)
-    # Any DQ bit drops the pixel. Unlike the same-SCA stack (which gives
-    # soft flags a quarter weight because every input sees the same bad
-    # pixel), a dither puts a detector defect on different sky in each
-    # exposure, so the others fill it. Quarter-weighting HOT/WARM pixels
-    # (~1 % of an SCA) left thousands of sharp spikes in a 5-exposure stack.
-    hard = (dq != 0) | ~finite
-    mask = np.where(hard, 0.0, 1.0).astype(np.float32)
-    data = np.where(hard, 0.0, data).astype(np.float32)
+    # Bad-pixel bits drop the pixel; a dither puts a detector defect on
+    # different sky in each exposure, so the others fill it. HOT/WARM must
+    # stay in that set: quarter-weighting them left thousands of sharp
+    # spikes in a 5-exposure stack. JUMP_DET pixels stay in the data and
+    # down-weight the output pixels they touch (`_resample`).
+    bad, jump = stack_dq_classes(dq, data)
+    mask = np.where(bad, 0.0, 1.0).astype(np.float32)
+    data = np.where(bad, 0.0, data).astype(np.float32)
     if err is not None:
-        var = np.where(hard | ~np.isfinite(err), 0.0, err * err).astype(np.float32)
+        var = np.where(bad | ~np.isfinite(err), 0.0, err * err).astype(np.float32)
     else:
         var = np.zeros_like(data)
 
     weight = 1.0
     if weight_mode == 'ivar' and err is not None:
-        clean = (dq == 0) & finite & np.isfinite(err) & (err > 0)
+        clean = ~bad & ~jump & np.isfinite(err) & (err > 0)
         if clean.any():
             med = float(np.median(var[clean][::7]))
             if med > 0:
@@ -230,8 +238,8 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree):
     # The SIP fitted at stream time is degree 4; refit for any other degree.
     sip = get_sip_wcs(dm) if sip_degree == 4 else None
     header = _sca_header_from_sip(dm, exp, sca, sip, sip_degree)
-    return _Input(exp=exp, sca=sca, data=data, mask=mask, var=var,
-                  weight=weight, gwcs=gw, header=header, center=_dm_center(dm))
+    return _Input(exp=exp, sca=sca, data=data, mask=mask,
+                  jump=jump.astype(np.uint8), var=var, weight=weight, gwcs=gw, header=header, center=_dm_center(dm))
 
 
 def _iter_inputs(exp, missions, *, scas, weight_mode, sip_degree,
@@ -391,7 +399,8 @@ def _crop_input(out: _Output, inp: _Input, margin: int) -> _Input:
     y1 = int(min(np.ceil(yi[inside].max()) + pad + 1, ny))
     sl = (slice(y0, y1), slice(x0, x1))
     return _Input(exp=inp.exp, sca=inp.sca, data=inp.data[sl].copy(),
-                  mask=inp.mask[sl].copy(), var=inp.var[sl].copy(),
+                  mask=inp.mask[sl].copy(), jump=inp.jump[sl].copy(),
+                  var=inp.var[sl].copy(),
                   weight=inp.weight, gwcs=inp.gwcs, header=None,
                   center=inp.center,
                   origin=(inp.origin[0] + x0, inp.origin[1] + y0))
@@ -401,15 +410,20 @@ def _resample(out: _Output, inp: _Input, shift=None, identity=False):
     """Resample `inp` onto `out`. Returns (ys, xs, A, B, C) or None.
 
     ys/xs are the slices of the output covered; A, B, C as in the module
-    docstring. `shift` (a `_Shift`) samples the input at output
-    (x, y) + shift(x, y). `identity` marks the reference exposure's own SCA
-    (no resampling).
+    docstring, already scaled by STACK_JUMP_WEIGHT where a tap is
+    jump-flagged (A / B is unchanged by that). `shift` (a `_Shift`) samples
+    the input at output (x, y) + shift(x, y). `identity` marks the reference
+    exposure's own SCA (no resampling).
     """
     from scipy.ndimage import map_coordinates
 
+    from roman_fits import STACK_JUMP_WEIGHT
+
     if identity:
         sl = slice(out.pad, out.pad + SCA_SIZE)
-        return sl, sl, inp.data * inp.mask, inp.mask.copy(), inp.var * inp.mask
+        f = np.where(inp.jump > 0, STACK_JUMP_WEIGHT, 1.0).astype(np.float32)
+        m = inp.mask * f
+        return sl, sl, inp.data * m, m, inp.var * m
 
     xi, yi = _coarse_map(out, inp, shift)
     ny, nx = inp.data.shape
@@ -433,15 +447,16 @@ def _resample(out: _Output, inp: _Input, shift=None, identity=False):
     del xin, yin
 
     def interp(arr):
-        return map_coordinates(arr, coords, order=1, mode='constant',
-                               cval=0.0, prefilter=False).astype(np.float32)
+        return map_coordinates(arr, coords, output=np.float32, order=1,
+                               mode='constant', cval=0.0, prefilter=False)
 
     B = interp(inp.mask)
     if not (B > 0).any():
         return None
     A = interp(inp.data * inp.mask)
     C = interp(inp.var * inp.mask)
-    return slice(y0, y1), slice(x0, x1), A, B, C
+    f = np.where(interp(inp.jump) > 0, STACK_JUMP_WEIGHT, 1.0).astype(np.float32)
+    return slice(y0, y1), slice(x0, x1), A * f, B * f, C * f
 
 
 def _phase_shift(ref, img, m):
