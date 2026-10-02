@@ -500,9 +500,9 @@ def add_logo(fig, x, y, height, *, ha='left', va='bottom', color='white'):
     x0 = x - {'left': 0.0, 'center': w / 2, 'right': w}[ha]
     y0 = y - {'bottom': 0.0, 'center': height / 2, 'top': height}[va]
     mask = logo_mask()
-    rgba = np.empty(mask.shape + (4,), dtype=np.float32)
-    rgba[..., :3] = to_rgb(color)
-    rgba[..., 3] = mask / 255.0
+    rgba = np.empty(mask.shape + (4,), dtype=np.uint8)
+    rgba[..., :3] = np.round(255 * np.asarray(to_rgb(color)))
+    rgba[..., 3] = mask
     ax = fig.add_axes([x0, y0, w, height], zorder=10)
     ax.imshow(rgba, aspect='auto', interpolation='antialiased')
     ax.set_axis_off()
