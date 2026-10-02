@@ -280,12 +280,15 @@ def _interleave(t, rows, n_max):
 
 def _epsf_stars(stamps, weights, t, rows):
     from photutils.psf import EPSFStar, EPSFStars
+    # id_label: EPSFBuilder names the stars it drops by it (and crashes on
+    # None when one fails to fit).
     out = []
     for i in rows:
         xc = float(t['x'][i] - t['x0'][i])
         yc = float(t['y'][i] - t['y0'][i])
         out.append(EPSFStar(np.asarray(stamps[i], float), weights=np.asarray(weights[i], float),
-                            cutout_center=(xc, yc), origin=(int(t['x0'][i]), int(t['y0'][i]))))
+                            cutout_center=(xc, yc), origin=(int(t['x0'][i]), int(t['y0'][i])),
+                            id_label=int(i) + 1))
     return EPSFStars(out)
 
 
