@@ -28,9 +28,14 @@ For every input SCA whose footprint overlaps it:
    taps get A, B and C scaled by `roman_fits.STACK_JUMP_WEIGHT` (1e-10):
    any exposure without the flag there wins, and where every exposure has
    it (bright star cores are jump-flagged in nearly every exposure) the
-   flagged values are averaged instead of cut out. Static flags such as
-   GW_AFFECTED_DATA or PERSISTENCE, which a small dither can't move off
-   the same sky, are not masked.
+   flagged values are averaged instead of cut out. The guide-window box
+   (`roman_fits.guide_window_box`: DO_NOT_USE inside the GW_AFFECTED_DATA
+   band, plus 2 px for its off-by-one flags) is scaled by
+   `roman_fits.STACK_GW_BOX_WEIGHT` (1e-14) the same way, so it loses even
+   to jumps, and where no other exposure covers it (same-pointing repeats)
+   its own values are used as they are instead of leaving a hole. Static
+   flags such as GW_AFFECTED_DATA or PERSISTENCE, which a small dither
+   can't move off the same sky, are not masked.
 3. Optional registration: the resampled input is cross-correlated against
    the reference exposure on the same output SCA, and resampled again with
    the measured shift when the measurement is reliable. This absorbs WCS
@@ -42,7 +47,9 @@ For every input SCA whose footprint overlaps it:
 
 Output per SCA: SCI (primary) = Σ W·A / Σ W·B, ERR = sqrt(Σ W²·B·C) / Σ W·B
 with C = interp(m·err²), DQ = DO_NOT_USE where nothing contributed (SCI is
-NaN there), NEXP = number of exposures covering the pixel. ERR ignores the
+NaN there), DO_NOT_USE + GW_AFFECTED_DATA where only guide-window-box
+values did, JUMP_DET where only jump-flagged values did, NEXP = number of
+exposures covering the pixel. ERR ignores the
 correlated noise bilinear resampling introduces.
 """
 
@@ -68,6 +75,13 @@ SCA_SIZE = 4088
 # into a worst-case image shift.
 FIELD_RADIUS_ARCSEC = 1800.0
 _DO_NOT_USE = 1
+# _Input.tie codes, and the bits of a resampled pair's K map / _Output.kinds:
+# what went into an output pixel (for its DQ).
+_TIE_JUMP = 1
+_TIE_GW_BOX = 2
+_KIND_CLEAN = 1
+_KIND_JUMP = 2
+_KIND_GW_BOX = 4
 _COARSE_STEP = 32          # pixel spacing of the gwcs evaluation grid
 
 
@@ -191,7 +205,7 @@ class _Input:
     sca: int
     data: np.ndarray        # float32, 0 where mask is 0
     mask: np.ndarray        # float32 mask m: 1 usable, 0 bad / non-finite
-    jump: np.ndarray        # uint8, 1 where JUMP_DET (and not bad)
+    tie: np.ndarray         # uint8: _TIE_JUMP / _TIE_GW_BOX (and not bad)
     var: np.ndarray         # float32 err², 0 where unknown
     weight: float           # scalar W
     gwcs: Any
@@ -218,7 +232,7 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree):
     # stay in that set: quarter-weighting them left thousands of sharp
     # spikes in a 5-exposure stack. JUMP_DET pixels stay in the data and
     # down-weight the output pixels they touch (`_resample`).
-    bad, jump = stack_dq_classes(dq, data)
+    bad, jump, gw_box = stack_dq_classes(dq, data)
     mask = np.where(bad, 0.0, 1.0).astype(np.float32)
     data = np.where(bad, 0.0, data).astype(np.float32)
     if err is not None:
@@ -228,7 +242,7 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree):
 
     weight = 1.0
     if weight_mode == 'ivar' and err is not None:
-        clean = ~bad & ~jump & np.isfinite(err) & (err > 0)
+        clean = ~bad & ~jump & ~gw_box & np.isfinite(err) & (err > 0)
         if clean.any():
             med = float(np.median(var[clean][::7]))
             if med > 0:
@@ -239,7 +253,9 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree):
     sip = get_sip_wcs(dm) if sip_degree == 4 else None
     header = _sca_header_from_sip(dm, exp, sca, sip, sip_degree)
     return _Input(exp=exp, sca=sca, data=data, mask=mask,
-                  jump=jump.astype(np.uint8), var=var, weight=weight, gwcs=gw, header=header, center=_dm_center(dm))
+                  tie=(jump * _TIE_JUMP + gw_box * _TIE_GW_BOX).astype(np.uint8),
+                  var=var, weight=weight, gwcs=gw, header=header,
+                  center=_dm_center(dm))
 
 
 def _iter_inputs(exp, missions, *, scas, weight_mode, sip_degree,
@@ -313,6 +329,7 @@ class _Output:
         self.sum_w = mm('sum_w', np.float32)
         self.sum_w2v = mm('sum_w2v', np.float32)
         self.nexp = mm('nexp', np.int16)
+        self.kinds = mm('kinds', np.uint8)   # OR of _KIND_* per pixel
         # The reference exposure on this grid: what members register to.
         self.ref = mm('ref', np.float32)
         self.ref[...] = np.nan
@@ -399,31 +416,53 @@ def _crop_input(out: _Output, inp: _Input, margin: int) -> _Input:
     y1 = int(min(np.ceil(yi[inside].max()) + pad + 1, ny))
     sl = (slice(y0, y1), slice(x0, x1))
     return _Input(exp=inp.exp, sca=inp.sca, data=inp.data[sl].copy(),
-                  mask=inp.mask[sl].copy(), jump=inp.jump[sl].copy(),
+                  mask=inp.mask[sl].copy(), tie=inp.tie[sl].copy(),
                   var=inp.var[sl].copy(),
                   weight=inp.weight, gwcs=inp.gwcs, header=None,
                   center=inp.center,
                   origin=(inp.origin[0] + x0, inp.origin[1] + y0))
 
 
+def _tie_factor(B, jump, gw_box):
+    """Weight factor and _KIND_* map for output pixels whose taps touch a
+    jump-flagged (`jump`) or guide-window-box (`gw_box`) input pixel."""
+    from roman_fits import STACK_GW_BOX_WEIGHT, STACK_JUMP_WEIGHT
+
+    f = np.ones(B.shape, dtype=np.float32)
+    kind = np.full(B.shape, _KIND_CLEAN, dtype=np.uint8)
+    if jump is not None:
+        f[jump] = STACK_JUMP_WEIGHT
+        kind[jump] = _KIND_JUMP
+    if gw_box is not None:
+        f[gw_box] = STACK_GW_BOX_WEIGHT
+        kind[gw_box] = _KIND_GW_BOX
+    kind[B <= 0] = 0
+    return f, kind
+
+
 def _resample(out: _Output, inp: _Input, shift=None, identity=False):
-    """Resample `inp` onto `out`. Returns (ys, xs, A, B, C) or None.
+    """Resample `inp` onto `out`. Returns (ys, xs, A, B, C, K) or None.
 
     ys/xs are the slices of the output covered; A, B, C as in the module
     docstring, already scaled by STACK_JUMP_WEIGHT where a tap is
-    jump-flagged (A / B is unchanged by that). `shift` (a `_Shift`) samples
-    the input at output (x, y) + shift(x, y). `identity` marks the reference
-    exposure's own SCA (no resampling).
+    jump-flagged and STACK_GW_BOX_WEIGHT where one is in the guide-window
+    box (A / B is unchanged by that); K is the _KIND_* of each output pixel
+    (0 where B is 0). `shift` (a `_Shift`) samples the input at output
+    (x, y) + shift(x, y). `identity` marks the reference exposure's own SCA
+    (no resampling).
     """
     from scipy.ndimage import map_coordinates
 
-    from roman_fits import STACK_JUMP_WEIGHT
+    has_jump = bool((inp.tie & _TIE_JUMP).any())
+    has_box = bool((inp.tie & _TIE_GW_BOX).any())
 
     if identity:
         sl = slice(out.pad, out.pad + SCA_SIZE)
-        f = np.where(inp.jump > 0, STACK_JUMP_WEIGHT, 1.0).astype(np.float32)
+        f, K = _tie_factor(
+            inp.mask, (inp.tie & _TIE_JUMP) > 0 if has_jump else None,
+            (inp.tie & _TIE_GW_BOX) > 0 if has_box else None)
         m = inp.mask * f
-        return sl, sl, inp.data * m, m, inp.var * m
+        return sl, sl, inp.data * m, m, inp.var * m, K
 
     xi, yi = _coarse_map(out, inp, shift)
     ny, nx = inp.data.shape
@@ -450,13 +489,17 @@ def _resample(out: _Output, inp: _Input, shift=None, identity=False):
         return map_coordinates(arr, coords, output=np.float32, order=1,
                                mode='constant', cval=0.0, prefilter=False)
 
+    def touches(code):
+        return interp(((inp.tie & code) > 0).astype(np.float32)) > 0
+
     B = interp(inp.mask)
     if not (B > 0).any():
         return None
     A = interp(inp.data * inp.mask)
     C = interp(inp.var * inp.mask)
-    f = np.where(interp(inp.jump) > 0, STACK_JUMP_WEIGHT, 1.0).astype(np.float32)
-    return slice(y0, y1), slice(x0, x1), A * f, B * f, C * f
+    f, K = _tie_factor(B, touches(_TIE_JUMP) if has_jump else None,
+                       touches(_TIE_GW_BOX) if has_box else None)
+    return slice(y0, y1), slice(x0, x1), A * f, B * f, C * f, K
 
 
 def _phase_shift(ref, img, m):
@@ -569,15 +612,16 @@ def _measure_shift(ref: np.ndarray, img: np.ndarray, *, min_size=256,
 
 
 def _accumulate(out: _Output, res, weight: float):
-    ys, xs, A, B, C = res
+    ys, xs, A, B, C, K = res
     out.sum_wd[ys, xs] += weight * A
     out.sum_w[ys, xs] += weight * B
     out.sum_w2v[ys, xs] += (weight * weight) * B * C
     out.nexp[ys, xs] += (B > 0).astype(np.int16)
+    out.kinds[ys, xs] |= K
 
 
 def _value(res) -> np.ndarray:
-    _, _, A, B, _ = res
+    A, B = res[2], res[3]
     with np.errstate(divide='ignore', invalid='ignore'):
         return np.where(B > 0.5, A / B, np.nan).astype(np.float32)
 
@@ -685,7 +729,7 @@ def stack_exposures_reproject(
     Returns {'written': [paths], 'alignment': [rows], 'members': [rows]}.
     """
     import time
-    from roman_fits import _write_hdulist
+    from roman_fits import GW_AFFECTED_DATA, STACK_JUMP_BITS, _write_hdulist
 
     t_start = time.perf_counter()
     exposures = list(exposures)
@@ -807,7 +851,15 @@ def stack_exposures_reproject(
                                np.nan).astype(np.float32)
                 err = np.where(covered, np.sqrt(np.asarray(out.sum_w2v)) / sum_w,
                                np.nan).astype(np.float32)
-            dq = np.where(covered, 0, _DO_NOT_USE).astype(np.uint32)
+            kinds = np.asarray(out.kinds)
+            dq = np.where(
+                ~covered, _DO_NOT_USE,
+                np.where((kinds & _KIND_CLEAN) > 0, 0,
+                         np.where((kinds & _KIND_JUMP) > 0, STACK_JUMP_BITS,
+                                  np.where((kinds & _KIND_GW_BOX) > 0,
+                                           _DO_NOT_USE | GW_AFFECTED_DATA,
+                                           0)))).astype(np.uint32)
+            del kinds
             nexp = np.asarray(out.nexp, dtype=np.int16)
             hdr = out.header.copy()
             hdr['NCOMBINE'] = (len(exposures), 'Exposures in the stack')

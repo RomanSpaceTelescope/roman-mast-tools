@@ -432,20 +432,76 @@ STACK_JUMP_BITS = 4   # JUMP_DET
 # for float32 accumulators.
 STACK_JUMP_WEIGHT = 1e-10
 
+# The guide-window box: the 16×16 guide-star window inside the
+# GW_AFFECTED_DATA band, read out separately, so the rate image holds ~0
+# there and L2 flags it DO_NOT_USE. It sits on the same detector pixels in
+# every exposure of a visit (1084: all 48 exposures, 4 dither positions),
+# so a same-pointing stack has nothing to fill it with, and interpolating
+# a 16-px hole smeared sky into it diagonally. The flags are also off by
+# one pixel from the zeroed pixels (1084 EP2, 7 SCAs: 16×15 flagged vs
+# 16×16 zeroed, shifted ±1 px in x or y, direction varies by SCA), which
+# left a row and a column of unflagged zeros at its edge.
+#
+# So the box (GW_AFFECTED_DATA + DO_NOT_USE and no other bad bit, ≥ 64
+# connected pixels), grown by STACK_GW_BOX_GROW px, is a last resort, like
+# jumps but below them: any other exposure covering that sky wins, and
+# where none does the L2 values go in as they are, never interpolated or
+# cut out. The output DQ marks those pixels DO_NOT_USE + GW_AFFECTED_DATA.
+GW_AFFECTED_DATA = 16
+STACK_GW_BOX_GROW = 2
+STACK_GW_BOX_MIN_PX = 64
+# 1e-4 of a jump, so a jump-flagged star core in another exposure still
+# wins; f² = 1e-28 keeps the reprojected stack's float32 variance sums
+# (W² · B · C) well above underflow.
+STACK_GW_BOX_WEIGHT = 1e-14
+
+
+def guide_window_box(dq):
+    """Boolean mask of the guide-window box(es) in one SCA's DQ array, grown
+    by STACK_GW_BOX_GROW px (see the comment above STACK_GW_BOX_WEIGHT)."""
+    dq = np.asarray(dq).astype(np.uint32, copy=False)
+    both = np.uint32(1 | GW_AFFECTED_DATA)
+    core = ((dq & both) == both) & (
+        (dq & np.uint32(STACK_BAD_BITS & ~1)) == 0)
+    box = np.zeros(dq.shape, dtype=bool)
+    if not core.any():
+        return box
+    from scipy import ndimage
+    lab, _ = ndimage.label(core)
+    g = STACK_GW_BOX_GROW
+    ny, nx = dq.shape
+    for k, sl in enumerate(ndimage.find_objects(lab), start=1):
+        if sl is None or np.count_nonzero(lab[sl] == k) < STACK_GW_BOX_MIN_PX:
+            continue
+        box[max(sl[0].start - g, 0):min(sl[0].stop + g, ny),
+            max(sl[1].start - g, 0):min(sl[1].stop + g, nx)] = True
+    return box
+
 
 def stack_dq_classes(dq, data):
-    """(bad, jump) boolean masks for one input of a stack.
+    """(bad, jump, gw_box) boolean masks for one input of a stack.
 
     `bad`: a STACK_BAD_BITS bit or non-finite data (zero weight).
     `jump`: a STACK_JUMP_BITS bit and not bad (STACK_JUMP_WEIGHT).
+    `gw_box`: inside the grown guide-window box, finite and no bad bit other
+    than DO_NOT_USE (STACK_GW_BOX_WEIGHT); never bad or jump.
     """
     bad = ~np.isfinite(data)
     if dq is None:
-        return bad, np.zeros_like(bad)
+        return bad, np.zeros_like(bad), np.zeros_like(bad)
     dq = np.asarray(dq).astype(np.uint32, copy=False)
+    box = guide_window_box(dq) & ~bad & (
+        (dq & np.uint32(STACK_BAD_BITS & ~1)) == 0)
     bad |= (dq & np.uint32(STACK_BAD_BITS)) != 0
-    jump = ((dq & np.uint32(STACK_JUMP_BITS)) != 0) & ~bad
-    return bad, jump
+    bad &= ~box
+    jump = ((dq & np.uint32(STACK_JUMP_BITS)) != 0) & ~bad & ~box
+    return bad, jump, box
+
+
+# What went into a stacked pixel (bit field, per pixel), for the output DQ.
+_KIND_CLEAN = 1
+_KIND_JUMP = 2
+_KIND_GW_BOX = 4
 
 
 def stack_exposures_same_sca(
@@ -471,16 +527,20 @@ def stack_exposures_same_sca(
       - 'ivar'   : weight = 1 / err² where err > 0; else 0.
                    Falls back to 'uniform' for any SCA whose `err` is missing.
       - 'uniform': weight = 1. Combine = plain mean.
-    Either way, STACK_BAD_BITS pixels get weight 0 and JUMP_DET pixels
-    STACK_JUMP_WEIGHT × the weight (see `stack_dq_classes`); other DQ bits
+    Either way, STACK_BAD_BITS pixels get weight 0, JUMP_DET pixels
+    STACK_JUMP_WEIGHT × the weight and the guide-window box
+    STACK_GW_BOX_WEIGHT × the weight (see `stack_dq_classes`); other DQ bits
     don't change the weight. Pixels with weight 0 in every exposure are
-    interpolated from their neighbours (`interpolate`).
+    interpolated from their neighbours (`interpolate`). The guide-window
+    box is never interpolated: with no other exposure there, its own
+    values are used as they are.
 
     Returns {sca: carrier_dm} where carrier_dm is the first contributing
     exposure's DataModel with `.data` replaced by the stacked image and
     `.dq` replaced by 0 where the stack has a value, JUMP_DET where only
-    jump-flagged values went in, else the bitwise OR of all contributors'
-    DQ. SIP WCS header on the carrier is left intact (taken from the first
+    jump-flagged values went in, DO_NOT_USE + GW_AFFECTED_DATA where only
+    guide-window-box values went in, else the bitwise OR of all
+    contributors' DQ. SIP WCS header on the carrier is left intact (taken from the first
     exposure) so downstream sinks (`to_fits_files`, `to_ds9`) consume it
     unchanged.
     """
@@ -498,7 +558,7 @@ def stack_exposures_same_sca(
     sum_wd: dict = {}         # Σ w·data           (float64)
     sum_w: dict = {}          # Σ w                (float64)
     n_contrib: dict = {}      # count of exposures that contributed per SCA
-    n_clean: dict = {}        # per-pixel count of unflagged exposures (int16)
+    kinds: dict = {}          # per-pixel OR of _KIND_* that went in (uint8)
     dq_or: dict = {}          # bitwise-OR of input DQs (int32), for provenance
     carrier: dict = {}        # first contributing dm per SCA (kept until end)
 
@@ -523,11 +583,12 @@ def stack_exposures_same_sca(
                     dq = np.asarray(dm.dq[...])
                 except (AttributeError, KeyError):
                     dq = np.zeros_like(data, dtype=np.int32)
-                # STACK_BAD_BITS → weight 0, JUMP_DET → STACK_JUMP_WEIGHT
-                # (any unflagged exposure wins; if every exposure is
-                # jump-flagged, their values are averaged). Every other bit
-                # (GW_AFFECTED_DATA, PERSISTENCE, …) is a normal pixel.
-                bad, jump = stack_dq_classes(dq, data)
+                # STACK_BAD_BITS → weight 0, JUMP_DET → STACK_JUMP_WEIGHT,
+                # guide-window box → STACK_GW_BOX_WEIGHT (any unflagged
+                # exposure wins; if every exposure is flagged, their values
+                # are averaged). Every other bit (GW_AFFECTED_DATA outside
+                # the box, PERSISTENCE, …) is a normal pixel.
+                bad, jump, gw_box = stack_dq_classes(dq, data)
                 good = ~bad
 
                 w = None
@@ -541,13 +602,15 @@ def stack_exposures_same_sca(
                         w = None
                 if w is None:
                     w = np.ones_like(data)
-                w = np.where(bad, 0.0, np.where(jump, w * STACK_JUMP_WEIGHT, w))
+                w = np.where(bad, 0.0, np.where(
+                    jump, w * STACK_JUMP_WEIGHT,
+                    np.where(gw_box, w * STACK_GW_BOX_WEIGHT, w)))
 
                 if sca not in sum_wd:
                     sum_wd[sca] = np.zeros_like(data, dtype=np.float64)
                     sum_w[sca] = np.zeros_like(data, dtype=np.float64)
                     n_contrib[sca] = 0
-                    n_clean[sca] = np.zeros(data.shape, dtype=np.int16)
+                    kinds[sca] = np.zeros(data.shape, dtype=np.uint8)
                     dq_or[sca] = np.zeros_like(dq, dtype=np.int32)
                     # Keep this exposure's dm as the WCS/header carrier.
                     # We detach it from dm_dict so close_streams below won't
@@ -564,10 +627,12 @@ def stack_exposures_same_sca(
                 sum_wd[sca] += w * clean_data
                 sum_w[sca] += w
                 n_contrib[sca] += 1
-                # Per-pixel tally of exposures that are neither bad nor
-                # jump-flagged; 0 marks pixels the stack took from jump-flagged
-                # values only (they keep JUMP_DET in the output DQ).
-                n_clean[sca] += (good & ~jump).astype(np.int16)
+                # Which kinds of value went into each pixel, for the
+                # output DQ (pixels built from fallback values only).
+                k = kinds[sca]
+                k[good & ~jump & ~gw_box] |= _KIND_CLEAN
+                k[jump] |= _KIND_JUMP
+                k[gw_box] |= _KIND_GW_BOX
                 dq_or[sca] |= dq.astype(np.int32)
         finally:
             close_streams(dm_dict)
@@ -583,7 +648,8 @@ def stack_exposures_same_sca(
         # non-finite) in every exposure. Before, any DQ bit in every exposure
         # counted, which filled the 47-column GW_AFFECTED_DATA band (static,
         # so flagged in every exposure of a same-pointing stack) from its
-        # edges.
+        # edges. The guide-window box always contributes (at
+        # STACK_GW_BOX_WEIGHT), so it is never interpolated either.
         bad = sum_w[sca] <= 0
         n_bad = int(np.sum(bad))
         if interpolate and n_bad:
@@ -611,14 +677,17 @@ def stack_exposures_same_sca(
             frac = n_bad / data.size
             _log(f"  SCA {sca:02d}: {n_bad:,} / {data.size:,} pixels "
                  f"({frac*100:.2f}%) flagged bad → NaN (interpolate=False)")
-        # Final DQ: 0 where some exposure was neither bad nor jump-flagged
-        # (n_clean > 0) or where interpolation filled the pixel; JUMP_DET
-        # where only jump-flagged values went in; the OR of the input DQ
+        # Final DQ: 0 where some clean value went in or where interpolation
+        # filled the pixel; JUMP_DET where only jump-flagged values went in;
+        # DO_NOT_USE + GW_AFFECTED_DATA where only guide-window-box values
+        # did (they are in the image as they are); the OR of the input DQ
         # bits where the pixel is still NaN.
+        k = kinds[sca]
         dq_final = np.where(
-            n_clean[sca] > 0, 0,
-            np.where(~bad, STACK_JUMP_BITS,
-                     np.where(np.isfinite(data), 0, dq_or[sca]))
+            (k & _KIND_CLEAN) > 0, 0,
+            np.where((k & _KIND_JUMP) > 0, STACK_JUMP_BITS,
+                     np.where((k & _KIND_GW_BOX) > 0, 1 | GW_AFFECTED_DATA,
+                              np.where(np.isfinite(data), 0, dq_or[sca])))
         ).astype(np.int32)
 
         dm = carrier[sca]
@@ -3121,8 +3190,11 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
                         "= plain mean. Both drop bad-pixel DQ bits (DO_NOT_USE, "
                         "DEAD, HOT, WARM, missing calibration) and use "
                         "JUMP_DET pixels only where no exposure without the "
-                        "flag covers the spot (bright star cores); other bits "
-                        "(GW_AFFECTED_DATA, PERSISTENCE, …) are kept.")
+                        "flag covers the spot (bright star cores); the "
+                        "guide-window box is used as it is only where nothing "
+                        "else covers it (DQ DO_NOT_USE + GW_AFFECTED_DATA); "
+                        "other bits (GW_AFFECTED_DATA, PERSISTENCE, …) are "
+                        "kept.")
     p.add_argument('--group-by', metavar='FIELDS',
                    help='Comma-separated field(s) to partition the matched '
                         'exposures into independent stack groups. Each group '
@@ -3146,8 +3218,9 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
                         'bit, e.g. DO_NOT_USE, DEAD, HOT or WARM, in every '
                         'exposure); leave them as NaN instead. Other DQ bits '
                         '(GW_AFFECTED_DATA, PERSISTENCE, …) count as good '
-                        'pixels and JUMP_DET only loses to unflagged '
-                        'exposures, so these are isolated pixels.')
+                        'pixels, and JUMP_DET and the guide-window box only '
+                        'lose to unflagged exposures, so these are isolated '
+                        'pixels.')
     p.add_argument('--stack-reproject', choices=['auto', 'always', 'never'],
                    default='auto',
                    help="How --stack combines a group. 'auto' (default): "
