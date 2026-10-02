@@ -805,8 +805,10 @@ roman-color --sca 3 --program 1047 --pass 1 \
     --red   filter=F184,exposure=2
 
 # Or by observation number, still inheriting the global program/pass.
-# --save-png also writes rgb_sca07.png into --out-dir (give it a path to
-# choose the name). DS9 is optional: without it you still get the PNG.
+# --save-png also writes a PNG named after what is in it, here
+# p01047_ep01_pass001_seg001_obs012-005-009_v001_exp0002_f087-f129-f184_rgb_sca07.png
+# (give it a path to choose the name). DS9 is optional: without it you
+# still get the PNG.
 roman-color --sca 7 --program 1047 --pass 1 --save-png \
     --blue  observation=12,exposure=2 \
     --green observation=5,exposure=2 \
@@ -842,7 +844,7 @@ roman-color --mosaic --program 1047 --pass 1 --workers 8 \
     --red   filter=F184,exposure=2
 
 # --mosaic --from-cache re-uses the 54 aligned FITS without re-streaming.
-# --save-png writes rgb_mosaic.png (focal-plane layout) next to them.
+# --save-png writes ..._f087-f129-f184_rgb_mosaic.png (focal-plane layout).
 roman-color --mosaic --program 1047 --pass 1 --from-cache --save-png \
     --blue  filter=F087,exposure=2 \
     --green filter=F129,exposure=2 \
@@ -887,8 +889,9 @@ roman-color --mosaic --program 1047 --pass 1 --from-cache --save-png \
    `limits = [median − 1σ, median + gain·σ]` where
    `gain = {blue: 30, green: 25, red: 20}` — F184 gets pushed harder to
    compensate for its lower throughput and keep the composite from
-   going blue-dominated. With no PATH the file is `rgb_sca{NN}.png` in
-   `--out-dir`; a relative PATH goes under `--out-dir`.
+   going blue-dominated. With no PATH the name is built from the three
+   channels (see "PNG file names" below), ending in `_rgb_sca{NN}.png`;
+   a relative PATH goes under `--out-dir`.
 10. **Push to DS9 via pyds9** (skipped with `--no-ds9`). `frame new rgb`,
     then for each channel pipes the in-memory FITS bytes to
     `rgb channel <c>` + `fits` and sets the same asinh limits. If DS9 is
@@ -927,7 +930,7 @@ time.
 
 `--save-png [PATH]` renders the same three-channel stretch to a PNG with
 matplotlib before the DS9 push, so it works with or without DS9 (default
-name `rgb_mosaic.png` in `--out-dir`). By default the 18 SCAs are tiled
+name ending in `_rgb_mosaic.png`, see "PNG file names" below). By default the 18 SCAs are tiled
 in the fixed WFI focal-plane layout (`roman_phot._WFI_SCA_LAYOUT`) with
 no reprojection, so the frame is the physical detector footprint:
 compact, and the same orientation every run. Add `--png-wcs` to instead
@@ -937,6 +940,32 @@ and pads the frame with the blank corners that come from the roll angle.
 `--no-ds9` skips step 6; if DS9 turns out to be unavailable after
 `--save-png` / `--save-fits` were written, the run warns and exits
 cleanly instead of failing.
+
+### PNG file names
+
+`--save-png` with no PATH names the file after what went into it, so
+runs on different exposures or filters no longer overwrite each other.
+The name is built from the exposures actually used, after the MAST
+query, in this order:
+
+| part | what it means |
+|------|---------------|
+| `p01043` | program |
+| `ep01` | execution plan |
+| `pass001` | pass |
+| `seg001` | segment |
+| `obs001-003-008` | observation |
+| `v001` | visit |
+| `exp0004` | exposure number (`0001+0002` when a channel stacks several, `stack` for `--*-stack`) |
+| `f062-f129-f213` | filters, always blue-green-red |
+| `rgb_mosaic` / `rgb_sca07` | `--mosaic` / `--sca 7` |
+
+A part is written once when all three channels share it, and as its
+blue-green-red values joined by `-` when they differ (above: three
+observations, one per filter). With `--from-cache` only observation,
+exposure and filter are known (from the cached FITS names), so the name
+is shorter. Without `--out-dir` the PNG goes in the program folder when
+the three channels share a program, else next to the aligned FITS.
 
 `--mosaic --from-cache` reloads the 54 FITS from `--out-dir` and jumps
 straight to step 5 — fastest way to iterate on the stretch after the
