@@ -32,6 +32,20 @@ Usage
 
 Only merge exposures whose WCS is good: offsets larger than the match
 radius split one source into several. The exposures table shows this.
+
+Live catalog (built while roman-phot runs)
+------------------------------------------
+    roman-phot ... --live-catalog --seed-catalog live
+    roman-catalog /data/phot/01062 --live /data/phot/01062/live_catalog   # replay
+
+`roman-phot --live-catalog` adds each exposure to {program}/live_catalog/
+as soon as its catalogs are written (update_live_catalog: running sums,
+same matching, about a second per exposure), so the program catalog is
+always current. With `--seed-catalog live`, every exposure after the first
+also gets forced aperture photometry at all live-catalog positions on its
+SCAs ({exp_label}_forced.csv), and the live catalog keeps per-filter means
+of those forced fluxes ({filter}_forced_flux, ...) next to the blind ones.
+roman-catalog stays the full, final merge (per-exposure columns, Gaia).
 """
 
 import argparse
@@ -246,28 +260,39 @@ def match_detections(xyz, exp, radius_arcsec, order=None):
     takes at most one detection per exposure, the closest; the others and
     anything farther than `radius_arcsec` start new sources.
     """
-    from scipy.spatial import cKDTree
     src = np.full(len(xyz), -1, np.int64)
     sums = np.zeros((0, 3))
-    r = _chord(radius_arcsec)
     if order is None:
         order = np.argsort(-np.bincount(exp), kind='stable')
     for e in order:
         idx = np.flatnonzero(exp == e)
         if len(idx) == 0:
             continue
-        if len(sums):
-            centers = sums / np.linalg.norm(sums, axis=1)[:, None]
-            d, j = cKDTree(centers).query(xyz[idx], k=1, distance_upper_bound=r)
-            hit = np.isfinite(d)
-            srt = np.argsort(d[hit], kind='stable')
-            cand, cj = idx[hit][srt], j[hit][srt]
-            _, first = np.unique(cj, return_index=True)
-            src[cand[first]] = cj[first]
-        new = idx[src[idx] < 0]
-        src[new] = np.arange(len(sums), len(sums) + len(new))
-        sums = np.vstack([sums, np.zeros((len(new), 3))])
+        src[idx] = match_exposure(sums, xyz[idx], radius_arcsec)
+        sums = np.vstack([sums, np.zeros((int(src[idx].max()) + 1 - len(sums), 3))])
         sums[src[idx]] += xyz[idx]      # one detection per source per exposure
+    return src
+
+
+def match_exposure(sums, xyz, radius_arcsec):
+    """Source index for each detection of ONE exposure.
+
+    `sums` holds the summed unit vectors of the sources found so far (their
+    mean positions). Each source takes at most the closest detection within
+    `radius_arcsec`; every other detection starts a new source, numbered
+    len(sums), len(sums) + 1, ...
+    """
+    from scipy.spatial import cKDTree
+    src = np.full(len(xyz), -1, np.int64)
+    if len(sums) and len(xyz):
+        centers = sums / np.linalg.norm(sums, axis=1)[:, None]
+        d, j = cKDTree(centers).query(xyz, k=1, distance_upper_bound=_chord(radius_arcsec))
+        hit = np.flatnonzero(np.isfinite(d))
+        hit = hit[np.argsort(d[hit], kind='stable')]
+        _, first = np.unique(j[hit], return_index=True)
+        src[hit[first]] = j[hit[first]]
+    new = np.flatnonzero(src < 0)
+    src[new] = np.arange(len(sums), len(sums) + len(new))
     return src
 
 
@@ -665,6 +690,271 @@ def build_catalog(exps, det, *, match_radius=0.25, gaia=True, gaia_radius=0.3,
     return cat, dets, ex
 
 
+# ---------------------------------------------------------------------------
+# Live catalog: updated one exposure at a time, while roman-phot runs
+# ---------------------------------------------------------------------------
+#
+# The live catalog keeps only running sums per source (position, detection
+# counts, per-filter inverse-variance flux sums), so adding an exposure costs
+# the same however many came before. Matching is match_exposure, as in
+# build_catalog, but in arrival order instead of deepest first. A source's
+# roman_source_id is fixed when it is first seen, so forced photometry
+# measured against an older copy still lands on the right row.
+#
+# Files in the live folder (prefix = 5-digit program):
+#   {prefix}_live_state.fits      the running sums (and the seed list)
+#   {prefix}_live_catalog.csv     one row per source, means so far
+#   {prefix}_live_exposures.csv   exposures merged, in order, with WCS checks
+#   .lock                         serializes updates (SLURM array tasks)
+
+LIVE_FORCED_MAX_BAD = 0.1       # forced fluxes with more of the aperture masked are left out
+
+
+def live_paths(live_dir, prefix):
+    return {k: os.path.join(live_dir, f'{prefix}_live_{k}.{ext}')
+            for k, ext in (('state', 'fits'), ('catalog', 'csv'), ('exposures', 'csv'))}
+
+
+class _LiveLock:
+    """Exclusive flock on live_dir/.lock (works across processes on one host
+    and on most shared file systems; NFS needs lockd)."""
+
+    def __init__(self, live_dir):
+        self.path = os.path.join(live_dir, '.lock')
+
+    def __enter__(self):
+        import fcntl
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self.f = open(self.path, 'w')
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        import fcntl
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+def _load_live(paths):
+    from astropy.table import Table
+    if os.path.exists(paths['state']):
+        state = Table.read(paths['state'])
+        state['roman_source_id'] = state['roman_source_id'].astype(str)
+    else:
+        state = Table({'roman_source_id': np.array([], dtype='U40'),
+                       **{c: np.array([], float) for c in ('sx', 'sy', 'sz', 'ra', 'dec')},
+                       **{c: np.array([], np.int32)
+                          for c in ['n_det'] + [f'n_{k}' for k in KINDS]},
+                       'first_exposure': np.array([], dtype='U40')})
+    exps = (Table.read(paths['exposures'], format='ascii.csv')
+            if os.path.exists(paths['exposures']) else None)
+    return state, exps
+
+
+def _new_names(ra, dec, taken, prefix):
+    """IAU names for new sources, made unique against the names already taken."""
+    names = iau_names(ra, dec, prefix)
+    for i, n in enumerate(names):
+        if n in taken:
+            k = 0
+            while f'{n}{chr(ord("a") + k % 26)}{"" if k < 26 else k // 26}' in taken:
+                k += 1
+            names[i] = n = f'{n}{chr(ord("a") + k % 26)}{"" if k < 26 else k // 26}'
+        taken.add(n)
+    return names
+
+
+def _add_sums(state, prefix, src, flux, err, use):
+    """Add inverse-variance sums for one filter: {prefix}_sw/_swf/_swf2/_nobs."""
+    n = len(state)
+    for c, dt in (('sw', float), ('swf', float), ('swf2', float), ('nobs', np.int32)):
+        if f'{prefix}_{c}' not in state.colnames:
+            state[f'{prefix}_{c}'] = np.zeros(n, dt)
+    w = np.where(use, 1.0 / np.where(use, err, 1.0) ** 2, 0.0)
+    f = np.where(use, flux, 0.0)
+    for c, v in (('sw', w), ('swf', w * f), ('swf2', w * f * f)):
+        state[f'{prefix}_{c}'] += np.bincount(src, v, minlength=n)
+    state[f'{prefix}_nobs'] += np.bincount(src, use.astype(float), minlength=n).astype(np.int32)
+
+
+def _forced_detections(exp, names_to_idx, quiet=False):
+    """(source index, flux uJy, err uJy, usable) from {label}_forced.csv, or None."""
+    path = os.path.join(exp.path, f'{exp.label}_forced.csv')
+    if not os.path.exists(path):
+        return None
+    t = _read_csv(path, ['roman_source_id', 'sca', 'flux_corrected', 'flux_corrected_err',
+                         'bad_frac'])
+    if len(t) == 0:
+        return None
+    ids = np.asarray(t['roman_source_id']).astype(str)
+    idx = np.array([names_to_idx.get(s, -1) for s in ids], np.int64)
+    zp = np.array([exp.zp.get(int(s), np.nan) for s in t['sca']])
+    to_ujy = 10.0 ** ((AB_UJY_ZP - zp) / 2.5)
+    flux = np.asarray(t['flux_corrected'], float) * to_ujy
+    err = np.asarray(t['flux_corrected_err'], float) * to_ujy
+    bad = (np.asarray(t['bad_frac'], float) if 'bad_frac' in t.colnames
+           else np.zeros(len(t)))
+    use = (idx >= 0) & np.isfinite(flux) & np.isfinite(err) & (err > 0) \
+        & (bad <= LIVE_FORCED_MAX_BAD)
+    if not quiet and (idx < 0).any():
+        _log(f'{exp.label}: {int((idx < 0).sum())} forced rows name sources not in the '
+             f'live catalog (seeded from another catalog?); skipped')
+    return np.maximum(idx, 0), flux, err, use
+
+
+def update_live_catalog(live_dir, exp, *, prefix=None, match_radius=0.25,
+                        id_prefix='ROMAN', write_csv=True, quiet=False):
+    """Add one roman-phot exposure (an ExposureCatalogs) to the live catalog.
+
+    Returns the exposure's row of the live exposures table (a dict), or None
+    if it was already merged. Safe to call from several processes at once.
+    """
+    from astropy.table import Table, vstack
+    prefix = prefix or exp.visit_id[:5]
+    paths = live_paths(live_dir, prefix)
+    t0 = time.time()
+    with _LiveLock(live_dir):
+        state, exps = _load_live(paths)
+        if exps is not None and exp.label in set(np.asarray(exps['exp_label']).astype(str)):
+            if not quiet:
+                _log(f'live: {exp.label} already merged; skipped')
+            return None
+        det = load_detections([exp], quiet=True)
+        n_old = len(state)
+        xyz = _unit(det['ra'], det['dec']) if len(det['ra']) else np.zeros((0, 3))
+        sums = np.column_stack([state['sx'], state['sy'], state['sz']]) if n_old \
+            else np.zeros((0, 3))
+        src = match_exposure(sums, xyz, match_radius)
+        old = src < n_old
+
+        # WCS check before the sums move: median offset of this exposure's
+        # star detections from the sources they joined.
+        row = {'exp_label': exp.label, 'filter': exp.filter, 'exp_start': exp.start or '',
+               'merged_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+               'n_det': len(src), 'n_matched': int(old.sum()), 'n_new': int((~old).sum()),
+               'dra_mas_vs_live': np.nan, 'ddec_mas_vs_live': np.nan, 'n_forced': 0,
+               'forced_median_snr': np.nan}
+        star = old & np.isin(det['kind'], _STAR_KINDS)
+        if star.sum() >= 5:
+            c_ra = np.asarray(state['ra'])[src[star]]
+            c_dec = np.asarray(state['dec'])[src[star]]
+            off = _median_offsets(det['ra'][star], det['dec'][star], c_ra, c_dec,
+                                  np.zeros(star.sum(), int), 1, np.ones(star.sum(), bool))[0]
+            row['dra_mas_vs_live'], row['ddec_mas_vs_live'] = round(off[0], 1), round(off[1], 1)
+
+        n_new = int(src.max()) + 1 - n_old if len(src) and src.max() >= n_old else 0
+        if n_new:
+            new_xyz = np.zeros((n_new, 3))
+            first = src[~old] - n_old
+            new_xyz[first] = xyz[~old]
+            nra, ndec = _radec(new_xyz)
+            names = _new_names(nra, ndec, set(np.asarray(state['roman_source_id'])), id_prefix)
+            add = Table({c: np.zeros(n_new, state[c].dtype) for c in state.colnames
+                         if c not in ('roman_source_id', 'first_exposure')})
+            add['roman_source_id'] = names
+            add['first_exposure'] = np.full(n_new, exp.label)
+            state['roman_source_id'] = state['roman_source_id'].astype('U40')
+            state['first_exposure'] = state['first_exposure'].astype('U40')
+            state = vstack([state, add[state.colnames]], metadata_conflicts='silent') \
+                if n_old else add[state.colnames]
+        n = len(state)
+        for k, c in enumerate(('sx', 'sy', 'sz')):
+            state[c] += np.bincount(src, xyz[:, k], minlength=n)
+        state['n_det'] += np.bincount(src, minlength=n).astype(np.int32)
+        for k, kind in enumerate(KINDS):
+            state[f'n_{kind}'] += np.bincount(src, det['kind'] == k, minlength=n).astype(np.int32)
+        if n:
+            state['ra'], state['dec'] = _radec(np.column_stack([state['sx'], state['sy'],
+                                                                state['sz']]))
+        _add_sums(state, exp.filter, src, det['flux'], det['flux_err'], det['usable'])
+
+        forced = _forced_detections(exp, {s: i for i, s in
+                                          enumerate(np.asarray(state['roman_source_id']))},
+                                    quiet=quiet)
+        if forced is not None:
+            fsrc, fflux, ferr, fuse = forced
+            _add_sums(state, f'{exp.filter}_forced', fsrc, fflux, ferr, fuse)
+            row['n_forced'] = int(fuse.sum())
+            if fuse.any():
+                row['forced_median_snr'] = round(float(np.median(fflux[fuse] / ferr[fuse])), 2)
+
+        os.makedirs(live_dir, exist_ok=True)
+        tmp = paths['state'] + '.tmp.fits'
+        state.write(tmp, overwrite=True)
+        os.replace(tmp, paths['state'])
+        exps = vstack([exps, Table(rows=[row])], metadata_conflicts='silent') \
+            if exps is not None else Table(rows=[row])
+        exps.write(paths['exposures'], format='ascii.csv', overwrite=True)
+        if write_csv:
+            write_live_csv(state, paths['catalog'])
+    if not quiet:
+        _log(f'live: {exp.label}: {row["n_det"]} detections, {row["n_matched"]} matched, '
+             f'{row["n_new"]} new, {row["n_forced"]} forced -> {n} sources '
+             f'({time.time() - t0:.1f}s)')
+        off = np.hypot(row['dra_mas_vs_live'], row['ddec_mas_vs_live'])
+        if np.isfinite(off) and off > 0.5 * match_radius * 1000.0:
+            _log(f'WARNING live: {exp.label} sits {off:.0f} mas off the live catalog (> half '
+                 f'the {match_radius}" match radius); its WCS may be wrong')
+    return row
+
+
+def live_catalog_table(state):
+    """The readable catalog: means and errors from the running sums."""
+    from astropy.table import Table
+    cat = Table()
+    for c in ('roman_source_id', 'ra', 'dec', 'n_det'):
+        cat[c] = state[c]
+    n_det = np.maximum(np.asarray(state['n_det']), 1)
+    star_frac = sum(np.asarray(state[f'n_{KINDS[k]}']) for k in _STAR_KINDS) / n_det
+    cat['class'] = np.where(star_frac > 0.5, 'star',
+                            np.where(star_frac < 0.5, 'galaxy', 'ambiguous'))
+    cat['star_frac'] = star_frac
+    for kind in KINDS:
+        cat[f'n_{kind}'] = state[f'n_{kind}']
+    cat['first_exposure'] = state['first_exposure']
+    for c in state.colnames:
+        if not c.endswith('_sw'):
+            continue
+        pre = c[:-3]
+        sw, swf, swf2 = (np.asarray(state[f'{pre}_{k}'], float) for k in ('sw', 'swf', 'swf2'))
+        nobs = np.asarray(state[f'{pre}_nobs'])
+        with np.errstate(invalid='ignore', divide='ignore'):
+            flux = np.where(sw > 0, swf / sw, np.nan)
+            err = np.where(sw > 0, 1.0 / np.sqrt(sw), np.nan)
+            chi2nu = np.where(nobs > 1, np.maximum(swf2 - swf * flux, 0.0)
+                              / np.maximum(nobs - 1, 1), np.nan)
+        mag, mag_err = _mag(flux, err)
+        cat[f'{pre}_flux'] = flux
+        cat[f'{pre}_flux_err'] = err
+        cat[f'{pre}_mag'] = mag
+        cat[f'{pre}_mag_err'] = mag_err
+        cat[f'{pre}_nobs'] = nobs
+        cat[f'{pre}_chi2nu'] = chi2nu
+        cat[f'{pre}_flux'].unit = cat[f'{pre}_flux_err'].unit = 'uJy'
+    return cat
+
+
+def write_live_csv(state, path):
+    tmp = path + '.tmp'
+    live_catalog_table(state).write(tmp, format='ascii.csv', overwrite=True)
+    os.replace(tmp, path)
+
+
+def load_seeds(path):
+    """(ra, dec, roman_source_id) arrays from a live state FITS or any catalog
+    CSV/FITS/parquet with ra, dec and roman_source_id (e.g. roman-catalog's)."""
+    from astropy.table import Table
+    if path.endswith('.csv'):
+        t = _read_csv(path, ['ra', 'dec', 'roman_source_id'])
+    else:
+        t = Table.read(path)
+    ra = np.asarray(t['ra'], float)
+    dec = np.asarray(t['dec'], float)
+    ids = np.asarray(t['roman_source_id']).astype(str)
+    ok = np.isfinite(ra) & np.isfinite(dec)
+    return ra[ok], dec[ok], ids[ok]
+
+
 def write_table(tbl, path, fmt, quiet=False):
     if fmt == 'fits':
         if len(tbl.colnames) > 999:
@@ -695,6 +985,12 @@ def build_parser():
                          'exposures/ folder, or individual exposure folders')
     ap.add_argument('--list', action='store_true',
                     help='List the exposures that would be merged and exit')
+    ap.add_argument('--live', metavar='DIR', default=None,
+                    help='Add the selected exposures, one at a time in time order, to the '
+                         'live catalog in DIR (as roman-phot --live-catalog does after each '
+                         'exposure); exposures already in it are skipped. Writes '
+                         '{prefix}_live_catalog.csv, _live_exposures.csv and _live_state.fits '
+                         '(the seed list for roman-phot --seed-catalog)')
     sel = ap.add_argument_group('exposure selection (visit_id fields; N, N-M, N,M,...)')
     sel.add_argument('--filter', default=None, help='Filters to keep, e.g. F158,F106')
     sel.add_argument('--after', default=None, metavar='ISO_DATE',
@@ -753,6 +1049,19 @@ def main(argv=None):
 
     programs = sorted({e.visit_id[:5] for e in exps})
     name = args.name or (programs[0] if len(programs) == 1 else 'multi')
+    if args.live:
+        exps.sort(key=lambda e: (e.start or '', e.label))
+        for e in exps:
+            update_live_catalog(args.live, e, prefix=name, match_radius=args.match_radius,
+                                id_prefix=args.id_prefix, write_csv=(e is exps[-1]),
+                                quiet=args.quiet)
+        paths = live_paths(args.live, name)
+        if os.path.exists(paths['state']) and not os.path.exists(paths['catalog']):
+            from astropy.table import Table
+            write_live_csv(Table.read(paths['state']), paths['catalog'])
+        if not args.quiet:
+            _log(f'live catalog -> {paths["catalog"]}')
+        return 0
     out_dir = args.out_dir
     if out_dir is None:
         p = args.paths[0]

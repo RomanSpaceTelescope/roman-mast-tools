@@ -458,7 +458,7 @@ def _apply_pointext_params(phot_kwargs):
 
 
 def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
-                              pixel_area, phot_kwargs, timer=None):
+                              pixel_area, phot_kwargs, timer=None, wcs_hdr=None):
     """Run the two-pass point+extended photometry pipeline on one SCA.
 
     Returns (point_table, ext_table, diag_dict) where tables are astropy Tables
@@ -616,6 +616,17 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
                     bs_tbl, bkgd['data_sub'], err, bkgd,
                     segm_p, detector, filter_name, zp_ab,
                 )
+            # --seed-catalog: forced fluxes at known positions, same aperture.
+            if phot_kwargs.get('seed_path') and wcs_hdr is not None:
+                with _stage(timer, 'phot_forced'):
+                    try:
+                        diag['forced_table'] = forced_photometry(
+                            phot_kwargs['seed_path'], wcs_hdr, merged, bkgd, err, segm_p,
+                            detector, filter_name, zp_ab, diag)
+                    except Exception as exc:
+                        # Never lose the blind catalogs over the forced pass.
+                        warnings.warn(f'forced photometry failed for {detector}: '
+                                      f'{type(exc).__name__}: {exc}')
         finally:
             if not apply_stpsf:
                 _rpd.make_aperture_correction = _orig_ap_corr
@@ -749,6 +760,106 @@ _ARTIFACT_COLS = ('label', 'x_centroid', 'y_centroid', 'detected_in', 'class',
                   'concentration', 'ext_score', 'win_big', 'win_big_excess')
 
 
+# Forced photometry at seed-catalog positions (--seed-catalog).
+FORCED_MATCH_PX = 3.0    # seed <-> blind point source pairing radius for the shift
+FORCED_MIN_MATCH = 10    # fewer pairs: no shift applied
+FORCED_DET_PX = 1.5      # a blind detection this close (after the shift) = seen blind
+
+_SEED_CACHE = {}
+
+
+def _load_seed_file(path):
+    """(ra, dec, unit vectors, ids) from the .npz roman-phot writes for the
+    workers; cached per process (a worker sees every SCA of an exposure)."""
+    key = (path, os.path.getmtime(path))
+    if key not in _SEED_CACHE:
+        _SEED_CACHE.clear()
+        z = np.load(path)
+        ra, dec = np.radians(z['ra']), np.radians(z['dec'])
+        xyz = np.column_stack([np.cos(dec) * np.cos(ra), np.cos(dec) * np.sin(ra), np.sin(dec)])
+        _SEED_CACHE[key] = (z['ra'], z['dec'], xyz, z['ids'])
+    return _SEED_CACHE[key]
+
+
+def forced_photometry(seed_path, wcs_hdr, merged, bkgd, err, segm, detector, filter_name,
+                      zp_ab, diag):
+    """Aperture photometry at every seed position on this SCA.
+
+    Same aperture, sky annulus and aperture correction as the point-source
+    catalog, so a forced flux and a blind point flux compare directly; the
+    difference is that every seed gets a flux (or a limit), detected or not.
+    The seeds are first moved by the median offset to this SCA's blind point
+    detections (absorbs small WCS differences between exposures).
+    """
+    from astropy.table import Table
+    from astropy.wcs import WCS
+    from photutils.aperture import CircularAperture
+    from scipy.spatial import cKDTree
+    import roman_pointext_demo as _rpd
+    from roman_photometry import aperture_stats_chunked
+
+    ra, dec, xyz, ids = _load_seed_file(seed_path)
+    ny, nx = bkgd['data_sub'].shape
+    r_ap = _rpd.AP_RADIUS_FWHM * _rpd.FWHM_POINT_PIX
+    wcs = WCS(wcs_hdr)
+    # Cone around the SCA centre first: the SIP inverse is iterative.
+    c = wcs.pixel_to_world([nx / 2, 0, 0, nx - 1, nx - 1], [ny / 2, 0, ny - 1, 0, ny - 1])
+    cr, cd = np.radians(c.ra.deg), np.radians(c.dec.deg)
+    cv = np.column_stack([np.cos(cd) * np.cos(cr), np.cos(cd) * np.sin(cr), np.sin(cd)])
+    near = np.flatnonzero(xyz @ cv[0] >= np.min(cv[1:] @ cv[0]) - 1e-6)
+    x, y = (np.array([]), np.array([])) if len(near) == 0 else \
+        wcs.all_world2pix(ra[near], dec[near], 0, quiet=True)
+    inside = ((x >= r_ap) & (x <= nx - 1 - r_ap) & (y >= r_ap) & (y <= ny - 1 - r_ap))
+    near, x, y = near[inside], x[inside], y[inside]
+
+    cls = np.asarray(merged['class']).astype('U12') if len(merged) else np.array([], 'U12')
+    if 'bs_flag' in merged.colnames:
+        cls[(cls == 'point') & (np.asarray(merged['bs_flag']).astype(str) == 'bright_star')] = \
+            'bright_star'
+    bx = np.asarray(merged['x_centroid'], float) if len(merged) else np.array([])
+    by = np.asarray(merged['y_centroid'], float) if len(merged) else np.array([])
+    dx = dy = 0.0
+    n_pair = 0
+    pt = cls == 'point'           # bright-star centroids are less exact
+    if len(near) and pt.sum():
+        d, j = cKDTree(np.column_stack([bx[pt], by[pt]])).query(
+            np.column_stack([x, y]), distance_upper_bound=FORCED_MATCH_PX)
+        hit = np.isfinite(d)
+        n_pair = int(hit.sum())
+        if n_pair >= FORCED_MIN_MATCH:
+            dx = float(np.median(bx[pt][j[hit]] - x[hit]))
+            dy = float(np.median(by[pt][j[hit]] - y[hit]))
+            x, y = x + dx, y + dy
+    diag.update(n_forced=int(len(near)), forced_shift_x=round(dx, 3),
+                forced_shift_y=round(dy, 3), n_forced_pairs=n_pair)
+    if len(near) == 0:
+        return Table()
+
+    tbl = Table({'x_centroid': x, 'y_centroid': y})
+    phot = _rpd.photometer_points(tbl, bkgd['data_sub'], err, bkgd, segm,
+                                  detector, filter_name, zp_ab)
+    phot.remove_column('source_id')
+    phot.add_column(ids[near], name='roman_source_id', index=0)
+    phot['seed_ra'] = ra[near]
+    phot['seed_dec'] = dec[near]
+    phot['shift_x'] = dx
+    phot['shift_y'] = dy
+    pos = np.column_stack([x, y])
+    phot['bad_frac'] = aperture_stats_chunked(
+        bkgd['full_bad'].astype(np.float32), lambda p: CircularAperture(p, r=r_ap), pos,
+        ('sum',))['sum'] / (np.pi * r_ap ** 2)
+    det_class = np.full(len(near), '', dtype='U12')
+    det_sep = np.full(len(near), np.nan)
+    if len(bx):
+        d, j = cKDTree(np.column_stack([bx, by])).query(pos, distance_upper_bound=FORCED_DET_PX)
+        hit = np.isfinite(d)
+        det_class[hit] = cls[j[hit]]
+        det_sep[hit] = d[hit]
+    phot['det_class'] = det_class      # class of the blind detection there ('' = none)
+    phot['det_sep_pix'] = det_sep
+    return phot
+
+
 def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                    image_mosaic, quiet, conversion_megajanskys, use_mjy,
                    filter_name, start_time, pixel_area, wcs_hdr, timer):
@@ -803,6 +914,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
     epsf = None
     art_phot = None
     bs_phot = None
+    forced_phot = None
     phot_failed = False
     if _is_spectroscopic or _bkg_only:
         pts_phot, ext_phot, diag = _no_phot()
@@ -814,13 +926,14 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
             else:
                 pts_phot, ext_phot, diag = _run_pointext_photometry(
                     data, err, dq, detector, filter_name, start_time, pixel_area,
-                    phot_kwargs, timer=timer,
+                    phot_kwargs, timer=timer, wcs_hdr=wcs_hdr,
                 )
                 bkg_model = diag.pop('bkg_model', None)
                 diag.pop('intermediates', None)
                 epsf = diag.pop('epsf', None)
                 art_phot = diag.pop('artifact_table', None)
                 bs_phot = diag.pop('bright_star_table', None)
+                forced_phot = diag.pop('forced_table', None)
         except Exception as exc:
             # Keep going: the background maps and image thumbnails don't
             # depend on the photometry, so the SCA still shows in the mosaics.
@@ -828,7 +941,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
             phot_failed = True
             pts_phot, ext_phot, diag = _no_phot()
 
-    for tbl in (pts_phot, ext_phot, art_phot, bs_phot):
+    for tbl in (pts_phot, ext_phot, art_phot, bs_phot, forced_phot):
         if tbl is not None and len(tbl) > 0:
             tbl['sca'] = sca_num
             tbl['detector'] = detector
@@ -837,6 +950,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
         _add_radec(ext_phot, wcs_hdr)
         _add_radec(art_phot, wcs_hdr)
         _add_radec(bs_phot, wcs_hdr)
+        _add_radec(forced_phot, wcs_hdr)
 
     if not quiet and not _is_spectroscopic and not _bkg_only and not phot_failed:
         _nbs = diag.get('n_bright_star_final', 0)
@@ -915,6 +1029,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
         'ext_table': ext_phot,
         'artifact_table': art_phot,
         'bright_star_table': bs_phot,
+        'forced_table': forced_phot,
         'epsf': epsf,
         'diag': diag,
         'bkg_map_fit': bkg_map_fit,
@@ -3079,6 +3194,7 @@ def build_summary(results, sca_maps_full_fit=None):
     from astropy.table import Table
 
     rows = []
+    has_forced = any('n_forced' in (r.get('diag') or {}) for r in results)
     for r in results:
         sca = r['sca']
         det = r['detector']
@@ -3156,6 +3272,12 @@ def build_summary(results, sca_maps_full_fit=None):
                 'win_big_locus': float(diag.get('win_big_locus', float('nan'))),
                 **{f'n_ext_screen_{k}': int(diag.get(f'n_ext_screen_{k}', 0))
                    for k in _EXT_SCREEN_REASONS},
+                # --seed-catalog: seeds measured and the shift applied to them.
+                **({'n_forced': int(diag.get('n_forced', 0)),
+                    'n_forced_pairs': int(diag.get('n_forced_pairs', 0)),
+                    'forced_shift_x': float(diag.get('forced_shift_x', float('nan'))),
+                    'forced_shift_y': float(diag.get('forced_shift_y', float('nan')))}
+                   if has_forced else {}),
             })
         else:
             # Legacy structure (old photometry.run_aperture_photometry path)
@@ -3527,6 +3649,16 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                 if not args.quiet:
                     print(f'[roman_phot] bright stars ({len(bs_combined)} rows) -> '
                           f'{p(f"{exp_label}_bright_stars.csv")}', file=sys.stderr)
+            # Forced photometry at the seed positions (--seed-catalog).
+            fo_tables = [r['forced_table'] for r in results
+                         if r.get('forced_table') is not None and len(r['forced_table']) > 0]
+            if fo_tables:
+                fo_combined = vstack(fo_tables, metadata_conflicts='silent')
+                fo_combined.write(p(f'{exp_label}_forced.csv'), format='ascii.csv',
+                                  overwrite=True)
+                if not args.quiet:
+                    print(f'[roman_phot] forced photometry ({len(fo_combined)} seeds) -> '
+                          f'{p(f"{exp_label}_forced.csv")}', file=sys.stderr)
             # Combined catalog (common columns only) — mirrors roman_pointext_demo
             all_tables = pt_tables + ext_tables
             if all_tables:
@@ -4051,6 +4183,18 @@ def build_parser():
     ap.add_argument('--gaia-cache-dir', metavar='DIR', default=None,
                     help='Directory to cache per-SCA Gaia ECSV files (default: output directory)')
 
+    ap.add_argument('--live-catalog', nargs='?', const='', default=None, metavar='DIR',
+                    help='After each exposure, add its catalogs to a program catalog that '
+                         'grows while roman-phot runs (roman_catalog.update_live_catalog; '
+                         'same matching as roman-catalog). DIR defaults to '
+                         '{output_root}/{program}/live_catalog')
+    ap.add_argument('--seed-catalog', default=None, metavar='PATH|live',
+                    help='Forced aperture photometry at every source of this catalog that '
+                         'falls on an SCA, detected or not: {exp_label}_forced.csv, same '
+                         'aperture as the point catalog. PATH = a roman-catalog catalog or '
+                         'any CSV/FITS with roman_source_id, ra, dec; "live" = the live '
+                         'catalog as it stands before each exposure (the first exposure, '
+                         'with no live catalog yet, is the unseeded baseline)')
     ap.add_argument('--no-zodi', action='store_true',
                     help='Skip the zodipy zodiacal-light prediction (zodi_mosaic.png, '
                          'bkg_over_zodi_mosaic.png, zodi_* CSV columns)')
@@ -4300,6 +4444,9 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                   pool=pool, profile_dir=profile_dir)
     ra = dec = exp_start = pitch_deg = roll_deg = None
     stream_timings = None
+    seed_path = _prepare_seeds(args, out_dir, exp_label, program_dir)
+    if seed_path:
+        common['phot_kwargs'] = dict(phot_kwargs, seed_path=seed_path)
 
     with _maybe_cprofile(main_prof):
         if job.exp is not None:
@@ -4373,6 +4520,11 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
             unit='DN/s' if args.DN else 'MJy/sr',
             pool=pool, timer=timer,
         )
+        if seed_path:
+            os.remove(seed_path)
+        if getattr(args, 'live_catalog', None) is not None:
+            with timer.stage('live_catalog'):
+                _update_live_catalog(args, out_dir, program_dir, program)
 
     timer.freeze()
 
@@ -4389,6 +4541,51 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
             print(f'[roman_phot] timing -> {p(f"{exp_label}_timing.json")}', file=sys.stderr)
 
     return _PendingExposure(futures, finalize)
+
+
+def _live_dir(args, program_dir):
+    return getattr(args, 'live_catalog', None) or os.path.join(program_dir, 'live_catalog')
+
+
+def _prepare_seeds(args, out_dir, exp_label, program_dir):
+    """Write the --seed-catalog positions to an .npz the workers read; its path or None."""
+    src = getattr(args, 'seed_catalog', None)
+    if not src:
+        return None
+    import roman_catalog
+    if src == 'live':
+        program = os.path.basename(program_dir)
+        src = roman_catalog.live_paths(_live_dir(args, program_dir), program)['state']
+        if not os.path.exists(src):
+            if not args.quiet:
+                print(f'[roman_phot] no live catalog yet ({src}): {exp_label} is the '
+                      f'unseeded baseline', file=sys.stderr)
+            return None
+    ra, dec, ids = roman_catalog.load_seeds(src)
+    path = os.path.join(out_dir, f'.{exp_label}_seeds.npz')
+    np.savez(path, ra=ra, dec=dec, ids=ids)
+    if not args.quiet:
+        print(f'[roman_phot] forced photometry at {len(ra)} seed positions from {src}',
+              file=sys.stderr)
+    return path
+
+
+def _update_live_catalog(args, out_dir, program_dir, program):
+    """--live-catalog: add this exposure's catalogs; a failure only warns."""
+    try:
+        import roman_catalog
+        exps = roman_catalog.find_exposures([out_dir])
+        if not exps:
+            print(f'[roman_phot] WARNING: live catalog: no catalogs in {out_dir}',
+                  file=sys.stderr)
+            return
+        roman_catalog.update_live_catalog(_live_dir(args, program_dir), exps[0],
+                                          prefix=program, quiet=args.quiet)
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        print(f'[roman_phot] WARNING: live catalog update failed: {type(exc).__name__}: {exc}',
+              file=sys.stderr)
 
 
 def run_exposures(args, jobs, *, output_root=None, missions=None):
