@@ -375,8 +375,10 @@ def _fill_ref(acc: _Accumulators, res):
 def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                      *, predicted=None, scas=None, weight='ivar',
                      register=True, max_shift_reg=50.0, max_post=0.5,
-                     sky='match', max_workers=3):
+                     sky='match', max_workers=3, retry_waits=(60, 180)):
     """Resample every SCA of `exposures` onto `grid` and add it to `acc`.
+    SCAs that fail to stream (MAST has 401/5xx spells lasting minutes) are
+    tried again after each wait in `retry_waits` (seconds).
     Returns (members rows, input rows, units string, sky0) where sky0 is the
     level to add back at write time (median of the subtracted sky levels)."""
     exposures = list(exposures)
@@ -404,10 +406,13 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                                      or b[2] > grid.ny - 1)
 
         fits_done, deferred = [], []
-        for inp in _iter_inputs(exp, missions, scas=scas, weight_mode=weight,
-                                sip_degree=4, max_workers=max_workers,
-                                want=want):
+        expected = {s for s in exp.scas if (scas is None or s in scas) and want(s)}
+        seen = set()
+        for inp in _inputs_with_retry(exp, missions, expected, seen,
+                                      weight=weight, max_workers=max_workers,
+                                      waits=retry_waits):
             t_in = time.perf_counter()
+            seen.add(inp.sca)
             if mjy is None:
                 mjy = _photcal(inp) is not None
                 _log(f"  units: {'MJy/sr (PHOTMJSR per SCA)' if mjy else 'DN/s (no PHOTMJSR)'}")
@@ -461,6 +466,11 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
             _log(_fmt(row))
             del inp, res, win
         acc.flush()
+        missing = sorted(expected - seen)
+        members[-1]['missing_scas'] = ' '.join(f'{m:02d}' for m in missing)
+        if missing:
+            _log(f"  WARNING: SCA(s) {missing} of this exposure never "
+                 f"streamed; the mosaic has less coverage there")
         el = time.perf_counter() - t0
         _log(f"  exposure {i + 1}/{len(exposures)} done; {n_done} input SCA(s) "
              f"in {el / 60:.1f} min")
@@ -468,6 +478,23 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
     sky0 = float(np.median(skies)) if (skies and sky == 'match') else 0.0
     units = 'MJy/sr' if mjy else 'DN/s'
     return members, rows, units, sky0
+
+
+def _inputs_with_retry(exp, missions, expected, seen, *, weight, max_workers,
+                       waits):
+    """`_iter_inputs` over the `expected` SCAs; the ones not yet in `seen`
+    (filled by the caller) get another round after each wait."""
+    todo = sorted(expected)
+    for k in range(len(waits) + 1):
+        if k:
+            todo = sorted(expected - seen)
+            if not todo:
+                return
+            _log(f"  SCA(s) {todo} failed to stream; retrying in "
+                 f"{waits[k - 1]:.0f} s")
+            time.sleep(waits[k - 1])
+        yield from _iter_inputs(exp, missions, scas=todo, weight_mode=weight,
+                                sip_degree=4, max_workers=max_workers)
 
 
 def _borrowed(fits_done):
