@@ -212,8 +212,9 @@ roman-fits --program 1039 --execution-plan 2 --pass 4 --observation 7 --sca-only
 roman-fits --program 1039 --execution-plan 2 --pass 4 --observation 7 --sca-only \
     --exposures 1 --scas 1-6 --to fits
 
-# Coadd tiles (product_type=p_visit_coadd) instead of per-SCA exposures
-roman-fits --program 1039 --execution-plan 2 --pass 4 --observation 7 --coadd --exposures 1 --to fits
+# L3 visit coadds instead of per-SCA exposures (see "L3 visit coadds" below)
+roman-fits --program 1043 --pass 1 --coadd --list
+roman-fits --program 1043 --pass 1 --coadd --groups 1 --to mosaic
 ```
 
 ### Output layout
@@ -241,7 +242,46 @@ Each run drops **one folder per exposure** under `--out-dir` (default cwd):
 - `--ds9-target NAME` — DS9 XPA target name
 - `--no-dq-overlay` — skip the DQ bad-pixel overlay in DS9
 - `--workers N` — concurrent SCA streams (default 8)
-- `--coadd` — stream coadd mosaic tiles instead of per-SCA exposures
+- `--coadd` — L3 visit coadds instead of per-SCA exposures (next section)
+
+### L3 visit coadds (`--coadd`)
+
+MAST serves each L3 visit coadd (one visit, one filter) as ~100 skycell
+tiles: 5000x5000 px at 0.055"/px, in MJy/sr, ~33 MB each. Tiles of one
+projection cell share a pixel grid and overlap by 200 px, so roman-fits
+joins them exactly by integer offsets (tiles from a neighbouring projection
+cell are reprojected onto the first one).
+
+```bash
+# One row per visit + filter ('#' is what --groups takes)
+roman-fits --program 1043 --pass 1 --coadd --list
+
+# Show the tiles a selection would use, with skycell names and centres
+roman-fits --program 1043 --pass 1 --coadd --groups 1 --near 294.32 46.40 --radius 3 --list
+
+# Whole visit coadd: stitched FITS + quick-look PNG (auto bin: 8x for a full visit)
+roman-fits --program 1043 --pass 1 --coadd --groups 1 --to mosaic --out-dir /tmp/l3
+
+# Full resolution around a position; PNG only
+roman-fits --program 1043 --pass 1 --coadd --groups 1 --near 294.32 46.40 --radius 3 \
+    --bin 1 --to png --out-dir /tmp/l3
+
+# The tiles themselves, one FITS each (exact TAN WCS, BUNIT, SKYCELL, DATE-BEG/END)
+roman-fits --program 1043 --pass 1 --coadd --groups 1 --skycells '292p46x59y6*' --to fits
+```
+
+- `--groups SPEC` — visit coadds by `#` from `--list` (`1`, `1,3`, `2-5`)
+- `--skycells LIST` — skycell names or patterns (`292p46x55y68`, `292p46x5*`)
+- `--near RA DEC` / `--radius ARCMIN` — tiles covering a position
+- `--to mosaic|png|ds9` — stitched FITS + PNG, PNG only, or DS9; `--to fits` writes one FITS per tile
+- `--bin N|auto` — block-average factor for the stitched image (auto: under 8192 px)
+- `--max-tiles N` — refuse larger downloads (default 200)
+
+Output goes to `<out-dir>/coadd/r{program}_p_v{visit}_{filter}/`. The PNG is
+north up, east left, asinh from sky - 1 sigma to the 99.5th percentile
+(at most sky + 50 sigma).
+A stitched view is capped at ~2.5 GB of memory; roman-fits says which
+`--bin` to use when a selection is bigger.
 
 ### Python API
 

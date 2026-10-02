@@ -1158,10 +1158,10 @@ def _draw_colorbar(im, draw, lo, hi, unit, *, x0, y0, width, fs):
               font=font, anchor='ma')
 
 
-def _draw_watermark(im, draw, fs):
+def _draw_watermark(im, draw, fs, tool='roman-color'):
     """Creation date + tool name in the bottom-right corner (as roman-phot)."""
     draw.text((im.width - 0.5 * fs, im.height - 0.3 * fs),
-              f'{datetime.date.today().isoformat()}  roman-color',
+              f'{datetime.date.today().isoformat()}  {tool}',
               fill=_GRAY_LABEL, font=_pil_font(fs, mono=True), anchor='rd')
 
 
@@ -1284,7 +1284,8 @@ def _gray_focal_plane_png(sca_data, lo, hi, png_path, *, decimate=1,
     _write_pil_png(im, png_path)
 
 
-def _gray_sca_png(arr, lo, hi, png_path, *, png_bin=1, title='', unit=''):
+def _gray_sca_png(arr, lo, hi, png_path, *, png_bin=1, title='', unit='',
+                  tool='roman-color'):
     """Grayscale single-SCA PNG: the SCA (row 0 at the bottom, as DS9 and
     `_sca_png`) under a roman-phot style title band, colorbar beneath."""
     tile = (255 * np.flipud(_asinh_scale(_block_mean(arr, png_bin), lo, hi))
@@ -1296,7 +1297,7 @@ def _gray_sca_png(arr, lo, hi, png_path, *, png_bin=1, title='', unit=''):
     del tile
     _draw_colorbar(im, draw, lo, hi, unit, fs=0.8 * fs, width=0.5 * w,
                    x0=0.25 * w, y0=head_h + h + 0.5 * fs)
-    _draw_watermark(im, draw, fs * 5 / 12)
+    _draw_watermark(im, draw, fs * 5 / 12, tool=tool)
     _write_pil_png(im, png_path)
 
 

@@ -436,6 +436,94 @@ class Exposure:
 
 
 @dataclass
+class CoaddTile:
+    """One L3 skycell tile: a fixed 5000x5000 patch of the Roman sky grid.
+
+    Neighbouring skycells of one projection cell share a pixel grid (they
+    overlap by 200 px), so tiles of one visit can be pasted together
+    without reprojection — see `roman_fits.stitch_coadd_tiles`.
+    """
+    fileset: str                        # r01043_p_v01001001001001_292p46x55y68_f062
+    skycell: str                        # 292p46x55y68 (projection cell + tile x/y)
+    ra: Optional[float] = None          # tile centre (deg, ICRS)
+    dec: Optional[float] = None
+    filenames: list = field(default_factory=list)   # one per requested kind
+
+
+@dataclass
+class CoaddGroup:
+    """One L3 visit coadd: every skycell tile MAST made for one visit in one
+    filter. The coadd counterpart of `Exposure` (the display unit).
+
+    MAST leaves `visit_id` empty on coadd rows; the visit is in the
+    fileSetName as 14 digits (the visit_id minus its 5-digit program).
+    """
+    program: int
+    visit14: str                        # CCAAASSSOOOVVV
+    optical_element: Optional[str]
+    exposure_start_time: Any = None     # first input exposure (MAST row)
+    exposure_time: Any = None
+    tiles: list = field(default_factory=list)       # CoaddTile, by skycell
+
+    execution_plan: Optional[int] = None
+    pass_: Optional[int]          = None
+    segment: Optional[int]        = None
+    observation: Optional[int]    = None
+    visit: Optional[int]          = None
+
+    def __post_init__(self):
+        try:
+            parts = parse_visit_id(self.visit_id)
+        except ValueError:
+            return
+        self.execution_plan = parts['execution_plan']
+        self.pass_          = parts['pass']
+        self.segment        = parts['segment']
+        self.observation    = parts['observation']
+        self.visit          = parts['visit']
+
+    @property
+    def visit_id(self):
+        return f'{int(self.program):05d}{self.visit14}'
+
+    @property
+    def label(self):
+        """Filename stem MAST uses for this group, minus the skycell."""
+        return (f'r{int(self.program):05d}_p_v{self.visit14}_'
+                f'{str(self.optical_element or "").lower()}')
+
+    @property
+    def n_tiles(self):
+        return len(self.tiles)
+
+    @property
+    def filenames(self):
+        return [fn for t in self.tiles for fn in t.filenames]
+
+    @property
+    def ra(self):
+        return _mean_radec(self.tiles)[0]
+
+    @property
+    def dec(self):
+        return _mean_radec(self.tiles)[1]
+
+
+def _mean_radec(items):
+    """Unit-vector mean (ra, dec) in degrees of objects with .ra/.dec —
+    safe across RA=0. (None, None) when nothing has coordinates."""
+    import numpy as _np
+    pts = [(i.ra, i.dec) for i in items if i.ra is not None and i.dec is not None]
+    if not pts:
+        return None, None
+    ra, dec = _np.radians(_np.array(pts, dtype=float)).T
+    v = _np.array([_np.cos(dec) * _np.cos(ra), _np.cos(dec) * _np.sin(ra),
+                   _np.sin(dec)]).sum(axis=1)
+    return (float(_np.degrees(_np.arctan2(v[1], v[0])) % 360.0),
+            float(_np.degrees(_np.arctan2(v[2], _np.hypot(v[0], v[1])))))
+
+
+@dataclass
 class DataResults:
     """Everything a downstream tool needs after a MAST list query.
 
@@ -452,6 +540,7 @@ class DataResults:
     missions: Any = field(repr=False)   # authenticated MastMissions
     kind_names: Any = field(default=None)  # resolved list of kinds (e.g. ['coadd'])
     _exposures_cache: Any = field(default=None, repr=False)
+    _coadd_cache: Any = field(default=None, repr=False)
 
     @property
     def n_results(self):
@@ -488,6 +577,19 @@ class DataResults:
     @property
     def n_exposures(self):
         return len(self.exposures)
+
+    @property
+    def coadd_groups(self):
+        """List of `CoaddGroup`, one per (program, visit, filter) among the
+        L3 mosaic rows (product_type='p_visit_coadd'). Empty for per-SCA
+        searches."""
+        if self._coadd_cache is None:
+            self._coadd_cache = _group_coadds(self.results, self.filenames)
+        return self._coadd_cache
+
+    @property
+    def n_coadd_groups(self):
+        return len(self.coadd_groups)
 
     def select(self, key):
         """Return one `Exposure` by index, (visit_id, exp), or Exposure passthrough.
@@ -647,6 +749,61 @@ def _group_exposures(results, data_level, filtered=None):
             exp.filenames.append(filename)
 
     return sorted(exposures.values(), key=lambda e: (e.visit_id, e.exposure))
+
+
+def _group_coadds(results, filenames):
+    """Group L3 mosaic rows into `CoaddGroup`s (one per visit + filter).
+
+    `filenames` is the kind-filtered product list (`DataResults.filenames`);
+    each tile keeps the files whose name starts with its fileSetName, so a
+    `--kinds coadd,cat` search carries both per tile. Rows with no matching
+    file (e.g. `--kinds cal` on a mixed search) are dropped.
+    """
+    if results is None or len(results) == 0 or 'fileSetName' not in results.colnames:
+        return []
+
+    by_fileset: dict = {}
+    for fn in filenames or []:
+        if _COADD_FILENAME_RE.match(str(fn)):
+            by_fileset.setdefault(str(fn).rsplit('_', 1)[0], []).append(str(fn))
+
+    def _get(row, col):
+        if col not in results.colnames:
+            return None
+        val = row[col]
+        return None if getattr(val, 'mask', False) else val
+
+    def _as_float(v):
+        try:
+            return float(v) if v is not None and v != '' else None
+        except (TypeError, ValueError):
+            return None
+
+    groups: dict = {}
+    for row in results:
+        fsn = str(_get(row, 'fileSetName') or '')
+        m = _COADD_FILESET_RE.match(fsn)
+        if not m or fsn not in by_fileset:
+            continue
+        key = (int(m.group('program')), m.group('visit14'),
+               m.group('filter').upper())
+        if key not in groups:
+            groups[key] = CoaddGroup(
+                program=key[0], visit14=key[1],
+                optical_element=_get(row, 'optical_element') or key[2],
+                exposure_start_time=_get(row, 'exposure_start_time'),
+                exposure_time=_get(row, 'exposure_time'),
+            )
+        groups[key].tiles.append(CoaddTile(
+            fileset=fsn, skycell=m.group('skycell'),
+            ra=_as_float(_get(row, 'ra')), dec=_as_float(_get(row, 'dec')),
+            filenames=by_fileset[fsn],
+        ))
+
+    out = [groups[k] for k in sorted(groups)]
+    for g in out:
+        g.tiles.sort(key=lambda t: t.skycell)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1506,6 +1663,9 @@ def print_summary(res: DataResults, max_rows: int = 100, show_files: bool = Fals
           + ("  (files inferred — add --enumerate-products to verify)" if fast_path else ""))
     print(f"  Products kept : {res.n_products}")
     print(f"  Exposures     : {res.n_exposures}")
+    if res.n_coadd_groups:
+        print(f"  Coadd groups  : {res.n_coadd_groups}  "
+              f"({sum(g.n_tiles for g in res.coadd_groups)} skycell tiles)")
 
     if res.n_products == 0:
         if res.n_results > 0:
@@ -1605,6 +1765,9 @@ def print_summary(res: DataResults, max_rows: int = 100, show_files: bool = Fals
 
             prev = exp
 
+    if res.n_coadd_groups:
+        print_coadd_groups(res.coadd_groups, max_rows=max_rows)
+
     # --- Products by kind ------------------------------------------------
     # Group the flat filename list into the PRODUCT_KINDS families so a
     # mixed-kind query (--kinds cal,coadd,cat) actually shows what's there.
@@ -1636,6 +1799,77 @@ def print_summary(res: DataResults, max_rows: int = 100, show_files: bool = Fals
                 print(f"    ... and {res.n_products - max_rows} more")
                 break
             print(f"    {name}")
+
+
+def _c_tiles(grp, ctx):
+    return str(grp.n_tiles)
+
+def _c_exptime(grp, ctx):
+    try:
+        return f"{float(grp.exposure_time):.1f}"
+    except (TypeError, ValueError):
+        return '—'
+
+# Same look as the exposure table: one row per L3 visit coadd (visit +
+# filter). `#` is what `roman-fits --groups` takes.
+_COADD_COLUMNS = [
+    ('index',        '#',             3,  '>',   _c_index),
+    ('visit_id',     'Visit ID',     19,  '<',   _c_visit_id),
+    ('program',      'Prog',          5,  '>',   _c_prog),
+    ('exec_plan',    'EP',            2,  '>',   _c_ep),
+    ('pass',         'Pass',          4,  '>',   _c_pass),
+    ('segment',      'Seg',           3,  '>',   _c_seg),
+    ('observation',  'Obs',           3,  '>',   _c_obs),
+    ('visit',        'Vis',           3,  '>',   _c_vis),
+    ('filter',       'Filter',        7,  '<',   _c_filter),
+    ('tiles',        'Tiles',         5,  '>',   _c_tiles),
+    ('ra',           'RA',           10,  '>',   _c_float('ra',  '10.5f')),
+    ('dec',          'Dec',          10,  '>',   _c_float('dec', '+10.5f')),
+    ('exptime',      'ExpTime',       8,  '>',   _c_exptime),
+    ('start',        'Start (UTC)',  19,  '<',   _c_start),
+]
+
+
+def print_coadd_groups(groups, max_rows: int = 100, start_index: int = 1):
+    """Table of L3 visit coadds (one row per visit + filter)."""
+    SEP = "  "
+    print()
+    print(_ansi("  L3 visit coadds (skycell tiles per visit + filter):", '1'))
+    header = SEP.join(
+        _pad_visible(_ansi(h, *(['1', _HEADER_COLORS[k]] if k in _HEADER_COLORS
+                                else ['1'])), w, a)
+        for k, h, w, a, _ in _COADD_COLUMNS)
+    print(header)
+    print(_ansi("  " + "-" * _visible_len(header), '2'))
+    prev = None
+    for i, g in enumerate(groups):
+        if i >= max_rows:
+            print(_ansi(f"  ... and {len(groups) - max_rows} more groups", '2'))
+            break
+        changed = {k: prev is None or getattr(g, a) != getattr(prev, a)
+                   for k, a in (('program', 'program'),
+                                ('execution_plan', 'execution_plan'),
+                                ('pass', 'pass_'), ('segment', 'segment'),
+                                ('observation', 'observation'),
+                                ('visit', 'visit'))}
+        ctx = {'index': start_index + i, 'changed': changed}
+        print(SEP.join(_pad_visible(fn(g, ctx), w, a)
+                       for _, _, w, a, fn in _COADD_COLUMNS))
+        prev = g
+
+
+def print_coadd_tiles(tiles, max_rows: int = 100):
+    """Table of skycell tiles (name, centre) — what `--skycells` takes."""
+    print(f"    {'#':>4}  {'skycell':<14} {'RA':>10} {'Dec':>10}  file")
+    print("    " + "-" * 92)
+    for i, t in enumerate(tiles, start=1):
+        if i > max_rows:
+            print(f"    ... and {len(tiles) - max_rows} more tiles")
+            break
+        ra = '—' if t.ra is None else f"{t.ra:10.5f}"
+        dec = '—' if t.dec is None else f"{t.dec:+10.5f}"
+        print(f"    {i:>4}  {t.skycell:<14} {ra:>10} {dec:>10}  "
+              f"{', '.join(t.filenames)}")
 
 
 # Coadd/mosaic filenames start with r{PROGRAM}_p_v..., per-SCA filenames with
