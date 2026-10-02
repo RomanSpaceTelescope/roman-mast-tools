@@ -2736,6 +2736,15 @@ def _run_coadd(args, res, selection):
             f"{args.max_tiles}). Narrow with --groups / --skycells / --near, "
             f"or raise --max-tiles.")
 
+    # Each tile stream holds 100-300 MB while it decodes; 8 at once (the
+    # per-SCA default) does not fit next to a stitched canvas in ~4 GB.
+    workers = max(1, min(args.workers, 4))
+    if args.to == 'ds9' and len(selection) > 1:
+        _log(f"--to ds9 shows one visit coadd per run; using the first of "
+             f"{len(selection)} ({selection[0][0].label}). Pick others with "
+             f"--groups.")
+        selection = selection[:1]
+
     root = os.path.join(args.out_dir or '.', 'coadd')
     for g, tiles in selection:
         fns = files[g.label]
@@ -2745,10 +2754,9 @@ def _run_coadd(args, res, selection):
         _log(f"{g.label}: {len(fns)} of {g.n_tiles} tile(s)")
         if args.to == 'fits':
             # A few tiles at a time: each is 100 MB per array in memory.
-            step = max(1, args.workers)
-            for i in range(0, len(fns), step):
-                dm_dict = stream_coadd(fns[i:i + step], res.missions,
-                                       max_workers=args.workers)
+            for i in range(0, len(fns), workers):
+                dm_dict = stream_coadd(fns[i:i + workers], res.missions,
+                                       max_workers=workers)
                 try:
                     to_fits_files_coadd(dm_dict, out_dir=out_dir,
                                         compress=args.compress,
@@ -2773,7 +2781,7 @@ def _run_coadd(args, res, selection):
             continue
         try:
             image, wcs, info = stitch_coadd_tiles(
-                fns, res.missions, bin=b, max_workers=args.workers)
+                fns, res.missions, bin=b, max_workers=workers)
         except (ValueError, RuntimeError) as e:
             _log(f"{g.label}: {e}")
             continue
