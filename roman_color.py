@@ -1667,7 +1667,8 @@ def main():
                          '(override per-layer via the spec). Required when '
                          '--filters is used. Accepts a list ("1,3,5") or '
                          'range ("1-4") to co-add those exposures same-SCA '
-                         '(inverse-variance weighted, DQ-masked) before '
+                         '(inverse-variance weighted, bad-pixel DQ bits '
+                         'dropped; see roman-fits --stack-weight) before '
                          'display — streamed one exposure at a time so peak '
                          'RAM is independent of the stack depth.')
     ap.add_argument('--gray', default=None, metavar='FILTER|SPEC',
