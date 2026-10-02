@@ -222,7 +222,7 @@ def _materialize_dm(dm) -> None:
 
 
 def _stream_one_sca(sca: int, filename: str, missions, timings=None,
-                    retries: int = 3):
+                    retries: int = 3, keep=None):
     """Worker: open one SCA, wrap it, materialize its arrays. Thread-safe.
 
     Returns (sca, dm) on success, (sca, None) on failure. Failures are
@@ -233,6 +233,9 @@ def _stream_one_sca(sca: int, filename: str, missions, timings=None,
     fsspec's opaque FileNotFoundError wrapping any of those) are retried
     with exponential backoff. The default `retries=3` adds attempts at
     +2s, +4s, +8s on top of the first try.
+
+    `keep(dm)`, if given, is called on the opened (not yet downloaded) dm;
+    False closes it and returns (sca, None) without fetching the arrays.
     """
     import time
     t = {} if timings is None else timings
@@ -243,6 +246,9 @@ def _stream_one_sca(sca: int, filename: str, missions, timings=None,
         t1 = time.perf_counter()
         dm = rdm.open(af)
         t2 = time.perf_counter()
+        if keep is not None and not keep(dm):
+            close_streams({sca: dm})
+            return None
         _materialize_dm(dm)
         t3 = time.perf_counter()
         t.update(read_product=t1 - t0, open=t2 - t1, materialize=t3 - t2)
@@ -1095,8 +1101,18 @@ def _build_sca_header(dm, exposure: Exposure, scanum: int, sip_degree: int) -> f
     mosaic-tile ImageHDU (DS9 mode) can use it verbatim; low-level keywords
     (SIMPLE/BITPIX/NAXIS*) are set by astropy from the data at HDU build time.
     """
-    wcs = dm.meta.wcs
-    hdr = wcs.to_fits_sip(bounding_box=wcs.bounding_box, degree=sip_degree)
+    return _sca_header_from_sip(dm, exposure, scanum, None, sip_degree)
+
+
+def _sca_header_from_sip(dm, exposure: Exposure, scanum: int, sip_hdr,
+                         sip_degree: int) -> fits.Header:
+    """`_build_sca_header`, reusing a SIP header computed at stream time
+    (`get_sip_wcs`) when there is one instead of fitting it again."""
+    if sip_hdr is not None:
+        hdr = fits.Header(sip_hdr)
+    else:
+        wcs = dm.meta.wcs
+        hdr = wcs.to_fits_sip(bounding_box=wcs.bounding_box, degree=sip_degree)
 
     hdr['EXTNAME'] = f'SCA{scanum:02d}'
     hdr['VISITID'] = (exposure.visit_id, 'Roman visit ID')
@@ -2141,11 +2157,27 @@ _GROUP_BY_FIELDS = {
 }
 
 
-def _group_exposures(exps, group_by):
+def _group_exposures(exps, group_by, *, dither_radius=600.0,
+                     dither_max_roll=1.0):
     """Partition exposures by a tuple of fields. Returns [(label, [exps]), ...]
-    preserving the input order of first appearance per group."""
+    preserving the input order of first appearance per group.
+
+    The pseudo-field ``dither`` finds dither groups automatically: it adds
+    program and filter to the key, then splits each partition into pointings
+    within `dither_radius` arcsec (and `dither_max_roll` deg of PA_V3) of the
+    group's first exposure (`roman_stack.group_dithers`). Labels gain a
+    ``_ditherNN`` suffix.
+    """
     if not group_by:
         return [('all', list(exps))]
+    group_by = list(group_by)
+    dither = 'dither' in group_by
+    if dither:
+        group_by = [k for k in group_by if k != 'dither']
+        if 'program' not in group_by:
+            group_by.insert(0, 'program')
+        if not {'filter', 'optical_element'} & set(group_by):
+            group_by.append('filter')
     attrs = []
     for key in group_by:
         if key not in _GROUP_BY_FIELDS:
@@ -2171,12 +2203,36 @@ def _group_exposures(exps, group_by):
     out = []
     for key, members in groups.items():
         label = '_'.join(fmt_val(name, v) for (name, _attr), v in zip(attrs, key))
-        out.append((label, members))
+        if not dither:
+            out.append((label, members))
+            continue
+        from roman_stack import group_dithers
+        for k, sub in enumerate(group_dithers(members, dither_radius,
+                                              dither_max_roll), start=1):
+            out.append((f'{label}_dither{k:02d}', sub))
     return out
 
 
-def _check_group_homogeneity(members, label, *, allow_mixed_filter):
-    """Error on mixed filters (unless allowed); warn on boresight drift."""
+def _dither_kwargs(args) -> dict:
+    """--dither-radius / --dither-max-roll → _group_exposures kwargs."""
+    roll = getattr(args, 'dither_max_roll', 1.0)
+    return dict(dither_radius=getattr(args, 'dither_radius', 600.0),
+                dither_max_roll=None if roll is None or roll < 0 else roll)
+
+
+def _stack_reprojects(args, members) -> bool:
+    """Whether --stack reprojects this group (see --stack-reproject)."""
+    mode = getattr(args, 'stack_reproject', 'auto')
+    if mode == 'auto':
+        from roman_stack import needs_reprojection
+        return needs_reprojection(members)
+    return mode == 'always'
+
+
+def _check_group_homogeneity(members, label, *, allow_mixed_filter,
+                             reproject=False):
+    """Error on mixed filters (unless allowed); warn on boresight drift
+    (unless the group is being reprojected, where drift is expected)."""
     filters = {m.optical_element for m in members}
     if len(filters) > 1:
         msg = (f"group {label!r} spans multiple optical_elements "
@@ -2189,7 +2245,7 @@ def _check_group_homogeneity(members, label, *, allow_mixed_filter):
 
     coords = [(m.ra_v1, m.dec_v1) for m in members
               if m.ra_v1 is not None and m.dec_v1 is not None]
-    if len(coords) >= 2:
+    if len(coords) >= 2 and not reproject:
         ras = [c[0] for c in coords]
         decs = [c[1] for c in coords]
         # ~1 arcsec in degrees; dithers are usually larger (several arcsec).
@@ -2201,7 +2257,8 @@ def _check_group_homogeneity(members, label, *, allow_mixed_filter):
             ddec = (max(decs) - min(decs)) * 3600.0
             _log(f"WARNING: group {label!r} boresight spans "
                  f"ΔRA={dra:.1f}\" ΔDec={ddec:.1f}\" "
-                 f"(same-SCA stack assumes matched pointing; proceeding)")
+                 f"(same-SCA stack assumes matched pointing; proceeding — "
+                 f"--stack-reproject always resamples instead)")
 
 
 def _cli():
@@ -2362,23 +2419,32 @@ Examples:
                         'instead of per-SCA exposures. Implies --kinds coadd '
                         'if --kinds is not already set.')
     p.add_argument('--stack', action='store_true',
-                   help='Co-add the selected exposures by same-SCA (requires '
-                        'matched pointing/orient per SCA — no reprojection). '
-                        'Streams one exposure at a time into per-SCA running '
-                        'sum/weight accumulators, so peak RAM is independent '
-                        'of the number of exposures. Writes one FITS set '
-                        '(or DS9 mosaic) representing the stack.')
+                   help='Co-add the selected exposures into one per-SCA FITS '
+                        'set. Exposures at the same pointing are added pixel '
+                        'by pixel (same SCA); dithered ones are reprojected '
+                        'onto the first exposure\'s SCA grids (see '
+                        '--stack-reproject). Streams one exposure at a time, '
+                        'so peak RAM is independent of the number of '
+                        'exposures. Feed the output dir to '
+                        '`roman-phot --stack-dir`.')
     p.add_argument('--stack-weight', choices=['ivar', 'uniform'], default='ivar',
                    help="Weighting for --stack. 'ivar' (default) = inverse "
-                        "variance from the err array, DQ-masked. 'uniform' = "
-                        "plain mean with DQ masking.")
+                        "variance from the err array, DQ-masked (reprojected "
+                        "stacks: one weight per input SCA, 1 / median err² "
+                        "over clean pixels, so a star's own Poisson noise "
+                        "doesn't pull its interpolated peak down). 'uniform' "
+                        "= plain mean with DQ masking.")
     p.add_argument('--group-by', metavar='FIELDS',
                    help='Comma-separated field(s) to partition the matched '
                         'exposures into independent stack groups. Each group '
                         'produces its own output directory. Valid fields: '
                         'program, execution_plan, pass, segment, observation, '
                         'visit, visit_id, exposure, optical_element (alias: '
-                        'filter), detector. Example: `--exposure 1 '
+                        'filter), detector, and dither: same program + '
+                        'filter, boresight within --dither-radius of the '
+                        'group\'s first exposure (finds dither patterns '
+                        'automatically; combine with other fields, e.g. '
+                        '`observation,dither`). Example: `--exposure 1 '
                         '--group-by observation` → one stack per observation '
                         'of exposure 1. No effect without --stack.')
     p.add_argument('--allow-mixed-filter', action='store_true',
@@ -2391,6 +2457,45 @@ Examples:
                         'default --stack fills these so persistent-hot/warm/'
                         'persistence pixels don\'t show as outliers in the '
                         'coadd; add this flag to leave them as NaN instead.')
+    p.add_argument('--stack-reproject', choices=['auto', 'always', 'never'],
+                   default='auto',
+                   help="How --stack combines a group. 'auto' (default): "
+                        "reproject when the MAST pointings (boresight + PA_V3) "
+                        "say some member lands > 0.5 px from the first "
+                        "exposure anywhere in the field, else the same-SCA "
+                        "stack. 'always' / 'never' force one or the other. "
+                        "Reprojected stacks are on the first exposure's SCA "
+                        "grids (native 0.11\" pixels) and carry ERR, DQ and "
+                        "NEXP (exposures per pixel) extensions. FITS output "
+                        "only.")
+    p.add_argument('--stack-pad', type=int, default=0, metavar='PX',
+                   help='Reprojected stacks: grow each output SCA by PX pixels '
+                        'on every side so gap-filling dithers fill the chip '
+                        'gaps. Neighbouring padded SCAs overlap, so sources '
+                        'near a gap appear in both. roman-phot --stack-dir '
+                        'still writes catalogs for padded SCAs, but its '
+                        'background maps assume the 4088-px detector grid and '
+                        'fail. Default 0 (the reference SCA footprint only).')
+    p.add_argument('--no-stack-register', action='store_true',
+                   help='Reprojected stacks: trust the WCS. By default each '
+                        'input SCA is cross-correlated against the reference '
+                        'exposure in 1024-px tiles after resampling, an '
+                        'affine correction is fitted and applied, and the '
+                        'result is re-measured; inputs still off by > 0.5 px '
+                        'are left out. Everything goes to '
+                        'stack_alignment.csv.')
+    p.add_argument('--stack-max-shift', type=float, default=50.0, metavar='PX',
+                   help='Largest registration correction (px) accepted; '
+                        'inputs needing more are left out. Default 50.')
+    p.add_argument('--dither-radius', type=float, default=600.0,
+                   metavar='ARCSEC',
+                   help='--group-by dither: largest boresight offset from a '
+                        'group\'s first exposure (default 600" = 10\'; WFI '
+                        'mosaic tiles step by ≥ 0.4°).')
+    p.add_argument('--dither-max-roll', type=float, default=1.0, metavar='DEG',
+                   help='--group-by dither: largest PA_V3 difference from the '
+                        'group\'s first exposure (default 1°). Use a negative '
+                        'value for no limit.')
 
     args = p.parse_args()
 
@@ -2442,20 +2547,29 @@ Examples:
             if getattr(args, 'group_by', None):
                 group_by = [s.strip() for s in args.group_by.split(',') if s.strip()]
             try:
-                groups = _group_exposures(all_exps, group_by)
+                groups = _group_exposures(all_exps, group_by,
+                                          **_dither_kwargs(args))
             except ValueError as e:
                 print(f"\n[--stack preview] {e}")
                 return
+            from roman_stack import max_shift_px, pointing_offset
             gb_desc = (f" by {','.join(group_by)}" if group_by else "")
             print(f"\n--stack preview: {len(all_exps)} exposure(s) → "
                   f"{len(groups)} group(s){gb_desc}")
             for label, members in groups:
                 filters = sorted({(m.optical_element or '?') for m in members})
+                method = ('reproject' if _stack_reprojects(args, members)
+                          else 'same-SCA')
                 print(f"  {label}: {len(members)} exposure(s) "
-                      f"[{','.join(filters)}]")
+                      f"[{','.join(filters)}] → {method}")
                 for m in members:
+                    off = pointing_offset(m, members[0])
+                    shift = max_shift_px(m, members[0])
+                    where = ('pointing unknown' if off is None else
+                             f'dx={off[0]:+8.2f}" dy={off[1]:+8.2f}" '
+                             f'dPA={off[3]:+.3f}° (≤{shift:.1f} px)')
                     print(f"    - visit_id={m.visit_id} exp={m.exposure:04d} "
-                          f"{m.optical_element or '?'}")
+                          f"{m.optical_element or '?'}  {where}")
         return
 
     # --coadd: stream mosaic tiles directly, bypassing the per-SCA exposure loop.
@@ -2507,7 +2621,7 @@ Examples:
         group_by = None
         if getattr(args, 'group_by', None):
             group_by = [s.strip() for s in args.group_by.split(',') if s.strip()]
-        groups = _group_exposures(all_exps, group_by)
+        groups = _group_exposures(all_exps, group_by, **_dither_kwargs(args))
         # When --out-dir is given, honor it verbatim (flat: one dir per group
         # directly under it). Otherwise mirror roman-phot's layout:
         #   <output_root>/<program>/exposures/<stack_label>/
@@ -2530,12 +2644,21 @@ Examples:
         _log(f"--stack: {len(all_exps)} exposure(s) → {len(groups)} group(s)"
              + (f" by {','.join(group_by)}" if group_by else ""))
 
+        reproject = {label: _stack_reprojects(args, exps)
+                     for label, exps in groups}
+        if args.to == 'ds9' and any(reproject.values()):
+            raise SystemExit(
+                '[roman_fits] ERROR: reprojected stacks are FITS-only; use '
+                '--to fits (or --stack-reproject never).'
+            )
+
         for label, exps in groups:
             if len(exps) < 2:
                 _log(f"WARNING: group {label!r} has only {len(exps)} exposure(s); "
                      "proceeding (stack of 1 is just a pass-through).")
             _check_group_homogeneity(
                 exps, label, allow_mixed_filter=args.allow_mixed_filter,
+                reproject=reproject[label],
             )
             first = exps[0]
             # Dir name: visit prefix + group tag (when grouping) + stackNN.
@@ -2550,7 +2673,20 @@ Examples:
             else:
                 exp_dir = os.path.join(root, stack_label)
             os.makedirs(exp_dir, exist_ok=True)
-            _log(f"  group {label!r}: {len(exps)} exposure(s) → {exp_dir}")
+            _log(f"  group {label!r}: {len(exps)} exposure(s) → {exp_dir}"
+                 f" ({'reprojected' if reproject[label] else 'same-SCA'})")
+
+            if reproject[label]:
+                from roman_stack import stack_exposures_reproject
+                stack_exposures_reproject(
+                    exps, res.missions, out_dir=exp_dir, scas=scas,
+                    pad=args.stack_pad, weight=args.stack_weight,
+                    register=not args.no_stack_register,
+                    max_shift_reg=args.stack_max_shift,
+                    max_workers=min(args.workers, 3),
+                    compress=args.compress, sip_degree=args.sip_degree,
+                )
+                continue
 
             stacked = stack_exposures_same_sca(
                 exps, res.missions, scas=scas,
