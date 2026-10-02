@@ -794,6 +794,7 @@ def _focal_plane_png(sca_layers, limits, png_path, *, decimate=4,
     del canvas
     _draw_gap_title(ImageDraw.Draw(im), g, title, _TITLE_FRAC * g.width,
                     fill=(255, 255, 255))
+    _paste_fp_logo(im, g, fill=(255, 255, 255))
     _write_pil_png(im, png_path)
 
 
@@ -1181,23 +1182,46 @@ def _draw_gap_title(draw, g, title, fs, fill=255):
 
 def _with_title_band(tile, title, fs, *, bg, fill, foot_h=0):
     """PIL image of `tile` (2-D 'L' or (H, W, 3) 'RGB' uint8) under a band
-    holding `title`, plus `foot_h` px of `bg` below it. Returns
-    (image, draw, band height)."""
+    holding `title` with the Roman logo left of it, plus `foot_h` px of
+    `bg` below it. Returns (image, draw, band height)."""
     from PIL import Image, ImageDraw
+    import roman_logo
     h, w = tile.shape[:2]
     mode = 'RGB' if tile.ndim == 3 else 'L'
     probe = ImageDraw.Draw(Image.new('L', (1, 1)))
-    font, spacing = _fit_text(probe, title, fs, 0.95 * w)
-    _, t, _, b = probe.multiline_textbbox((0, 0), title, font=font,
-                                          spacing=spacing)
-    head_h = int(b - t + 1.5 * fs)
+
+    def _band(max_w):
+        font, spacing = _fit_text(probe, title, fs, max_w)
+        l, t, r, b = probe.multiline_textbbox((0, 0), title, font=font,
+                                              spacing=spacing)
+        return font, spacing, r - l, int(b - t + 1.5 * fs)
+
+    # Logo as tall as the band; the centred title keeps clear of it on
+    # both sides (it shrinks if it would not fit).
+    _, _, _, head_h = _band(0.95 * w)
+    logo_h = max(0.8 * head_h, 2.0 * fs)
+    logo_w = logo_h * roman_logo.logo_aspect()
+    font, spacing, text_w, head_h = _band(w - 2 * (logo_w + 1.5 * fs))
+    head_h = max(head_h, int(logo_h / 0.8))
     im = Image.new(mode, (w, head_h + h + foot_h), bg)
     im.paste(Image.fromarray(np.ascontiguousarray(tile), mode=mode),
              (0, head_h))
     draw = ImageDraw.Draw(im)
     draw.multiline_text((w / 2, 0.75 * fs), title, fill=fill, font=font,
                         anchor='ma', align='center', spacing=spacing)
+    roman_logo.paste_logo(im, max((w - text_w) / 2 - fs, logo_w + 0.5 * fs),
+                          head_h / 2, logo_h, anchor='rm', fill=fill)
     return im, draw, head_h
+
+
+def _paste_fp_logo(im, g, fill=255):
+    """Roman logo in the bottom-left corner of focal-plane canvas `g`,
+    under SCA 18 (the gray colorbar holds the bottom-right corner)."""
+    import roman_logo
+    from roman_phot import _fp_logo_spot
+    x, y, h = _fp_logo_spot('left')
+    roman_logo.paste_logo(im, *g.px(x, y), h / g.mm_per_px, anchor='mm',
+                          fill=fill)
 
 
 def _gray_focal_plane_png(sca_data, lo, hi, png_path, *, decimate=1,
@@ -1244,6 +1268,7 @@ def _gray_focal_plane_png(sca_data, lo, hi, png_path, *, decimate=1,
                   font=label_font, anchor='md')
 
     _draw_gap_title(draw, g, title, fs)
+    _paste_fp_logo(im, g)
 
     # Colorbar: the empty corner below SCA 9, outside SCA 6.
     x_in = _WFI_SCA_LAYOUT[6][0] - g.half          # SCA 6's -X edge

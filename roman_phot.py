@@ -743,6 +743,32 @@ def _add_watermark(fig, dark=True):
              transform=fig.transFigure, family='monospace')
 
 
+def _fp_logo_spot(side='right'):
+    """(x, y, height) in focal-plane mm for the Roman logo: centred in the
+    empty bottom corner under SCA 9 (side='right' on the East-left
+    mosaics) or SCA 18 ('left'), outside SCA 6 / 15."""
+    half = _ROMAN_SCA_FULL_SIZE * _ROMAN_PIXEL_SCALE_MM / 2
+    outer, inner = (9, 6) if side == 'right' else (18, 15)
+    cx_out, cy_out, _ = _WFI_SCA_LAYOUT[outer]
+    sign = np.sign(cx_out)
+    x_out = cx_out + sign * half
+    x_in = _WFI_SCA_LAYOUT[inner][0] + sign * half
+    y_top = cy_out - half
+    y_bot = min(cy for _, cy, _ in _WFI_SCA_LAYOUT.values()) - half
+    return 0.5 * (x_out + x_in), 0.5 * (y_top + y_bot), 0.7 * (y_top - y_bot)
+
+
+def _add_mosaic_logo(fig, ax):
+    """Roman logo in the bottom-right corner of a focal-plane mosaic whose
+    axes `ax` are in focal-plane mm. Call after tight_layout."""
+    import roman_logo
+    x, y, h = _fp_logo_spot('right')
+    ax.apply_aspect()
+    to_fig = ax.transData + fig.transFigure.inverted()
+    (fx, fy), (_, fy_top) = to_fig.transform([(x, y), (x, y + h)])
+    roman_logo.add_logo(fig, fx, fy, fy_top - fy, ha='center', va='center')
+
+
 _ARTIFACT_COLS = ('label', 'x_centroid', 'y_centroid', 'detected_in', 'class',
                   'bs_flag', 'bright_star_id', 'psf_flag', 'fwhm_fit', 'fwhm_fit_err',
                   'fwhm_win_pix', 'flux', 'snr_est', 'ellipticity', 'compactness',
@@ -1581,6 +1607,7 @@ def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None
 
     ax.axis('off')
     fig.tight_layout()
+    _add_mosaic_logo(fig, ax)
     _add_watermark(fig)
     fig.savefig(out_path, dpi=fig_dpi, facecolor=fig.get_facecolor())
     plt.close(fig)
@@ -2158,8 +2185,19 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
     # Header strip: title on top, a slim colorbar centred under it with its
     # tick labels below the bar, all above the image.
     _h = lambda inch: inch / _fig_h     # inches -> figure fraction
-    fig.text(0.5, 1.0 - _h(0.02 * _fig_w), title_str, color='white', fontsize=11 * _pt,
-             fontfamily='serif', ha='center', va='top')
+    title_txt = fig.text(0.5, 1.0 - _h(0.02 * _fig_w), title_str, color='white',
+                         fontsize=11 * _pt, fontfamily='serif', ha='center', va='top')
+    # Roman logo left of the title, as tall as the strip allows, never
+    # over the title or the colorbar (which starts at x = 0.3; its first
+    # tick label sticks out a little further left).
+    import roman_logo
+    title_x0 = title_txt.get_window_extent(fig.canvas.get_renderer()).transformed(
+        fig.transFigure.inverted()).x0
+    logo_h = 0.8 * _hdr_h
+    logo_x1 = max(min(title_x0 - 0.015, 0.3 - 0.04),
+                  logo_h * roman_logo.logo_aspect() / _fig_w + 0.005)
+    roman_logo.add_logo(fig, logo_x1, 1.0 - _h(0.5 * _hdr_h), _h(logo_h),
+                        ha='right', va='center')
     cax = fig.add_axes([0.3, 1.0 - _h(0.062 * _fig_w), 0.4, _h(0.012 * _fig_w)])
     cbar = fig.colorbar(im, cax=cax, orientation='horizontal')
     # Evenly spaced along the (asinh) bar; data-space ticks bunch up at one end.
@@ -2402,6 +2440,7 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
 
     ax.axis('off')
     fig.tight_layout()
+    _add_mosaic_logo(fig, ax)
     _add_watermark(fig)
     fig.savefig(out_path, dpi=fig_dpi, facecolor=fig.get_facecolor())
     plt.close(fig)
@@ -2558,6 +2597,7 @@ def make_source_dot_mosaic_png(sources_csv_path, out_path, *, title=None,
     ax.set_title(title_text, color='white', fontsize=12, pad=10, family='serif')
     ax.axis('off')
     fig.tight_layout()
+    _add_mosaic_logo(fig, ax)
     _add_watermark(fig)
     fig.savefig(out_path, dpi=300, facecolor=fig.get_facecolor())
     plt.close(fig)
