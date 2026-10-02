@@ -52,8 +52,11 @@ from astropy.stats import biweight_location, biweight_scale
 N_SCA = 18
 NPZ_BKG_PREFIX = "bkg_fit_"
 METADATA_SUFFIX = "_metadata.csv"
+SUMMARY_SUFFIX = "_summary.csv"
 MOSAIC_SUFFIX = "_mosaic_data.npz"
-CACHE_SCHEMA_VERSION = 2
+# v3: added bkg_mjysr / zodi_mjysr / bkg_over_zodi columns alongside the
+# DN/s/pix per-SCA values, from roman-phot's zodi commit (summary CSV).
+CACHE_SCHEMA_VERSION = 3
 
 # Suffixes that are NOT science filters (prism is now a filter, so removed)
 NON_SCIENCE_SUFFIXES = frozenset({"background", "image", "postage-stamp"})
@@ -103,8 +106,16 @@ logger = logging.getLogger(__name__)
 # ────────────────────────────────────────────────────────────────────────────
 
 def discover_metadata_files(base_path: Path) -> list[Path]:
-    """Recursively find all *_metadata.csv files under base_path."""
-    return sorted(base_path.glob("*_*/*_metadata.csv"))
+    """Return every *_metadata.csv under one program.
+
+    Supports two layouts:
+      - Current roman-phot: `<program>/exposures/<label>/<label>_metadata.csv`
+      - Older flat layout:  `<program>/<label>/<label>_metadata.csv`
+    """
+    out = sorted(base_path.glob("exposures/*_*/*_metadata.csv"))
+    if not out:
+        out = sorted(base_path.glob("*_*/*_metadata.csv"))
+    return out
 
 
 def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]]:
@@ -123,13 +134,23 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
         warnings.warn(f"Failed to read metadata {meta_path}: {e}")
         return None
 
+    # Exposure-level zodi (from roman-phot's _metadata.csv, zodi commit).
+    exp_zodi_mjysr = float(meta["zodi_exp_mjysr"].iloc[0]) \
+        if "zodi_exp_mjysr" in meta.columns else np.nan
+    exp_bkg_over_zodi = float(meta["bkg_over_zodi_exp"].iloc[0]) \
+        if "bkg_over_zodi_exp" in meta.columns else np.nan
+
     # Extract label and filter from directory structure
-    # e.g., /path/to/LABEL_FILTER/LABEL_metadata.csv
+    # e.g., /path/to/<program>/exposures/LABEL_FILTER/LABEL_metadata.csv
+    # (or legacy /path/to/<program>/LABEL_FILTER/LABEL_metadata.csv)
     dirpath = meta_path.parent
     # Remove "_metadata.csv" suffix properly
     label = meta_path.name.replace("_metadata.csv", "")
     filter_dir = dirpath.name
     filter_name = filter_dir.rsplit("_", 1)[-1]
+    # Roman exposure labels start with a 5-digit program id (zero-padded).
+    program_id = label[:5] if len(label) >= 5 and label[:5].isdigit() \
+        else str(meta_path.parent.parent.name)
 
     # Extract exposure index from label
     # Label format: YYYYMMDDHHMMSSZZZ_NNNN_FILTER
@@ -153,6 +174,27 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
         warnings.warn(f"Failed to load NPZ {npz_path}: {e}")
         return None
 
+    # Per-SCA measured sky and zodipy prediction in MJy/sr, from roman-phot's
+    # summary CSV (same stem). Keyed by sca so we can line them up below.
+    sca_bkg_mjysr: dict[int, float] = {}
+    sca_zodi_mjysr: dict[int, float] = {}
+    summary_path = dirpath / f"{label}{SUMMARY_SUFFIX}"
+    if summary_path.exists():
+        try:
+            summ = pd.read_csv(summary_path)
+            if "sca" in summ.columns:
+                for _, srow in summ.iterrows():
+                    try:
+                        s = int(srow["sca"])
+                    except (ValueError, TypeError):
+                        continue
+                    if "bkg_fit_mjysr" in summ.columns:
+                        sca_bkg_mjysr[s] = float(srow["bkg_fit_mjysr"])
+                    if "zodi_mjysr" in summ.columns:
+                        sca_zodi_mjysr[s] = float(srow["zodi_mjysr"])
+        except Exception as e:
+            warnings.warn(f"Failed to read summary {summary_path}: {e}")
+
     # Extract per-SCA backgrounds using biweight location (robust estimator)
     bkg_arrays = [npz[k] for k in npz.keys()
                   if k.startswith(NPZ_BKG_PREFIX)]
@@ -166,9 +208,13 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
 
     for sca_idx in range(1, n_sca + 1):
         key = f"{NPZ_BKG_PREFIX}{sca_idx:02d}"
+        bkg_mjysr = sca_bkg_mjysr.get(sca_idx, np.nan)
+        zodi_mjysr = sca_zodi_mjysr.get(sca_idx, np.nan)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            bkg_over_zodi = (bkg_mjysr / zodi_mjysr) if zodi_mjysr else np.nan
         if key not in npz:
             rows.append({
-                "program": str(meta_path.parent.parent.name),
+                "program": program_id,
                 "label": label,
                 "filter": filter_name,
                 "pitch_deg": pitch,
@@ -179,6 +225,9 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
                 "bkg": np.nan,
                 "bkg_scale": np.nan,
                 "bkg_location": np.nan,
+                "bkg_mjysr": bkg_mjysr,
+                "zodi_mjysr": zodi_mjysr,
+                "bkg_over_zodi": bkg_over_zodi,
             })
             continue
 
@@ -199,7 +248,7 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
                 sca_scatter = np.nan
 
         rows.append({
-            "program": str(meta_path.parent.parent.name),
+            "program": program_id,
             "label": label,
             "filter": filter_name,
             "pitch_deg": pitch,
@@ -210,7 +259,27 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
             "bkg": sca_value,
             "bkg_scale": sca_scatter,
             "bkg_location": np.nanmedian(sca_biweights) if sca_biweights else np.nan,
+            "bkg_mjysr": bkg_mjysr,
+            "zodi_mjysr": zodi_mjysr,
+            "bkg_over_zodi": bkg_over_zodi,
         })
+
+    # Exposure-level MJy/sr aggregates (median over SCAs — matches how
+    # roman-phot writes bkg_over_zodi_exp) attached to every row for ease
+    # of filtering upstream.
+    sca_bkg_vals = np.array(list(sca_bkg_mjysr.values()), float)
+    sca_zodi_vals = np.array(list(sca_zodi_mjysr.values()), float)
+    exp_bkg_mjysr = (float(np.nanmedian(sca_bkg_vals))
+                     if np.isfinite(sca_bkg_vals).any() else np.nan)
+    if np.isnan(exp_zodi_mjysr) and np.isfinite(sca_zodi_vals).any():
+        exp_zodi_mjysr = float(np.nanmedian(sca_zodi_vals))
+    if np.isnan(exp_bkg_over_zodi) and np.isfinite(exp_zodi_mjysr) \
+            and exp_zodi_mjysr and np.isfinite(exp_bkg_mjysr):
+        exp_bkg_over_zodi = exp_bkg_mjysr / exp_zodi_mjysr
+    for r in rows:
+        r["exp_bkg_mjysr"] = exp_bkg_mjysr
+        r["exp_zodi_mjysr"] = exp_zodi_mjysr
+        r["exp_bkg_over_zodi"] = exp_bkg_over_zodi
 
     return rows
 
@@ -484,6 +553,73 @@ def plot_roll_diagnostic(
         ax.set_yscale("log")
 
 
+def plot_mjysr_ratio(
+    df: pd.DataFrame,
+    ax: plt.Axes,
+    marker_map: dict[str, str],
+    x_col: str,
+    *,
+    filter_order: list[str] = ROMAN_FILTER_ORDER,
+) -> None:
+    """Measured/expected zodi ratio vs `x_col` (pitch or roll), with the
+    MJy/sr measured sky and zodipy prediction on a secondary axis.
+
+    One scatter point per exposure (the per-SCA rows are collapsed by taking
+    the median of `bkg_mjysr`/`zodi_mjysr` within each label). Colored by
+    filter, shaped by program; horizontal guide at ratio = 1."""
+    if df.empty or "bkg_over_zodi" not in df.columns:
+        return
+    # F213 is uncalibrated / unreliable for the zodi ratio — leave it out
+    # of the bottom panels (keep it on the DN/s/pix row above).
+    df = df[df["filter"].astype(str).str.lower() != "f213"]
+    if df.empty:
+        return
+
+    # Collapse to one row per exposure.
+    exp = (df.groupby(["label", "program", "filter"], as_index=False, observed=True)
+             .agg({x_col: "first",
+                   "bkg_mjysr": "median",
+                   "zodi_mjysr": "median"}))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        exp["bkg_over_zodi"] = exp["bkg_mjysr"] / exp["zodi_mjysr"]
+
+    filters_in_data = exp["filter"].unique()
+    filters_in_data = [f for f in filter_order if f in filters_in_data] \
+        + [f for f in filters_in_data if f not in filter_order]
+
+    for filt in filters_in_data:
+        for prog in sorted(exp["program"].unique()):
+            sub = exp[(exp["filter"] == filt) & (exp["program"] == prog)]
+            if sub.empty:
+                continue
+            ax.scatter(
+                sub[x_col], sub["bkg_over_zodi"],
+                c=[filter_to_color(filt)], s=70,
+                marker=program_marker(prog, marker_map),
+                edgecolors="k", linewidths=0.5, alpha=0.85, zorder=3,
+            )
+
+    ax.axhline(1.0, color="gray", linestyle=":", linewidth=1, alpha=0.7, zorder=1)
+
+    # Secondary y-axis: raw MJy/sr context (median measured and predicted
+    # across every point visible, so one sees whether 'ratio > 1' means
+    # bright zodi or faint zodi).
+    med_bkg = float(np.nanmedian(exp["bkg_mjysr"])) if len(exp) else np.nan
+    med_zodi = float(np.nanmedian(exp["zodi_mjysr"])) if len(exp) else np.nan
+    info = []
+    if np.isfinite(med_bkg):
+        info.append(f"median measured = {med_bkg:.3f} MJy/sr")
+    if np.isfinite(med_zodi):
+        info.append(f"median zodipy = {med_zodi:.3f} MJy/sr")
+    if info:
+        ax.text(0.02, 0.97, "\n".join(info), transform=ax.transAxes,
+                ha="left", va="top", fontsize=8,
+                bbox=dict(boxstyle="round,pad=0.25",
+                          facecolor="white", edgecolor="#999", alpha=0.85))
+
+    ax.set_ylabel("measured sky / zodipy prediction (MJy/sr)", fontsize=11)
+
+
 def build_figure(
     df: pd.DataFrame,
     outpath: Path,
@@ -504,26 +640,51 @@ def build_figure(
 
     marker_map = assign_program_markers(programs)
 
-    # Create gridspec: main | roll_diag (simplified 1×2 layout)
-    fig = plt.figure(figsize=(14, 6))
+    # Two rows: DN/s/pix pitch + roll on top (original view); MJy/sr
+    # measured/expected zodi ratio on bottom (pitch + roll), when roman-phot's
+    # zodi columns are available.
+    has_zodi = ("bkg_over_zodi" in df.columns
+                and df["bkg_over_zodi"].notna().any())
+    nrows = 2 if has_zodi else 1
+    fig = plt.figure(figsize=(14, 6 * nrows))
     fig.patch.set_facecolor("#f8f8f8")
 
     gs = fig.add_gridspec(
-        1, 2,
+        nrows, 2,
         width_ratios=[2.5, 1.3],
-        wspace=0.12
+        wspace=0.12,
+        hspace=0.28,
     )
 
     ax_main = fig.add_subplot(gs[0, 0])
     ax_roll = fig.add_subplot(gs[0, 1], sharey=ax_main)
+    axes = [ax_main, ax_roll]
+    ax_ratio_pitch = ax_ratio_roll = None
+    if has_zodi:
+        ax_ratio_pitch = fig.add_subplot(gs[1, 0], sharex=ax_main)
+        ax_ratio_roll = fig.add_subplot(gs[1, 1], sharex=ax_roll,
+                                        sharey=ax_ratio_pitch)
+        axes += [ax_ratio_pitch, ax_ratio_roll]
 
-    # Style all axes
-    for ax in [ax_main, ax_roll]:
+    for ax in axes:
         style_axes(ax)
 
     # Plot data
     plot_pitch_scatter(df, ax_main, marker_map, filter_order, log_y)
     plot_roll_diagnostic(df, ax_roll, marker_map, filter_order, log_y)
+    if has_zodi:
+        plot_mjysr_ratio(df, ax_ratio_pitch, marker_map, "pitch_deg",
+                         filter_order=filter_order)
+        plot_mjysr_ratio(df, ax_ratio_roll, marker_map, "roll_deg",
+                         filter_order=filter_order)
+        ax_ratio_pitch.set_xlabel("Pitch angle (deg)", fontsize=12)
+        ax_ratio_roll.set_xlabel("Roll angle (deg)", fontsize=12)
+        ax_ratio_roll.set_ylabel("")
+        ax_ratio_roll.tick_params(labelleft=True)
+        ax_ratio_pitch.set_title(
+            "Measured sky / zodipy prediction (MJy/sr)",
+            fontsize=12, pad=6,
+        )
 
     # Format y-axis: use decimal notation instead of scientific (especially for log scale)
     for ax in [ax_main, ax_roll]:
@@ -624,20 +785,20 @@ def main() -> None:
     parser.add_argument(
         "--programs",
         nargs="+",
-        default=["01020", "01022", "01043"],
-        help="Program IDs to load (default: 01020 01022 01043)",
+        default=["01020", "01022", "01043", "01062", "01083"],
+        help="Program IDs to load (default: 01020 01022 01043 01062)",
     )
     parser.add_argument(
         "--base-path",
         type=Path,
-        default=Path("/mnt/roman-science-east-2/mrizzo/outputs"),
+        default=Path("s3-nexus/"),
         help="Base path containing program subdirectories",
     )
     parser.add_argument(
         "--output",
         type=Path,
         default=Path(
-            "/mnt/roman-science-east-2/mrizzo/wfi_bkg_vs_pitch.png"
+            "s3-nexus/analysis/backgrounds/wfi_bkg_vs_pitch.png"
         ),
         help="Output PNG path",
     )

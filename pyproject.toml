@@ -54,6 +54,7 @@ roman-telem = "roman_telem:main"
 roman-color = "roman_color:main"
 roman-zoo-align = "roman_zoo_align:main"
 roman-catalog = "roman_catalog:main"
+roman-catalog-plots = "roman_catalog_plots:main"
 roman-zodi = "roman_zodi:main"
 roman-ext-vet = "roman_ext_vet:main"
 roman-zoo-force = "roman_zoo_force:main"
@@ -61,4 +62,4 @@ roman-zoo-force = "roman_zoo_force:main"
 
 
 [tool.setuptools]
-py-modules = ["roman_mast", "roman_fits", "roman_metadata", "roman_view_sca", "roman_phot", "roman_telem", "roman_telem_plot", "roman_telem_mast", "roman_telem_cars", "roman_telem_ice", "photometry", "roman_color", "roman_photometry", "roman_pointext_demo", "roman_phot_batch", "roman_epsf", "roman_zoo_stamps", "roman_zoo_align", "roman_catalog", "roman_zodi", "roman_ext_vet", "roman_zoo_force"]
+py-modules = ["roman_mast", "roman_fits", "roman_metadata", "roman_view_sca", "roman_phot", "roman_telem", "roman_telem_plot", "roman_telem_mast", "roman_telem_cars", "roman_telem_ice", "photometry", "roman_color", "roman_photometry", "roman_pointext_demo", "roman_phot_batch", "roman_epsf", "roman_zoo_stamps", "roman_zoo_align", "roman_catalog", "roman_catalog_plots", "roman_zodi", "roman_ext_vet", "roman_zoo_force", "roman_stack"]

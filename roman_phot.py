@@ -50,6 +50,7 @@ Performance / profiling
 import argparse
 import configparser
 import os
+import re
 import sys
 import time
 import warnings
@@ -2928,6 +2929,123 @@ def stream_image_mosaic(uri_filename_pairs, *, max_workers=8, use_mjy=True):
 # URI file parsing
 # ---------------------------------------------------------------------------
 
+def _stack_sca_files(stack_dir):
+    """List (sca_num, path) for every sca_NN.fits[.fz] in a --stack output dir."""
+    import glob
+    hits = []
+    for pat in ('sca_*.fits', 'sca_*.fits.fz'):
+        for p in glob.glob(os.path.join(stack_dir, pat)):
+            m = re.search(r'sca_(\d{2})\.fits', os.path.basename(p))
+            if m:
+                hits.append((int(m.group(1)), p))
+    hits.sort()
+    return hits
+
+
+def _stack_dir_header(stack_dir):
+    """Peek at the first SCA FITS to learn visit_id, filter, SCA count."""
+    from astropy.io import fits as _fits
+    files = _stack_sca_files(stack_dir)
+    if not files:
+        return {'n_sca': 0}
+    with _fits.open(files[0][1], memmap=False) as hdul:
+        hdr = _stack_sci_hdu(hdul).header
+    return {
+        'visit_id': hdr.get('VISITID'),
+        'filter': hdr.get('FILTER'),
+        'n_sca': len(files),
+    }
+
+
+def _header_float(hdr, key):
+    """Header value as float, or None if missing / not a number."""
+    try:
+        val = float(hdr.get(key))
+    except (TypeError, ValueError):
+        return None
+    return val if np.isfinite(val) else None
+
+
+def _stack_sci_hdu(hdul):
+    """The image HDU of a --stack sca_NN.fits: the primary uncompressed,
+    the first extension when tile-compressed."""
+    return hdul[0] if hdul[0].data is not None else hdul[1]
+
+
+def load_stack_dir(stack_dir):
+    """Load every sca_NN.fits in a --stack output dir into arrays+metadata.
+
+    Returns `{sca_num: dict}` where each dict has the keys consumed by
+    `phot_one_sca_from_arrays`: data, dq, err, detector, photcal,
+    filter_name, start_time, pixel_area, wcs_hdr. Reprojected stacks carry
+    ERR and DQ extensions, which are used; same-SCA stacks don't, so `err`
+    and `dq` are None there (_phot_sca_core synthesizes `err` and tolerates
+    `dq=None`).
+    """
+    from astropy.io import fits as _fits
+    files = _stack_sca_files(stack_dir)
+    if not files:
+        raise FileNotFoundError(f'no sca_NN.fits files in {stack_dir}')
+    out = {}
+    for sca_num, path in files:
+        with _fits.open(path, memmap=False) as hdul:
+            # to_fits_files writes the image to hdul[0] uncompressed, or hdul[1]
+            # compressed. Pick whichever HDU actually has data.
+            hdu = _stack_sci_hdu(hdul)
+            data = np.asarray(hdu.data, dtype=np.float32)
+            hdr = hdu.header
+            names = [h.name for h in hdul]
+            err = (np.asarray(hdul['ERR'].data, dtype=np.float32)
+                   if 'ERR' in names else None)
+            dq = (np.asarray(hdul['DQ'].data, dtype=np.uint32)
+                  if 'DQ' in names else None)
+        # The whole header is a FITS SIP WCS — pass it through unchanged.
+        wcs_hdr = hdr
+        detector = hdr.get('DETECTOR') or f'WFI{sca_num:02d}'
+        filter_name = (hdr.get('FILTER') or 'UNKNOWN').upper()
+        start_time = hdr.get('DATE-BEG') or '2027-01-01T00:00:00'
+        # roman-fits writes every meta keyword as a string (str(val)), so
+        # these arrive as e.g. '0.000123'; the MJy/sr conversion needs floats.
+        photcal = _header_float(hdr, 'PHOTMJSR')
+        pixel_area = _header_float(hdr, 'PIXAR_SR')
+        out[sca_num] = {
+            'data': data, 'dq': dq, 'err': err,
+            'detector': str(detector), 'photcal': photcal,
+            'filter_name': str(filter_name), 'start_time': str(start_time),
+            'pixel_area': pixel_area, 'wcs_hdr': wcs_hdr,
+        }
+    return out
+
+
+def phot_exposure_stack(stack_arrays, *, phot_kwargs=None, bkg_kwargs=None,
+                        out_dir=None, max_workers=8, image_mosaic=False, quiet=False,
+                        exp_label=None, use_mjy=True, pool=None, profile_dir=None):
+    """Run photometry on a `{sca: arrays_dict}` loaded from a --stack dir.
+
+    Mirrors `phot_exposure_mast` but takes pre-loaded arrays instead of
+    DataModels. Same-SCA stacks have no err/dq; _phot_sca_core
+    synthesizes err and tolerates missing dq.
+    """
+    phot_kwargs = phot_kwargs or {}
+    tasks = []
+    for sca_num, a in stack_arrays.items():
+        tasks.append((sca_num, None, phot_one_sca_from_arrays,
+                      (a['data'], a['dq'], a['detector'], sca_num), dict(
+            phot_kwargs=phot_kwargs, bkg_kwargs=bkg_kwargs,
+            image_mosaic=image_mosaic, quiet=quiet,
+            conversion_megajanskys=a['photcal'], use_mjy=use_mjy,
+            filter_name=a['filter_name'], start_time=a['start_time'],
+            pixel_area=a['pixel_area'], wcs_hdr=a['wcs_hdr'], err=a['err'],
+            profile_path=_profile_path(profile_dir, exp_label, sca_num))))
+    if not tasks:
+        _write_failures_json([], out_dir, exp_label=exp_label, quiet=quiet)
+        return []
+    with _TemporaryPool(pool, len(tasks), max_workers) as _pool:
+        return _run_sca_tasks(_pool, tasks, out_dir=out_dir, exp_label=exp_label,
+                              quiet=quiet, pre_fail=[],
+                              stage_name='phot_one_sca_from_arrays')
+
+
 def load_uri_file(path):
     """Read a text file of S3 URIs. Returns list of (base_uri, filename) tuples."""
     pairs = []
@@ -3787,6 +3905,16 @@ def build_parser():
              'be given unless --remake-mosaics is used.',
     )
     ap.add_argument(
+        '--stack-dir', metavar='PATH',
+        help='Directory of stacked per-SCA FITS written by '
+             '`roman-fits --stack` (contains sca_NN.fits). Runs photometry '
+             'on the stack as if it were a single exposure. Reprojected '
+             'stacks carry ERR and DQ extensions, which are used; same-SCA '
+             'stacks have neither, so err is synthesized and dq is treated '
+             'as all-zero. Mutually exclusive with --uri-file and the MAST '
+             'query flags.',
+    )
+    ap.add_argument(
         '--per-sca', action='store_true',
         help='Also write sca{NN}.csv for each SCA inside the output directory',
     )
@@ -3976,9 +4104,11 @@ def build_parser():
 
 @dataclass
 class ExposureJob:
-    """One exposure to process: a MAST `Exposure` or a list of (uri, filename)."""
+    """One exposure to process: a MAST `Exposure`, a (uri, filename) list,
+    or a directory of stacked per-SCA FITS written by `roman-fits --stack`."""
     exp: Any = None
     pairs: Optional[list] = None
+    stack_dir: Optional[str] = None
 
 
 def _resolve_output_root(args):
@@ -4011,6 +4141,17 @@ def _exposure_names(job):
                      f'Exp: {exp.exposure:04d}  '
                      f'{exp.optical_element or "?"}{exp_time_str}')
         return exp_label, exp_title, exp.visit_id[:5]
+    if job.stack_dir is not None:
+        meta = _stack_dir_header(job.stack_dir)
+        visit_id = meta.get('visit_id') or 'stack'
+        element = (meta.get('filter') or 'unknown').lower()
+        n = meta.get('n_sca', 0)
+        label_base = os.path.basename(os.path.normpath(job.stack_dir))
+        exp_label = f'{label_base}_{element}'
+        exp_title = (f'WFI {visit_id}  Stack ({n} SCA)  '
+                     f'{meta.get("filter") or "?"}')
+        program = (visit_id[:5] if visit_id and visit_id != 'stack' else 'stack')
+        return exp_label, exp_title, program
     first = parse_filename(job.pairs[0][1])
     exp_label = f'{first["visit_id"]}_{first["exposure_num"]}_{first["filter"].lower()}'
     exp_title = (f'WFI {first["visit_id"]}  '
@@ -4191,6 +4332,27 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                               file=sys.stderr)
             ra, dec = exp.ra_v1, exp.dec_v1
             exp_start = str(exp.exposure_start_time) if exp.exposure_start_time else None
+        elif job.stack_dir is not None:
+            # Stacked-FITS path: load arrays from sca_NN.fits, dispatch
+            # through the pool. No MAST exposure metadata available —
+            # ra/dec/pitch/roll stay None; FILTER + DATE-BEG + photcal come
+            # from the per-SCA FITS headers.
+            if getattr(args, 'scas', None):
+                from roman_mast import parse_int_spec
+                scas = set(parse_int_spec(args.scas))
+            else:
+                scas = None
+            with timer.stage('stack_load'):
+                stack_arrays = load_stack_dir(job.stack_dir)
+                if scas is not None:
+                    stack_arrays = {s: a for s, a in stack_arrays.items() if s in scas}
+            with timer.stage('photometry'):
+                results = phot_exposure_stack(stack_arrays, **common)
+            # Try to recover an exposure start time from any SCA's header.
+            for a in stack_arrays.values():
+                if a.get('start_time'):
+                    exp_start = str(a['start_time'])
+                    break
         else:
             # URI-file path doesn't have exposure metadata, so all values are None
             with timer.stage('photometry'):
@@ -4425,14 +4587,20 @@ def main(argv=None):
         return
 
     # ---------------------------------------------------------------------------
-    # Determine input mode: MAST query or local URI file
+    # Determine input mode: MAST query, local URI file, or stacked FITS dir
     # ---------------------------------------------------------------------------
-    use_mast = has_mast_filter(args) and not args.uri_file
+    stack_dir = getattr(args, 'stack_dir', None)
+    use_mast = has_mast_filter(args) and not args.uri_file and not stack_dir
 
-    if not use_mast and not args.uri_file:
+    if stack_dir and (args.uri_file or has_mast_filter(args)):
+        sys.exit('[roman_phot] ERROR: --stack-dir is mutually exclusive with '
+                 '--uri-file and the MAST query flags')
+
+    if not use_mast and not args.uri_file and not stack_dir:
         sys.exit(
-            '[roman_phot] ERROR: supply either --uri-file OR MAST query flags '
-            '(--program / --visit-id / --pass / etc.) unless --remake-mosaics is used'
+            '[roman_phot] ERROR: supply --stack-dir, --uri-file, OR MAST query '
+            'flags (--program / --visit-id / --pass / etc.) unless '
+            '--remake-mosaics is used'
         )
 
     missions = None
@@ -4461,6 +4629,25 @@ def main(argv=None):
 
         jobs = [ExposureJob(exp=e) for e in select_exposures(res, args)]
         missions = res.missions   # only used by --prefetch
+    elif stack_dir:
+        # -----------------------------------------------------------------------
+        # Stacked-FITS path: load sca_NN.fits from roman-fits --stack output
+        # -----------------------------------------------------------------------
+        if not os.path.isdir(stack_dir):
+            sys.exit(f'[roman_phot] ERROR: --stack-dir not a directory: {stack_dir}')
+        files = _stack_sca_files(stack_dir)
+        if not files:
+            sys.exit(f'[roman_phot] ERROR: no sca_NN.fits files in {stack_dir}')
+        if getattr(args, 'scas', None):
+            from roman_mast import parse_int_spec
+            wanted = set(parse_int_spec(args.scas))
+            files = [(s, p) for s, p in files if s in wanted]
+            if not files:
+                sys.exit('[roman_phot] ERROR: no SCAs remain after --scas filter')
+        if not args.quiet:
+            print(f'[roman_phot] stack dir {stack_dir}: {len(files)} SCA(s)',
+                  file=sys.stderr)
+        jobs = [ExposureJob(stack_dir=stack_dir)]
     else:
         # -----------------------------------------------------------------------
         # URI-file path (existing behaviour)
