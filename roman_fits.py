@@ -384,14 +384,61 @@ def stream_materialized(exposure: Exposure, missions, *, scas=None,
 # ---------------------------------------------------------------------------
 
 
-# Only DO_NOT_USE (bit 0) is treated as hard-bad in the stack. Every other
-# bit — JUMP_DET (cosmic rays), SATURATED, PERSISTENCE, HOT/WARM, etc. — is
-# tolerated: if the pixel is good on at least one other exposure that
-# contribution carries, and if it isn't, we fall back to a plain mean of the
-# flagged values rather than NaN'ing the output. Flagging every bit as bad
-# (dq != 0) was too aggressive — a single cosmic-ray hit on a well-dithered
-# pixel would leave a hole in the stack.
-_DO_NOT_USE = 1
+# DQ handling shared by both stacks (this one and roman_stack's reprojected
+# stack). Bits from roman_datamodels.dqflags.pixel.
+#
+# STACK_BAD_BITS: zero weight. Isolated pixels whose value is often wrong,
+# not just noisy. On 1031 EP3 (two repeats, SCA 1), pixels carrying only
+# HOT, DEAD or NO_LIN_CORR sit > 5σ off their neighbours 30–65 % of the
+# time, WARM 5 %, NO_GAIN_VALUE 2 %, UNRELIABLE_SLOPE 1.2 % (clean 0.1 %);
+# NONLINEAR / NO_FLAT_FIELD / UNRELIABLE_FLAT come with DEAD.
+#
+# STACK_JUMP_BITS: a tie-break weight, so any unflagged exposure wins. Where
+# every exposure has the pixel jump-flagged the flagged values are averaged
+# rather than dropped: that is the core of nearly every bright star (22 of
+# the 32 brightest star peaks on that SCA), which interpolation erased.
+#
+# Every other bit counts as clean. GW_AFFECTED_DATA (a 15–99 column band
+# the full height of the SCA), PERSISTENCE, LOW_QE and OTHER_BAD_PIXEL come
+# from static maps (the same pixels in every exposure) and their values
+# match clean pixels between repeats, so masking them only cut holes that a
+# same-pointing or slightly dithered stack had to interpolate over.
+STACK_BAD_BITS = (
+    1             # DO_NOT_USE
+    | 8           # DROPOUT
+    | 512         # NON_SCIENCE
+    | 1024        # DEAD
+    | 2048        # HOT
+    | 4096        # WARM
+    | 65536       # NONLINEAR
+    | 131072      # BAD_REF_PIXEL
+    | 262144      # NO_FLAT_FIELD
+    | 524288      # NO_GAIN_VALUE
+    | 1048576     # NO_LIN_CORR
+    | 16777216    # UNRELIABLE_SLOPE
+    | 33554432    # UNRELIABLE_FLAT
+    | 2147483648  # REFERENCE_PIXEL
+)
+STACK_JUMP_BITS = 4   # JUMP_DET
+# Weight factor for jump-flagged pixels. Small enough that a cosmic ray of
+# 1e4 DN/s next to one clean exposure shifts it by ~1e-6 DN/s, large enough
+# for float32 accumulators.
+STACK_JUMP_WEIGHT = 1e-10
+
+
+def stack_dq_classes(dq, data):
+    """(bad, jump) boolean masks for one input of a stack.
+
+    `bad`: a STACK_BAD_BITS bit or non-finite data (zero weight).
+    `jump`: a STACK_JUMP_BITS bit and not bad (STACK_JUMP_WEIGHT).
+    """
+    bad = ~np.isfinite(data)
+    if dq is None:
+        return bad, np.zeros_like(bad)
+    dq = np.asarray(dq).astype(np.uint32, copy=False)
+    bad |= (dq & np.uint32(STACK_BAD_BITS)) != 0
+    jump = ((dq & np.uint32(STACK_JUMP_BITS)) != 0) & ~bad
+    return bad, jump
 
 
 def stack_exposures_same_sca(
@@ -414,16 +461,21 @@ def stack_exposures_same_sca(
     weight), independent of N.
 
     Weighting:
-      - 'ivar'   : weight = 1 / err² where err > 0 and DQ == 0; else 0.
+      - 'ivar'   : weight = 1 / err² where err > 0; else 0.
                    Falls back to 'uniform' for any SCA whose `err` is missing.
-      - 'uniform': weight = 1 where DQ == 0; else 0. Combine = plain mean.
+      - 'uniform': weight = 1. Combine = plain mean.
+    Either way, STACK_BAD_BITS pixels get weight 0 and JUMP_DET pixels
+    STACK_JUMP_WEIGHT × the weight (see `stack_dq_classes`); other DQ bits
+    don't change the weight. Pixels with weight 0 in every exposure are
+    interpolated from their neighbours (`interpolate`).
 
     Returns {sca: carrier_dm} where carrier_dm is the first contributing
     exposure's DataModel with `.data` replaced by the stacked image and
-    `.dq` replaced by (dq_first & 0 where any contributor was clean else
-    bitwise OR of all contributors' DQ). SIP WCS header on the carrier
-    is left intact (taken from the first exposure) so downstream sinks
-    (`to_fits_files`, `to_ds9`) consume it unchanged.
+    `.dq` replaced by 0 where the stack has a value, JUMP_DET where only
+    jump-flagged values went in, else the bitwise OR of all contributors'
+    DQ. SIP WCS header on the carrier is left intact (taken from the first
+    exposure) so downstream sinks (`to_fits_files`, `to_ds9`) consume it
+    unchanged.
     """
     exposures = list(exposures)
     if not exposures:
@@ -439,7 +491,7 @@ def stack_exposures_same_sca(
     sum_wd: dict = {}         # Σ w·data           (float64)
     sum_w: dict = {}          # Σ w                (float64)
     n_contrib: dict = {}      # count of exposures that contributed per SCA
-    n_clean: dict = {}        # per-pixel count of exposures with dq==0 (int16)
+    n_clean: dict = {}        # per-pixel count of unflagged exposures (int16)
     dq_or: dict = {}          # bitwise-OR of input DQs (int32), for provenance
     carrier: dict = {}        # first contributing dm per SCA (kept until end)
 
@@ -464,17 +516,12 @@ def stack_exposures_same_sca(
                     dq = np.asarray(dm.dq[...])
                 except (AttributeError, KeyError):
                     dq = np.zeros_like(data, dtype=np.int32)
-                # Hard-bad: pixels flagged DO_NOT_USE (saturated-and-unrecoverable,
-                # ref-pixel, no-flat, etc.) or non-finite data. Every other bit
-                # (JUMP_DET, PERSISTENCE, HOT, WARM, …) is tolerated — penalized
-                # via a lower weight below, not NaN'd outright.
-                hard_bad = ((dq & _DO_NOT_USE) != 0) | ~np.isfinite(data)
-                good = ~hard_bad
-                # Soft-flagged pixels (JUMP_DET etc. but not DO_NOT_USE) get a
-                # 1/4-weight tap when ivar isn't informative, so if there's a
-                # clean exposure for the same pixel it dominates; otherwise the
-                # flagged values still average rather than leaving a hole.
-                soft_bad = (dq != 0) & ~hard_bad
+                # STACK_BAD_BITS → weight 0, JUMP_DET → STACK_JUMP_WEIGHT
+                # (any unflagged exposure wins; if every exposure is
+                # jump-flagged, their values are averaged). Every other bit
+                # (GW_AFFECTED_DATA, PERSISTENCE, …) is a normal pixel.
+                bad, jump = stack_dq_classes(dq, data)
+                good = ~bad
 
                 w = None
                 if weight == 'ivar':
@@ -483,15 +530,11 @@ def stack_exposures_same_sca(
                         with np.errstate(divide='ignore', invalid='ignore'):
                             w = np.where((err > 0) & np.isfinite(err),
                                          1.0 / (err * err), 0.0)
-                        # Non-DO_NOT_USE flags: trust the pipeline's err less
-                        # (ramp fitter can't model what it flagged) → quarter weight.
-                        w = np.where(soft_bad, w * 0.25, w)
-                        w = np.where(good, w, 0.0)
                     except (AttributeError, KeyError):
                         w = None
                 if w is None:
-                    w = np.where(good, 1.0, 0.0)
-                    w = np.where(soft_bad, 0.25, w)
+                    w = np.ones_like(data)
+                w = np.where(bad, 0.0, np.where(jump, w * STACK_JUMP_WEIGHT, w))
 
                 if sca not in sum_wd:
                     sum_wd[sca] = np.zeros_like(data, dtype=np.float64)
@@ -514,11 +557,10 @@ def stack_exposures_same_sca(
                 sum_wd[sca] += w * clean_data
                 sum_w[sca] += w
                 n_contrib[sca] += 1
-                # Per-pixel tally of exposures that were FULLY clean (no DQ
-                # bits set and finite). Pixels where this stays 0 after all
-                # exposures are the ones every input flagged — these are the
-                # outliers to interpolate over.
-                n_clean[sca] += ((dq == 0) & np.isfinite(data)).astype(np.int16)
+                # Per-pixel tally of exposures that are neither bad nor
+                # jump-flagged; 0 marks pixels the stack took from jump-flagged
+                # values only (they keep JUMP_DET in the output DQ).
+                n_clean[sca] += (good & ~jump).astype(np.int16)
                 dq_or[sca] |= dq.astype(np.int32)
         finally:
             close_streams(dm_dict)
@@ -530,12 +572,12 @@ def stack_exposures_same_sca(
             data = np.where(sum_w[sca] > 0,
                             sum_wd[sca] / sum_w[sca], np.nan)
         data = data.astype(np.float32)
-        # Mark pixels for interpolation: zero weight (nothing contributed) OR
-        # every contributing exposure had some DQ bit set at this pixel. The
-        # second case is the one that was leaving negative-slope artifacts in
-        # the stack — the pixel averaged soft-flagged values across all
-        # exposures with no clean reference to anchor it.
-        bad = (sum_w[sca] <= 0) | (n_clean[sca] == 0)
+        # Interpolate only where nothing contributed: STACK_BAD_BITS (or
+        # non-finite) in every exposure. Before, any DQ bit in every exposure
+        # counted, which filled the 47-column GW_AFFECTED_DATA band (static,
+        # so flagged in every exposure of a same-pointing stack) from its
+        # edges.
+        bad = sum_w[sca] <= 0
         n_bad = int(np.sum(bad))
         if interpolate and n_bad:
             try:
@@ -562,15 +604,15 @@ def stack_exposures_same_sca(
             frac = n_bad / data.size
             _log(f"  SCA {sca:02d}: {n_bad:,} / {data.size:,} pixels "
                  f"({frac*100:.2f}%) flagged bad → NaN (interpolate=False)")
-        # Final DQ: a pixel is clean in the stack if ANY input exposure had
-        # it clean (n_clean > 0). Everything else keeps the OR of input DQ
-        # bits — but if we interpolated, the data is now a legitimate
-        # neighbor-based fill, so clear its DQ too (and leave only the
-        # pixels we couldn't fill flagged).
-        if interpolate and n_bad:
-            dq_final = np.where(np.isfinite(data), 0, dq_or[sca]).astype(np.int32)
-        else:
-            dq_final = np.where(n_clean[sca] > 0, 0, dq_or[sca]).astype(np.int32)
+        # Final DQ: 0 where some exposure was neither bad nor jump-flagged
+        # (n_clean > 0) or where interpolation filled the pixel; JUMP_DET
+        # where only jump-flagged values went in; the OR of the input DQ
+        # bits where the pixel is still NaN.
+        dq_final = np.where(
+            n_clean[sca] > 0, 0,
+            np.where(~bad, STACK_JUMP_BITS,
+                     np.where(np.isfinite(data), 0, dq_or[sca]))
+        ).astype(np.int32)
 
         dm = carrier[sca]
         try:
@@ -2429,11 +2471,15 @@ Examples:
                         '`roman-phot --stack-dir`.')
     p.add_argument('--stack-weight', choices=['ivar', 'uniform'], default='ivar',
                    help="Weighting for --stack. 'ivar' (default) = inverse "
-                        "variance from the err array, DQ-masked (reprojected "
+                        "variance from the err array (reprojected "
                         "stacks: one weight per input SCA, 1 / median err² "
                         "over clean pixels, so a star's own Poisson noise "
                         "doesn't pull its interpolated peak down). 'uniform' "
-                        "= plain mean with DQ masking.")
+                        "= plain mean. Both drop bad-pixel DQ bits (DO_NOT_USE, "
+                        "DEAD, HOT, WARM, missing calibration) and use "
+                        "JUMP_DET pixels only where no exposure without the "
+                        "flag covers the spot (bright star cores); other bits "
+                        "(GW_AFFECTED_DATA, PERSISTENCE, …) are kept.")
     p.add_argument('--group-by', metavar='FIELDS',
                    help='Comma-separated field(s) to partition the matched '
                         'exposures into independent stack groups. Each group '
@@ -2452,11 +2498,13 @@ Examples:
                         'optical_elements. By default this is an error '
                         '(stacking across filters is almost always a mistake).')
     p.add_argument('--no-stack-interpolate', action='store_true',
-                   help='Skip Gaussian-kernel interpolation over pixels that '
-                        'were DQ-flagged in every contributing exposure. By '
-                        'default --stack fills these so persistent-hot/warm/'
-                        'persistence pixels don\'t show as outliers in the '
-                        'coadd; add this flag to leave them as NaN instead.')
+                   help='Skip Gaussian-kernel interpolation over same-SCA '
+                        'stack pixels that no exposure could fill (a bad DQ '
+                        'bit, e.g. DO_NOT_USE, DEAD, HOT or WARM, in every '
+                        'exposure); leave them as NaN instead. Other DQ bits '
+                        '(GW_AFFECTED_DATA, PERSISTENCE, …) count as good '
+                        'pixels and JUMP_DET only loses to unflagged '
+                        'exposures, so these are isolated pixels.')
     p.add_argument('--stack-reproject', choices=['auto', 'always', 'never'],
                    default='auto',
                    help="How --stack combines a group. 'auto' (default): "
