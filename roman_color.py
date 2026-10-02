@@ -1588,6 +1588,288 @@ def run_gray(spec, *, sca=None, workers=4, out_dir=None, config=None,
 _AUTO_PNG = '__auto__'
 
 
+def _load_stack_dir_mjy(stack_dir, scas=None):
+    """Load a roman-fits --stack output directory as a per-SCA dict in MJy/sr.
+
+    Reuses `roman_phot.load_stack_dir` for the on-disk parsing (data, wcs
+    header, PHOTMJSR as float, filter, visit_id, start_time), then multiplies
+    data by PHOTMJSR so it matches what `fetch_sca` / `fetch_exposure` return.
+
+    Returns `({sca: {'data': arr, 'hdr': Header}}, meta_dict)` where meta has
+    `filter`, `visit_id`, `exp` (list of exposure numbers if available in the
+    header, else ``[0]``), `exp_label`, `start_time`, `exptime`, `stack_dir`.
+    `scas`, if given, restricts the returned SCAs.
+    """
+    from roman_phot import load_stack_dir
+    arrays = load_stack_dir(stack_dir)
+    if scas is not None:
+        arrays = {s: a for s, a in arrays.items() if s in scas}
+    if not arrays:
+        raise FileNotFoundError(
+            f'no SCA files loaded from --stack-dir {stack_dir}')
+    per_sca = {}
+    for sca, a in arrays.items():
+        data = a['data']
+        photcal = a['photcal']
+        if photcal is not None and np.isfinite(photcal):
+            data = data * np.float32(photcal)
+        hdr = fits.Header(a['wcs_hdr'])
+        per_sca[sca] = {'data': np.asarray(data, dtype=np.float32), 'hdr': hdr}
+    first = next(iter(arrays.values()))
+    hdr0 = first['wcs_hdr']
+    visit_id = hdr0.get('VISITID') or ''
+    filt = first['filter_name']
+    start_time = first['start_time']
+    exptime = None
+    try:
+        exptime = float(hdr0.get('EXPTIME'))
+    except (TypeError, ValueError):
+        exptime = None
+    label = os.path.basename(os.path.normpath(stack_dir))
+    meta = {
+        'filter': str(filt),
+        'visit_id': str(visit_id),
+        'start_time': str(start_time),
+        'exptime': exptime,
+        'stack_dir': stack_dir,
+        'exp_label': label,
+    }
+    return per_sca, meta
+
+
+def _stack_title(meta, *, sca=None):
+    """Grayscale/RGB title line for a --stack-dir source. No pointing lines
+    (ra/dec aren't in the stacked header), just the headline info."""
+    bits = [meta.get('exp_label') or 'stack']
+    if meta.get('visit_id'):
+        bits.append(f'visit {meta["visit_id"]}')
+    if meta.get('filter'):
+        bits.append(meta['filter'])
+    if meta.get('exptime') is not None:
+        bits.append(f'{meta["exptime"]:.1f}s')
+    if sca is not None:
+        bits.append(f'WFI{sca:02d}')
+    return '  '.join(bits)
+
+
+def _stack_channel_desc(meta) -> str:
+    """One-line channel description for an RGB title when the source is a
+    --stack-dir."""
+    bits = []
+    if meta.get('visit_id'):
+        bits.append(f'visit {meta["visit_id"]}')
+    label = meta.get('exp_label')
+    if label:
+        bits.append(label)
+    if meta.get('filter'):
+        bits.append(meta['filter'])
+    if meta.get('exptime') is not None:
+        bits.append(f'{meta["exptime"]:.1f}s')
+    bits.append('(stack)')
+    return '  '.join(bits)
+
+
+def run_gray_stack(stack_dir, *, sca=None, out_dir=None, config=None,
+                   save_png=None, png_bin=1, hi_pct=99.5, lo_sigma=1.0,
+                   hi_mjysr=None):
+    """`--gray --stack-dir`: read a roman-fits --stack output directory and
+    render it as grayscale PNG. Same stretch logic as run_gray; no roman-phot
+    summary lookup (no exp_label mapping exists for a stacked exposure)."""
+    scas = [sca] if sca is not None else ALL_SCAS
+    data_per_sca, meta = _load_stack_dir_mjy(stack_dir, scas=scas)
+    data = {s: d['data'] for s, d in data_per_sca.items()}
+    if not data:
+        raise RuntimeError('--gray --stack-dir: no SCA data loaded')
+
+    # Flat-field: no roman-phot summary exists for a stacked exposure, so
+    # measure each SCA's sky with sigma-clipped stats and rescale every SCA
+    # to the median across SCAs. Cosmetic — same intent as the streaming
+    # path's per_sca_bkg scaling: make the mosaic read as one exposure.
+    per_bkg = {}
+    for s, arr in data.items():
+        _, med_s, _ = sigma_clipped_stats(arr, sigma=3.0, maxiters=5)
+        if np.isfinite(med_s) and med_s > 0:
+            per_bkg[s] = float(med_s)
+    if len(per_bkg) >= 2 and sca is None:
+        target = float(np.nanmedian(list(per_bkg.values())))
+        n_scaled = 0
+        for s in list(data.keys()):
+            b = per_bkg.get(s)
+            if b and np.isfinite(b) and b > 0:
+                data[s] = data[s] * (target / b)
+                n_scaled += 1
+        print(f'[rgb] gray --stack-dir: flat-fielded {n_scaled}/{len(data)} '
+              f'SCAs to common bkg={target:.4g} MJy/sr', file=sys.stderr)
+
+    if out_dir:
+        out_dir = os.path.abspath(out_dir)
+    else:
+        out_dir = os.path.abspath(stack_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    label = meta.get('exp_label') or 'stack'
+    auto = (f'{label}_gray_sca{sca:02d}.png' if sca is not None
+            else f'{label}_gray_mosaic.png')
+    png_path = _resolve_png_path(save_png or _AUTO_PNG, out_dir, auto)
+
+    samples = np.concatenate([
+        arr[np.isfinite(arr)].ravel()[::8] for arr in data.values()])
+    if hi_mjysr is not None:
+        hi = float(hi_mjysr)
+        hi_desc = f'{hi_mjysr:g} MJy/sr (override)'
+    else:
+        hi = float(np.nanpercentile(samples, hi_pct))
+        hi_desc = f'{hi_pct:g}th percentile'
+    _, med, rms = sigma_clipped_stats(samples, sigma=3.0, maxiters=5)
+    lo = float(med + lo_sigma * rms)
+    if hi <= lo:
+        hi = float(med + GAIN_SIGMA['gray'] * rms)
+        hi_desc = f'{GAIN_SIGMA["gray"]:g}*sigma fallback'
+    print(f'[rgb] gray --stack-dir: stretch limits=[{lo:.4g}, {hi:.4g}] '
+          f'(bkg + {lo_sigma:g}*sigma .. {hi_desc})', file=sys.stderr)
+
+    title = _stack_title(meta, sca=sca)
+    if sca is not None:
+        _gray_sca_png(data[sca], lo, hi, png_path, png_bin=png_bin,
+                      title=title, unit='MJy/sr')
+    else:
+        _gray_focal_plane_png(data, lo, hi, png_path, decimate=png_bin,
+                              title=title, unit='MJy/sr')
+    print(f'[rgb] gray --stack-dir done: {png_path}', file=sys.stderr)
+    return png_path
+
+
+def _run_rgb_from_stacks(stack_dirs, args, *, png_bin):
+    """RGB from three roman-fits --stack output dirs. Mirrors the streaming
+    RGB branch of main(): same-SCA pixel-space alignment (blue is pivot),
+    then --sca writes aligned FITS + optional PNG + DS9, --mosaic calls
+    _stitch_channels / _run_ds9_mosaic. No reprojection, no --from-cache."""
+    scas = ALL_SCAS if args.mosaic else [args.sca]
+    channels = ('blue', 'green', 'red')
+
+    per_channel = {}  # channel -> ({sca: {'data', 'hdr'}}, meta)
+    for ch in channels:
+        print(f'[rgb] loading {ch} stack: {stack_dirs[ch]}', file=sys.stderr)
+        per_channel[ch] = _load_stack_dir_mjy(stack_dirs[ch], scas=scas)
+
+    # Default out_dir uses the blue stack's directory as the natural anchor
+    # (its program/exposure are not available from the stack headers in
+    # general; the stack dir itself is the one unambiguous handle).
+    if args.out_dir:
+        out_dir = os.path.abspath(args.out_dir)
+    else:
+        base = os.path.dirname(os.path.abspath(stack_dirs['blue']))
+        label = per_channel['blue'][1].get('exp_label') or 'rgb_stack'
+        suffix = 'mosaic' if args.mosaic else f'sca{args.sca:02d}'
+        out_dir = os.path.join(base, f'{label}_rgb_{suffix}')
+    os.makedirs(out_dir, exist_ok=True)
+    print(f'[rgb] output dir: {out_dir}', file=sys.stderr)
+
+    sources_for_title = {ch: _stack_channel_desc(per_channel[ch][1])
+                         for ch in channels}
+
+    def _rgb_title_stack(limits, *, sca=None):
+        weights = _channel_weights(limits)
+        head = ('RGB composite'
+                + (f'  WFI{sca:02d}' if sca is not None else '')
+                + '  (pointing: B)')
+        lines = [head]
+        for ch, tag in (('red', 'R'), ('green', 'G'), ('blue', 'B')):
+            if ch in weights:
+                lines.append(f'{tag}: {sources_for_title[ch]}  '
+                             f'weight {weights[ch]:.2f}')
+        return '\n'.join(lines)
+
+    if args.mosaic:
+        # Align each SCA independently (blue pivot).
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        channel_data = {ch: per_channel[ch][0] for ch in channels}
+        sca_layers = {}
+        ref_hdrs = {}
+        pool = {ch: [] for ch in channels}
+
+        def _align_one(sca):
+            blue = channel_data['blue'].get(sca)
+            if blue is None:
+                return sca, None, None
+            blue_arr = blue['data'].astype(np.float32)
+            layers_sca = {'blue': blue_arr}
+            for ch in ('green', 'red'):
+                src = channel_data[ch].get(sca)
+                if src is None:
+                    return sca, None, None
+                layers_sca[ch] = align_to_ref(src['data'].astype(np.float32),
+                                              blue_arr, label=f'{ch}@sca{sca}')
+            return sca, layers_sca, blue['hdr']
+
+        workers = args.workers or 8
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(scas)))) as ex:
+            futures = [ex.submit(_align_one, s) for s in scas]
+            for fut in as_completed(futures):
+                sca, layers_sca, hdr = fut.result()
+                if layers_sca is None:
+                    continue
+                sca_layers[sca] = layers_sca
+                ref_hdrs[sca] = hdr
+                for ch in channels:
+                    pool[ch].append(layers_sca[ch])
+
+        if not sca_layers:
+            raise RuntimeError('--*-stack --mosaic: no SCAs survived alignment')
+
+        limits = _stretch_per_channel(pool)
+
+        save_png = _resolve_png_path(args.save_png, out_dir, 'rgb_mosaic.png')
+        _stitch_channels(sca_layers, limits, ref_hdrs,
+                         fits_dir=out_dir if args.save_fits else None,
+                         png_path=save_png, png_wcs=args.png_wcs,
+                         png_bin=png_bin,
+                         title=save_png and _rgb_title_stack(limits))
+        if not args.no_ds9:
+            _push_ds9(_run_ds9_mosaic, sca_layers, limits, ref_hdrs,
+                      out_dir=out_dir,
+                      file_outputs=bool(save_png or args.save_fits))
+        print('[rgb] done (mosaic stacks).', file=sys.stderr)
+        return
+
+    # --sca mode
+    if args.save_fits or args.png_wcs:
+        raise SystemExit('[roman_color] --save-fits / --png-wcs only apply '
+                         'with --mosaic')
+    sca = args.sca
+    png_path = _resolve_png_path(args.save_png, out_dir, f'rgb_sca{sca:02d}.png')
+    layers = {}
+    for ch in channels:
+        per_sca, meta = per_channel[ch]
+        src = per_sca.get(sca)
+        if src is None:
+            raise RuntimeError(f'--{ch}-stack has no SCA {sca} in '
+                               f'{stack_dirs[ch]}')
+        layers[ch] = {'data': src['data'], 'hdr': src['hdr'],
+                      'filter': meta['filter'],
+                      'obs': 0, 'exp': 0, 'visit_id': meta.get('visit_id'),
+                      'exps': None, 'stack_meta': meta}
+    blue = layers['blue']
+    blue['aligned'] = blue['data']
+    for ch in ('green', 'red'):
+        lyr = layers[ch]
+        lyr['aligned'] = align_to_ref(lyr['data'], blue['aligned'], label=ch)
+    for ch in ('red', 'green', 'blue'):
+        lyr = layers[ch]
+        name = (f'{ch}_stack_{lyr["filter"]}_sca{sca:02d}.fits')
+        write_fits(os.path.join(out_dir, name), lyr['aligned'], blue['hdr'])
+
+    if png_path:
+        limits = _png_limits(layers)
+        _sca_png(layers, limits, png_path, png_bin=png_bin,
+                 title=_rgb_title_stack(limits, sca=sca))
+    pushed = False
+    if not args.no_ds9:
+        pushed = _push_ds9(_run_ds9, layers, blue,
+                           file_outputs=bool(png_path))
+    print(f'[rgb] done (stacks). FITS written to {out_dir}'
+          f'{". RGB loaded in DS9" if pushed else ""}', file=sys.stderr)
+
+
 def _resolve_png_path(p, base, auto_name):
     """None -> None; the --save-png sentinel -> auto_name in base;
     relative -> under base; absolute unchanged. Creates the parent."""
@@ -1695,6 +1977,26 @@ def main():
                     help='Skip MAST streaming + alignment; load the aligned '
                          'FITS files from --out-dir, then save/push as '
                          'requested.')
+    ap.add_argument('--stack-dir', default=None, metavar='PATH',
+                    help='(--gray only) Render a roman-fits --stack output '
+                         'directory (sca_NN.fits files) as grayscale instead '
+                         'of streaming from MAST. Pass --sca N or --mosaic. '
+                         'PHOTMJSR from each stacked file is applied so the '
+                         'stretch stays in MJy/sr. --exposure / --filters / '
+                         'MAST filter args are ignored.')
+    ap.add_argument('--blue-stack', default=None, metavar='PATH',
+                    help='(RGB only) Load the blue channel from a roman-fits '
+                         '--stack output directory instead of streaming. '
+                         'Must be passed together with --green-stack and '
+                         '--red-stack (all three channels come from stacks); '
+                         'mutually exclusive with --filters/--blue/--green/'
+                         '--red and --from-cache.')
+    ap.add_argument('--green-stack', default=None, metavar='PATH',
+                    help='(RGB only) Green-channel stack directory, see '
+                         '--blue-stack.')
+    ap.add_argument('--red-stack', default=None, metavar='PATH',
+                    help='(RGB only) Red-channel stack directory, see '
+                         '--blue-stack.')
     ap.add_argument('--save-png', nargs='?', const=_AUTO_PNG, default=None,
                     metavar='PATH',
                     help='Write an RGB PNG using the same '
@@ -1744,6 +2046,21 @@ def main():
             ap.error('--gray needs --sca N or --mosaic')
         if args.png_bin is not None and args.png_bin < 1:
             ap.error('--png-bin must be >= 1')
+        if args.stack_dir:
+            global GRAY_STRETCH
+            GRAY_STRETCH = args.gray_stretch
+            run_gray_stack(
+                args.stack_dir,
+                sca=None if args.mosaic else args.sca,
+                out_dir=args.out_dir, config=args.config,
+                save_png=None if args.save_png == _AUTO_PNG
+                else args.save_png,
+                png_bin=args.png_bin or 1,
+                hi_pct=args.gray_hi_pct,
+                lo_sigma=args.gray_lo_sigma,
+                hi_mjysr=args.gray_hi_mjysr,
+            )
+            return
         gray = args.gray.strip()
         if '=' not in gray:
             if args.exposure is None:
@@ -1759,7 +2076,6 @@ def main():
                      ('visit', args.visit)):
             if v is not None:
                 spec.setdefault(k, v)
-        global GRAY_STRETCH
         GRAY_STRETCH = args.gray_stretch
         run_gray(spec, sca=None if args.mosaic else args.sca,
                  workers=args.workers or 4, out_dir=args.out_dir,
@@ -1772,8 +2088,21 @@ def main():
                  hi_mjysr=args.gray_hi_mjysr)
         return
 
+    stack_dirs = {'blue': args.blue_stack, 'green': args.green_stack,
+                  'red': args.red_stack}
+    use_stacks = any(stack_dirs.values())
+    if use_stacks:
+        if not all(stack_dirs.values()):
+            ap.error('--blue-stack / --green-stack / --red-stack must be '
+                     'passed together (one stack per channel).')
+        for flag, val in (('--filters', args.filters), ('--blue', args.blue),
+                          ('--green', args.green), ('--red', args.red),
+                          ('--from-cache', args.from_cache)):
+            if val:
+                ap.error(f'{flag} is mutually exclusive with --*-stack')
+
     # --filters shorthand: synthesize --blue/--green/--red from filter names.
-    if args.filters is not None:
+    if not use_stacks and args.filters is not None:
         if args.blue or args.green or args.red:
             ap.error('--filters is mutually exclusive with --blue/--green/--red')
         parts = [f.strip() for f in args.filters.split(',')]
@@ -1786,10 +2115,11 @@ def main():
         args.blue  = f'filter={parts[0]},exposure={exp_n}'
         args.green = f'filter={parts[1]},exposure={exp_n}'
         args.red   = f'filter={parts[2]},exposure={exp_n}'
-    else:
+    elif not use_stacks:
         if not (args.blue and args.green and args.red):
-            ap.error('supply either --filters BLUE,GREEN,RED or all three of '
-                     '--blue/--green/--red')
+            ap.error('supply either --filters BLUE,GREEN,RED, all three of '
+                     '--blue/--green/--red, or all three of '
+                     '--blue-stack/--green-stack/--red-stack.')
         # --exposure without --filters: inject into any spec that lacks exposure=
         if args.exposure is not None:
             def _inject_exposure(spec_str, exp_n):
@@ -1805,6 +2135,12 @@ def main():
     if args.png_bin is not None and args.png_bin < 1:
         ap.error('--png-bin must be >= 1')
     png_bin = args.png_bin or (4 if args.mosaic else 1)
+
+    if use_stacks:
+        _run_rgb_from_stacks(
+            stack_dirs, args, png_bin=png_bin,
+        )
+        return
 
     globals_ = {}
     for k, v in (('program', args.program), ('pass_', args.pass_),
