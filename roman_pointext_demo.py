@@ -262,8 +262,9 @@ EXT_MULTI_OFFSET    = 0.35    # F4: 2+ peaks and the brightest this far off-cent
 # G2: a source on a bright star's diffraction spike ('spider'), however far
 #     out: light continues along the ray from the star on both sides of it,
 #     and not just beside the ray -> artifact ('spike_ray'), unless the
-#     source is much brighter than the spike there (a galaxy the spike
-#     crosses: stays extended, ext_flag 'on_spike').
+#     source is much brighter than the spike there (an object the spike
+#     crosses, or a knot on the spike: stays extended, ext_flag 'on_spike',
+#     not in the zoo).
 SPIKE_REACH         = 8.0     # G2: test sources within this x the star's halo radius
 SPIKE_LEN           = 60      # G2: px of ray sampled on each side of the source, beyond ...
 SPIKE_GAP           = (3.0, 15, 40)   # ... a gap of 3 x semimajor axis, clipped to 15-40 px:
@@ -275,9 +276,9 @@ SPIKE_SIDE_NSIG     = 2.5     # G2: excess on each side of the source above this
 SPIKE_NSIG          = 5.0     #     ... and on both sides together above this
 SPIKE_MIN_SAMPLES   = 10      # G2: per side
 SPIKE_MAX_CONTRAST  = 5.0     # G2: a source whose centre is brighter than this x the spike
-                              #     there is a real object a spike crosses: kept extended,
-                              #     ext_flag 'on_spike' (1062: spike pieces 0.7-3.6,
-                              #     galaxies and stars on a spike 10-190)
+                              #     there may be a real object a spike crosses: kept
+                              #     extended, ext_flag 'on_spike' (1062: bare spike pieces
+                              #     0.7-3.6; compact sources on a spike 10-190)
 
 # DQ bits that mark reference-file defects. These can carry SATURATED too,
 # but they are not stars.

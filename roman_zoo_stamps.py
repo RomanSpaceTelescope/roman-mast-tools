@@ -120,7 +120,7 @@ def _collect_sources(results, include_flagged: bool):
         for i in range(n):
             if not (np.isfinite(xs[i]) and np.isfinite(ys[i])):
                 continue
-            if not include_flagged and flags[i] in ('edge', 'multi', 'fragment'):
+            if not include_flagged and flags[i] in ('edge', 'multi', 'fragment', 'on_spike'):
                 continue
             crval1, crval2, cd11, cd12, cd21, cd22 = _local_linear_wcs(
                 wcs_obj, xs[i], ys[i])

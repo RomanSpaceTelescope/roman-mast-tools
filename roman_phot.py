@@ -1912,10 +1912,11 @@ def extended_zoo_stamps(results, *, max_objects=None, tile=_ZOO_TILE, include_fl
                 else np.full(len(ext), np.nan))
         score = (np.asarray(ext['ext_score'], float) if 'ext_score' in ext.colnames
                  else np.full(len(ext), np.nan))
-        # Fix F/G ext_flag: edge-truncated, multi-object and fragment rows
-        # stay in the catalog but not in the zoo unless asked for
-        # ('star_blend'/'masked'/'on_spike' rows are real galaxies and are shown).
-        flagged = (np.isin(np.asarray(ext['ext_flag']).astype(str), ('edge', 'multi', 'fragment'))
+        # Fix F/G ext_flag: edge-truncated, multi-object, fragment and
+        # spike-crossed rows stay in the catalog but not in the zoo unless
+        # asked for ('star_blend'/'masked' rows are real galaxies and are shown).
+        flagged = (np.isin(np.asarray(ext['ext_flag']).astype(str),
+                           ('edge', 'multi', 'fragment', 'on_spike'))
                    if 'ext_flag' in ext.colnames and not include_flagged
                    else np.zeros(len(ext), bool))
         for i, (x, y) in enumerate(zip(np.asarray(ext['x_centroid'], float),
@@ -3996,8 +3997,9 @@ def build_parser():
                          'instead of screening the extended class.')
     ap.add_argument('--no-ext-context', action='store_true',
                     help='Fix G off: keep extended rows that sit on a bright star\'s '
-                         'diffraction spike, and do not flag pieces of a galaxy that has its '
-                         'own whole-segment row (ext_flag fragment, hidden from the zoo).')
+                         'diffraction spike, and do not flag spike-crossed sources or pieces '
+                         'of a galaxy that has its own whole-segment row (ext_flag on_spike / '
+                         'fragment, hidden from the zoo).')
     ap.add_argument('--no-psf-phot', action='store_true',
                     help='Measure point sources and bright stars with aperture photometry '
                          '(the pre-2026-09-29 fluxes) instead of the ePSF fit. Bright-star '
@@ -4005,7 +4007,7 @@ def build_parser():
                          'mask.')
     ap.add_argument('--zoo-all', action='store_true',
                     help="Extended-source zoo: also show rows with ext_flag 'edge', "
-                         "'multi' or 'fragment' (hidden by default).")
+                         "'multi', 'fragment' or 'on_spike' (hidden by default).")
     ap.add_argument('--conc-ext-nsigma', type=float, default=DEFAULT_PHOT_PARAMS['conc_ext_nsigma'],
                     metavar='N', help='Fix E: extended if the concentration is this many sigma '
                                       'below the stellar locus (default: %(default)s)')
