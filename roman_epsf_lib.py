@@ -583,34 +583,40 @@ def plot_library(built, out_path, *, title=None):
         return
     ncol = min(6, len(scas))
     nrow = int(np.ceil(len(scas) / ncol))
-    fig = plt.figure(figsize=(2.3 * ncol, 2.5 * nrow + 0.4), facecolor='#1a1a1a')
+    blk_w, blk_h, head = 2.3, 2.6, 0.55          # inches
+    W, H = blk_w * ncol, blk_h * nrow + head
+    fig = plt.figure(figsize=(W, H), facecolor='#1a1a1a')
     peak = max(c.max() for c, _, _ in built.values())
     norm = LogNorm(vmin=peak * 1e-4, vmax=peak)
+    tile = 0.68                                   # inches per zone tile
     for i, sca in enumerate(scas):
         cube, os_, zones = built[sca]
         col, row = i % ncol, i // ncol
-        x0 = col / ncol
-        y0 = 1 - (row + 1) / nrow * (1 - 0.4 / (2.5 * nrow + 0.4))
-        w, h = 1 / ncol, (1 - 0.4 / (2.5 * nrow + 0.4)) / nrow
+        bx = col * blk_w + (blk_w - 3 * tile) / 2
+        by = H - head - (row + 1) * blk_h + 0.1   # block bottom
         for z in range(GRID_N ** 2):
             iz, jz = z % GRID_N, z // GRID_N
-            ax = fig.add_axes([x0 + w * (0.04 + 0.31 * iz), y0 + h * (0.02 + 0.29 * jz),
-                               w * 0.30, h * 0.28])
+            ax = fig.add_axes([(bx + iz * tile) / W, (by + jz * tile) / H,
+                               0.97 * tile / W, 0.97 * tile / H])
             c = cube[z].shape[0] // 2
             r = 6 * os_
             ax.imshow(np.clip(cube[z][c - r:c + r + 1, c - r:c + r + 1], peak * 1e-4, None),
                       origin='lower', cmap='inferno', norm=norm, interpolation='nearest')
             ax.set_xticks([]); ax.set_yticks([])
             src = zones['source'][z]
-            ax.text(0.03, 0.97, f"{zones['ee50_pix'][z]:.2f}", transform=ax.transAxes,
+            ax.text(0.04, 0.96, f"{zones['ee50_pix'][z]:.2f}", transform=ax.transAxes,
                     color='white' if src == 'zone' else '#ff8080', fontsize=6, va='top')
             for sp in ax.spines.values():
                 sp.set_color('#555555')
-        fig.text(x0 + w * 0.5, y0 + h * 0.92, f'SCA {sca:02d}  N={int(np.sum(zones["n_stars"][zones["source"] == "zone"]))}',
-                 color='#cccccc', ha='center', fontsize=8)
-    fig.text(0.5, 0.995, (title or 'ePSF library') +
-             '   (EE50 px per zone; red = whole-SCA fallback)',
-             color='white', ha='center', va='top', fontsize=10)
+        n_used = int(np.sum(zones['n_stars'][zones['source'] == 'zone']))
+        fig.text((col + 0.5) * blk_w / W, (by + 3 * tile + 0.08) / H,
+                 f'SCA {sca:02d}  N={n_used}', color='#cccccc', ha='center', va='bottom',
+                 fontsize=8)
+    fig.text(0.5, 1 - 0.1 / H, title or 'ePSF library', color='white', ha='center',
+             va='top', fontsize=10)
+    fig.text(0.5, 1 - 0.32 / H, 'EE50 (px) per zone; zone 0 bottom-left (detector x right, '
+             'y up); red = whole-SCA fallback; central 13x13 px, log stretch',
+             color='#aaaaaa', ha='center', va='top', fontsize=6.5)
     fig.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
     plt.close(fig)
 
