@@ -532,6 +532,8 @@ roman-catalog /data/phot/01062 --format parquet --no-gaia
 radius splits each source into several. Check `gaia_recovered_frac` in the
 exposures table; the tool warns when it is low.
 
+To look at the result, see [`roman-catalog-plots`](#roman-catalog-plots--diagnostic-plots-for-a-program-catalog).
+
 ### How it works
 
 1. **Collect** the point-source, bright-star and extended-source catalogs of
@@ -565,6 +567,34 @@ exposures table; the tool warns when it is low.
 Fluxes are in µJy; NaN means not detected **or** not covered by that
 exposure. `--format fits` is limited to 999 columns (about 450 exposures);
 use CSV or parquet beyond that.
+
+## `roman-catalog-plots` — Diagnostic Plots for a Program Catalog
+
+Summarizes a `roman-catalog` catalog in a few standard plots and one table.
+It reads only the catalog files (no MAST, no Gaia query) and takes seconds.
+
+```bash
+roman-catalog-plots /data/phot/01062                 # -> 01062/analysis/catalog_plots/
+roman-catalog-plots /data/phot/01062 --filter F087,F106,F158
+roman-catalog-plots /data/phot/01062 --cmd F087-F158 --ccd F087-F106:F106-F158
+roman-catalog-plots /data/phot/01062/catalog/01062_catalog.csv --out-dir plots --only cmd,ccd
+```
+
+| File | What it shows |
+| --- | --- |
+| `{prefix}_cmd.png` | Hess diagrams (log density of color vs magnitude), one column per filter pair (adjacent filters by default), stars on top, galaxies below |
+| `{prefix}_ccd.png` | Color-color diagrams for consecutive filter triplets, stars over galaxies |
+| `{prefix}_counts.png` | Number counts per filter (N / deg² / mag) for all sources, stars, galaxies; the peak bin marks where detection becomes incomplete |
+| `{prefix}_depth.png` | Mag error vs magnitude with the star and galaxy medians and the SNR 5 / 10 magnitudes (`*` = extrapolated with the background-limited slope past the faintest bin) |
+| `{prefix}_repeat.png` | Each star detection minus the star's mean, with the observed scatter and the scatter its errors predict (needs `{prefix}_detections.csv`) |
+| `{prefix}_gaia.png` | Roman minus Gaia RP vs Gaia G−RP for matched stars, with a running median; the value at G−RP = 0.8 is a zeropoint check |
+| `{prefix}_sky.png` | Source density and number of filters across the footprint |
+| `{prefix}_summary.csv` | Per filter: sources, stars, galaxies, area, count peak, 5σ / 10σ magnitudes (also with errors rescaled to the observed repeat scatter), repeat floor (mmag, scatter of one detection about the mean), faint-star error scale, Gaia RP offset and scatter |
+| `{prefix}_repeat_exposures.csv` | Per exposure: median offset and scatter of its bright stars from their means (exposure-to-exposure zeropoint check) |
+
+Colors use every filter's mag error < `--max-mag-err` (0.2, SNR 5). Magnitudes
+are only as good as the zeropoints `roman-phot` used; with its fallback
+`zp_ab = 27.5` the Gaia offset shows how far off they are.
 
 ## `roman-ext-vet` — Flag Extended-Source Artifacts Across Exposures
 
@@ -1264,6 +1294,7 @@ roman_metadata.py   ← metadata CSV export
 roman_view_sca.py   ← interactive single-SCA viewer + background/photometry
 roman_phot.py       ← batch photometry across all 18 SCAs + focal-plane mosaics
 roman_catalog.py    ← per-program catalog: cross-match roman_phot outputs + Gaia names
+roman_catalog_plots.py ← diagnostic plots of that catalog (Hess, color-color, depth, ...)
 ```
 
 **Telemetry pipeline**
