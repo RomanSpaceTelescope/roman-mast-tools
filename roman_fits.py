@@ -473,9 +473,9 @@ def stack_exposures_same_sca(
     exposure's DataModel with `.data` replaced by the stacked image and
     `.dq` replaced by 0 where the stack has a value, JUMP_DET where only
     jump-flagged values went in, else the bitwise OR of all contributors'
-    DQ. SIP WCS header on the carrier
-    is left intact (taken from the first exposure) so downstream sinks
-    (`to_fits_files`, `to_ds9`) consume it unchanged.
+    DQ. SIP WCS header on the carrier is left intact (taken from the first
+    exposure) so downstream sinks (`to_fits_files`, `to_ds9`) consume it
+    unchanged.
     """
     exposures = list(exposures)
     if not exposures:
@@ -491,7 +491,7 @@ def stack_exposures_same_sca(
     sum_wd: dict = {}         # Σ w·data           (float64)
     sum_w: dict = {}          # Σ w                (float64)
     n_contrib: dict = {}      # count of exposures that contributed per SCA
-    n_clean: dict = {}        # per-pixel count of exposures neither bad nor jump-flagged (int16)
+    n_clean: dict = {}        # per-pixel count of unflagged exposures (int16)
     dq_or: dict = {}          # bitwise-OR of input DQs (int32), for provenance
     carrier: dict = {}        # first contributing dm per SCA (kept until end)
 
