@@ -333,13 +333,20 @@ roman-mosaic --program 1084 --filter F158 --near 264.35 73.18 --radius 4 --north
 Per group (`<out-dir>/<label>/`, default `<output_root>/<program>/mosaics/`):
 `tiles/*.fits` (full resolution, SCI + ERR + NEXP, 4096 px), `<label>_binN.fits`
 (whole mosaic, block-averaged), `<label>_binN.png` (quick look with N/E compass),
-`<label>_nexp_binN.png` (exposures per pixel), `mosaic_members.csv` and
-`mosaic_inputs.csv` (one row per input SCA: sky level, weight, registration).
+`<label>_nexp_binN.png` (exposures per pixel), `mosaic_members.csv`,
+`mosaic_inputs.csv` (one row per input SCA: sky level and offset, weight,
+registration) and `mosaic_sky_pairs.csv` (overlapping input pairs: sky
+difference before and after matching).
 
 - The grid is native 0.11"/px, aligned with the first exposure's detectors
   (`--north-up` for north up; it costs up to 2x the resampling memory).
-- Data are in MJy/sr (each SCA's PHOTMJSR). `--sky match` (default) sets every
-  input SCA's sky to the group median so detector outlines don't show.
+- Data are in MJy/sr (each SCA's PHOTMJSR). `--sky match` (default) equalizes
+  the input SCAs' backgrounds before they are combined, so detector outlines
+  don't show: each SCA's median is subtracted, then one extra offset per SCA
+  is fitted so that SCAs agree where they overlap (on the same sky the
+  sources cancel, so a star halo or a crowded field no longer biases the
+  level). `--sky median` stops after the per-SCA medians (the old behaviour),
+  `--sky keep` leaves the calibrated sky.
 - Each input SCA is registered against what is already on the grid (affine
   fit in 1024-px tiles); inputs still > 0.5 px off are left out.
 - Peak RAM (~1.5-2.5 GB) does not grow with the number of exposures: the sums

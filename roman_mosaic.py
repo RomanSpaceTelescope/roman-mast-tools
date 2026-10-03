@@ -14,6 +14,8 @@ dithers fill the gaps, and writes products sized for looking at the sky:
         mosaic_members.csv          exposures in the group, pointing offsets
         mosaic_inputs.csv           one row per input SCA: sky, weight,
                                     registration shift, used or not
+        mosaic_sky_pairs.csv        --sky match: overlapping input pairs,
+                                    sky difference before / after
 
 Groups come from the same ``--group-by`` fields as roman-fits (default
 ``dither``: same program + filter, boresights within 10').
@@ -34,7 +36,7 @@ Peak RAM does not grow with the number of exposures: inputs stream one
 exposure at a time, ``--workers`` SCAs at a time (~0.25 GB each), and every
 input SCA is resampled straight into disk-backed accumulators (memmaps in
 TMPDIR, 18 bytes per output pixel: ~10 GB of disk for a full WFI field with
-3' dithers). Tiles and binned products are then written from the memmaps
+3' dithers; ``--sky match`` adds ~18 MB per input SCA). Tiles and binned products are then written from the memmaps
 one tile or one strip at a time.
 
 Per input SCA
@@ -45,10 +47,16 @@ resampling, one scalar inverse-variance weight. In addition:
 
 * data and err are converted to MJy/sr with each SCA's PHOTMJSR, because
   detectors with different gains now land on the same pixel;
-* ``--sky match`` (default) subtracts each input SCA's sigma-clipped median
-  and adds back the median over all inputs, so detector-to-detector and
-  exposure-to-exposure sky offsets don't draw the SCA outlines into the
-  mosaic. ``--sky keep`` leaves the data as is.
+* ``--sky match`` (default) subtracts each input SCA's sigma-clipped median,
+  then equalizes the inputs where they overlap: the median of two inputs'
+  difference over their common sky (32-px block medians, so the sources
+  cancel) is their sky offset, and a least-squares fit over all
+  overlapping pairs gives one offset per input SCA (`_SkyMatch`). The
+  median over all inputs is added back. This way neither detector-to-
+  detector nor exposure-to-exposure offsets, nor a median pulled up by a
+  bright star's halo, draw SCA outlines into the mosaic.
+  ``--sky median`` stops after the per-SCA medians, ``--sky keep`` leaves
+  the data as is.
 * registration: each input SCA is cross-correlated (1024-px tiles, affine
   fit) against what is already on the grid, which starts as the first
   exposure and grows as registered inputs fill new sky. An SCA landing on
@@ -252,6 +260,7 @@ class _Accumulators:
                 dtype=dtype, shape=shape)
 
         self.grid = grid
+        self.scratch = scratch
         self.sum_wd = mm('sum_wd', np.float32)
         self.sum_w = mm('sum_w', np.float32)
         self.sum_w2v = mm('sum_w2v', np.float32)
@@ -355,7 +364,7 @@ def _prepare(inp, mjy: bool, sky: str):
         inp.var *= np.float32(cal * cal)
         inp.weight /= cal * cal
     level = 0.0
-    if sky == 'match':
+    if sky in ('match', 'median'):
         level = _sky_level(inp)
         inp.data -= np.float32(level) * inp.mask
     return cal, level
@@ -369,6 +378,157 @@ def _fill_ref(acc: _Accumulators, res):
 
 
 # ---------------------------------------------------------------------------
+# Sky matching: one offset per input SCA from where the inputs overlap
+# ---------------------------------------------------------------------------
+
+def _pack_b(B) -> np.ndarray:
+    """uint8 code of a resampled weight map B (mask weight × jump factor):
+    bits 0-6 = mask weight in 1/127 steps, bit 7 = jump-flagged (B already
+    carries STACK_JUMP_WEIGHT there)."""
+    from roman_fits import STACK_JUMP_WEIGHT
+    jump = (B > 0) & (B <= 1.5 * STACK_JUMP_WEIGHT)
+    m = np.where(jump, B / STACK_JUMP_WEIGHT, B)
+    q = np.rint(np.clip(m, 0.0, 1.0) * 127.0).astype(np.uint8)
+    q[jump & (q == 0)] = 1
+    return q | (jump.astype(np.uint8) << 7)
+
+
+def _unpack_b(q) -> np.ndarray:
+    from roman_fits import STACK_JUMP_WEIGHT
+    b = (q & 127).astype(np.float32) / np.float32(127.0)
+    return np.where(q & 128, b * np.float32(STACK_JUMP_WEIGHT), b)
+
+
+class _SkyMatch:
+    """Overlap sky matching across all input SCAs of a group.
+
+    The per-SCA median that `_prepare` subtracts is biased by whatever is on
+    that SCA (star halos, crowding, a galaxy), so neighbouring inputs end up
+    at different levels and their outlines show in the mosaic. Two inputs
+    that overlap see the same sky there, so the difference of their
+    resampled values is the sky offset between them, with the sources
+    cancelling. This collects, per input, medians of its resampled values in
+    `block`-px blocks of the grid, finds every pair's median block
+    difference, and solves (least squares, outlier pairs clipped) for one
+    additive offset per input, zero mean within each set of connected
+    inputs; an input that overlaps nothing keeps its median level. The
+    offsets are taken out of Σ W·A after the fact, which needs each input's
+    resampled weight map: those are kept in scratch as uint8 (1 byte per
+    input pixel).
+    """
+
+    def __init__(self, scratch: str, block: int = 32, min_blocks: int = 16):
+        self.dir = os.path.join(scratch, 'skymatch')
+        os.makedirs(self.dir, exist_ok=True)
+        self.block, self.min_blocks = int(block), int(min_blocks)
+        self.inputs = []        # dict(key, ys, xs, weight, by0, bx0, med, path)
+
+    def add(self, key, res, weight: float):
+        ys, xs, _, B, _ = res
+        k = self.block
+        val = _value(res)
+        by0, bx0 = -(-ys.start // k), -(-xs.start // k)
+        by1, bx1 = ys.stop // k, xs.stop // k
+        med = np.full((max(by1 - by0, 0), max(bx1 - bx0, 0)), np.nan, np.float32)
+        if med.size:
+            sub = val[by0 * k - ys.start:by1 * k - ys.start,
+                      bx0 * k - xs.start:bx1 * k - xs.start]
+            cells = (sub.reshape(by1 - by0, k, bx1 - bx0, k)
+                     .transpose(0, 2, 1, 3).reshape(by1 - by0, bx1 - bx0, k * k))
+            enough = np.isfinite(cells).sum(axis=2) >= k * k // 2
+            if enough.any():
+                med[enough] = np.nanmedian(cells[enough], axis=1)
+            del sub, cells
+        path = os.path.join(self.dir, f'b{len(self.inputs):04d}.npy')
+        np.save(path, _pack_b(B))
+        self.inputs.append(dict(key=key, ys=ys, xs=xs, weight=float(weight),
+                                by0=by0, bx0=bx0, med=med, path=path))
+
+    def pairs(self):
+        """[(i, j, median(med_i − med_j), n common blocks, robust rms)]."""
+        out = []
+        n = len(self.inputs)
+        for i in range(n):
+            a = self.inputs[i]
+            ay1, ax1 = a['by0'] + a['med'].shape[0], a['bx0'] + a['med'].shape[1]
+            for j in range(i + 1, n):
+                b = self.inputs[j]
+                y0, x0 = max(a['by0'], b['by0']), max(a['bx0'], b['bx0'])
+                y1 = min(ay1, b['by0'] + b['med'].shape[0])
+                x1 = min(ax1, b['bx0'] + b['med'].shape[1])
+                if y1 - y0 <= 0 or x1 - x0 <= 0:
+                    continue
+                da = a['med'][y0 - a['by0']:y1 - a['by0'], x0 - a['bx0']:x1 - a['bx0']]
+                db = b['med'][y0 - b['by0']:y1 - b['by0'], x0 - b['bx0']:x1 - b['bx0']]
+                d = (da - db)[np.isfinite(da) & np.isfinite(db)]
+                if d.size < self.min_blocks:
+                    continue
+                m = float(np.median(d))
+                rms = 1.4826 * float(np.median(np.abs(d - m)))
+                out.append((i, j, m, int(d.size), rms))
+        return out
+
+    def solve(self, clip: float = 5.0, iters: int = 3):
+        """Offsets c (one per input, subtract from its data) and the pair
+        table (with residuals after the fit and whether each pair was used)."""
+        n = len(self.inputs)
+        pairs = self.pairs()
+        c = np.zeros(n)
+        use = np.ones(len(pairs), bool)
+        for _ in range(iters + 1):
+            idx = np.where(use)[0]
+            if not len(idx):
+                break
+            A = np.zeros((len(idx), n))
+            rhs = np.zeros(len(idx))
+            for r, p in enumerate(idx):
+                i, j, d, nb, _ = pairs[p]
+                w = math.sqrt(nb)
+                A[r, i], A[r, j], rhs[r] = w, -w, w * d
+            # Minimum-norm solution: zero mean within each connected set of
+            # inputs, nothing for inputs without a pair.
+            c = np.linalg.lstsq(A, rhs, rcond=None)[0]
+            resid = np.array([d - (c[i] - c[j]) for i, j, d, _, _ in pairs])
+            sig = 1.4826 * np.median(np.abs(resid[use]))
+            floor = np.median([p[4] for p in pairs]) / math.sqrt(
+                np.median([p[3] for p in pairs]))
+            new = np.abs(resid) <= clip * max(sig, floor)
+            if (new == use).all():
+                break
+            use = new
+        table = [dict(a=i, b=j, diff=d, n_blocks=nb, block_rms=rms,
+                      resid=d - (c[i] - c[j]), used=bool(u))
+                 for (i, j, d, nb, rms), u in zip(pairs, use)]
+        return c, table
+
+    def groups(self, table):
+        """Connected sets of inputs (by used pairs), as a label per input."""
+        lab = list(range(len(self.inputs)))
+
+        def root(k):
+            while lab[k] != k:
+                lab[k] = lab[lab[k]]
+                k = lab[k]
+            return k
+        for t in table:
+            if t['used']:
+                lab[root(t['a'])] = root(t['b'])
+        return [root(k) for k in range(len(self.inputs))]
+
+    def apply(self, acc: _Accumulators, c):
+        """Σ W·A −= W·c·B for every input: as if c had been subtracted from
+        its data before resampling."""
+        for inp, ck in zip(self.inputs, c):
+            if ck == 0.0:
+                continue
+            B = _unpack_b(np.load(inp['path']))
+            ys, xs = inp['ys'], inp['xs']
+            acc.sum_wd[ys, xs] -= np.float32(inp['weight'] * ck) * B
+            del B
+        acc.flush()
+
+
+# ---------------------------------------------------------------------------
 # Driver: accumulate one group
 # ---------------------------------------------------------------------------
 
@@ -379,12 +539,17 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
     """Resample every SCA of `exposures` onto `grid` and add it to `acc`.
     SCAs that fail to stream (MAST has 401/5xx spells lasting minutes) are
     tried again after each wait in `retry_waits` (seconds).
-    Returns (members rows, input rows, units string, sky0) where sky0 is the
-    level to add back at write time (median of the subtracted sky levels)."""
+    `sky`: 'match' (per-SCA median, then overlap offsets, `_SkyMatch`),
+    'median' (per-SCA median only) or 'keep'.
+    Returns (members rows, input rows, units string, sky0, sky-match pair
+    rows) where sky0 is the level to add back at write time (median of the
+    subtracted per-SCA medians)."""
     exposures = list(exposures)
     ref_exp = exposures[0]
     margin = max_shift_reg + 2 * _COARSE_STEP
     members, rows, skies = [], [], []
+    matcher = _SkyMatch(acc.scratch) if sky == 'match' else None
+    matched_rows = []
     mjy = None
     t0 = time.perf_counter()
     n_done = 0
@@ -456,6 +621,9 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                 _accumulate(win, res, inp.weight)
                 _fill_ref(acc, res)
                 skies.append(level)
+                if matcher is not None:
+                    matcher.add(len(rows), res, inp.weight)
+                    matched_rows.append(row)
             row.pop('out_sca', None)
             row.update(photmjsr=cal, sky=round(level, 6),
                        x0=res[1].start if res is not None else -1,
@@ -475,9 +643,57 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
         _log(f"  exposure {i + 1}/{len(exposures)} done; {n_done} input SCA(s) "
              f"in {el / 60:.1f} min")
 
-    sky0 = float(np.median(skies)) if (skies and sky == 'match') else 0.0
+    sky0 = float(np.median(skies)) if (skies and sky != 'keep') else 0.0
     units = 'MJy/sr' if mjy else 'DN/s'
-    return members, rows, units, sky0
+    pair_rows = []
+    if matcher is not None and matcher.inputs:
+        pair_rows = _match_skies(matcher, acc, matched_rows, units)
+    return members, rows, units, sky0, pair_rows
+
+
+def _match_skies(matcher: _SkyMatch, acc, matched_rows, units):
+    """Solve the overlap offsets, take them out of the accumulators, note
+    them in the input rows; returns the pair table as CSV rows."""
+    t0 = time.perf_counter()
+    c, table = matcher.solve()
+    labels = matcher.groups(table)
+    n_pairs = np.zeros(len(c), int)
+    for t in table:
+        if t['used']:
+            n_pairs[t['a']] += 1
+            n_pairs[t['b']] += 1
+    for row, ck, npair in zip(matched_rows, c, n_pairs):
+        row.update(sky_match=round(float(ck), 6), sky_pairs=int(npair))
+    matcher.apply(acc, c)
+    used = [t for t in table if t['used']]
+    before = np.array([t['diff'] for t in used])
+    after = np.array([t['resid'] for t in used])
+    n_sets = len({lab for lab, npair in zip(labels, n_pairs) if npair})
+    alone = int((n_pairs == 0).sum())
+    if used:
+        _log(f"sky match: {len(used)} overlapping pair(s) "
+             f"({len(table) - len(used)} clipped), {n_sets} connected set(s), "
+             f"{alone} input(s) overlapping nothing; offsets "
+             f"{c.min():+.4g} … {c.max():+.4g} {units}; pair differences "
+             f"rms {np.sqrt(np.mean(before ** 2)):.3g} → "
+             f"{np.sqrt(np.mean(after ** 2)):.3g} {units} "
+             f"[{time.perf_counter() - t0:.0f} s]")
+    else:
+        _log("sky match: no input SCAs overlap; per-SCA medians only")
+
+    def ident(k):
+        r = matched_rows[k]
+        return r['visit_id'], r['exposure'], r['in_sca']
+    out = []
+    for t in table:
+        va, ea, sa = ident(t['a'])
+        vb, eb, sb = ident(t['b'])
+        out.append(dict(visit_id_a=va, exposure_a=ea, sca_a=sa,
+                        visit_id_b=vb, exposure_b=eb, sca_b=sb,
+                        n_blocks=t['n_blocks'], diff=round(float(t['diff']), 6),
+                        block_rms=round(float(t['block_rms']), 6),
+                        resid=round(float(t['resid']), 6), used=t['used']))
+    return out
 
 
 def _inputs_with_retry(exp, missions, expected, seen, *, weight, max_workers,
@@ -786,14 +1002,20 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
             f"or use a coarser --pixel-scale.")
     scratch = tempfile.mkdtemp(prefix='roman_mosaic_', dir=scratch_dir)
     free = shutil.disk_usage(scratch).free
-    if grid.npix * _BYTES_PER_PX > 0.9 * free:
+    need = grid.npix * _BYTES_PER_PX
+    if sky == 'match':
+        # One uint8 weight map per input SCA (its window on the grid).
+        n_in = sum(len([s for s in e.scas if scas is None or s in scas])
+                   for e in exps)
+        need += n_in * (SCA_SIZE * (1.45 if north_up else 1.05)) ** 2
+    if need > 0.9 * free:
         shutil.rmtree(scratch, ignore_errors=True)
-        raise ValueError(f"{label}: scratch needs {grid.npix * _BYTES_PER_PX / 1e9:.1f} GB, "
+        raise ValueError(f"{label}: scratch needs {need / 1e9:.1f} GB, "
                          f"only {free / 1e9:.1f} GB free in {os.path.dirname(scratch)} "
                          f"(set --scratch-dir or TMPDIR)")
     try:
         acc = _Accumulators(grid, scratch)
-        members, rows, units, sky0 = accumulate_group(
+        members, rows, units, sky0, sky_pairs = accumulate_group(
             exps, missions, grid, acc, predicted=predicted, scas=scas,
             weight=weight, register=register, max_shift_reg=max_shift_reg,
             sky=sky, max_workers=workers)
@@ -809,7 +1031,9 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
             'MOSLABEL': label,
             'MOSWGHT': (weight, 'Input weighting'),
             'MOSREG': (bool(register), 'Inputs registered to the mosaic'),
-            'MOSSKY': (sky, "'match': per-SCA sky set to SKYLEVEL"),
+            'MOSSKY': (sky, 'match: SCA skies matched in overlaps'
+                       if sky == 'match' else 'median: SCA medians to SKYLEVEL'
+                       if sky == 'median' else 'keep: sky as calibrated'),
             'SKYLEVEL': (round(sky0, 6), f'Common sky level [{units}]'),
             'MOSREF': (f'{exps[0].visit_id}_{exps[0].exposure:04d}',
                        'First exposure (registration reference)'),
@@ -852,6 +1076,7 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
             title=title.replace('\n', '   ', 1).split('\n')[0]))
     _write_csv(os.path.join(out_dir, 'mosaic_members.csv'), members)
     _write_csv(os.path.join(out_dir, 'mosaic_inputs.csv'), rows)
+    _write_csv(os.path.join(out_dir, 'mosaic_sky_pairs.csv'), sky_pairs)
     n_out = sum(1 for r in rows if not r['used'])
     el = time.perf_counter() - t0
     _log(f"{label}: done in {el / 60:.1f} min, {len(rows)} input SCA(s)"
@@ -954,10 +1179,15 @@ Examples:
     p.add_argument('--weight', choices=['ivar', 'uniform'], default='ivar',
                    help="'ivar' (default): one weight per input SCA, 1 / "
                         "median err²; 'uniform': plain mean.")
-    p.add_argument('--sky', choices=['match', 'keep'], default='match',
+    p.add_argument('--sky', choices=['match', 'median', 'keep'],
+                   default='match',
                    help="'match' (default): subtract each input SCA's "
-                        "sigma-clipped median, add back the median over all "
-                        "inputs (no SCA-shaped steps). 'keep': as calibrated.")
+                        "sigma-clipped median, then solve for one offset per "
+                        "input SCA so that overlapping SCAs agree (no "
+                        "SCA-shaped steps); add back the median over all "
+                        "inputs. 'median': per-SCA medians only (biased by "
+                        "stars, so steps remain in crowded fields). 'keep': "
+                        "as calibrated.")
     p.add_argument('--no-register', action='store_true',
                    help='Trust the WCS (default: cross-correlate each input '
                         'SCA against what is already on the grid, fit an '
