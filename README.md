@@ -1015,6 +1015,14 @@ and pads the frame with the blank corners that come from the roll angle.
 `--save-png` / `--save-fits` were written, the run warns and exits
 cleanly instead of failing.
 
+`--save-fits` writes each stitched channel as `stitched_{red,green,blue}.fits`.
+Add `--fits-layout mef` to write one `stitched_rgb.fits` instead, with
+`RED`, `GREEN` and `BLUE` image extensions on the shared WCS (`both` writes
+both). Pixel Clarity (the VS Code FITS viewer) opens that file as an RGB
+composite with per-channel stretch and an RA/Dec readout, and streams it
+over Remote-SSH without copying it. It is written front to back in one
+pass, so it works on S3 mounts and holds one channel in memory at a time.
+
 ### PNG file names
 
 `--save-png` with no PATH names the file after what went into it, so

@@ -97,7 +97,7 @@ from scipy.signal import fftconvolve
 from roman_mast import list_data, close_streams, parse_int_spec
 from roman_fits import (
     stream_materialized, stack_exposures_same_sca,
-    mosaic_grid, stitch_mosaic, write_mosaic_fits,
+    mosaic_grid, stitch_mosaic, write_mosaic_fits, SequentialFitsWriter,
     _write_hdulist,
 )
 
@@ -805,7 +805,7 @@ def _focal_plane_png(sca_layers, limits, png_path, *, decimate=4,
 
 def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
                      png_path=None, channel_meta=None, png_wcs=False,
-                     png_bin=4, title=None):
+                     png_bin=4, title=None, fits_layout='split'):
     """Stitch each channel's per-SCA aligned arrays into one focal-plane image.
 
     All three channels land on the same celestial grid (derived from blue's
@@ -824,6 +824,11 @@ def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
 
     Channels are processed one at a time and dropped before the next so
     only one ~0.8 GB full-focal-plane array is resident.
+
+    `fits_layout` picks the FITS files: 'split' (one stitched_{channel}.fits
+    each), 'mef' (one stitched_rgb.fits with RED, GREEN and BLUE image
+    extensions on the shared WCS, which image viewers can show as an RGB
+    composite), or 'both'.
     """
     if png_path is not None and not png_wcs:
         # Default PNG: fixed focal-plane tiling. Cheap, and no blank corners
@@ -843,6 +848,7 @@ def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
     # so they share its WCS.
     common_wcs = common_shape = None
     rgb = None
+    mef = None
     for idx, channel in enumerate(('red', 'green', 'blue')):
         tiles = _tiles(channel)
         if not tiles:
@@ -869,10 +875,22 @@ def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
                 extra['VISITID'] = (meta['visit_id'], 'Roman visit ID')
                 extra['EXPNUM'] = (meta['exp'], 'Exposure number within visit')
                 extra['OBSNUM'] = (meta['obs'], 'Observation number')
-            write_mosaic_fits(
-                os.path.join(fits_dir, f'stitched_{channel}.fits'),
-                mosaic, common_wcs, extra=extra,
-            )
+            if fits_layout in ('split', 'both'):
+                write_mosaic_fits(
+                    os.path.join(fits_dir, f'stitched_{channel}.fits'),
+                    mosaic, common_wcs, extra=extra,
+                )
+            if fits_layout in ('mef', 'both'):
+                if mef is None:
+                    primary = {'ORIGIN': ('roman-mast-tools', 'roman-color stitched RGB mosaic')}
+                    if meta:
+                        primary['VISITID'] = (meta['visit_id'], 'Roman visit ID')
+                    mef = SequentialFitsWriter(os.path.join(fits_dir, 'stitched_rgb.fits'), primary)
+                hdr = common_wcs.to_header()
+                hdr['EXTNAME'] = (channel.upper(), 'RGB channel')
+                for key, val in extra.items():
+                    hdr[key] = val
+                mef.add_image(mosaic, hdr)
 
         if png_path is not None:
             binned = _block_mean(mosaic, png_bin)
@@ -882,6 +900,12 @@ def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
             rgb[:, :, idx] = 255 * _asinh_scale(binned, lo, hi) + 0.5
             del binned
         del mosaic
+
+    if mef is not None:
+        mef.close()
+        size_mb = os.path.getsize(mef.path) / 1e6
+        print(f'[rgb] wrote {mef.path} ({common_shape[0]}x{common_shape[1]} x3, {size_mb:.0f} MB)',
+              file=sys.stderr)
 
     if png_path is not None and rgb is not None:
         # Astropy WCS puts DEC increasing in array Y; flip vertically so
@@ -936,7 +960,7 @@ def _run_ds9_mosaic(sca_layers, limits, ref_hdrs, out_dir=None):
 
 def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
                save_png=None, save_fits=False, no_ds9=False, png_wcs=False,
-               png_bin=4, png_dir=None):
+               png_bin=4, png_dir=None, fits_layout='split'):
     """Stream all 18 SCAs for each of the three channels, align per-SCA
     (blue as pivot), then: write per-SCA aligned FITS, optionally stitch
     each channel into one full-focal-plane image (`save_fits` → plain FITS,
@@ -991,7 +1015,8 @@ def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
                          fits_dir=out_dir if save_fits else None,
                          png_path=save_png, png_wcs=png_wcs,
                          png_bin=png_bin,
-                         title=save_png and _rgb_title(cached, limits))
+                         title=save_png and _rgb_title(cached, limits),
+                         fits_layout=fits_layout)
         if not no_ds9:
             _push_ds9(_run_ds9_mosaic, sca_layers, limits, ref_hdrs,
                       out_dir=out_dir,
@@ -1070,7 +1095,8 @@ def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
     _stitch_channels(sca_layers, limits, ref_hdrs,
                      fits_dir=out_dir if save_fits else None,
                      png_path=save_png, channel_meta=channel_meta,
-                     png_wcs=png_wcs, png_bin=png_bin, title=title)
+                     png_wcs=png_wcs, png_bin=png_bin, title=title,
+                     fits_layout=fits_layout)
     if not no_ds9:
         _push_ds9(_run_ds9_mosaic, sca_layers, limits, ref_hdrs,
                   out_dir=out_dir, file_outputs=bool(save_png or save_fits))
@@ -1939,7 +1965,8 @@ def _run_rgb_from_stacks(stack_dirs, args, *, png_bin):
                          fits_dir=out_dir if args.save_fits else None,
                          png_path=save_png, png_wcs=args.png_wcs,
                          png_bin=png_bin,
-                         title=save_png and _rgb_title_stack(limits))
+                         title=save_png and _rgb_title_stack(limits),
+                         fits_layout=args.fits_layout)
         if not args.no_ds9:
             _push_ds9(_run_ds9_mosaic, sca_layers, limits, ref_hdrs,
                       out_dir=out_dir,
@@ -2148,7 +2175,15 @@ def main():
                     help='(--mosaic only) Stitch each channel\'s 18 aligned '
                          'SCAs into one full-focal-plane image on a common '
                          'WCS and write it as plain uncompressed float32 '
-                         'FITS: stitched_{red,green,blue}.fits in --out-dir.')
+                         'FITS: stitched_{red,green,blue}.fits in --out-dir '
+                         '(see --fits-layout).')
+    ap.add_argument('--fits-layout', choices=('split', 'mef', 'both'),
+                    default='split',
+                    help='(--save-fits) split: one stitched_{channel}.fits '
+                         'per channel (default). mef: one stitched_rgb.fits '
+                         'with RED/GREEN/BLUE extensions on the shared WCS, '
+                         'which Pixel Clarity opens as an RGB composite. '
+                         'both: write both.')
     ap.add_argument('--no-ds9', action='store_true',
                     help='Skip the DS9 push entirely (both modes). Not '
                          'required just to get files: if DS9 is unavailable '
@@ -2314,6 +2349,7 @@ def main():
             png_wcs=args.png_wcs,
             png_bin=png_bin,
             png_dir=_png_dir(args.out_dir) if args.save_png else None,
+            fits_layout=args.fits_layout,
         )
         return
 
