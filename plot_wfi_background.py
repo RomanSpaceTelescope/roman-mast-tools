@@ -7,6 +7,9 @@ location, and produces a two-panel figure:
 
   - Left panel: background vs pitch (colored by filter, shaped by program)
   - Right panel: background vs roll (same encoding; shows roll dependence)
+  - When roman-phot's prediction columns are present, one more row each for
+    measured sky / zodipy zodi and measured sky / rbt (STScI Roman
+    Background Tool: zodi + galactic light + thermal), both in MJy/sr
 
 Background aggregation:
   - Per-SCA: biweight_location (robust, ~95% efficient vs mean)
@@ -56,7 +59,9 @@ SUMMARY_SUFFIX = "_summary.csv"
 MOSAIC_SUFFIX = "_mosaic_data.npz"
 # v3: added bkg_mjysr / zodi_mjysr / bkg_over_zodi columns alongside the
 # DN/s/pix per-SCA values, from roman-phot's zodi commit (summary CSV).
-CACHE_SCHEMA_VERSION = 3
+# v4: rbt_mjysr / bkg_over_rbt / exp_rbt_mjysr (STScI Roman Background Tool);
+# bkg_location is the median over all SCAs on every row of an exposure.
+CACHE_SCHEMA_VERSION = 4
 
 # Suffixes that are NOT science filters (prism is now a filter, so removed)
 NON_SCIENCE_SUFFIXES = frozenset({"background", "image", "postage-stamp"})
@@ -139,6 +144,8 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
         if "zodi_exp_mjysr" in meta.columns else np.nan
     exp_bkg_over_zodi = float(meta["bkg_over_zodi_exp"].iloc[0]) \
         if "bkg_over_zodi_exp" in meta.columns else np.nan
+    exp_rbt_mjysr = float(meta["rbt_exp_mjysr"].iloc[0]) \
+        if "rbt_exp_mjysr" in meta.columns else np.nan
 
     # Extract label and filter from directory structure
     # e.g., /path/to/<program>/exposures/LABEL_FILTER/LABEL_metadata.csv
@@ -178,6 +185,7 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
     # summary CSV (same stem). Keyed by sca so we can line them up below.
     sca_bkg_mjysr: dict[int, float] = {}
     sca_zodi_mjysr: dict[int, float] = {}
+    sca_rbt_mjysr: dict[int, float] = {}
     summary_path = dirpath / f"{label}{SUMMARY_SUFFIX}"
     if summary_path.exists():
         try:
@@ -192,6 +200,8 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
                         sca_bkg_mjysr[s] = float(srow["bkg_fit_mjysr"])
                     if "zodi_mjysr" in summ.columns:
                         sca_zodi_mjysr[s] = float(srow["zodi_mjysr"])
+                    if "rbt_mjysr" in summ.columns:
+                        sca_rbt_mjysr[s] = float(srow["rbt_mjysr"])
         except Exception as e:
             warnings.warn(f"Failed to read summary {summary_path}: {e}")
 
@@ -210,8 +220,10 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
         key = f"{NPZ_BKG_PREFIX}{sca_idx:02d}"
         bkg_mjysr = sca_bkg_mjysr.get(sca_idx, np.nan)
         zodi_mjysr = sca_zodi_mjysr.get(sca_idx, np.nan)
+        rbt_mjysr = sca_rbt_mjysr.get(sca_idx, np.nan)
         with np.errstate(divide="ignore", invalid="ignore"):
             bkg_over_zodi = (bkg_mjysr / zodi_mjysr) if zodi_mjysr else np.nan
+            bkg_over_rbt = (bkg_mjysr / rbt_mjysr) if rbt_mjysr else np.nan
         if key not in npz:
             rows.append({
                 "program": program_id,
@@ -224,10 +236,11 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
                 "sca": sca_idx,
                 "bkg": np.nan,
                 "bkg_scale": np.nan,
-                "bkg_location": np.nan,
                 "bkg_mjysr": bkg_mjysr,
                 "zodi_mjysr": zodi_mjysr,
                 "bkg_over_zodi": bkg_over_zodi,
+                "rbt_mjysr": rbt_mjysr,
+                "bkg_over_rbt": bkg_over_rbt,
             })
             continue
 
@@ -258,10 +271,11 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
             "sca": sca_idx,
             "bkg": sca_value,
             "bkg_scale": sca_scatter,
-            "bkg_location": np.nanmedian(sca_biweights) if sca_biweights else np.nan,
             "bkg_mjysr": bkg_mjysr,
             "zodi_mjysr": zodi_mjysr,
             "bkg_over_zodi": bkg_over_zodi,
+            "rbt_mjysr": rbt_mjysr,
+            "bkg_over_rbt": bkg_over_rbt,
         })
 
     # Exposure-level MJy/sr aggregates (median over SCAs — matches how
@@ -269,6 +283,7 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
     # of filtering upstream.
     sca_bkg_vals = np.array(list(sca_bkg_mjysr.values()), float)
     sca_zodi_vals = np.array(list(sca_zodi_mjysr.values()), float)
+    sca_rbt_vals = np.array(list(sca_rbt_mjysr.values()), float)
     exp_bkg_mjysr = (float(np.nanmedian(sca_bkg_vals))
                      if np.isfinite(sca_bkg_vals).any() else np.nan)
     if np.isnan(exp_zodi_mjysr) and np.isfinite(sca_zodi_vals).any():
@@ -276,10 +291,17 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
     if np.isnan(exp_bkg_over_zodi) and np.isfinite(exp_zodi_mjysr) \
             and exp_zodi_mjysr and np.isfinite(exp_bkg_mjysr):
         exp_bkg_over_zodi = exp_bkg_mjysr / exp_zodi_mjysr
+    if np.isnan(exp_rbt_mjysr) and np.isfinite(sca_rbt_vals).any():
+        exp_rbt_mjysr = float(np.nanmedian(sca_rbt_vals))
+    # Exposure-level DN/s/pix background: median of the per-SCA biweights,
+    # on every row (so it survives whichever row deduplication keeps).
+    bkg_location = float(np.nanmedian(sca_biweights)) if sca_biweights else np.nan
     for r in rows:
+        r["bkg_location"] = bkg_location
         r["exp_bkg_mjysr"] = exp_bkg_mjysr
         r["exp_zodi_mjysr"] = exp_zodi_mjysr
         r["exp_bkg_over_zodi"] = exp_bkg_over_zodi
+        r["exp_rbt_mjysr"] = exp_rbt_mjysr
 
     return rows
 
@@ -340,20 +362,14 @@ def deduplicate_pointings(
     if df.empty:
         return df
 
-    if policy == "last":
-        # Group by (program, filter, pointing_key) and keep max exposure_idx
-        idx = df.groupby(
-            ["program", "filter", "pointing_key"],
-            observed=True
-        )["exposure_idx"].idxmax()
-        return df.loc[idx].reset_index(drop=True)
-
-    elif policy == "first":
-        idx = df.groupby(
-            ["program", "filter", "pointing_key"],
-            observed=True
-        )["exposure_idx"].idxmin()
-        return df.loc[idx].reset_index(drop=True)
+    if policy in ("last", "first"):
+        # Group by (program, filter, pointing_key), pick the exposure with
+        # the max (min) exposure_idx, and keep all of its per-SCA rows.
+        g = df.groupby(["program", "filter", "pointing_key"], observed=True)
+        idx = g["exposure_idx"].idxmax() if policy == "last" \
+            else g["exposure_idx"].idxmin()
+        keep = df.loc[idx, "label"]
+        return df[df["label"].isin(keep)].reset_index(drop=True)
 
     elif policy == "mean":
         raise NotImplementedError("'mean' dedup policy not yet implemented")
@@ -448,6 +464,8 @@ def plot_pitch_scatter(
         f for f in filter_order if f in filters_in_data
     ] + [f for f in filters_in_data if f not in filter_order]
 
+    # One point per exposure (bkg_location is the same on all its SCA rows).
+    df = df.drop_duplicates("label")
     for filt in filters_in_data:
         for prog in sorted(df["program"].unique()):
             sub = df[(df["filter"] == filt) & (df["program"] == prog)]
@@ -494,6 +512,7 @@ def plot_roll_diagnostic(
     """
     if df.empty:
         return
+    df = df.drop_duplicates("label")   # one point per exposure
 
     filters_in_data = df["filter"].unique()
     filters_in_data = [
@@ -553,25 +572,46 @@ def plot_roll_diagnostic(
         ax.set_yscale("log")
 
 
+# Predictions the MJy/sr ratio rows compare against:
+# model -> (per-SCA column, legend name, panel title)
+PREDICTIONS = {
+    "zodi": ("zodi_mjysr", "zodipy",
+             "Measured sky / zodipy zodiacal light (MJy/sr)"),
+    "rbt": ("rbt_mjysr", "rbt",
+            "Measured sky / rbt prediction: zodi + galactic light + thermal (MJy/sr)"),
+}
+
+
+def has_prediction(df: pd.DataFrame, model: str) -> bool:
+    c = PREDICTIONS[model][0]
+    return c in df.columns and df[c].notna().any()
+
+
 def plot_mjysr_ratio(
     df: pd.DataFrame,
     ax: plt.Axes,
     marker_map: dict[str, str],
     x_col: str,
     *,
+    model: str = "zodi",
     filter_order: list[str] = ROMAN_FILTER_ORDER,
 ) -> None:
-    """Measured/expected zodi ratio vs `x_col` (pitch or roll), with the
-    MJy/sr measured sky and zodipy prediction on a secondary axis.
+    """Measured/predicted sky ratio vs `x_col` (pitch or roll), with the
+    median MJy/sr measured sky and prediction noted in the corner. `model`
+    picks the prediction: "zodi" (zodipy) or "rbt" (Roman Background Tool).
 
     One scatter point per exposure (the per-SCA rows are collapsed by taking
-    the median of `bkg_mjysr`/`zodi_mjysr` within each label). Colored by
-    filter, shaped by program; horizontal guide at ratio = 1."""
-    if df.empty or "bkg_over_zodi" not in df.columns:
+    the median of `bkg_mjysr` and the prediction within each label). Colored
+    by filter, shaped by program; horizontal guide at ratio = 1."""
+    pred, name, _ = PREDICTIONS[model]
+    if df.empty or not has_prediction(df, model):
         return
-    # F213 is uncalibrated / unreliable for the zodi ratio — leave it out
-    # of the bottom panels (keep it on the DN/s/pix row above).
-    df = df[df["filter"].astype(str).str.lower() != "f213"]
+    if model == "zodi":
+        # F213 is uncalibrated / unreliable for the zodi ratio — leave it out
+        # of the zodipy panels (keep it on the DN/s/pix row above). rbt
+        # includes the telescope thermal emission that dominates F213, so its
+        # row keeps it.
+        df = df[df["filter"].astype(str).str.lower() != "f213"]
     if df.empty:
         return
 
@@ -579,9 +619,9 @@ def plot_mjysr_ratio(
     exp = (df.groupby(["label", "program", "filter"], as_index=False, observed=True)
              .agg({x_col: "first",
                    "bkg_mjysr": "median",
-                   "zodi_mjysr": "median"}))
+                   pred: "median"}))
     with np.errstate(divide="ignore", invalid="ignore"):
-        exp["bkg_over_zodi"] = exp["bkg_mjysr"] / exp["zodi_mjysr"]
+        exp["ratio"] = exp["bkg_mjysr"] / exp[pred]
 
     filters_in_data = exp["filter"].unique()
     filters_in_data = [f for f in filter_order if f in filters_in_data] \
@@ -593,7 +633,7 @@ def plot_mjysr_ratio(
             if sub.empty:
                 continue
             ax.scatter(
-                sub[x_col], sub["bkg_over_zodi"],
+                sub[x_col], sub["ratio"],
                 c=[filter_to_color(filt)], s=70,
                 marker=program_marker(prog, marker_map),
                 edgecolors="k", linewidths=0.5, alpha=0.85, zorder=3,
@@ -605,19 +645,19 @@ def plot_mjysr_ratio(
     # across every point visible, so one sees whether 'ratio > 1' means
     # bright zodi or faint zodi).
     med_bkg = float(np.nanmedian(exp["bkg_mjysr"])) if len(exp) else np.nan
-    med_zodi = float(np.nanmedian(exp["zodi_mjysr"])) if len(exp) else np.nan
+    med_pred = float(np.nanmedian(exp[pred])) if len(exp) else np.nan
     info = []
     if np.isfinite(med_bkg):
         info.append(f"median measured = {med_bkg:.3f} MJy/sr")
-    if np.isfinite(med_zodi):
-        info.append(f"median zodipy = {med_zodi:.3f} MJy/sr")
+    if np.isfinite(med_pred):
+        info.append(f"median {name} = {med_pred:.3f} MJy/sr")
     if info:
         ax.text(0.02, 0.97, "\n".join(info), transform=ax.transAxes,
                 ha="left", va="top", fontsize=8,
                 bbox=dict(boxstyle="round,pad=0.25",
                           facecolor="white", edgecolor="#999", alpha=0.85))
 
-    ax.set_ylabel("measured sky / zodipy prediction (MJy/sr)", fontsize=11)
+    ax.set_ylabel(f"measured sky / {name} prediction", fontsize=11)
 
 
 def build_figure(
@@ -640,12 +680,11 @@ def build_figure(
 
     marker_map = assign_program_markers(programs)
 
-    # Two rows: DN/s/pix pitch + roll on top (original view); MJy/sr
-    # measured/expected zodi ratio on bottom (pitch + roll), when roman-phot's
-    # zodi columns are available.
-    has_zodi = ("bkg_over_zodi" in df.columns
-                and df["bkg_over_zodi"].notna().any())
-    nrows = 2 if has_zodi else 1
+    # DN/s/pix pitch + roll on top (original view); then one row per MJy/sr
+    # prediction roman-phot wrote (zodipy zodi, rbt total sky): measured /
+    # predicted vs pitch + roll.
+    models = [m for m in PREDICTIONS if has_prediction(df, m)]
+    nrows = 1 + len(models)
     fig = plt.figure(figsize=(14, 6 * nrows))
     fig.patch.set_facecolor("#f8f8f8")
 
@@ -659,12 +698,12 @@ def build_figure(
     ax_main = fig.add_subplot(gs[0, 0])
     ax_roll = fig.add_subplot(gs[0, 1], sharey=ax_main)
     axes = [ax_main, ax_roll]
-    ax_ratio_pitch = ax_ratio_roll = None
-    if has_zodi:
-        ax_ratio_pitch = fig.add_subplot(gs[1, 0], sharex=ax_main)
-        ax_ratio_roll = fig.add_subplot(gs[1, 1], sharex=ax_roll,
-                                        sharey=ax_ratio_pitch)
-        axes += [ax_ratio_pitch, ax_ratio_roll]
+    ratio_axes = []
+    for i, model in enumerate(models, start=1):
+        ax_p = fig.add_subplot(gs[i, 0], sharex=ax_main)
+        ax_r = fig.add_subplot(gs[i, 1], sharex=ax_roll, sharey=ax_p)
+        ratio_axes.append((model, ax_p, ax_r))
+        axes += [ax_p, ax_r]
 
     for ax in axes:
         style_axes(ax)
@@ -672,19 +711,16 @@ def build_figure(
     # Plot data
     plot_pitch_scatter(df, ax_main, marker_map, filter_order, log_y)
     plot_roll_diagnostic(df, ax_roll, marker_map, filter_order, log_y)
-    if has_zodi:
-        plot_mjysr_ratio(df, ax_ratio_pitch, marker_map, "pitch_deg",
+    for model, ax_p, ax_r in ratio_axes:
+        plot_mjysr_ratio(df, ax_p, marker_map, "pitch_deg", model=model,
                          filter_order=filter_order)
-        plot_mjysr_ratio(df, ax_ratio_roll, marker_map, "roll_deg",
+        plot_mjysr_ratio(df, ax_r, marker_map, "roll_deg", model=model,
                          filter_order=filter_order)
-        ax_ratio_pitch.set_xlabel("Pitch angle (deg)", fontsize=12)
-        ax_ratio_roll.set_xlabel("Roll angle (deg)", fontsize=12)
-        ax_ratio_roll.set_ylabel("")
-        ax_ratio_roll.tick_params(labelleft=True)
-        ax_ratio_pitch.set_title(
-            "Measured sky / zodipy prediction (MJy/sr)",
-            fontsize=12, pad=6,
-        )
+        ax_p.set_xlabel("Pitch angle (deg)", fontsize=12)
+        ax_r.set_xlabel("Roll angle (deg)", fontsize=12)
+        ax_r.set_ylabel("")
+        ax_r.tick_params(labelleft=True)
+        ax_p.set_title(PREDICTIONS[model][2], fontsize=12, pad=6)
 
     # Format y-axis: use decimal notation instead of scientific (especially for log scale)
     for ax in [ax_main, ax_roll]:

@@ -35,8 +35,13 @@ Equivalent long form using explicit per-channel specs:
         --green filter=F129,exposure=4 \\
         --red   filter=F213,exposure=4
 
-Same SCA, also saved as a PNG (rgb_sca07.png in the output dir). DS9 is
-optional: if it isn't running you still get the PNG.
+Same SCA, also saved as a PNG. DS9 is optional: if it isn't running you
+still get the PNG. With no PATH the name says what is in it: each visit
+field (program, execution plan, pass, segment, observation, visit), the
+exposure and the filters, a field written once when all three channels
+share it and as its blue-green-red values otherwise, e.g.
+p01047_ep01_pass001_seg001_obs012-005-009_v001_exp0002_f087-f129-f184_rgb_sca07.png
+(…_rgb_mosaic.png with --mosaic).
 
     roman-color --sca 7 --save-png --program 1047 --pass 1 \\
         --blue observation=12,exposure=2 --green observation=5,exposure=2 \\
@@ -931,14 +936,18 @@ def _run_ds9_mosaic(sca_layers, limits, ref_hdrs, out_dir=None):
 
 def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
                save_png=None, save_fits=False, no_ds9=False, png_wcs=False,
-               png_bin=4):
+               png_bin=4, png_dir=None):
     """Stream all 18 SCAs for each of the three channels, align per-SCA
     (blue as pivot), then: write per-SCA aligned FITS, optionally stitch
     each channel into one full-focal-plane image (`save_fits` → plain FITS,
     `save_png` → RGB PNG in the fixed focal-plane layout, or on the common
     WCS grid when `png_wcs`; block-averaged by `png_bin`), and push one WCS-stitched RGB frame into DS9
     unless `no_ds9`. File products are written before the DS9 push, and a
-    DS9 failure after them is a warning, not an error."""
+    DS9 failure after them is a warning, not an error.
+
+    `save_png` is a path (relative ones go under `png_dir`, default
+    `out_dir`) or `_AUTO_PNG` for `_rgb_png_name` of the channels' exposures
+    (or cached FITS) in `png_dir`."""
     import glob as _glob
 
     if from_cache:
@@ -976,6 +985,8 @@ def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
                 f'--from-cache --mosaic: no aligned FITS found in {out_dir}'
             )
         limits = _stretch_per_channel(pool)
+        save_png = _resolve_png_path(save_png, png_dir or out_dir,
+                                     _rgb_png_name(cached, specs=specs))
         _stitch_channels(sca_layers, limits, ref_hdrs,
                          fits_dir=out_dir if save_fits else None,
                          png_path=save_png, png_wcs=png_wcs,
@@ -1052,8 +1063,10 @@ def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
 
     # One stretch shared across all SCAs so the mosaic looks uniform.
     limits = _stretch_per_channel(pool)
-    title = save_png and _rgb_title(
-        {ch: m['exps'] for ch, m in channel_meta.items()}, limits)
+    sources = {ch: m['exps'] for ch, m in channel_meta.items()}
+    save_png = _resolve_png_path(save_png, png_dir or out_dir,
+                                 _rgb_png_name(sources))
+    title = save_png and _rgb_title(sources, limits)
     _stitch_channels(sca_layers, limits, ref_hdrs,
                      fits_dir=out_dir if save_fits else None,
                      png_path=save_png, channel_meta=channel_meta,
@@ -1389,6 +1402,81 @@ def _rgb_title(sources, limits, *, sca=None) -> str:
             lines.append(f'{tag}: {_channel_desc(sources[ch])}  '
                          f'weight {weights[ch]:.2f}')
     return '\n'.join(lines + pointing)
+
+
+# Roman visit_id = PPPPP CC AAA SSS OOO VVV: program, execution plan, pass,
+# segment, observation, visit. (label, start, end) for the PNG filename.
+_VISIT_FIELDS = (('p', 0, 5), ('ep', 5, 7), ('pass', 7, 10),
+                 ('seg', 10, 13), ('obs', 13, 16), ('v', 16, 19))
+
+
+def _rgb_name_fields(src) -> dict:
+    """Filename fields of one RGB channel: the visit_id split into its
+    fields, the exposure(s) and the filter. `src` is what `_rgb_title`
+    takes (list of Exposures, or a --from-cache FITS path) or the meta dict
+    of a --*-stack directory. Unknown fields are left out."""
+    if isinstance(src, str):
+        m = _CACHE_RE.search(os.path.basename(src))
+        if not m:
+            return {}
+        obs, expn, filt = m.groups()
+        return {'obs': f'{int(obs):03d}', 'exp': f'{int(expn):04d}',
+                'filter': filt.lower()}
+    if isinstance(src, dict):  # --*-stack meta
+        visit, exp, filt = src.get('visit_id'), 'stack', src.get('filter')
+    else:
+        exps = list(src)
+        visit, filt = exps[0].visit_id, exps[0].optical_element
+        exp = '+'.join(f'{int(e.exposure):04d}' for e in exps)
+    out = {'exp': exp, 'filter': str(filt or 'unknown').lower()}
+    visit = str(visit or '')
+    if len(visit) == 19 and visit.isdigit():
+        out.update({k: visit[a:b] for k, a, b in _VISIT_FIELDS})
+    elif visit:
+        out['visit'] = visit
+    return out
+
+
+# Spec key -> (filename field, digits), to fill in visit fields that the
+# --from-cache FITS names don't carry.
+_SPEC_NAME_FIELDS = {'program': ('p', 5), 'execution_plan': ('ep', 2),
+                     'pass_': ('pass', 3), 'segment': ('seg', 3),
+                     'observation': ('obs', 3), 'visit': ('v', 3)}
+
+
+def _rgb_png_name(sources, *, sca=None, specs=None) -> str:
+    """Default --save-png filename for an RGB composite, built from what is
+    actually in each channel (`sources` as for `_rgb_title`, or stack meta
+    dicts). Each field is written once when the three channels share it,
+    else as its blue-green-red values joined by '-'; the filters always
+    come last in B-G-R order, e.g.
+
+        p01043_ep01_pass001_seg001_obs001-003-008_v001_exp0004_f062-f129-f213_rgb_mosaic.png
+
+    `specs` (channel -> parsed spec) fills fields the sources don't know.
+    """
+    fields = {}
+    for ch in ('blue', 'green', 'red'):
+        if sources.get(ch) is None:
+            continue
+        spec = (specs or {}).get(ch) or {}
+        fields[ch] = {key: f'{int(spec[k]):0{n}d}'
+                      for k, (key, n) in _SPEC_NAME_FIELDS.items()
+                      if isinstance(spec.get(k), int)}
+        fields[ch].update(_rgb_name_fields(sources[ch]))
+    parts = []
+    for key in [k for k, _, _ in _VISIT_FIELDS] + ['visit', 'exp']:
+        vals = [f.get(key) for f in fields.values()]
+        if all(v is None for v in vals):
+            continue
+        label = '' if key == 'visit' else key
+        if len(set(vals)) == 1:
+            parts.append(f'{label}{vals[0]}')
+        else:
+            parts.append(label + '-'.join(v or 'x' for v in vals))
+    parts.append('-'.join(f.get('filter', 'unknown') for f in fields.values()))
+    parts.append('rgb_mosaic' if sca is None else f'rgb_sca{sca:02d}')
+    return '_'.join(parts) + '.png'
 
 
 def _stream_sca_data(exps, missions, scas, workers):
@@ -1790,7 +1878,8 @@ def _run_rgb_from_stacks(stack_dirs, args, *, png_bin):
     os.makedirs(out_dir, exist_ok=True)
     print(f'[rgb] output dir: {out_dir}', file=sys.stderr)
 
-    sources_for_title = {ch: _stack_channel_desc(per_channel[ch][1])
+    stack_metas = {ch: per_channel[ch][1] for ch in channels}
+    sources_for_title = {ch: _stack_channel_desc(stack_metas[ch])
                          for ch in channels}
 
     def _rgb_title_stack(limits, *, sca=None):
@@ -1844,7 +1933,8 @@ def _run_rgb_from_stacks(stack_dirs, args, *, png_bin):
 
         limits = _stretch_per_channel(pool)
 
-        save_png = _resolve_png_path(args.save_png, out_dir, 'rgb_mosaic.png')
+        save_png = _resolve_png_path(args.save_png, out_dir,
+                                     _rgb_png_name(stack_metas))
         _stitch_channels(sca_layers, limits, ref_hdrs,
                          fits_dir=out_dir if args.save_fits else None,
                          png_path=save_png, png_wcs=args.png_wcs,
@@ -1862,7 +1952,8 @@ def _run_rgb_from_stacks(stack_dirs, args, *, png_bin):
         raise SystemExit('[roman_color] --save-fits / --png-wcs only apply '
                          'with --mosaic')
     sca = args.sca
-    png_path = _resolve_png_path(args.save_png, out_dir, f'rgb_sca{sca:02d}.png')
+    png_path = _resolve_png_path(args.save_png, out_dir,
+                                 _rgb_png_name(stack_metas, sca=sca))
     layers = {}
     for ch in channels:
         per_sca, meta = per_channel[ch]
@@ -2030,8 +2121,13 @@ def main():
                          'asinh stretch as the DS9 view. Works with or '
                          'without DS9, in both --sca and --mosaic modes. '
                          'PATH is absolute or relative to --out-dir; with '
-                         'no PATH it is rgb_sca<NN>.png / rgb_mosaic.png in '
-                         '--out-dir. With --mosaic the 18 SCAs are tiled in '
+                         'no PATH the name is built from the three channels '
+                         '(visit fields, exposure, filters), e.g. '
+                         'p01043_ep01_pass001_seg001_obs001-003-008_v001_'
+                         'exp0004_f062-f129-f213_rgb_mosaic.png (or '
+                         '..._rgb_sca07.png), in --out-dir, or in the '
+                         'program folder when all channels share a program '
+                         'and --out-dir is not given. With --mosaic the 18 SCAs are tiled in '
                          'the fixed WFI focal-plane layout (no reprojection) '
                          'unless --png-wcs is given. Titled with the three '
                          'exposures and their channel weights.')
@@ -2212,12 +2308,12 @@ def main():
         run_mosaic(
             specs, out_dir, workers=args.workers or 8,
             from_cache=args.from_cache,
-            save_png=_resolve_png_path(args.save_png, _png_dir(args.out_dir),
-                                       'rgb_mosaic.png'),
+            save_png=args.save_png,
             save_fits=args.save_fits,
             no_ds9=args.no_ds9,
             png_wcs=args.png_wcs,
             png_bin=png_bin,
+            png_dir=_png_dir(args.out_dir) if args.save_png else None,
         )
         return
 
@@ -2229,8 +2325,7 @@ def main():
                else _default_out_dir(_spec_dir_name(specs, sca=sca), args.config))
     os.makedirs(out_dir, exist_ok=True)
     print(f'[rgb] output dir: {out_dir}', file=sys.stderr)
-    png_path = _resolve_png_path(args.save_png, _png_dir(args.out_dir),
-                                 f'rgb_sca{sca:02d}.png')
+    png_dir = _png_dir(args.out_dir) if args.save_png else None
 
     layers = {}
 
@@ -2269,6 +2364,10 @@ def main():
                                'obs': obs, 'exp': expn, 'filter': filt,
                                'path': candidate}
         blue = layers['blue']
+        png_path = _resolve_png_path(
+            args.save_png, png_dir,
+            _rgb_png_name({ch: lyr['path'] for ch, lyr in layers.items()},
+                          sca=sca, specs=specs))
         if png_path:
             limits = _png_limits(layers)
             _sca_png(layers, limits, png_path, png_bin=png_bin,
@@ -2307,6 +2406,10 @@ def main():
         write_fits(path, lyr['aligned'], blue['hdr'])
 
     # PNG before DS9, so a missing DS9 can't cost us the file.
+    png_path = _resolve_png_path(
+        args.save_png, png_dir,
+        _rgb_png_name({ch: lyr['exps'] for ch, lyr in layers.items()},
+                      sca=sca))
     if png_path:
         limits = _png_limits(layers)
         _sca_png(layers, limits, png_path, png_bin=png_bin,

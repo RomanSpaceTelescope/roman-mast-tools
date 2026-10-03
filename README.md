@@ -527,6 +527,8 @@ All outputs land in `{visit_id}_{exposure_num}/`:
 | `sca{NN}.png` | with MAST mode + `--bkg`/`--phot` | Per-SCA image with sources overlaid |
 | `zodi_mosaic.png` | with `--bkg-mosaic`, unless `--no-zodi` | Predicted zodiacal light (MJy/sr) across the focal plane |
 | `bkg_over_zodi_mosaic.png` | with `--bkg-mosaic`, unless `--no-zodi` | Measured background ÷ predicted zodi |
+| `rbt_mosaic.png` | with `--bkg-mosaic`, unless `--no-rbt` | Predicted total sky from the STScI Roman Background Tool (MJy/sr) |
+| `bkg_over_rbt_mosaic.png` | with `--bkg-mosaic`, unless `--no-rbt` | Measured background ÷ rbt predicted sky |
 
 ### Predicted zodiacal light (`roman-zodi`)
 
@@ -558,6 +560,45 @@ Stand-alone, for any pointing and time:
 roman-zodi --ra 268.0 --dec 65.5 --time 2026-09-20T12:00:00          # every filter
 roman-zodi --filter F158 --csv pointings.csv                           # columns ra, dec, time
 ```
+
+### Predicted total sky (`roman-rbt`)
+
+`roman-phot` also predicts the whole sky background with the STScI Roman
+Background Tool
+([rbt.py](https://github.com/spacetelescope/roman_notebooks/blob/main/notebooks/background_visualization_tool/rbt.py)),
+on the same superpixel grid. rbt reads a precomputed cache hosted at STScI
+(one file per 0.46° HEALPix pixel, every day of the year) and adds three parts:
+
+| Part | What it means |
+| --- | --- |
+| zodi | zodiacal light on that calendar day (Jan 1 = day 0) |
+| ism | in-field galactic light (diffuse starlight scattered by dust) |
+| thermal | Roman's own thermal emission (fixed spectrum, R. Ryan 2020); dominates F213 |
+
+A NIRCam-based correction scales the model down below 1.67 µm (0.66× at
+0.7 µm), as rbt does. `roman_rbt.py` re-implements rbt's data path (no
+healpy needed) and matches rbt's spectra to machine precision; it adds band
+averaging (same bands and weights as `roman-zodi`) and linear interpolation
+between HEALPix pixel centres.
+
+- `summary.csv` gains `rbt_mjysr` (total), `rbt_zodi_mjysr`, `rbt_ism_mjysr`,
+  `rbt_thermal_mjysr` and `bkg_over_rbt` per SCA.
+- `metadata.csv` gains `rbt_exp_mjysr`, `rbt_{zodi,ism,thermal}_exp_mjysr`,
+  `bkg_over_rbt_exp`, `rbt_model` and `rbt_day`.
+- `mosaic_data.npz` stores the total maps as `rbt_NN`.
+
+The first use of a sky pixel downloads ~0.6 MB (about 10–20 files per
+exposure); files are kept in `$ROMAN_RBT_CACHE` (default
+`~/.cache/roman-mast-tools/rbt`). `--no-rbt` skips it.
+
+```bash
+roman-rbt --ra 268.0 --dec 65.5 --time 2026-09-20T12:00:00           # every filter
+roman-rbt --filter F158 --csv pointings.csv                            # columns ra, dec, time
+```
+
+`plot_wfi_background.py` adds a row of measured / rbt vs pitch and roll under
+the zodipy row; `plot_bkg_vs_zodi.py --model rbt` and `plot_filter_summary.py`
+show it too.
 
 ### Photometry parameters
 
@@ -838,8 +879,10 @@ roman-color --sca 3 --program 1047 --pass 1 \
     --red   filter=F184,exposure=2
 
 # Or by observation number, still inheriting the global program/pass.
-# --save-png also writes rgb_sca07.png into --out-dir (give it a path to
-# choose the name). DS9 is optional: without it you still get the PNG.
+# --save-png also writes a PNG named after what is in it, here
+# p01047_ep01_pass001_seg001_obs012-005-009_v001_exp0002_f087-f129-f184_rgb_sca07.png
+# (give it a path to choose the name). DS9 is optional: without it you
+# still get the PNG.
 roman-color --sca 7 --program 1047 --pass 1 --save-png \
     --blue  observation=12,exposure=2 \
     --green observation=5,exposure=2 \
@@ -875,7 +918,7 @@ roman-color --mosaic --program 1047 --pass 1 --workers 8 \
     --red   filter=F184,exposure=2
 
 # --mosaic --from-cache re-uses the 54 aligned FITS without re-streaming.
-# --save-png writes rgb_mosaic.png (focal-plane layout) next to them.
+# --save-png writes ..._f087-f129-f184_rgb_mosaic.png (focal-plane layout).
 roman-color --mosaic --program 1047 --pass 1 --from-cache --save-png \
     --blue  filter=F087,exposure=2 \
     --green filter=F129,exposure=2 \
@@ -920,8 +963,9 @@ roman-color --mosaic --program 1047 --pass 1 --from-cache --save-png \
    `limits = [median − 1σ, median + gain·σ]` where
    `gain = {blue: 30, green: 25, red: 20}` — F184 gets pushed harder to
    compensate for its lower throughput and keep the composite from
-   going blue-dominated. With no PATH the file is `rgb_sca{NN}.png` in
-   `--out-dir`; a relative PATH goes under `--out-dir`.
+   going blue-dominated. With no PATH the name is built from the three
+   channels (see "PNG file names" below), ending in `_rgb_sca{NN}.png`;
+   a relative PATH goes under `--out-dir`.
 10. **Push to DS9 via pyds9** (skipped with `--no-ds9`). `frame new rgb`,
     then for each channel pipes the in-memory FITS bytes to
     `rgb channel <c>` + `fits` and sets the same asinh limits. If DS9 is
@@ -960,7 +1004,7 @@ time.
 
 `--save-png [PATH]` renders the same three-channel stretch to a PNG with
 matplotlib before the DS9 push, so it works with or without DS9 (default
-name `rgb_mosaic.png` in `--out-dir`). By default the 18 SCAs are tiled
+name ending in `_rgb_mosaic.png`, see "PNG file names" below). By default the 18 SCAs are tiled
 in the fixed WFI focal-plane layout (`roman_phot._WFI_SCA_LAYOUT`) with
 no reprojection, so the frame is the physical detector footprint:
 compact, and the same orientation every run. Add `--png-wcs` to instead
@@ -970,6 +1014,32 @@ and pads the frame with the blank corners that come from the roll angle.
 `--no-ds9` skips step 6; if DS9 turns out to be unavailable after
 `--save-png` / `--save-fits` were written, the run warns and exits
 cleanly instead of failing.
+
+### PNG file names
+
+`--save-png` with no PATH names the file after what went into it, so
+runs on different exposures or filters no longer overwrite each other.
+The name is built from the exposures actually used, after the MAST
+query, in this order:
+
+| part | what it means |
+|------|---------------|
+| `p01043` | program |
+| `ep01` | execution plan |
+| `pass001` | pass |
+| `seg001` | segment |
+| `obs001-003-008` | observation |
+| `v001` | visit |
+| `exp0004` | exposure number (`0001+0002` when a channel stacks several, `stack` for `--*-stack`) |
+| `f062-f129-f213` | filters, always blue-green-red |
+| `rgb_mosaic` / `rgb_sca07` | `--mosaic` / `--sca 7` |
+
+A part is written once when all three channels share it, and as its
+blue-green-red values joined by `-` when they differ (above: three
+observations, one per filter). With `--from-cache` only observation,
+exposure and filter are known (from the cached FITS names), so the name
+is shorter. Without `--out-dir` the PNG goes in the program folder when
+the three channels share a program, else next to the aligned FITS.
 
 `--mosaic --from-cache` reloads the 54 FITS from `--out-dir` and jumps
 straight to step 5 — fastest way to iterate on the stretch after the
