@@ -130,6 +130,54 @@ def _write_hdulist(hdul: fits.HDUList, path: str, *, overwrite: bool = True) -> 
         f.write(buf.getbuffer())
 
 
+class SequentialFitsWriter:
+    """Write a multi-extension FITS file one image HDU at a time, front to back.
+
+    For files too big for `_write_hdulist`'s in-memory buffer (three ~0.8 GB
+    stitched channels): headers and data go out through plain ``write`` calls
+    on one file object, in row blocks, with no seeks and no dup'd descriptors,
+    so it is safe on Mountpoint-S3 mounts and holds only one channel in RAM.
+
+        with SequentialFitsWriter(path, primary_cards) as w:
+            w.add_image(array, header)
+    """
+
+    _BLOCK = 2880
+
+    def __init__(self, path: str, primary_cards: Optional[dict] = None, *, overwrite: bool = True):
+        if os.path.exists(path):
+            if not overwrite:
+                raise FileExistsError(f"{path} exists (overwrite=False)")
+            os.remove(path)
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self.path = path
+        self._f = open(path, 'wb')
+        primary = fits.PrimaryHDU()
+        for key, val in (primary_cards or {}).items():
+            primary.header[key] = val
+        self._f.write(primary.header.tostring().encode('ascii'))
+
+    def add_image(self, data, header: fits.Header, *, rows_per_write: int = 2048) -> None:
+        data = np.asarray(data, dtype=np.float32)
+        hdr = fits.ImageHDU(data=data, header=header).header  # fills XTENSION/BITPIX/NAXISn
+        self._f.write(hdr.tostring().encode('ascii'))
+        for r0 in range(0, data.shape[0], rows_per_write):
+            self._f.write(data[r0:r0 + rows_per_write].astype('>f4').tobytes())
+        pad = -data.nbytes % self._BLOCK
+        if pad:
+            self._f.write(b'\0' * pad)
+
+    def close(self) -> None:
+        if not self._f.closed:
+            self._f.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
 # DQ bit flags sourced from roman_datamodels.dqflags.pixel — populated lazily
 # so import-time failure in the flags module (rare) doesn't break the rest
 # of roman_fits.
