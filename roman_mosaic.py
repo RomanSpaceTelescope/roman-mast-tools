@@ -425,9 +425,9 @@ class _SkyMatch:
         self.dir = os.path.join(scratch, 'skymatch')
         os.makedirs(self.dir, exist_ok=True)
         self.block, self.min_blocks = int(block), int(min_blocks)
-        self.inputs = []        # dict(key, ys, xs, weight, by0, bx0, med, path)
+        self.inputs = []        # dict(ys, xs, weight, by0, bx0, med, path)
 
-    def add(self, key, res, weight: float):
+    def add(self, res, weight: float):
         ys, xs, _, B, _ = res
         k = self.block
         val = _value(res)
@@ -445,7 +445,7 @@ class _SkyMatch:
             del sub, cells
         path = os.path.join(self.dir, f'b{len(self.inputs):04d}.npy')
         np.save(path, _pack_b(B))
-        self.inputs.append(dict(key=key, ys=ys, xs=xs, weight=float(weight),
+        self.inputs.append(dict(ys=ys, xs=xs, weight=float(weight),
                                 by0=by0, bx0=bx0, med=med, path=path))
 
     def pairs(self):
@@ -669,7 +669,7 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                 _fill_ref(acc, res)
                 skies.append(level)
                 if matcher is not None:
-                    matcher.add(len(rows), res, inp.weight)
+                    matcher.add(res, inp.weight)
                     matched_rows.append(row)
             row.pop('out_sca', None)
             row.update(photmjsr=cal, sky=round(level, 6),
@@ -706,7 +706,7 @@ def _poly_terms(x, y, grid, order):
             for b in range(order + 1 - a)]
 
 
-def _subtract_surface(acc: _Accumulators, coef, order, step=512):
+def _subtract_surface(acc: _Accumulators, coef, order, step=128):
     """SCI −= surface everywhere: Σ W·A −= Σ W·B · surface, in strips."""
     grid = acc.grid
     x = np.arange(grid.nx, dtype=float)
