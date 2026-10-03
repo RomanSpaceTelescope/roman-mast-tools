@@ -494,6 +494,8 @@ All outputs land in `{visit_id}_{exposure_num}/`:
 | `sca{NN}.png` | with MAST mode + `--bkg`/`--phot` | Per-SCA image with sources overlaid |
 | `zodi_mosaic.png` | with `--bkg-mosaic`, unless `--no-zodi` | Predicted zodiacal light (MJy/sr) across the focal plane |
 | `bkg_over_zodi_mosaic.png` | with `--bkg-mosaic`, unless `--no-zodi` | Measured background ÷ predicted zodi |
+| `rbt_mosaic.png` | with `--bkg-mosaic`, unless `--no-rbt` | Predicted total sky from the STScI Roman Background Tool (MJy/sr) |
+| `bkg_over_rbt_mosaic.png` | with `--bkg-mosaic`, unless `--no-rbt` | Measured background ÷ rbt predicted sky |
 
 ### Predicted zodiacal light (`roman-zodi`)
 
@@ -525,6 +527,45 @@ Stand-alone, for any pointing and time:
 roman-zodi --ra 268.0 --dec 65.5 --time 2026-09-20T12:00:00          # every filter
 roman-zodi --filter F158 --csv pointings.csv                           # columns ra, dec, time
 ```
+
+### Predicted total sky (`roman-rbt`)
+
+`roman-phot` also predicts the whole sky background with the STScI Roman
+Background Tool
+([rbt.py](https://github.com/spacetelescope/roman_notebooks/blob/main/notebooks/background_visualization_tool/rbt.py)),
+on the same superpixel grid. rbt reads a precomputed cache hosted at STScI
+(one file per 0.46° HEALPix pixel, every day of the year) and adds three parts:
+
+| Part | What it means |
+| --- | --- |
+| zodi | zodiacal light on that calendar day (Jan 1 = day 0) |
+| ism | in-field galactic light (diffuse starlight scattered by dust) |
+| thermal | Roman's own thermal emission (fixed spectrum, R. Ryan 2020); dominates F213 |
+
+A NIRCam-based correction scales the model down below 1.67 µm (0.66× at
+0.7 µm), as rbt does. `roman_rbt.py` re-implements rbt's data path (no
+healpy needed) and matches rbt's spectra to machine precision; it adds band
+averaging (same bands and weights as `roman-zodi`) and linear interpolation
+between HEALPix pixel centres.
+
+- `summary.csv` gains `rbt_mjysr` (total), `rbt_zodi_mjysr`, `rbt_ism_mjysr`,
+  `rbt_thermal_mjysr` and `bkg_over_rbt` per SCA.
+- `metadata.csv` gains `rbt_exp_mjysr`, `rbt_{zodi,ism,thermal}_exp_mjysr`,
+  `bkg_over_rbt_exp`, `rbt_model` and `rbt_day`.
+- `mosaic_data.npz` stores the total maps as `rbt_NN`.
+
+The first use of a sky pixel downloads ~0.6 MB (about 10–20 files per
+exposure); files are kept in `$ROMAN_RBT_CACHE` (default
+`~/.cache/roman-mast-tools/rbt`). `--no-rbt` skips it.
+
+```bash
+roman-rbt --ra 268.0 --dec 65.5 --time 2026-09-20T12:00:00           # every filter
+roman-rbt --filter F158 --csv pointings.csv                            # columns ra, dec, time
+```
+
+`plot_wfi_background.py` adds a row of measured / rbt vs pitch and roll under
+the zodipy row; `plot_bkg_vs_zodi.py --model rbt` and `plot_filter_summary.py`
+show it too.
 
 ### Photometry parameters
 
