@@ -2311,7 +2311,7 @@ def main():
                          '(default 1). Only used when a roman-phot summary '
                          'CSV is found.')
     ap.add_argument('--gray-stretch', default='asinh',
-                    choices=('asinh', 'sqrt', 'log'),
+                    choices=('asinh', 'sqrt', 'log', 'linear'),
                     help='Intensity stretch for --gray (default asinh). '
                          'sqrt (gamma=0.5) and log lift the low end more, '
                          'exacerbating faint-source contrast.')
