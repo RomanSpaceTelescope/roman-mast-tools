@@ -120,7 +120,7 @@ def _collect_sources(results, include_flagged: bool):
         for i in range(n):
             if not (np.isfinite(xs[i]) and np.isfinite(ys[i])):
                 continue
-            if not include_flagged and flags[i] in ('edge', 'multi'):
+            if not include_flagged and flags[i] in ('edge', 'multi', 'fragment', 'on_spike'):
                 continue
             crval1, crval2, cd11, cd12, cd21, cd22 = _local_linear_wcs(
                 wcs_obj, xs[i], ys[i])
@@ -140,6 +140,20 @@ def _collect_sources(results, include_flagged: bool):
     return rows
 
 
+def stretch_peak(v: np.ndarray) -> float:
+    """Top of a zoo tile's stretch, from a native-pixel stamp: the brightest
+    3x3 median in the central half. The old top (the tile's 99.7th
+    percentile) let one hot pixel, cosmic ray or bright neighbour near the
+    edge set it, and the source itself then looked like an empty tile."""
+    from scipy.ndimage import median_filter
+    finite = np.isfinite(v)
+    if not finite.any():
+        return float('nan')
+    q = v.shape[0] // 4, v.shape[1] // 4
+    med = median_filter(np.where(finite, v, np.nanmedian(v)), size=3)
+    return float(np.max(med[q[0]:v.shape[0] - q[0], q[1]:v.shape[1] - q[1]]))
+
+
 def _stretch_tile(v: np.ndarray) -> np.ndarray:
     """Per-tile asinh stretch matching make_extended_zoo_png. For the GRID
     image so DS9 shows the same-looking mosaic as the PNG."""
@@ -150,7 +164,7 @@ def _stretch_tile(v: np.ndarray) -> np.ndarray:
                               v[:, :3].ravel(), v[:, -3:].ravel()])
     sky = np.nanmedian(border)
     noise = 1.4826 * np.nanmedian(np.abs(border - sky)) or 1e-6
-    hi = np.nanpercentile(v - sky, 99.7)
+    hi = stretch_peak(v) - sky
     w = (v - sky) / max(hi, 5 * noise)
     w = np.arcsinh(10 * np.clip(w, -0.05, 1.0)) / np.arcsinh(10)
     return w.astype(np.float32)
