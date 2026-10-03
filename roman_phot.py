@@ -415,6 +415,11 @@ DEFAULT_PHOT_PARAMS = dict(
     # star fans, streaks, masked-core arcs, coreless patches -> artifact;
     # edge / multi-object / star-on-galaxy / near-mask rows keep 'extended' with ext_flag.
     ext_screen=True,
+    # G: test each extended row against its surroundings (roman_pointext_demo,
+    # Fix G notes): sources on a bright star's diffraction spike, however far
+    # out -> artifact (galaxies a spike crosses: ext_flag 'on_spike'); pieces of
+    # a galaxy that already has its own whole-segment row -> ext_flag 'fragment'.
+    ext_context=True,
     epsf=True,                     # effective PSF per SCA from the locus stars (roman_epsf)
     # Point sources and bright stars measured by ePSF fit (saturated pixels
     # excluded) instead of aperture photometry, so the two catalogues' fluxes
@@ -485,7 +490,7 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     apply_pam       = bool(phot_kwargs.get('apply_pam', False))
     fixes = {k: bool(phot_kwargs.get(k, d[k]))
              for k in ('hot_pixel_mask', 'bright_stars', 'windowed_size', 'measure_fwhm',
-                       'stellar_locus', 'ext_screen')}
+                       'stellar_locus', 'ext_screen', 'ext_context')}
 
     diag = {'detector': detector, 'filter': filter_name}
 
@@ -543,6 +548,7 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
             bkgd, err, dq, bright_stars=fixes['bright_stars'],
             measure_fwhm=fixes['measure_fwhm'], windowed=fixes['windowed_size'],
             locus=fixes['stellar_locus'], screen=fixes['ext_screen'],
+            context=fixes['ext_context'],
             stage=lambda name: _stage(timer, name))
         merged, segm_p, segm_e = res['merged'], res['segm_p'], res['segm_e']
         # STEP 0b diagnostics
@@ -731,8 +737,10 @@ def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
 
 
 # Fix F outcomes, one summary column each (n_ext_screen_<reason>).
+# Fix G (ext_context) adds its own: spike_ray, on_spike, fragment.
 _EXT_SCREEN_REASONS = ('size_locus', 'pair', 'star_fan', 'streak', 'masked_border', 'no_core',
-                       'edge', 'multi', 'star_blend', 'masked')
+                       'edge', 'multi', 'star_blend', 'masked',
+                       'spike_ray', 'on_spike', 'fragment')
 
 # Columns written to the artifact table (not photometered).
 def _add_watermark(fig, dark=True):
@@ -1979,9 +1987,11 @@ def extended_zoo_stamps(results, *, max_objects=None, tile=_ZOO_TILE, include_fl
     axis, 8-48 px), then every stamp is resampled to `tile` px so small and
     large galaxies share one grid. Returns a list of dicts sorted brightest
     first (mag_ab, then kron flux): img, sca, x, y, mag, a/b/theta in tile
-    px/deg (for the ellipse), ext_score.
+    px/deg (for the ellipse), ext_score, peak (top of the tile's stretch,
+    measured on the native stamp: roman_zoo_stamps.stretch_peak).
     """
     from scipy.ndimage import zoom
+    from roman_zoo_stamps import stretch_peak
     rows = []
     for r in results:
         img = r.get('full_image')
@@ -1997,10 +2007,11 @@ def extended_zoo_stamps(results, *, max_objects=None, tile=_ZOO_TILE, include_fl
                 else np.full(len(ext), np.nan))
         score = (np.asarray(ext['ext_score'], float) if 'ext_score' in ext.colnames
                  else np.full(len(ext), np.nan))
-        # Fix F ext_flag: edge-truncated and multi-object rows stay in the
-        # catalog but not in the zoo unless asked for ('star_blend'/'masked'
-        # rows are real galaxies and are shown).
-        flagged = (np.isin(np.asarray(ext['ext_flag']).astype(str), ('edge', 'multi'))
+        # Fix F/G ext_flag: edge-truncated, multi-object, fragment and
+        # spike-crossed rows stay in the catalog but not in the zoo unless
+        # asked for ('star_blend'/'masked' rows are real galaxies and are shown).
+        flagged = (np.isin(np.asarray(ext['ext_flag']).astype(str),
+                           ('edge', 'multi', 'fragment', 'on_spike'))
                    if 'ext_flag' in ext.colnames and not include_flagged
                    else np.zeros(len(ext), bool))
         for i, (x, y) in enumerate(zip(np.asarray(ext['x_centroid'], float),
@@ -2017,7 +2028,8 @@ def extended_zoo_stamps(results, *, max_objects=None, tile=_ZOO_TILE, include_fl
             s = tile / st.shape[0]
             rows.append(dict(img=zoom(np.nan_to_num(st, nan=np.nanmedian(st)), s, order=1)[:tile, :tile],
                              sca=r['sca'], x=x, y=y, mag=mag[i], flux=flux[i],
-                             a=a[i] * s, b=b[i] * s, theta=th[i], score=score[i]))
+                             a=a[i] * s, b=b[i] * s, theta=th[i], score=score[i],
+                             peak=stretch_peak(st)))
     key = lambda d: (d['mag'] if np.isfinite(d['mag']) else np.inf,
                      -d['flux'] if np.isfinite(d['flux']) else np.inf)
     rows.sort(key=key)
@@ -2044,7 +2056,7 @@ def make_extended_zoo_png(stamps, out_path, *, title=None, ncols=20, page=None,
         border = np.concatenate([im[:3].ravel(), im[-3:].ravel(), im[:, :3].ravel(), im[:, -3:].ravel()])
         sky = np.nanmedian(border)
         noise = 1.4826 * np.nanmedian(np.abs(border - sky)) or 1e-6
-        hi = np.nanpercentile(im - sky, 99.7)
+        hi = s['peak'] - sky if np.isfinite(s.get('peak', np.nan)) else np.nanpercentile(im - sky, 99.7)
         v = (im - sky) / max(hi, 5 * noise)
         v = np.arcsinh(10 * np.clip(v, -0.05, 1.0)) / np.arcsinh(10)
         r, c = divmod(k, ncols)
@@ -4146,14 +4158,19 @@ def build_parser():
                     help='Fix F off: keep every row Fix D/E calls extended (bright stars, '
                          'star pairs, star fans, streaks and coreless halo patches included) '
                          'instead of screening the extended class.')
+    ap.add_argument('--no-ext-context', action='store_true',
+                    help='Fix G off: keep extended rows that sit on a bright star\'s '
+                         'diffraction spike, and do not flag spike-crossed sources or pieces '
+                         'of a galaxy that has its own whole-segment row (ext_flag on_spike / '
+                         'fragment, hidden from the zoo).')
     ap.add_argument('--no-psf-phot', action='store_true',
                     help='Measure point sources and bright stars with aperture photometry '
                          '(the pre-2026-09-29 fluxes) instead of the ePSF fit. Bright-star '
                          'aperture fluxes are unreliable: their cores sit under the saturation '
                          'mask.')
     ap.add_argument('--zoo-all', action='store_true',
-                    help="Extended-source zoo: also show rows with ext_flag 'edge' or "
-                         "'multi' (hidden by default).")
+                    help="Extended-source zoo: also show rows with ext_flag 'edge', "
+                         "'multi', 'fragment' or 'on_spike' (hidden by default).")
     ap.add_argument('--conc-ext-nsigma', type=float, default=DEFAULT_PHOT_PARAMS['conc_ext_nsigma'],
                     metavar='N', help='Fix E: extended if the concentration is this many sigma '
                                       'below the stellar locus (default: %(default)s)')
@@ -4363,6 +4380,8 @@ def phot_kwargs_from_args(args):
         measure_fwhm=not (args.no_measure_fwhm or args.legacy_classify),
         stellar_locus=not (args.no_stellar_locus or args.legacy_classify),
         ext_screen=not (args.no_ext_screen or args.no_stellar_locus or args.legacy_classify),
+        ext_context=not (args.no_ext_context or args.no_ext_screen or args.no_stellar_locus
+                         or args.legacy_classify),
         epsf=not args.no_epsf,
         psf_phot=not (args.no_psf_phot or args.no_epsf),
         conc_ext_nsigma=args.conc_ext_nsigma,
