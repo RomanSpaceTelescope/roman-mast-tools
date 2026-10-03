@@ -563,6 +563,26 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     diag['bkg_rms_median'] = bkgd['rms_med']
     diag['n_hot_pixels_masked'] = bkgd['sat_info'].get('hot_pixels_masked', 0)
 
+    # --bright-psf LIB (roman_bright_psf): fit the saturated stars with the
+    # library's spike + halo model and add the pixels where their predicted
+    # light exceeds --bright-psf-nsigma x sky rms to the detection mask.
+    if phot_kwargs.get('bright_psf'):
+        with _stage(timer, 'bright_psf'):
+            import roman_bright_psf
+            try:
+                _sca = int(str(detector)[-2:])
+                _model = roman_bright_psf.load_model(phot_kwargs['bright_psf'], filter_name, _sca)
+                _bmask, _bstars, _binfo = roman_bright_psf.bright_star_mask(
+                    data, err, dq, _model,
+                    nsigma=float(phot_kwargs.get('bright_psf_nsigma', roman_bright_psf.MASK_NSIGMA)))
+                bkgd['full_bad'] = bkgd['full_bad'] | _bmask
+                diag['n_bright_psf_stars'] = _binfo['n_stars']
+                diag['bright_psf_masked_frac'] = _binfo['masked_frac']
+            except Exception as exc:
+                diag['bright_psf_error'] = f'{type(exc).__name__}: {exc}'
+                diag['n_bright_psf_stars'] = 0
+                diag['bright_psf_masked_frac'] = float('nan')
+
     # roman_pointext_demo reads its tunables (detection thresholds, FWHM,
     # ellipticity cut, aperture/annulus radii, deblending) from module
     # constants at call time. Hold the overrides from detection through point
@@ -3349,6 +3369,10 @@ def build_summary(results, sca_maps_full_fit=None):
                 'n_artifact':  int(diag.get('n_artifact_final', 0)),
                 'n_bright_stars': int(diag.get('n_bright_star_final',
                                                diag.get('n_bright_stars', 0))),
+                # --bright-psf only (columns absent otherwise).
+                **({'n_bright_psf_stars': int(diag['n_bright_psf_stars']),
+                    'bright_psf_masked_frac': float(diag['bright_psf_masked_frac'])}
+                   if 'n_bright_psf_stars' in diag else {}),
                 'snr_min':     snr_min,
                 'snr_median':  snr_median,
                 'snr_max':     snr_max,
@@ -4318,6 +4342,14 @@ def build_parser():
     ap.add_argument('--legacy-classify', action='store_true',
                     help='All bright-star/classification fixes off (A-E): the pre-2026-09 '
                          'catalogs, with no artifact table.')
+    ap.add_argument('--bright-psf', metavar='LIB', default=None,
+                    help='First pass: fit saturated stars with the roman-bright-psf model in LIB '
+                         '(STPSF seed + real stars: diffraction spikes and halo) and mask '
+                         'where their predicted light exceeds --bright-psf-nsigma x sky rms '
+                         'before detection. Uses the seed (computed with STPSF) for SCAs '
+                         'without a built model.')
+    ap.add_argument('--bright-psf-nsigma', type=float, default=2.0, metavar='N',
+                    help='--bright-psf mask threshold in sky rms (default 2)')
     ap.add_argument('--no-epsf', action='store_true',
                     help='Skip the effective-PSF build (roman_epsf: ~3-5 s per SCA; '
                          '{exp}_sca{NN}_epsf.fits, {exp}_epsf_mosaic.png, epsf_* summary columns).')
@@ -4545,6 +4577,8 @@ def phot_kwargs_from_args(args):
         epsf_lib=args.epsf_lib,
         epsf_lib_detect=not args.no_epsf_lib_detect,
         epsf_lib_add=bool(args.epsf_lib_add),
+        bright_psf=args.bright_psf,
+        bright_psf_nsigma=args.bright_psf_nsigma,
         conc_ext_nsigma=args.conc_ext_nsigma,
         psf_ext_nsigma=args.psf_ext_nsigma,
         crowded=not (args.no_crowded or args.legacy_classify),
