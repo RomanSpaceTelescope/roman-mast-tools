@@ -316,6 +316,39 @@ aperture photometry.
 
 ---
 
+## `roman-mosaic` — Gap-Filled Sky Mosaics Straight from MAST
+
+`roman-fits --stack` keeps products on detector footprints, so the chip gaps stay
+empty. `roman-mosaic` resamples every selected exposure onto **one** sky grid per
+group, so gap-filling dithers fill the gaps, and writes products for looking at
+the sky. Groups use the same `--group-by` fields as roman-fits (default `dither`:
+same program + filter, boresights within 10').
+
+```bash
+roman-mosaic --program 1084 --filter F158 --list           # groups + members, nothing streamed
+roman-mosaic --program 1084 --filter F158                  # one mosaic per dither group
+roman-mosaic --program 1084 --filter F158 --near 264.35 73.18 --radius 4 --north-up
+```
+
+Per group (`<out-dir>/<label>/`, default `<output_root>/<program>/mosaics/`):
+`tiles/*.fits` (full resolution, SCI + ERR + NEXP, 4096 px), `<label>_binN.fits`
+(whole mosaic, block-averaged), `<label>_binN.png` (quick look with N/E compass),
+`<label>_nexp_binN.png` (exposures per pixel), `mosaic_members.csv` and
+`mosaic_inputs.csv` (one row per input SCA: sky level, weight, registration).
+
+- The grid is native 0.11"/px, aligned with the first exposure's detectors
+  (`--north-up` for north up; it costs up to 2x the resampling memory).
+- Data are in MJy/sr (each SCA's PHOTMJSR). `--sky match` (default) sets every
+  input SCA's sky to the group median so detector outlines don't show.
+- Each input SCA is registered against what is already on the grid (affine
+  fit in 1024-px tiles); inputs still > 0.5 px off are left out.
+- Peak RAM (~1.5-2.5 GB) does not grow with the number of exposures: the sums
+  live in memmaps in TMPDIR (18 bytes per grid pixel, ~9 GB for a full field
+  with 3' dithers; `--scratch-dir` to move them). Streaming dominates the run
+  time: about 10 s per SCA file with 3 workers.
+
+---
+
 ## `roman-view-sca` — Stream and Visualize a Single SCA
 
 Thin wrapper around `roman_mast` + `roman_fits` for interactive single-SCA
