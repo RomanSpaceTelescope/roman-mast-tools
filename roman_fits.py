@@ -1670,6 +1670,15 @@ def _sca_header_from_sip(dm, exposure: Exposure, scanum: int, sip_hdr,
     hdr['VISITID'] = (exposure.visit_id, 'Roman visit ID')
     hdr['EXPNUM']  = (exposure.exposure, 'Exposure number within visit')
     hdr['SCANUM']  = (scanum, 'SCA number (1-18)')
+    # V1 pointing from MAST, so tools reading the FITS later (roman-color
+    # --stack-dir titles) can show the same RA/DEC and pitch/roll as the
+    # streamed products.
+    for key, val, comment in (
+            ('RA_V1', getattr(exposure, 'ra_v1', None), 'V1 (telescope) axis RA [deg]'),
+            ('DEC_V1', getattr(exposure, 'dec_v1', None), 'V1 (telescope) axis Dec [deg]'),
+            ('PA_V3', getattr(exposure, 'pa_v3', None), 'V3 position angle E of N [deg]')):
+        if val is not None and np.isfinite(float(val)):
+            hdr[key] = (float(val), comment)
 
     for src, dest, comment in _META_KEYWORDS:
         try:
@@ -1702,6 +1711,7 @@ def to_fits_files(
     compress: bool = False,
     sip_degree: int = 4,
     overwrite: bool = True,
+    extra_header=None,
 ) -> str:
     """Write each streamed SCA to its own FITS file, one per SCA.
 
@@ -1722,6 +1732,8 @@ def to_fits_files(
         SIP polynomial degree for the gwcs → FITS approximation. Default 4.
     overwrite : bool
         If True, overwrite existing files. Default True.
+    extra_header : list of (keyword, value, comment), optional
+        Cards added to every SCA header (the --stack member list).
 
     Returns
     -------
@@ -1745,6 +1757,8 @@ def to_fits_files(
         dm = _open_dm(af)
         data = np.asarray(dm.data[...]).astype(np.float32)
         hdr = _build_sca_header(dm, exposure, scanum, sip_degree)
+        for key, val, comment in extra_header or ():
+            hdr[key] = (val, comment)
 
         if compress:
             comp = fits.CompImageHDU(
@@ -3387,11 +3401,19 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
             )
             try:
                 if args.to == 'fits':
+                    # Same member cards as a reprojected stack, so
+                    # readers (roman-color titles) know what went in.
+                    members = [('NCOMBINE', len(exps), 'Exposures in the stack'),
+                               ('STKMETH', 'same-sca', 'roman-fits --stack method'),
+                               ('STKWGHT', args.stack_weight, 'Stack weighting')]
+                    members += [(f'STK{j:03d}', f'{e.visit_id}_{e.exposure:04d}', '')
+                                for j, e in enumerate(exps[:999], start=1)]
                     to_fits_files(
                         stacked, first,
                         out_dir=exp_dir,
                         compress=args.compress,
                         sip_degree=args.sip_degree,
+                        extra_header=members,
                     )
                 else:  # ds9 (only reachable when len(groups) == 1)
                     to_ds9(

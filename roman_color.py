@@ -1314,9 +1314,10 @@ def _gray_sca_png(arr, lo, hi, png_path, *, png_bin=1, title='', unit='',
     _write_pil_png(im, png_path)
 
 
-def _pointing_lines(exp):
+def _pointing_lines(exp, *, start=None):
     """roman-phot's RA/DEC/start, ecliptic/galactic and pitch/roll title
-    lines for one exposure."""
+    lines for one exposure. `start` replaces the displayed start time (a
+    stack shows its first → last start); pitch/roll still use `exp`'s."""
     from roman_phot import _mosaic_title_lines
     pitch = roll = None
     try:
@@ -1325,7 +1326,8 @@ def _pointing_lines(exp):
     except Exception as e:  # optional roman_opup_tools, or missing metadata
         print(f'[rgb] WARNING: could not compute pitch/roll: {e}',
               file=sys.stderr)
-    start = str(exp.exposure_start_time) if exp.exposure_start_time else None
+    if start is None and exp.exposure_start_time:
+        start = str(exp.exposure_start_time)
     return _mosaic_title_lines(ra=exp.ra_v1, dec=exp.dec_v1,
                                exp_start=start, pitch=pitch, roll=roll)
 
@@ -1710,9 +1712,10 @@ def _load_stack_dir_mjy(stack_dir, scas=None):
     data by PHOTMJSR so it matches what `fetch_sca` / `fetch_exposure` return.
 
     Returns `({sca: {'data': arr, 'hdr': Header}}, meta_dict)` where meta has
-    `filter`, `visit_id`, `exp` (list of exposure numbers if available in the
-    header, else ``[0]``), `exp_label`, `start_time`, `exptime`, `stack_dir`.
-    `scas`, if given, restricts the returned SCAs.
+    `filter`, `visit_id`, `exp_label`, `start_time`, `exptime`, `stack_dir`,
+    plus what `_stack_meta` reads for the title (members, stack method,
+    V1 pointing, image centre). `scas`, if given, restricts the returned
+    SCAs.
     """
     from roman_phot import load_stack_dir
     arrays = load_stack_dir(stack_dir)
@@ -1748,39 +1751,200 @@ def _load_stack_dir_mjy(stack_dir, scas=None):
         'stack_dir': stack_dir,
         'exp_label': label,
     }
+    meta.update(_stack_meta(stack_dir, hdr0,
+                            [d['hdr'] for d in per_sca.values()]))
     return per_sca, meta
 
 
+def _stack_meta(stack_dir, hdr, sca_hdrs) -> dict:
+    """Title metadata of a roman-fits --stack directory.
+
+    `members`: one dict (visit_id, exposure, start, exptime) per input
+    exposure, from stack_members.csv (reprojected stacks) or the STKnnn
+    header cards; start/exptime are None when only the cards exist.
+    `n_combine` falls back to the `_stackNN` directory suffix for stacks
+    written before same-SCA stacks carried NCOMBINE. `method` is
+    'reproject' or 'same-sca' (no STKMETH card = an older same-SCA stack).
+    `ra_v1` / `dec_v1` / `pa_v3` come from the header when roman-fits wrote
+    them; `centre` is the sky position of the loaded SCAs' centre, for
+    stacks without them.
+    """
+    def _float(key):
+        try:
+            v = float(hdr.get(key))
+        except (TypeError, ValueError):
+            return None
+        return v if np.isfinite(v) else None
+
+    members = []
+    csv_path = os.path.join(stack_dir, 'stack_members.csv')
+    if os.path.exists(csv_path):
+        import csv
+        with open(csv_path, newline='') as f:
+            for row in csv.DictReader(f):
+                try:
+                    t = float(row.get('exptime'))
+                except (TypeError, ValueError):
+                    t = None
+                start = row.get('start')
+                members.append({
+                    'visit_id': row.get('visit_id', ''),
+                    'exposure': int(row['exposure']),
+                    'start': start if start not in (None, '', 'None') else None,
+                    'exptime': t})
+    if not members:
+        for j in range(1, 1000):
+            card = hdr.get(f'STK{j:03d}')
+            if card is None:
+                break
+            visit, _, expn = str(card).rpartition('_')
+            if expn.isdigit():
+                members.append({'visit_id': visit, 'exposure': int(expn),
+                                'start': None, 'exptime': None})
+    n = hdr.get('NCOMBINE')
+    if n is None:
+        m = re.search(r'_stack(\d+)$',
+                      os.path.basename(os.path.normpath(stack_dir)))
+        n = len(members) or (int(m.group(1)) if m else None)
+    ref = str(hdr.get('STKREF') or '')
+    try:
+        expnum = int(hdr.get('EXPNUM'))
+    except (TypeError, ValueError):
+        expnum = None
+    return {
+        'members': members,
+        'n_combine': int(n) if n is not None else None,
+        'method': str(hdr.get('STKMETH') or 'same-sca'),
+        'ref': ref,
+        'registered': bool(hdr.get('STKREG', False)),
+        'expnum': expnum,
+        'ra_v1': _float('RA_V1'), 'dec_v1': _float('DEC_V1'),
+        'pa_v3': _float('PA_V3'),
+        'centre': None if _float('RA_V1') is not None
+        else _image_centre(sca_hdrs),
+    }
+
+
+def _image_centre(hdrs):
+    """(ra, dec) in degrees of the mean of the SCA centres in `hdrs` (FITS
+    SIP headers), or None."""
+    import warnings
+    from astropy.wcs import WCS
+    vecs = []
+    for h in hdrs:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                ra, dec = WCS(h).all_pix2world(
+                    (h['NAXIS1'] - 1) / 2.0, (h['NAXIS2'] - 1) / 2.0, 0)
+        except Exception:
+            continue
+        ra, dec = np.radians(float(ra)), np.radians(float(dec))
+        vecs.append((np.cos(dec) * np.cos(ra), np.cos(dec) * np.sin(ra),
+                     np.sin(dec)))
+    if not vecs:
+        return None
+    x, y, z = np.mean(vecs, axis=0)
+    return (float(np.degrees(np.arctan2(y, x)) % 360.0),
+            float(np.degrees(np.arctan2(z, np.hypot(x, y)))))
+
+
+def _stack_exposure_line(meta) -> str:
+    """'WFI <visit>  Exp: 0001,0002,0003  F158  3×139.8s', roman-phot's
+    exposure title line for the exposures in a --stack-dir. A stack across
+    visits (dithers) names the first visit and how many more."""
+    members = meta.get('members') or []
+    n = meta.get('n_combine') or len(members) or 1
+    visit = meta.get('visit_id') or (members[0]['visit_id'] if members
+                                     else '?')
+    visits = list(dict.fromkeys(m['visit_id'] for m in members))
+    if len(visits) > 1:
+        ids = f'WFI {visits[0]} +{len(visits) - 1} visits  {n} exp'
+    elif members:
+        ids = (f'WFI {visits[0]}  Exp: '
+               + ','.join(f'{m["exposure"]:04d}' for m in members))
+    elif meta.get('expnum') is not None:
+        ids = (f'WFI {visit}  Exp: {meta["expnum"]:04d}'
+               + (f' +{n - 1} more' if n > 1 else ''))
+    else:
+        ids = f'WFI {visit}'
+    times = [m['exptime'] for m in members]
+    if not times or any(t is None for t in times):
+        times = ([meta['exptime']] * n if meta.get('exptime') is not None
+                 else [])
+    if not times:
+        exptime = ''
+    elif len({round(t, 1) for t in times}) > 1:
+        exptime = f'  {sum(times):.1f}s total'
+    elif len(times) > 1:
+        exptime = f'  {len(times)}×{times[0]:.1f}s'
+    else:
+        exptime = f'  {times[0]:.1f}s'
+    return f'{ids}  {meta.get("filter") or "?"}{exptime}'
+
+
+def _stack_method_line(meta) -> str:
+    """'Stack of 3 exposures  |  reprojected onto Exp 0001, registered  |
+    <dir name>'."""
+    n = meta.get('n_combine')
+    bits = [f'Stack of {n} exposures' if n else 'Stack']
+    if meta.get('method') == 'reproject':
+        visit, _, expn = (meta.get('ref') or '').rpartition('_')
+        if visit and visit == meta.get('visit_id') and expn.isdigit():
+            ref = f'Exp {int(expn):04d}'
+        else:
+            ref = meta.get('ref') or 'the first exposure'
+        bits.append(f'reprojected onto {ref}'
+                    + (', registered' if meta.get('registered') else ''))
+    else:
+        bits.append('same-SCA, no resampling')
+    if meta.get('exp_label'):
+        bits.append(meta['exp_label'])
+    return '  |  '.join(bits)
+
+
+def _stack_pointing_lines(meta):
+    """roman-phot's RA/DEC/start, ecliptic/galactic and pitch/roll lines for
+    a --stack-dir: the V1 pointing of the reference exposure when the
+    headers carry it (as --gray), else the image centre from the WCS, marked
+    as such (no pitch/roll then). Start is the first → last member start."""
+    from roman_phot import _mosaic_title_lines
+    starts = sorted(str(m['start']).split('.')[0]
+                    for m in meta.get('members') or [] if m.get('start'))
+    if not starts and meta.get('start_time') not in (None, '', 'None'):
+        starts = [str(meta['start_time']).split('.')[0]]
+    start = None
+    if starts:
+        start = (starts[0] if starts[0] == starts[-1]
+                 else f'{starts[0]} → {starts[-1]}')
+    if meta.get('ra_v1') is not None and meta.get('dec_v1') is not None:
+        exp = SimpleNamespace(ra_v1=meta['ra_v1'], dec_v1=meta['dec_v1'],
+                              pa_v3=meta.get('pa_v3'),
+                              exposure_start_time=starts[0] if starts
+                              else None)
+        return _pointing_lines(exp, start=start)
+    centre = meta.get('centre')
+    if centre is None:
+        return _mosaic_title_lines(exp_start=start)
+    lines = _mosaic_title_lines(ra=centre[0], dec=centre[1], exp_start=start)
+    dec = f'DEC: {centre[1]:.3f}°'
+    lines[0] = lines[0].replace(dec, f'{dec} (image centre)', 1)
+    return lines
+
+
 def _stack_title(meta, *, sca=None):
-    """Grayscale/RGB title line for a --stack-dir source. No pointing lines
-    (ra/dec aren't in the stacked header), just the headline info."""
-    bits = [meta.get('exp_label') or 'stack']
-    if meta.get('visit_id'):
-        bits.append(f'visit {meta["visit_id"]}')
-    if meta.get('filter'):
-        bits.append(meta['filter'])
-    if meta.get('exptime') is not None:
-        bits.append(f'{meta["exptime"]:.1f}s')
-    if sca is not None:
-        bits.append(f'WFI{sca:02d}')
-    return '  '.join(bits)
+    """Grayscale title for a --stack-dir source, laid out like --gray's:
+    the exposure line (+ WFInn), the stack line, then the pointing lines."""
+    head = _stack_exposure_line(meta) + (f'  WFI{sca:02d}' if sca is not None
+                                         else '')
+    return '\n'.join([head, _stack_method_line(meta)]
+                     + _stack_pointing_lines(meta))
 
 
 def _stack_channel_desc(meta) -> str:
     """One-line channel description for an RGB title when the source is a
     --stack-dir."""
-    bits = []
-    if meta.get('visit_id'):
-        bits.append(f'visit {meta["visit_id"]}')
-    label = meta.get('exp_label')
-    if label:
-        bits.append(label)
-    if meta.get('filter'):
-        bits.append(meta['filter'])
-    if meta.get('exptime') is not None:
-        bits.append(f'{meta["exptime"]:.1f}s')
-    bits.append('(stack)')
-    return '  '.join(bits)
+    return _stack_exposure_line(meta) + '  (stack)'
 
 
 def run_gray_stack(stack_dir, *, sca=None, out_dir=None, config=None,
@@ -1892,7 +2056,7 @@ def _run_rgb_from_stacks(stack_dirs, args, *, png_bin):
             if ch in weights:
                 lines.append(f'{tag}: {sources_for_title[ch]}  '
                              f'weight {weights[ch]:.2f}')
-        return '\n'.join(lines)
+        return '\n'.join(lines + _stack_pointing_lines(stack_metas['blue']))
 
     if args.mosaic:
         # Align each SCA independently (blue pivot).
