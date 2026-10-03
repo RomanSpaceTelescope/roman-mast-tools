@@ -54,9 +54,13 @@ resampling, one scalar inverse-variance weight. In addition:
   overlapping pairs gives one offset per input SCA (`_SkyMatch`). The
   median over all inputs is added back. This way neither detector-to-
   detector nor exposure-to-exposure offsets, nor a median pulled up by a
-  bright star's halo, draw SCA outlines into the mosaic.
-  ``--sky median`` stops after the per-SCA medians, ``--sky keep`` leaves
-  the data as is.
+  bright star's halo, draw SCA outlines into the mosaic. Overlaps only
+  constrain differences: a gradient that every detector shares turns into
+  a seamless tilt of the whole mosaic that dithers can't tell from a sky
+  gradient, so a smooth surface (``--sky-poly``, degree 2) fitted to the
+  matched mosaic is taken out at the end; it has no edges, so the SCAs stay
+  matched. ``--sky median`` stops after the per-SCA medians, ``--sky keep``
+  leaves the data as is.
 * registration: each input SCA is cross-correlated (1024-px tiles, affine
   fit) against what is already on the grid, which starts as the first
   exposure and grows as registered inputs fill new sky. An SCA landing on
@@ -515,6 +519,47 @@ class _SkyMatch:
                 lab[root(t['a'])] = root(t['b'])
         return [root(k) for k in range(len(self.inputs))]
 
+    def block_map(self, c, shape):
+        """The mosaic at block resolution after offsets c: weighted mean of
+        the inputs' block medians (NaN where nothing landed)."""
+        s, w = np.zeros(shape), np.zeros(shape)
+        for inp, ck in zip(self.inputs, c):
+            med = inp['med']
+            ok = np.isfinite(med)
+            sl = (slice(inp['by0'], inp['by0'] + med.shape[0]),
+                  slice(inp['bx0'], inp['bx0'] + med.shape[1]))
+            s[sl] += np.where(ok, (med - ck) * inp['weight'], 0.0)
+            w[sl] += ok * inp['weight']
+        with np.errstate(invalid='ignore', divide='ignore'):
+            return np.where(w > 0, s / w, np.nan)
+
+    def surface(self, c, grid, order: int, clip: float = 3.0):
+        """Coefficients of a 2-D polynomial (total degree `order`, in grid
+        coordinates scaled to ±1, see `_poly_terms`) fitted to the block
+        mosaic, sources and halos clipped; None if too little sky."""
+        k = self.block
+        bmap = self.block_map(c, (grid.ny // k + 1, grid.nx // k + 1))
+        by, bx = np.mgrid[0:bmap.shape[0], 0:bmap.shape[1]]
+        terms = _poly_terms((bx + 0.5) * k - 0.5, (by + 0.5) * k - 0.5,
+                            grid, order)
+        ok = np.isfinite(bmap)
+        if ok.sum() < 10 * len(terms):
+            return None
+        r = bmap - np.median(bmap[ok])
+        use = ok & (np.abs(r) < clip * 1.4826 * np.median(np.abs(r[ok])))
+        coef = None
+        for _ in range(5):
+            A = np.array([t[use] for t in terms]).T
+            coef = np.linalg.lstsq(A, bmap[use], rcond=None)[0]
+            r = bmap - sum(cf * t for cf, t in zip(coef, terms))
+            new = ok & (np.abs(r) < clip * 1.4826 * np.median(np.abs(r[use])))
+            if (new == use).all():
+                break
+            use = new
+        # Keep the overall level: only the shape is taken out.
+        coef[0] -= float(np.median(bmap[use]))
+        return coef
+
     def apply(self, acc: _Accumulators, c):
         """Σ W·A −= W·c·B for every input: as if c had been subtracted from
         its data before resampling."""
@@ -535,12 +580,14 @@ class _SkyMatch:
 def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                      *, predicted=None, scas=None, weight='ivar',
                      register=True, max_shift_reg=50.0, max_post=0.5,
-                     sky='match', max_workers=3, retry_waits=(60, 180)):
+                     sky='match', sky_poly=2, max_workers=3,
+                     retry_waits=(60, 180)):
     """Resample every SCA of `exposures` onto `grid` and add it to `acc`.
     SCAs that fail to stream (MAST has 401/5xx spells lasting minutes) are
     tried again after each wait in `retry_waits` (seconds).
     `sky`: 'match' (per-SCA median, then overlap offsets, `_SkyMatch`),
-    'median' (per-SCA median only) or 'keep'.
+    'median' (per-SCA median only) or 'keep'. `sky_poly`: with 'match',
+    degree of the smooth surface taken out of the matched mosaic (0: none).
     Returns (members rows, input rows, units string, sky0, sky-match pair
     rows) where sky0 is the level to add back at write time (median of the
     subtracted per-SCA medians)."""
@@ -647,11 +694,32 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
     units = 'MJy/sr' if mjy else 'DN/s'
     pair_rows = []
     if matcher is not None and matcher.inputs:
-        pair_rows = _match_skies(matcher, acc, matched_rows, units)
+        pair_rows = _match_skies(matcher, acc, matched_rows, units,
+                                 poly=sky_poly)
     return members, rows, units, sky0, pair_rows
 
 
-def _match_skies(matcher: _SkyMatch, acc, matched_rows, units):
+def _poly_terms(x, y, grid, order):
+    u = (np.asarray(x, float) - grid.nx / 2.0) / (grid.nx / 2.0)
+    v = (np.asarray(y, float) - grid.ny / 2.0) / (grid.ny / 2.0)
+    return [u ** a * v ** b for a in range(order + 1)
+            for b in range(order + 1 - a)]
+
+
+def _subtract_surface(acc: _Accumulators, coef, order, step=512):
+    """SCI −= surface everywhere: Σ W·A −= Σ W·B · surface, in strips."""
+    grid = acc.grid
+    x = np.arange(grid.nx, dtype=float)
+    for y0 in range(0, grid.ny, step):
+        y1 = min(y0 + step, grid.ny)
+        yy, xx = np.meshgrid(np.arange(y0, y1, dtype=float), x, indexing='ij')
+        surf = sum(cf * t for cf, t in zip(coef, _poly_terms(xx, yy, grid, order)))
+        acc.sum_wd[y0:y1] -= (np.asarray(acc.sum_w[y0:y1]) * surf).astype(np.float32)
+        del yy, xx, surf
+    acc.flush()
+
+
+def _match_skies(matcher: _SkyMatch, acc, matched_rows, units, poly=2):
     """Solve the overlap offsets, take them out of the accumulators, note
     them in the input rows; returns the pair table as CSV rows."""
     t0 = time.perf_counter()
@@ -665,6 +733,22 @@ def _match_skies(matcher: _SkyMatch, acc, matched_rows, units):
     for row, ck, npair in zip(matched_rows, c, n_pairs):
         row.update(sky_match=round(float(ck), 6), sky_pairs=int(npair))
     matcher.apply(acc, c)
+    if poly > 0 and table:
+        # A gradient shared by the detectors and a sky gradient look the
+        # same in the overlaps (dithers only translate), so the offsets can
+        # tilt the whole mosaic: take a smooth surface out, which keeps the
+        # SCA edges matched.
+        coef = matcher.surface(c, acc.grid, poly)
+        if coef is not None:
+            k = matcher.block
+            bmap = matcher.block_map(c, (acc.grid.ny // k + 1, acc.grid.nx // k + 1))
+            by, bx = np.where(np.isfinite(bmap))
+            surf = sum(cf * t for cf, t in zip(coef, _poly_terms(
+                (bx + 0.5) * k - 0.5, (by + 0.5) * k - 0.5, acc.grid, poly)))
+            _log(f"sky match: removing a degree-{poly} surface, "
+                 f"{np.percentile(surf, 1):+.4g} … {np.percentile(surf, 99):+.4g} "
+                 f"{units} over the mosaic (1st-99th percentile)")
+            _subtract_surface(acc, coef, poly)
     used = [t for t in table if t['used']]
     before = np.array([t['diff'] for t in used])
     after = np.array([t['resid'] for t in used])
@@ -978,7 +1062,8 @@ def mosaic_title(label, exps, grid, units, b) -> str:
 def make_mosaic(exps, missions, out_dir, label, *, scas=None,
                 pixel_scale=DEFAULT_PIXEL_SCALE, north_up=False, near=None,
                 near_radius_arcmin=0.0, weight='ivar', register=True,
-                max_shift_reg=50.0, sky='match', tile=4096, bin_='auto',
+                max_shift_reg=50.0, sky='match', sky_poly=2, tile=4096,
+                bin_='auto',
                 max_side=8192, png=True, compress=False, workers=3,
                 max_mpix=1500.0, scratch_dir=None):
     """Plan, accumulate and write one mosaic. Returns a summary dict."""
@@ -1018,7 +1103,7 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
         members, rows, units, sky0, sky_pairs = accumulate_group(
             exps, missions, grid, acc, predicted=predicted, scas=scas,
             weight=weight, register=register, max_shift_reg=max_shift_reg,
-            sky=sky, max_workers=workers)
+            sky=sky, sky_poly=sky_poly, max_workers=workers)
         if not rows:
             raise RuntimeError(f"{label}: no input SCA landed on the grid")
         used = [r for r in rows if r['used']]
@@ -1035,6 +1120,8 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
                        if sky == 'match' else 'median: SCA medians to SKYLEVEL'
                        if sky == 'median' else 'keep: sky as calibrated'),
             'SKYLEVEL': (round(sky0, 6), f'Common sky level [{units}]'),
+            'SKYPOLY': (sky_poly if sky == 'match' else 0,
+                        'Degree of surface removed after sky match'),
             'MOSREF': (f'{exps[0].visit_id}_{exps[0].exposure:04d}',
                        'First exposure (registration reference)'),
         }
@@ -1065,6 +1152,11 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
         fits.ImageHDU(data=nexp_b, header=bw.to_header(), name='NEXP')]),
         stem + '.fits')
     _log(f"wrote {stem}.fits ({sci_b.shape[1]}x{sci_b.shape[0]})")
+    # Tables before the PNGs: rendering a large PNG is what runs out of
+    # memory first on a small machine.
+    _write_csv(os.path.join(out_dir, 'mosaic_members.csv'), members)
+    _write_csv(os.path.join(out_dir, 'mosaic_inputs.csv'), rows)
+    _write_csv(os.path.join(out_dir, 'mosaic_sky_pairs.csv'), sky_pairs)
     pngs = []
     if png:
         bgrid = MosaicGrid(bw, sci_b.shape[1], sci_b.shape[0])
@@ -1074,9 +1166,6 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
         pngs.append(write_nexp_png(
             nexp_b, os.path.join(out_dir, f'{label}_nexp_bin{b}.png'),
             title=title.replace('\n', '   ', 1).split('\n')[0]))
-    _write_csv(os.path.join(out_dir, 'mosaic_members.csv'), members)
-    _write_csv(os.path.join(out_dir, 'mosaic_inputs.csv'), rows)
-    _write_csv(os.path.join(out_dir, 'mosaic_sky_pairs.csv'), sky_pairs)
     n_out = sum(1 for r in rows if not r['used'])
     el = time.perf_counter() - t0
     _log(f"{label}: done in {el / 60:.1f} min, {len(rows)} input SCA(s)"
@@ -1188,6 +1277,12 @@ Examples:
                         "inputs. 'median': per-SCA medians only (biased by "
                         "stars, so steps remain in crowded fields). 'keep': "
                         "as calibrated.")
+    p.add_argument('--sky-poly', type=int, default=2, metavar='DEG',
+                   help="--sky match: degree of the smooth 2-D polynomial "
+                        "taken out of the matched mosaic (default 2; 0 = "
+                        "none). Overlaps cannot tell a sky gradient from a "
+                        "gradient shared by the detectors, so without it the "
+                        "matched mosaic can carry a large-scale tilt.")
     p.add_argument('--no-register', action='store_true',
                    help='Trust the WCS (default: cross-correlate each input '
                         'SCA against what is already on the grid, fit an '
@@ -1283,6 +1378,7 @@ Examples:
                 near=args.near, near_radius_arcmin=args.radius,
                 weight=args.weight, register=not args.no_register,
                 max_shift_reg=args.max_shift, sky=args.sky,
+                sky_poly=args.sky_poly,
                 tile=args.tile_size, bin_=args.bin, png=not args.no_png,
                 compress=args.compress, workers=args.workers,
                 max_mpix=args.max_mpix, scratch_dir=args.scratch_dir))

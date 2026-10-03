@@ -345,8 +345,10 @@ difference before and after matching).
   don't show: each SCA's median is subtracted, then one extra offset per SCA
   is fitted so that SCAs agree where they overlap (on the same sky the
   sources cancel, so a star halo or a crowded field no longer biases the
-  level). `--sky median` stops after the per-SCA medians (the old behaviour),
-  `--sky keep` leaves the calibrated sky.
+  level). A smooth degree-2 surface is then taken out of the whole mosaic
+  (`--sky-poly`, 0 = keep), because overlaps can't tell a sky gradient from a
+  gradient every detector shares. `--sky median` stops after the per-SCA
+  medians (the old behaviour), `--sky keep` leaves the calibrated sky.
 - Each input SCA is registered against what is already on the grid (affine
   fit in 1024-px tiles); inputs still > 0.5 px off are left out.
 - Peak RAM (~1.5-2.5 GB) does not grow with the number of exposures: the sums
