@@ -335,6 +335,10 @@ Per group (`<out-dir>/<label>/`, default `<output_root>/<program>/mosaics/`):
 (whole mosaic, block-averaged), `<label>_binN.png` (quick look with N/E compass),
 `<label>_nexp_binN.png` (exposures per pixel), `mosaic_members.csv` and
 `mosaic_inputs.csv` (one row per input SCA: sky level, weight, registration).
+`--bin N` sets the binned FITS (`--bin 1` = the whole grid at full resolution).
+The PNGs use the same factor unless the PNG would be too big to open (over
+16384 px a side or 150 Mpx: browsers and Pillow refuse those); then they are
+binned coarser and named after the factor they use (`--png-bin` to choose it).
 
 - The grid is native 0.11"/px, aligned with the first exposure's detectors
   (`--north-up` for north up; it costs up to 2x the resampling memory).

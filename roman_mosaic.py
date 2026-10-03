@@ -9,8 +9,8 @@ dithers fill the gaps, and writes products sized for looking at the sky:
     <out>/<label>/
         tiles/<label>_xNNyNN.fits   full resolution, SCI + ERR + NEXP
         <label>_binN.fits           whole mosaic, block-averaged (SCI + NEXP)
-        <label>_binN.png            grayscale quick look, N/E compass
-        <label>_nexp_binN.png       exposures per pixel (gap coverage)
+        <label>_binM.png            grayscale quick look, N/E compass
+        <label>_nexp_binM.png       exposures per pixel (gap coverage)
         mosaic_members.csv          exposures in the group, pointing offsets
         mosaic_inputs.csv           one row per input SCA: sky, weight,
                                     registration shift, used or not
@@ -36,6 +36,10 @@ input SCA is resampled straight into disk-backed accumulators (memmaps in
 TMPDIR, 18 bytes per output pixel: ~10 GB of disk for a full WFI field with
 3' dithers). Tiles and binned products are then written from the memmaps
 one tile or one strip at a time.
+
+The PNGs use the FITS block factor N unless that would make them too big to
+open (over 16384 px a side or 150 Mpx, e.g. ``--bin 1`` on a full field);
+then they are binned coarser (M > N), and the file name says so.
 
 Per input SCA
 -------------
@@ -79,6 +83,12 @@ from roman_stack import (
 
 DEFAULT_PIXEL_SCALE = 0.11       # arcsec / px, the WFI's own
 _BYTES_PER_PX = 18               # 3 float32 sums + int16 NEXP + float32 ref
+# Largest PNG most viewers open: browsers stop decoding around 16k-32k px a
+# side and Pillow (so Jupyter, many viewers) refuses images above 179 Mpx.
+# PNG_MAX_MPIX counts the title band and colorbar footer (~0.25 x width).
+PNG_MAX_SIDE = 16384
+PNG_MAX_MPIX = 150.0
+_PNG_BANDS = 0.25
 _EDGE = np.array([0.0, 0.5, 1.0, 1.0, 1.0, 0.5, 0.0, 0.0])
 _EDGE_X = _EDGE * (SCA_SIZE - 1)
 _EDGE_Y = np.roll(_EDGE, 2) * (SCA_SIZE - 1)
@@ -585,6 +595,15 @@ def write_tiles(acc, out_dir, label, header_extra, *, tile=4096, sky0=0.0,
     return written
 
 
+def _binned_wcs(w, b: int):
+    """WCS of the grid block-averaged by `b`: binned pixel j covers grid
+    pixels j·b … j·b + b − 1 (0-based)."""
+    bw = w.deepcopy()
+    bw.wcs.cd = w.wcs.cd * b
+    bw.wcs.crpix = (np.asarray(w.wcs.crpix) - 0.5) / b + 0.5
+    return bw
+
+
 def binned(acc, b: int, sky0=0.0):
     """Whole mosaic block-averaged by `b`: (sci, nexp_mean). SCI is the
     weighted mean over each block (Σ W·A / Σ W·B), not a mean of means."""
@@ -665,14 +684,42 @@ def write_png(sci, grid: MosaicGrid, b: int, path: str, *, title: str,
     return path
 
 
-def write_nexp_png(nexp, path: str, *, title: str):
+def png_bin(nx: int, ny: int, b: int, *, max_side=None,
+            max_mpix=None) -> int:
+    """Smallest block factor ≥ `b` that keeps the PNG of the nx x ny grid
+    (with its title and colorbar bands) within `max_side` px a side and
+    `max_mpix` Mpx."""
+    pb = max(1, int(b))
+    while not png_fits(nx // pb, ny // pb, max_side=max_side,
+                       max_mpix=max_mpix):
+        pb += 1
+    return pb
+
+
+def png_fits(w: int, h: int, *, max_side=None, max_mpix=None) -> bool:
+    """Whether a w x h image, plus write_png's bands, makes an openable PNG
+    (limits default to PNG_MAX_SIDE / PNG_MAX_MPIX)."""
+    max_side = PNG_MAX_SIDE if max_side is None else max_side
+    max_mpix = PNG_MAX_MPIX if max_mpix is None else max_mpix
+    h_png = h + _PNG_BANDS * w
+    return max(w, h_png) <= max_side and w * h_png <= max_mpix * 1e6
+
+
+def write_nexp_png(nexp, path: str, *, title: str, max_side=2048):
     """Exposures per pixel (block mean), discrete colours, row 0 at the
-    bottom like the image PNG."""
+    bottom like the image PNG. The figure is 1500 px wide, so the map is
+    first block-averaged to at most `max_side` px (matplotlib needs several
+    float64 copies of whatever it is given)."""
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     from matplotlib.colors import BoundaryNorm
 
+    k = max(1, math.ceil(max(nexp.shape) / max_side))
+    if k > 1:
+        h, w = nexp.shape[0] // k, nexp.shape[1] // k
+        nexp = np.asarray(nexp[:h * k, :w * k], np.float32).reshape(
+            h, k, w, k).mean(axis=(1, 3))
     top = int(math.ceil(float(np.nanmax(nexp)))) if nexp.size else 1
     top = max(top, 1)
     cmap = plt.get_cmap('viridis', top + 1).copy()
@@ -763,8 +810,8 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
                 pixel_scale=DEFAULT_PIXEL_SCALE, north_up=False, near=None,
                 near_radius_arcmin=0.0, weight='ivar', register=True,
                 max_shift_reg=50.0, sky='match', tile=4096, bin_='auto',
-                max_side=8192, png=True, compress=False, workers=3,
-                max_mpix=1500.0, scratch_dir=None):
+                max_side=8192, png=True, png_bin_='auto', compress=False,
+                workers=3, max_mpix=1500.0, scratch_dir=None):
     """Plan, accumulate and write one mosaic. Returns a summary dict."""
     t0 = time.perf_counter()
     exps = list(exps)
@@ -823,13 +870,24 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
         b = (max(1, math.ceil(max(grid.nx, grid.ny) / max_side))
              if str(bin_).lower() == 'auto' else int(bin_))
         sci_b, nexp_b = binned(acc, b, sky0=sky0)
+        pb = b
+        if png:
+            pb = (png_bin(grid.nx, grid.ny, b)
+                  if str(png_bin_).lower() == 'auto' else int(png_bin_))
+            if pb != b and str(png_bin_).lower() == 'auto':
+                _log(f"PNG binned x{pb} (not x{b}): a {grid.nx // b}x"
+                     f"{grid.ny // b} px PNG is more than most viewers open "
+                     f"(--png-bin to override)")
+            elif not png_fits(grid.nx // pb, grid.ny // pb):
+                _log(f"warning: --png-bin {pb} gives a {grid.nx // pb}x"
+                     f"{grid.ny // pb} px PNG; many viewers (browsers, "
+                     f"Pillow) won't open it")
+            sci_p, nexp_p = ((sci_b, nexp_b) if pb == b
+                             else binned(acc, pb, sky0=sky0))
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
-    bw = grid.wcs.deepcopy()
-    bw.wcs.cd = grid.wcs.wcs.cd * b
-    # Binned pixel j covers grid pixels j·b … j·b + b − 1 (0-based).
-    bw.wcs.crpix = (np.asarray(grid.wcs.wcs.crpix) - 0.5) / b + 0.5
+    bw = _binned_wcs(grid.wcs, b)
     hdr = bw.to_header()
     for k, v in extra.items():
         hdr[k] = v
@@ -843,12 +901,15 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
     _log(f"wrote {stem}.fits ({sci_b.shape[1]}x{sci_b.shape[0]})")
     pngs = []
     if png:
-        bgrid = MosaicGrid(bw, sci_b.shape[1], sci_b.shape[0])
-        title = mosaic_title(label, exps, grid, units, b)
-        pngs.append(write_png(sci_b, bgrid, b, stem + '.png', title=title,
-                              unit=units))
+        pgrid = MosaicGrid(_binned_wcs(grid.wcs, pb), sci_p.shape[1],
+                           sci_p.shape[0])
+        title = mosaic_title(label, exps, grid, units, pb)
+        pngs.append(write_png(sci_p, pgrid, pb,
+                              os.path.join(out_dir, f'{label}_bin{pb}.png'),
+                              title=title, unit=units))
+        del sci_p
         pngs.append(write_nexp_png(
-            nexp_b, os.path.join(out_dir, f'{label}_nexp_bin{b}.png'),
+            nexp_p, os.path.join(out_dir, f'{label}_nexp_bin{pb}.png'),
             title=title.replace('\n', '   ', 1).split('\n')[0]))
     _write_csv(os.path.join(out_dir, 'mosaic_members.csv'), members)
     _write_csv(os.path.join(out_dir, 'mosaic_inputs.csv'), rows)
@@ -889,8 +950,10 @@ the group's first exposure. Dithers fill the chip gaps.
     <out-dir>/<label>/
         tiles/<label>_xNNyNN.fits    full resolution (SCI, ERR, NEXP)
         <label>_binN.fits            whole mosaic, block-averaged
-        <label>_binN.png             quick look, N/E compass
-        <label>_nexp_binN.png        exposures per pixel
+        <label>_binM.png             quick look, N/E compass (M = N, or
+                                     coarser if the PNG would not open:
+                                     see --png-bin)
+        <label>_nexp_binM.png        exposures per pixel
         mosaic_members.csv, mosaic_inputs.csv
 
 Default <out-dir>: roman-phot's output root + <program>/mosaics/.
@@ -968,8 +1031,15 @@ Examples:
                    help='Full-resolution FITS tile size (default 4096; 0 = '
                         'no tiles, binned products only).')
     p.add_argument('--bin', default='auto',
-                   help="Block-average factor for the binned FITS and PNGs; "
-                        "'auto' (default) keeps them under 8192 px.")
+                   help="Block-average factor for the binned FITS (and the "
+                        "PNGs, see --png-bin); 'auto' (default) keeps it "
+                        "under 8192 px, 1 = the whole grid at full resolution.")
+    p.add_argument('--png-bin', default='auto',
+                   help="Block-average factor for the PNGs; 'auto' (default) "
+                        "= --bin, made coarser when needed so the PNG stays "
+                        f"under {PNG_MAX_SIDE} px a side and {PNG_MAX_MPIX:g} "
+                        "Mpx (larger PNGs won't open in browsers or Pillow). "
+                        "An integer is used as given.")
     p.add_argument('--no-png', action='store_true', help='Skip the PNGs.')
     p.add_argument('--compress', action='store_true',
                    help='RICE-compressed tiles (.fits.fz).')
@@ -992,6 +1062,11 @@ Examples:
     bin_arg = str(args.bin).strip().lower()
     if bin_arg != 'auto' and not (bin_arg.isdigit() and int(bin_arg) >= 1):
         p.error(f"--bin must be 'auto' or a positive integer, got {args.bin!r}")
+    png_bin_arg = str(args.png_bin).strip().lower()
+    if png_bin_arg != 'auto' and not (png_bin_arg.isdigit()
+                                      and int(png_bin_arg) >= 1):
+        p.error(f"--png-bin must be 'auto' or a positive integer, "
+                f"got {args.png_bin!r}")
     args.sca_only = True
     res = list_data_from_args(args)
     if res.n_exposures == 0:
@@ -1054,6 +1129,7 @@ Examples:
                 weight=args.weight, register=not args.no_register,
                 max_shift_reg=args.max_shift, sky=args.sky,
                 tile=args.tile_size, bin_=args.bin, png=not args.no_png,
+                png_bin_=png_bin_arg,
                 compress=args.compress, workers=args.workers,
                 max_mpix=args.max_mpix, scratch_dir=args.scratch_dir))
         except (ValueError, RuntimeError) as e:
