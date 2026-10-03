@@ -1,0 +1,36 @@
+#!/bin/bash
+# Manual single-job runner for roman-mosaic / roman-color / roman-fits / roman-phot.
+#
+# Usage:
+#   sbatch slurm/run_tool.sbatch roman-phot    <args...>
+#   sbatch slurm/run_tool.sbatch roman-mosaic  <args...>
+#   sbatch slurm/run_tool.sbatch roman-color   <args...>
+#   sbatch slurm/run_tool.sbatch roman-fits    <args...>
+#
+# Same resource settings as phot_array.sbatch (18 CPUs, 60G, 4h).
+#SBATCH --job-name=roman-tool
+#SBATCH --partition=cpun-2xlg
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=28G
+#SBATCH --time=04:00:00
+#SBATCH --requeue
+set -euo pipefail
+: "${ROMAN_PHOT_ENV:?ROMAN_PHOT_ENV must point at your env.sh}"
+source "$ROMAN_PHOT_ENV"
+
+if [[ $# -lt 1 ]]; then
+    echo "usage: sbatch $0 <roman-phot|roman-mosaic|roman-color|roman-fits> [args...]" >&2
+    exit 2
+fi
+
+TOOL="$1"
+shift
+
+case "$TOOL" in
+    roman-phot|roman-mosaic|roman-color|roman-fits) ;;
+    *) echo "unsupported tool: $TOOL" >&2; exit 2 ;;
+esac
+
+echo "[$(date -u +%FT%TZ)] job ${SLURM_JOB_ID} on $(hostname): ${SLURM_CPUS_PER_TASK} CPUs"
+echo "[$(date -u +%FT%TZ)] running: $TOOL $*"
+exec "$TOOL" "$@"
