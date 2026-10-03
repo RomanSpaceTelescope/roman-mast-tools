@@ -76,6 +76,18 @@ the SCA outlines + labels and an asinh colorbar. PNG only (no FITS, DS9):
 
     roman-color --gray F062 --exposure 4 --program 1043 --mosaic
     roman-color --gray filter=F062,exposure=4 --program 1043 --sca 7
+
+From roman-mosaic folders (no MAST): --mosaic-dir for grayscale, or one
+mosaic per channel for RGB. The blue mosaic's grid is the frame, binned to
+stay under 8192 px (--png-bin to choose); --sca N shows the first
+exposure's SCA N footprint at full resolution, gap-filled by the other
+exposures; --clip-to-scas keeps only the first exposure's SCA outlines:
+
+    roman-color --mosaic-dir mosaics/prog01084_filter_F158_dither01_n12 \\
+        --gray-stretch sqrt --gray-lo-sigma -1
+    roman-color --blue-mosaic mosaics/prog01043_filter_F062_dither01_n12 \\
+        --green-mosaic mosaics/prog01043_filter_F129_dither01_n12 \\
+        --red-mosaic mosaics/prog01043_filter_F213_dither01_n12 --sca 7
 """
 from __future__ import annotations
 
@@ -707,8 +719,8 @@ GRAY_STRETCH = 'asinh'  # module-level knob: 'asinh' | 'sqrt' | 'log'
 def _asinh_scale(arr, lo, hi, stretch=None):
     """Normalize `arr` to [0, 1], then apply `stretch`. Defaults to the
     module-level GRAY_STRETCH (set by --gray-stretch): 'asinh' (DS9-like,
-    Q=10), 'sqrt' (gamma=0.5), or 'log' (log10(1+9x); most aggressive at
-    the low end)."""
+    Q=10), 'sqrt' (gamma=0.5), 'log' (log10(1+9x); most aggressive at
+    the low end) or 'linear'."""
     x = (arr - lo) / max(hi - lo, 1e-12)
     x = np.clip(np.nan_to_num(x, nan=0.0), 0.0, 1.0)
     s = stretch or GRAY_STRETCH
@@ -716,6 +728,8 @@ def _asinh_scale(arr, lo, hi, stretch=None):
         return np.sqrt(x)
     if s == 'log':
         return np.log10(1.0 + 9.0 * x)  # maps [0,1] -> [0,1]
+    if s == 'linear':
+        return x
     return np.arcsinh(10.0 * x) / np.arcsinh(10.0)
 
 
@@ -1114,14 +1128,16 @@ def _fit_text(draw, text, size, max_w, max_h=None):
     return font, 0.25 * size
 
 
-def _draw_colorbar(im, draw, lo, hi, unit, *, x0, y0, width, fs):
+def _draw_colorbar(im, draw, lo, hi, unit, *, x0, y0, width, fs,
+                   stretch=None):
     """Horizontal asinh colorbar at (x0, y0): gray ramp linear in data value,
-    tick labels and `unit` underneath, `fs` = label font size in px."""
+    tick labels and `unit` underneath, `fs` = label font size in px.
+    `stretch` as `_asinh_scale` (default GRAY_STRETCH)."""
     from PIL import Image, ImageDraw as _ImageDraw
     from matplotlib.ticker import MaxNLocator
     width = int(width)
     bar_h = max(int(0.6 * fs), 2)
-    ramp = (255 * _asinh_scale(np.linspace(lo, hi, width), lo, hi)
+    ramp = (255 * _asinh_scale(np.linspace(lo, hi, width), lo, hi, stretch)
             + 0.5).astype(np.uint8)
     im.paste(Image.fromarray(np.ascontiguousarray(
         np.broadcast_to(ramp, (bar_h, width))), mode='L'), (int(x0), int(y0)))
@@ -1131,12 +1147,14 @@ def _draw_colorbar(im, draw, lo, hi, unit, *, x0, y0, width, fs):
     font = _pil_font(fs)
     # Ticks equispaced along the ramp (5 stops in stretched space). Invert
     # the active stretch to get the data value at each stop, then label.
-    s = GRAY_STRETCH
+    s = stretch or GRAY_STRETCH
     ys = np.linspace(0.0, 1.0, 5)
     if s == 'sqrt':
         xs = ys ** 2
     elif s == 'log':
         xs = (10.0 ** ys - 1.0) / 9.0
+    elif s == 'linear':
+        xs = ys
     else:
         xs = np.sinh(ys * np.arcsinh(10.0)) / 10.0
     # Rotated (45 deg) tick labels: render each to its own image, rotate,
@@ -1171,11 +1189,12 @@ def _draw_colorbar(im, draw, lo, hi, unit, *, x0, y0, width, fs):
               font=font, anchor='ma')
 
 
-def _draw_watermark(im, draw, fs, tool='roman-color'):
-    """Creation date + tool name in the bottom-right corner (as roman-phot)."""
+def _draw_watermark(im, draw, fs, tool='roman-color', fill=_GRAY_LABEL):
+    """Creation date + tool name in the bottom-right corner (as roman-phot).
+    `fill` is a gray level; pass an (r, g, b) tuple on RGB images."""
     draw.text((im.width - 0.5 * fs, im.height - 0.3 * fs),
               f'{datetime.date.today().isoformat()}  {tool}',
-              fill=_GRAY_LABEL, font=_pil_font(fs, mono=True), anchor='rd')
+              fill=fill, font=_pil_font(fs, mono=True), anchor='rd')
 
 
 def _draw_gap_title(draw, g, title, fs, fill=255):
@@ -1987,6 +2006,179 @@ def _run_rgb_from_stacks(stack_dirs, args, *, png_bin):
           f'{". RGB loaded in DS9" if pushed else ""}', file=sys.stderr)
 
 
+# ---------------------------------------------------------------------------
+# roman-mosaic folders as input (--mosaic-dir, --*-mosaic): no MAST
+# ---------------------------------------------------------------------------
+
+def run_gray_mosaic_dir(mosaic_dir, *, sca=None, clip_to_scas=False,
+                        out_dir=None, save_png=None, png_bin=None,
+                        hi_pct=99.5, lo_sigma=1.0, hi_mjysr=None,
+                        stretch='asinh'):
+    """`--gray --mosaic-dir`: grayscale PNG of a roman-mosaic folder, with
+    --gray's stretch flags. The whole mosaic (binned to stay under 8192 px
+    unless --png-bin), or with `sca` the first exposure's SCA `sca` at full
+    resolution, gap-filled from the other exposures and blank outside the
+    SCA outline. `clip_to_scas` blanks everything outside the first
+    exposure's SCA outlines."""
+    from roman_mosaic import MosaicProducts, render_tiles
+    mp = MosaicProducts(mosaic_dir)
+    auto = (f'{mp.label}_gray_sca{sca:02d}.png' if sca is not None else
+            f'{mp.label}_gray_mosaic{"_scas" if clip_to_scas else ""}.png')
+    png = _resolve_png_path(save_png or _AUTO_PNG,
+                            os.path.abspath(out_dir) if out_dir else mp.root,
+                            auto)
+    display = dict(stretch=stretch, lo_sigma=lo_sigma, hi_pct=hi_pct,
+                   hi_sigma=None, hi=hi_mjysr)
+    render_tiles(mp, bin_=png_bin or 'auto', sca=sca,
+                 clip_to_scas=clip_to_scas, display=display, png=png,
+                 tool='roman-color')
+    print(f'[rgb] gray --mosaic-dir done: {png}', file=sys.stderr)
+    return png
+
+
+def _mosaic_onto(mp, out_wcs, shape, b, shift=(0.0, 0.0)):
+    """Mosaic `mp` block-averaged by `b` and resampled (normalized bilinear,
+    NaN where it has no data) onto the binned grid `out_wcs` of `shape`.
+    `shift` = (dy, dx) output px, as `align_to_ref`: the result at p is
+    the resampled value at p - shift."""
+    from scipy.ndimage import map_coordinates
+    ny, nx = shape
+    t = np.linspace(0.0, 1.0, 17)
+    ex = np.r_[t * (nx - 1), np.full(17, nx - 1.0), t * (nx - 1), np.zeros(17)]
+    ey = np.r_[np.zeros(17), t * (ny - 1), np.full(17, ny - 1.0), t * (ny - 1)]
+    ex, ey = ex - shift[1], ey - shift[0]
+    gx, gy = mp.grid.to_pixel(*out_wcs.wcs_pix2world(ex, ey, 0))
+    pad = 2 * b
+    box = (max(0, int(np.floor(gx.min())) - pad),
+           min(mp.grid.nx, int(np.ceil(gx.max())) + pad + 1),
+           max(0, int(np.floor(gy.min())) - pad),
+           min(mp.grid.ny, int(np.ceil(gy.max())) + pad + 1))
+    out = np.full(shape, np.nan, np.float32)
+    if box[1] - box[0] < b or box[3] - box[2] < b:
+        print(f'[rgb] WARNING: {mp.label} does not overlap the blue mosaic',
+              file=sys.stderr)
+        return out
+    src, sw = mp.load(b, box)
+    valid = np.isfinite(src).astype(np.float32)
+    src = np.where(valid > 0, src, 0.0).astype(np.float32)
+    xs = np.arange(nx, dtype=np.float64) - shift[1]
+    for r0 in range(0, ny, 256):
+        r1 = min(r0 + 256, ny)
+        xx, yy = np.meshgrid(xs, np.arange(r0, r1, dtype=np.float64) - shift[0])
+        px, py = sw.wcs_world2pix(*out_wcs.wcs_pix2world(xx, yy, 0), 0)
+        w = map_coordinates(valid, [py, px], order=1, cval=0.0)
+        v = map_coordinates(src, [py, px], order=1, cval=0.0)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            out[r0:r1] = np.where(w >= 0.5, v / w, np.nan)
+    return out
+
+
+def _mosaic_shift(ref, mov, size=1024):
+    """(dy, dx) that `align_to_ref` would apply to `mov`, measured on the
+    central `size` x `size` px; (0, 0) when too little overlaps."""
+    ny, nx = ref.shape
+    y0, x0 = max(0, (ny - size) // 2), max(0, (nx - size) // 2)
+    r = ref[y0:y0 + size, x0:x0 + size]
+    m = mov[y0:y0 + size, x0:x0 + size]
+    if (np.isfinite(r) & np.isfinite(m)).mean() < 0.3:
+        return 0.0, 0.0
+    dy, dx, _ = _bounded_shift(r, m)
+    return dy, dx
+
+
+def _mosaic_rgb_name(mps, *, sca=None, clip=False) -> str:
+    """'<label without the filter>_<fB-fG-fR>_rgb_mosaic.png' (or _scaNN);
+    the three labels joined with '+' when they differ beyond the filter."""
+    rest = [re.sub(r'_?filter_[^_]+', '', mps[ch].label)
+            for ch in ('blue', 'green', 'red')]
+    base = rest[0] if len(set(rest)) == 1 else '+'.join(rest)
+    filters = '-'.join(mps[ch].filter.lower() for ch in ('blue', 'green', 'red'))
+    tail = (f'sca{sca:02d}' if sca is not None
+            else 'mosaic' + ('_scas' if clip else ''))
+    return f'{base}_{filters}_rgb_{tail}.png'
+
+
+def run_rgb_mosaic_dirs(dirs, *, sca=None, clip_to_scas=False, out_dir=None,
+                        save_png=None, png_bin=None, save_fits=False):
+    """RGB PNG from three roman-mosaic folders (`dirs` = {channel: path}).
+    The blue mosaic's grid is the frame: green and red are resampled onto
+    it through their WCS, then shifted by the residual offset measured by
+    cross-correlation (as `align_to_ref`). Pixels missing in any channel
+    are left black. `sca` / `clip_to_scas` as run_gray_mosaic_dir, using the
+    blue mosaic's first exposure. `save_fits` also writes the three
+    resampled channels (same binned grid) as FITS."""
+    from PIL import ImageDraw
+    from roman_mosaic import MosaicProducts, _auto_bin, _compass
+    channels = ('blue', 'green', 'red')
+    mps = {ch: MosaicProducts(dirs[ch]) for ch in channels}
+    ref = mps['blue']
+    box = ref.box_sca(sca) if sca is not None else ref.whole()
+    b = png_bin or _auto_bin(box)
+    layers = {}
+    layers['blue'], wb = ref.load(b, box)
+    for ch in ('green', 'red'):
+        print(f'[rgb] resampling {ch} ({mps[ch].label}) onto the blue grid',
+              file=sys.stderr)
+        arr = _mosaic_onto(mps[ch], wb, layers['blue'].shape, b)
+        dy, dx = _mosaic_shift(layers['blue'], arr)
+        print(f'[rgb] {ch} residual shift (dy, dx) = ({dy:+.0f}, {dx:+.0f}) '
+              f'px at bin {b}', file=sys.stderr)
+        if dy or dx:
+            arr = _mosaic_onto(mps[ch], wb, layers['blue'].shape, b,
+                               shift=(dy, dx))
+        layers[ch] = arr
+    keep = np.logical_and.reduce([np.isfinite(layers[ch]) for ch in channels])
+    if sca is not None or clip_to_scas:
+        keep &= ref.outline_mask(keep.shape, b, box,
+                                 scas=None if sca is None else [sca])
+    for ch in channels:
+        layers[ch][~keep] = np.nan
+    print(f'[rgb] {keep.mean():.1%} of the frame has all three channels',
+          file=sys.stderr)
+    if not keep.any():
+        raise RuntimeError('the three mosaics have no pixel in common')
+    limits = _stretch_per_channel({ch: [layers[ch]] for ch in channels})
+
+    base = (os.path.abspath(out_dir) if out_dir
+            else os.path.dirname(ref.root))
+    os.makedirs(base, exist_ok=True)
+    if save_fits:
+        hdr = wb.to_header()
+        hdr['BUNIT'] = ref.units
+        for ch in channels:
+            path = os.path.join(base, f'{ch}_{mps[ch].label}_bin{b}.fits')
+            write_fits(path, layers[ch], hdr)
+    png = _resolve_png_path(save_png or _AUTO_PNG, base,
+                            _mosaic_rgb_name(mps, sca=sca, clip=clip_to_scas))
+    weights = _channel_weights(limits)
+    head = ('RGB composite' + (f'  WFI{sca:02d} of the first B exposure'
+                               if sca is not None else '')
+            + '  (grid: B)')
+    lines = [head]
+    for ch, tag in (('red', 'R'), ('green', 'G'), ('blue', 'B')):
+        m = mps[ch]
+        lines.append(f'{tag}: {m.label}  {m.filter}  {m.n_exposures()} exp  '
+                     f'weight {weights[ch]:.2f}')
+    blue_title = ref.title(b, box).split('\n')
+    lines += blue_title[1:]
+    rgb = np.zeros(keep.shape + (3,), dtype=np.uint8)
+    for idx, ch in enumerate(('red', 'green', 'blue')):
+        lo, hi = limits[ch]
+        rgb[:, :, idx] = 255 * _asinh_scale(layers[ch], lo, hi, 'asinh') + 0.5
+        layers[ch] = None
+    fs = 0.022 * rgb.shape[1]
+    im, _, head_h = _with_title_band(np.flipud(rgb), '\n'.join(lines), fs,
+                                     bg=(0, 0, 0), fill=(255, 255, 255))
+    del rgb
+    draw = ImageDraw.Draw(im)
+    _compass(draw, wb.pixel_scale_matrix, 3.0 * fs, head_h + 3.0 * fs,
+             1.8 * fs, fs, fill=(255, 255, 255))
+    _draw_watermark(im, draw, fs * 5 / 12, fill=(_GRAY_LABEL,) * 3)
+    _write_pil_png(im, png)
+    print(f'[rgb] done (mosaics): {png}', file=sys.stderr)
+    return png
+
+
 def _resolve_png_path(p, base, auto_name):
     """None -> None; the --save-png sentinel -> auto_name in base;
     relative -> under base; absolute unchanged. Creates the parent."""
@@ -1997,6 +2189,51 @@ def _resolve_png_path(p, base, auto_name):
     path = p if os.path.isabs(p) else os.path.join(base, p)
     os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
     return path
+
+
+def _main_mosaic_dirs(ap, args, mosaic_dirs):
+    """main() for --mosaic-dir (gray) and --blue/--green/--red-mosaic."""
+    rgb = any(mosaic_dirs.values())
+    if rgb and not all(mosaic_dirs.values()):
+        ap.error('--blue-mosaic / --green-mosaic / --red-mosaic must be '
+                 'passed together')
+    if rgb and (args.mosaic_dir or args.gray is not None):
+        ap.error('--mosaic-dir / --gray is one grayscale mosaic; '
+                 '--*-mosaic is RGB. Pick one.')
+    for flag, val in (('--filters', args.filters), ('--blue', args.blue),
+                      ('--green', args.green), ('--red', args.red),
+                      ('--from-cache', args.from_cache),
+                      ('--stack-dir', args.stack_dir),
+                      ('--*-stack', args.blue_stack or args.green_stack
+                       or args.red_stack),
+                      ('--png-wcs', args.png_wcs)):
+        if val:
+            ap.error(f'{flag} does not apply with roman-mosaic folders')
+    if args.save_fits and not rgb:
+        ap.error('--save-fits applies with --*-mosaic (RGB) only')
+    if args.png_bin is not None and args.png_bin < 1:
+        ap.error('--png-bin must be >= 1')
+    if args.sca is not None and args.mosaic:
+        ap.error('--sca N or --mosaic, not both')
+    save_png = None if args.save_png == _AUTO_PNG else args.save_png
+    try:
+        if rgb:
+            run_rgb_mosaic_dirs(mosaic_dirs, sca=args.sca,
+                                clip_to_scas=args.clip_to_scas,
+                                out_dir=args.out_dir, save_png=save_png,
+                                png_bin=args.png_bin,
+                                save_fits=args.save_fits)
+        else:
+            run_gray_mosaic_dir(args.mosaic_dir, sca=args.sca,
+                                clip_to_scas=args.clip_to_scas,
+                                out_dir=args.out_dir, save_png=save_png,
+                                png_bin=args.png_bin,
+                                hi_pct=args.gray_hi_pct,
+                                lo_sigma=args.gray_lo_sigma,
+                                hi_mjysr=args.gray_hi_mjysr,
+                                stretch=args.gray_stretch)
+    except (ValueError, FileNotFoundError) as e:
+        raise SystemExit(f'[roman_color] {e}')
 
 
 def main():
@@ -2115,6 +2352,34 @@ def main():
     ap.add_argument('--red-stack', default=None, metavar='PATH',
                     help='(RGB only) Red-channel stack directory, see '
                          '--blue-stack.')
+    ap.add_argument('--mosaic-dir', default=None, metavar='PATH',
+                    help='Grayscale PNG of a roman-mosaic folder (<label>/ '
+                         'with tiles/) instead of streaming; implies --gray '
+                         'and uses its stretch flags. Whole mosaic by '
+                         'default (binned to stay under 8192 px unless '
+                         '--png-bin); --sca N = the first exposure\'s SCA N '
+                         'footprint at full resolution, gap-filled by the '
+                         'other exposures. See --clip-to-scas. MAST filter '
+                         'args are ignored; no DS9.')
+    ap.add_argument('--blue-mosaic', default=None, metavar='PATH',
+                    help='(RGB) Blue channel from a roman-mosaic folder; '
+                         'pass with --green-mosaic and --red-mosaic. The '
+                         'blue mosaic\'s grid is the frame: green and red '
+                         'are resampled onto it by WCS, then cross-'
+                         'correlated for a residual shift. Same --sca / '
+                         '--png-bin / --clip-to-scas rules as --mosaic-dir; '
+                         '--save-fits writes the three resampled channels. '
+                         'PNG only, no DS9.')
+    ap.add_argument('--green-mosaic', default=None, metavar='PATH',
+                    help='(RGB) Green-channel roman-mosaic folder.')
+    ap.add_argument('--red-mosaic', default=None, metavar='PATH',
+                    help='(RGB) Red-channel roman-mosaic folder.')
+    ap.add_argument('--clip-to-scas', action='store_true',
+                    help='(--mosaic-dir / --*-mosaic) Blank everything '
+                         'outside the SCA outlines of the (blue) mosaic\'s '
+                         'first exposure: the native SCA layout, chip gaps '
+                         'empty, dither edges cut. Needs the mosaic\'s '
+                         'mosaic_footprint.csv (roman-mosaic writes it).')
     ap.add_argument('--save-png', nargs='?', const=_AUTO_PNG, default=None,
                     metavar='PATH',
                     help='Write an RGB PNG using the same '
@@ -2155,6 +2420,14 @@ def main():
                          'after --save-png / --save-fits were written, the '
                          'run warns and exits cleanly anyway.')
     args = ap.parse_args()
+
+    mosaic_dirs = {'blue': args.blue_mosaic, 'green': args.green_mosaic,
+                   'red': args.red_mosaic}
+    if args.mosaic_dir or any(mosaic_dirs.values()):
+        _main_mosaic_dirs(ap, args, mosaic_dirs)
+        return
+    if args.clip_to_scas:
+        ap.error('--clip-to-scas applies with --mosaic-dir / --*-mosaic')
 
     if args.gray is not None:
         if args.filters or args.blue or args.green or args.red:

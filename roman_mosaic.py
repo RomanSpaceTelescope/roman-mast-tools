@@ -14,6 +14,8 @@ dithers fill the gaps, and writes products sized for looking at the sky:
         mosaic_members.csv          exposures in the group, pointing offsets
         mosaic_inputs.csv           one row per input SCA: sky, weight,
                                     registration shift, used or not
+        mosaic_footprint.csv        the first exposure's SCA outlines on
+                                    the grid (8 points per SCA)
 
 Groups come from the same ``--group-by`` fields as roman-fits (default
 ``dither``: same program + filter, boresights within 10').
@@ -36,6 +38,15 @@ input SCA is resampled straight into disk-backed accumulators (memmaps in
 TMPDIR, 18 bytes per output pixel: ~10 GB of disk for a full WFI field with
 3' dithers). Tiles and binned products are then written from the memmaps
 one tile or one strip at a time.
+
+Re-rendering
+------------
+``--from-tiles DIR`` reads a finished folder back (`MosaicProducts`) and
+writes a new PNG with other display settings (``--stretch``, ``--lo-sigma``,
+``--hi-pct``, ``--hi-sigma``, ``--lo``/``--hi``), bin, crop (``--near``) or
+only the first exposure's SCA outlines (``--clip-to-scas``), one tile at a
+time. roman-color uses the same reader for ``--mosaic-dir`` and
+``--blue/--green/--red-mosaic``.
 
 Per input SCA
 -------------
@@ -608,25 +619,66 @@ def binned(acc, b: int, sky0=0.0):
     return sci, nexp
 
 
-def _stretch(img):
-    """asinh limits as roman-fits' coadd PNG: sky − 1σ to the 99.5th
-    percentile, at most sky + 50σ."""
+# PNG display settings (roman-mosaic's flags; render_tiles takes the same
+# dict). Limits: sky + lo_sigma·σ up to the hi_pct percentile, capped at
+# sky + hi_sigma·σ (roman-fits' coadd PNG); lo / hi (data units) override.
+DISPLAY_DEFAULTS = dict(stretch='asinh', lo_sigma=-1.0, hi_pct=99.5,
+                        hi_sigma=50.0, lo=None, hi=None)
+
+
+def _display(display=None) -> dict:
+    d = dict(DISPLAY_DEFAULTS)
+    d.update({k: v for k, v in (display or {}).items() if k in d})
+    return d
+
+
+def _stretch(img, display=None):
+    """(lo, hi, sky, rms) display limits of `img` for `display` (see
+    DISPLAY_DEFAULTS)."""
     from astropy.stats import sigma_clipped_stats
+    d = _display(display)
     finite = img[np.isfinite(img)]
     if finite.size == 0:
         raise ValueError("mosaic has no finite pixels")
     sample = finite[::max(1, finite.size // 2_000_000)]
     _, med, std = sigma_clipped_stats(sample)
-    lo = float(med - std)
-    hi = float(min(np.percentile(sample, 99.5), med + 50 * std))
+    lo = float(med + d['lo_sigma'] * std) if d['lo'] is None else float(d['lo'])
+    if d['hi'] is not None:
+        hi = float(d['hi'])
+        if hi <= lo:
+            raise ValueError(f"display hi {hi:g} is not above lo {lo:g}")
+        return lo, hi, float(med), float(std)
+    hi = float(np.percentile(sample, d['hi_pct']))
+    if d['hi_sigma'] is not None and d['hi_sigma'] > 0:
+        hi = min(hi, float(med + d['hi_sigma'] * std))
     if hi <= lo:
-        hi = float(med + 25 * std)
+        hi = max(float(med + 25 * std), lo + 25 * float(std))
     return lo, hi, float(med), float(std)
 
 
-def _compass(draw, cd, x, y, length, fs):
+def _display_tag(display=None) -> str:
+    """Short filename tag for the non-default display settings ('' if none)."""
+    d, base = _display(display), DISPLAY_DEFAULTS
+    bits = []
+    if d['stretch'] != base['stretch']:
+        bits.append(d['stretch'])
+    if d['lo'] is not None:
+        bits.append(f"lo{d['lo']:g}")
+    elif d['lo_sigma'] != base['lo_sigma']:
+        bits.append(f"lo{d['lo_sigma']:+g}s")
+    if d['hi'] is not None:
+        bits.append(f"hi{d['hi']:g}")
+    else:
+        if d['hi_pct'] != base['hi_pct']:
+            bits.append(f"hi{d['hi_pct']:g}p")
+        if d['hi_sigma'] != base['hi_sigma']:
+            bits.append(f"cap{d['hi_sigma'] or 0:g}s")
+    return '_'.join(bits)
+
+
+def _compass(draw, cd, x, y, length, fs, fill=255):
     """N and E arrows from (x, y) in PNG pixels (y down; the image is drawn
-    with grid row 0 at the bottom)."""
+    with grid row 0 at the bottom). `cd` = the WCS pixel scale matrix."""
     from roman_color import _pil_font
     inv = np.linalg.inv(cd)
     font = _pil_font(fs)
@@ -635,21 +687,24 @@ def _compass(draw, cd, x, y, length, fs):
         d = inv @ np.array(sky)
         d = d / np.hypot(*d)
         x1, y1 = x + length * d[0], y - length * d[1]
-        draw.line([(x, y), (x1, y1)], fill=255, width=lw)
+        draw.line([(x, y), (x1, y1)], fill=fill, width=lw)
         draw.text((x + 1.25 * length * d[0], y - 1.25 * length * d[1]), name,
-                  fill=255, font=font, anchor='mm')
+                  fill=fill, font=font, anchor='mm')
 
 
 def write_png(sci, grid: MosaicGrid, b: int, path: str, *, title: str,
-              unit: str, tool='roman-mosaic'):
+              unit: str, tool='roman-mosaic', display=None):
     """Grayscale PNG of the binned mosaic (grid row 0 at the bottom), with
-    roman-color's title band, logo, colorbar and watermark plus a compass."""
+    roman-color's title band, logo, colorbar and watermark plus a compass.
+    `display`: stretch and limits, see DISPLAY_DEFAULTS."""
     from roman_color import (_GRAY_BG, _asinh_scale, _draw_colorbar,
                              _draw_watermark, _with_title_band, _write_pil_png)
-    lo, hi, med, std = _stretch(sci)
+    stretch = _display(display)['stretch']
+    lo, hi, med, std = _stretch(sci, display)
     _log(f"PNG stretch: sky={med:.4g} rms={std:.4g} → [{lo:.4g}, {hi:.4g}] "
-         f"{unit} (asinh)")
-    tile = (255 * np.flipud(_asinh_scale(sci, lo, hi)) + 0.5).astype(np.uint8)
+         f"{unit} ({stretch})")
+    tile = (255 * np.flipud(_asinh_scale(sci, lo, hi, stretch))
+            + 0.5).astype(np.uint8)
     tile[np.flipud(~np.isfinite(sci))] = _GRAY_BG
     h, w = tile.shape
     fs = 0.022 * w
@@ -657,8 +712,9 @@ def write_png(sci, grid: MosaicGrid, b: int, path: str, *, title: str,
                                         foot_h=int(5.2 * fs))
     del tile
     _draw_colorbar(im, draw, lo, hi, unit, fs=0.8 * fs, width=0.5 * w,
-                   x0=0.25 * w, y0=head_h + h + 0.5 * fs)
-    _compass(draw, grid.wcs.wcs.cd, 3.0 * fs, head_h + 3.0 * fs, 1.8 * fs, fs)
+                   x0=0.25 * w, y0=head_h + h + 0.5 * fs, stretch=stretch)
+    _compass(draw, grid.wcs.pixel_scale_matrix, 3.0 * fs, head_h + 3.0 * fs,
+             1.8 * fs, fs)
     _draw_watermark(im, draw, fs * 5 / 12, tool=tool)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     _write_pil_png(im, path)
@@ -738,21 +794,33 @@ def _n_pointings(exps, tol_arcsec=1.0) -> int:
     return len(seen)
 
 
+def _title(label, *, prog, filt, n_exp, n_point, ra, dec, start, end,
+           nx, ny, scale, b, region=None) -> str:
+    where = (f"{nx}x{ny} px" if region is None else
+             f"{region[1] - region[0]}x{region[3] - region[2]} px at "
+             f"({region[0]}, {region[2]}) of the {nx}x{ny} grid")
+    return '\n'.join([
+        f"Program {prog}  {filt}  mosaic of {n_exp} exposures "
+        f"({n_point} pointings)",
+        f"RA: {ra:.3f}°  |  DEC: {dec:.3f}°"
+        + (f"  |  {start} → {end}" if start else ''),
+        f"{where} at {scale:.3f}\"/px, shown binned x{b}  |  {label}",
+    ])
+
+
 def mosaic_title(label, exps, grid, units, b) -> str:
     first, last = exps[0], exps[-1]
-    filt = ','.join(sorted({e.optical_element or '?' for e in exps}))
-    prog = first.program if first.program is not None else first.visit_id[:5]
     ra, dec = grid.wcs.wcs.crval
-    start = str(first.exposure_start_time).split('.')[0]
-    end = str(last.exposure_start_time).split('.')[0]
-    scale = abs(np.linalg.det(grid.wcs.wcs.cd)) ** 0.5 * 3600.0
-    return '\n'.join([
-        f"Program {prog}  {filt}  mosaic of {len(exps)} exposures "
-        f"({_n_pointings(exps)} pointings)",
-        f"RA: {ra:.3f}°  |  DEC: {dec:.3f}°  |  {start} → {end}",
-        f"{grid.nx}x{grid.ny} px at {scale:.3f}\"/px, shown binned x{b}  |  "
-        f"{label}",
-    ])
+    return _title(
+        label, prog=first.program if first.program is not None
+        else first.visit_id[:5],
+        filt=','.join(sorted({e.optical_element or '?' for e in exps})),
+        n_exp=len(exps), n_point=_n_pointings(exps), ra=ra, dec=dec,
+        start=str(first.exposure_start_time).split('.')[0],
+        end=str(last.exposure_start_time).split('.')[0],
+        nx=grid.nx, ny=grid.ny,
+        scale=abs(np.linalg.det(grid.wcs.pixel_scale_matrix)) ** 0.5 * 3600.0,
+        b=b)
 
 
 # ---------------------------------------------------------------------------
@@ -764,7 +832,7 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
                 near_radius_arcmin=0.0, weight='ivar', register=True,
                 max_shift_reg=50.0, sky='match', tile=4096, bin_='auto',
                 max_side=8192, png=True, compress=False, workers=3,
-                max_mpix=1500.0, scratch_dir=None):
+                max_mpix=1500.0, scratch_dir=None, display=None):
     """Plan, accumulate and write one mosaic. Returns a summary dict."""
     t0 = time.perf_counter()
     exps = list(exps)
@@ -779,6 +847,9 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
     _log(f"grid: {grid.nx}x{grid.ny} px ({mpix:.0f} Mpx, "
          f"{grid.npix * _BYTES_PER_PX / 1e9:.1f} GB of scratch), centre "
          f"RA {grid.wcs.wcs.crval[0]:.4f} Dec {grid.wcs.wcs.crval[1]:.4f}")
+    # The first exposure's SCA outlines, for re-rendering one SCA or the
+    # native SCA layout from the tiles later (render_tiles, roman-color).
+    _write_csv(os.path.join(out_dir, FOOTPRINT_CSV), footprint_rows(foot, grid))
     if mpix > max_mpix:
         raise ValueError(
             f"{label}: grid of {mpix:.0f} Mpx is above --max-mpix "
@@ -802,6 +873,8 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
         used = [r for r in rows if r['used']]
         extra = {
             'BUNIT': units,
+            'MOSNX': (grid.nx, 'Mosaic grid width (px)'),
+            'MOSNY': (grid.ny, 'Mosaic grid height (px)'),
             'NCOMBINE': (len(exps), 'Exposures in the mosaic'),
             'NINPUTS': (len(used), 'Input SCAs used'),
             'FILTER': ','.join(sorted({e.optical_element or '?' for e in exps})),
@@ -826,10 +899,7 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
-    bw = grid.wcs.deepcopy()
-    bw.wcs.cd = grid.wcs.wcs.cd * b
-    # Binned pixel j covers grid pixels j·b … j·b + b − 1 (0-based).
-    bw.wcs.crpix = (np.asarray(grid.wcs.wcs.crpix) - 0.5) / b + 0.5
+    bw = _binned_wcs(grid.wcs, b)
     hdr = bw.to_header()
     for k, v in extra.items():
         hdr[k] = v
@@ -846,7 +916,7 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
         bgrid = MosaicGrid(bw, sci_b.shape[1], sci_b.shape[0])
         title = mosaic_title(label, exps, grid, units, b)
         pngs.append(write_png(sci_b, bgrid, b, stem + '.png', title=title,
-                              unit=units))
+                              unit=units, display=display))
         pngs.append(write_nexp_png(
             nexp_b, os.path.join(out_dir, f'{label}_nexp_bin{b}.png'),
             title=title.replace('\n', '   ', 1).split('\n')[0]))
@@ -859,6 +929,311 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
     return dict(label=label, grid=(grid.nx, grid.ny), bin=b, tiles=tiles,
                 pngs=pngs, coverage=cov, units=units, sky0=sky0,
                 n_inputs=len(rows), n_left_out=n_out, minutes=el / 60)
+
+
+# ---------------------------------------------------------------------------
+# Reading a mosaic back: re-render PNGs from the tiles (also roman-color)
+# ---------------------------------------------------------------------------
+
+FOOTPRINT_CSV = 'mosaic_footprint.csv'
+
+
+def footprint_rows(foot: dict, grid: MosaicGrid) -> list:
+    """Rows of mosaic_footprint.csv: the 8 edge points (corners and edge
+    middles, in order around the SCA) of each SCA of the first exposure, on
+    the sky and on the grid (0-based px)."""
+    rows = []
+    for sca in sorted(foot):
+        x, y = grid.to_pixel(foot[sca]['ra'], foot[sca]['dec'])
+        for k in range(len(x)):
+            rows.append(dict(sca=sca, point=k,
+                             ra=round(float(foot[sca]['ra'][k]), 8),
+                             dec=round(float(foot[sca]['dec'][k]), 8),
+                             x=round(float(x[k]), 2), y=round(float(y[k]), 2)))
+    return rows
+
+
+def _binned_wcs(w, b: int, x0: int = 0, y0: int = 0):
+    """TAN WCS of the grid `w` cropped at (x0, y0) and block-averaged by
+    `b`: binned pixel j covers grid pixels x0 + j·b … x0 + j·b + b − 1."""
+    from astropy.wcs import WCS
+    out = WCS(naxis=2)
+    out.wcs.ctype = list(w.wcs.ctype)
+    out.wcs.crval = list(w.wcs.crval)
+    out.wcs.cunit = ['deg', 'deg']
+    out.wcs.cd = w.pixel_scale_matrix * b
+    out.wcs.crpix = (np.asarray(w.wcs.crpix) - [x0, y0] - 0.5) / b + 0.5
+    return out
+
+
+def _read_csv(path) -> list:
+    if not os.path.exists(path):
+        return []
+    with open(path, newline='') as f:
+        return list(csv.DictReader(f))
+
+
+def _sci_hdu(hdul):
+    """SCI image of a tile: the primary HDU, or 'SCI' when RICE-compressed."""
+    try:
+        return hdul['SCI']
+    except KeyError:
+        return hdul[0]
+
+
+class MosaicProducts:
+    """A roman-mosaic output folder read back from disk: the full-resolution
+    tiles (or, without them, the binned FITS), the grid WCS and size, and
+    the CSVs. `path` = the mosaic folder, its tiles/ folder or one tile."""
+
+    def __init__(self, path):
+        import glob
+        from astropy.wcs import WCS
+        path = os.path.abspath(os.path.expanduser(path))
+        if os.path.isfile(path):
+            path = os.path.dirname(path)
+        if os.path.basename(path) == 'tiles':
+            path = os.path.dirname(path)
+        self.root = path
+        self.tiles = []             # (path, x0, y0, nx, ny)
+        hdr = None
+        for f in sorted(glob.glob(os.path.join(path, 'tiles', '*.fits'))
+                        + glob.glob(os.path.join(path, 'tiles', '*.fits.fz'))):
+            with fits.open(f) as hdul:
+                h = _sci_hdu(hdul).header
+                if 'MOSX0' not in h:
+                    continue
+                self.tiles.append((f, int(h['MOSX0']), int(h['MOSY0']),
+                                   int(h['NAXIS1']), int(h['NAXIS2'])))
+                if hdr is None:
+                    hdr = h.copy()
+        self.binned = {}            # bin factor -> path
+        for f in glob.glob(os.path.join(path, '*_bin*.fits')):
+            h = fits.getheader(f)
+            if 'MOSBIN' in h:
+                self.binned[int(h['MOSBIN'])] = f
+        if hdr is not None:
+            t0 = self.tiles[0]
+            w = WCS(hdr, naxis=2)
+            w.wcs.crpix = np.asarray(w.wcs.crpix) + [t0[1], t0[2]]
+            nx = max(t[1] + t[3] for t in self.tiles)
+            ny = max(t[2] + t[4] for t in self.tiles)
+        elif self.binned:
+            b = min(self.binned)
+            hdr = fits.getheader(self.binned[b])
+            wb = WCS(hdr, naxis=2)
+            w = _binned_wcs(wb, 1)
+            w.wcs.cd = wb.pixel_scale_matrix / b
+            w.wcs.crpix = (np.asarray(wb.wcs.crpix) - 0.5) * b + 0.5
+            nx, ny = int(hdr['NAXIS1']) * b, int(hdr['NAXIS2']) * b
+        else:
+            raise FileNotFoundError(
+                f"{path}: no roman-mosaic tiles (tiles/*.fits) or binned "
+                f"FITS (*_binN.fits) found")
+        self.header = hdr
+        self.grid = MosaicGrid(w, hdr.get('MOSNX', nx), hdr.get('MOSNY', ny))
+        self.label = hdr.get('MOSLABEL') or os.path.basename(path)
+        self.units = hdr.get('BUNIT', '')
+        self.filter = str(hdr.get('FILTER', '?'))
+        self.members = _read_csv(os.path.join(path, 'mosaic_members.csv'))
+        self.footprint = {}
+        for r in _read_csv(os.path.join(path, FOOTPRINT_CSV)):
+            xs, ys = self.footprint.setdefault(int(r['sca']), ([], []))
+            xs.append(float(r['x']))
+            ys.append(float(r['y']))
+
+    @property
+    def pixel_scale(self) -> float:
+        """arcsec / px of the full-resolution grid."""
+        return abs(np.linalg.det(self.grid.wcs.pixel_scale_matrix)) ** 0.5 * 3600
+
+    # -- regions (x0, x1, y0, y1), grid px, end-exclusive -------------------
+
+    def whole(self) -> tuple:
+        return 0, self.grid.nx, 0, self.grid.ny
+
+    def box_near(self, ra, dec, radius_arcmin=0.0) -> tuple:
+        """Box of half-width `radius_arcmin` (0: half an SCA) around
+        (ra, dec), clipped to the grid (as roman-mosaic --near)."""
+        half = ((radius_arcmin * 60.0) if radius_arcmin > 0
+                else SCA_SIZE * DEFAULT_PIXEL_SCALE / 2.0) / self.pixel_scale
+        cx, cy = self.grid.to_pixel([ra], [dec])
+        return self._clip((cx[0] - half, cx[0] + half,
+                           cy[0] - half, cy[0] + half), f"--near {ra} {dec}")
+
+    def box_sca(self, sca: int) -> tuple:
+        """Bounding box of the first exposure's SCA `sca` on the grid."""
+        x, y = self.outline(sca)
+        return self._clip((min(x), max(x), min(y), max(y)), f"SCA {sca}")
+
+    def _clip(self, box, what):
+        x0, x1 = max(0, math.floor(box[0])), min(self.grid.nx, math.ceil(box[1]) + 1)
+        y0, y1 = max(0, math.floor(box[2])), min(self.grid.ny, math.ceil(box[3]) + 1)
+        if x1 <= x0 or y1 <= y0:
+            raise ValueError(f"{what} is outside the mosaic {self.label}")
+        return x0, x1, y0, y1
+
+    def outline(self, sca: int):
+        if not self.footprint:
+            raise ValueError(
+                f"{self.root} has no {FOOTPRINT_CSV} (mosaics made before "
+                f"it was added); SCA outlines need a new roman-mosaic run")
+        if sca not in self.footprint:
+            raise ValueError(f"SCA {sca} is not in the footprint of "
+                             f"{self.label} (have {sorted(self.footprint)})")
+        return self.footprint[sca]
+
+    def outline_mask(self, shape, b: int, box, scas=None):
+        """Boolean (ny, nx) mask of the binned region `box`: True inside the
+        outlines of `scas` (default all) of the first exposure."""
+        from PIL import Image, ImageDraw
+        im = Image.new('1', (shape[1], shape[0]), 0)
+        draw = ImageDraw.Draw(im)
+        for sca in (scas or sorted(self.footprint)):
+            x, y = self.outline(sca)
+            # Binned pixel j is centred on grid pixel x0 + j·b + (b − 1)/2.
+            pts = [((xi - box[0] - (b - 1) / 2.0) / b,
+                    (yi - box[2] - (b - 1) / 2.0) / b) for xi, yi in zip(x, y)]
+            draw.polygon(pts, fill=1, outline=1)
+        return np.array(im, dtype=bool)
+
+    # -- pixels ------------------------------------------------------------
+
+    def load(self, b: int = 1, box=None):
+        """(sci, wcs) of the grid region `box` (default all) block-averaged
+        by `b` (mean of the covered pixels in each block, NaN where none;
+        partial blocks at the far edges dropped). Reads only the tiles that
+        overlap, one at a time; the whole grid at a bin roman-mosaic already
+        wrote comes from that binned FITS."""
+        x0, x1, y0, y1 = box or self.whole()
+        nxb, nyb = (x1 - x0) // b, (y1 - y0) // b
+        if nxb < 1 or nyb < 1:
+            raise ValueError(f"region {x1 - x0}x{y1 - y0} px is smaller than "
+                             f"one {b}x{b} block")
+        wb = _binned_wcs(self.grid.wcs, b, x0, y0)
+        if ((x0, y0) == (0, 0) and (nxb, nyb) == (self.grid.nx // b,
+                                                   self.grid.ny // b)
+                and b in self.binned):
+            sci = fits.getdata(self.binned[b], 0).astype(np.float32)
+            if sci.shape == (nyb, nxb):
+                _log(f"{self.label}: read {os.path.basename(self.binned[b])}")
+                return sci, wb
+        if not self.tiles:
+            raise ValueError(
+                f"{self.root}: no full-resolution tiles (made with "
+                f"--tile-size 0?); only the whole grid binned x"
+                f"{sorted(self.binned)} can be shown")
+        s = np.zeros((nyb, nxb), np.float32)
+        n = np.zeros((nyb, nxb), np.float32)
+        xe, ye = x0 + nxb * b, y0 + nyb * b
+        n_read = 0
+        for f, tx, ty, tw, th in self.tiles:
+            ix0, ix1 = max(tx, x0), min(tx + tw, xe)
+            iy0, iy1 = max(ty, y0), min(ty + th, ye)
+            if ix1 <= ix0 or iy1 <= iy0:
+                continue
+            with fits.open(f, memmap=True) as hdul:
+                d = np.asarray(_sci_hdu(hdul).data[iy0 - ty:iy1 - ty,
+                                                   ix0 - tx:ix1 - tx],
+                               dtype=np.float32)
+            ok = np.isfinite(d)
+            d[~ok] = 0.0
+            jx = (np.arange(ix0, ix1) - x0) // b
+            jy = (np.arange(iy0, iy1) - y0) // b
+            cs = np.flatnonzero(np.r_[True, jx[1:] != jx[:-1]])
+            rs = np.flatnonzero(np.r_[True, jy[1:] != jy[:-1]])
+            out = (slice(jy[0], jy[-1] + 1), slice(jx[0], jx[-1] + 1))
+            for acc, v in ((s, d), (n, ok.astype(np.float32))):
+                acc[out] += np.add.reduceat(np.add.reduceat(
+                    v, rs, axis=0, dtype=np.float64), cs, axis=1)
+            n_read += 1
+            del d, ok
+        with np.errstate(divide='ignore', invalid='ignore'):
+            sci = np.where(n > 0, s / n, np.nan).astype(np.float32)
+        _log(f"{self.label}: {nxb}x{nyb} px (bin {b}) from {n_read} tile(s)")
+        return sci, wb
+
+    # -- labels ------------------------------------------------------------
+
+    def n_pointings(self, tol_arcsec=1.0) -> int:
+        seen = []
+        for m in self.members:
+            try:
+                p = (float(m['dx_arcsec']), float(m['dy_arcsec']))
+            except (KeyError, ValueError):
+                continue
+            if not any(math.hypot(p[0] - q[0], p[1] - q[1]) <= tol_arcsec
+                       for q in seen):
+                seen.append(p)
+        return len(seen) or 1
+
+    def times(self):
+        starts = [m.get('start', '').split('.')[0] for m in self.members]
+        starts = [t for t in starts if t]
+        return (starts[0], starts[-1]) if starts else (None, None)
+
+    def n_exposures(self) -> int:
+        return len(self.members) or int(self.header.get('NCOMBINE', 0))
+
+    def title(self, b: int, box=None) -> str:
+        box = box or self.whole()
+        cx, cy = (box[0] + box[1] - 1) / 2.0, (box[2] + box[3] - 1) / 2.0
+        ra, dec = self.grid.wcs.wcs_pix2world([cx], [cy], 0)
+        start, end = self.times()
+        return _title(
+            self.label, prog=self.header.get('PROGRAM', '?'),
+            filt=self.filter, n_exp=self.n_exposures(),
+            n_point=self.n_pointings(), ra=float(ra[0]) % 360.0,
+            dec=float(dec[0]), start=start, end=end, nx=self.grid.nx,
+            ny=self.grid.ny, scale=self.pixel_scale, b=b,
+            region=None if tuple(box) == self.whole() else box)
+
+
+def _auto_bin(box, max_side=8192) -> int:
+    return max(1, math.ceil(max(box[1] - box[0], box[3] - box[2]) / max_side))
+
+
+def render_tiles(path, *, bin_='auto', near=None, radius_arcmin=0.0, sca=None,
+                 clip_to_scas=False, display=None, png=None, out_dir=None,
+                 max_side=8192, tool='roman-mosaic', name=None):
+    """Grayscale PNG of a mosaic already on disk (no MAST; `path` may also
+    be a MosaicProducts): the whole grid,
+    a box around `near` = (ra, dec), or the first exposure's SCA `sca`
+    (pixels outside its outline blanked). `clip_to_scas` blanks everything
+    outside the first exposure's SCA outlines (the native SCA layout).
+    `display` as DISPLAY_DEFAULTS. The PNG goes to `png`, else
+    `out_dir`/`name` (default: the mosaic folder, a name from the label,
+    region and display tags). Returns the PNG path."""
+    mp = path if isinstance(path, MosaicProducts) else MosaicProducts(path)
+    if sca is not None:
+        box = mp.box_sca(sca)
+    elif near is not None:
+        box = mp.box_near(near[0], near[1], radius_arcmin)
+    else:
+        box = mp.whole()
+    b = _auto_bin(box, max_side) if str(bin_).lower() == 'auto' else int(bin_)
+    sci, wb = mp.load(b, box)
+    if sca is not None or clip_to_scas:
+        sci[~mp.outline_mask(sci.shape, b, box,
+                             scas=None if sca is None else [sca])] = np.nan
+    if png is None:
+        if name is None:
+            bits = [mp.label, f'bin{b}']
+            if sca is not None:
+                bits.append(f'sca{sca:02d}')
+            elif near is not None:
+                bits.append(f'near{near[0]:.4f}{near[1]:+.4f}')
+            if clip_to_scas and sca is None:
+                bits.append('scas')
+            tag = _display_tag(display)
+            name = '_'.join(bits + ([tag] if tag else [])) + '.png'
+        png = os.path.join(out_dir or mp.root, name)
+    title = mp.title(b, box)
+    if sca is not None:
+        title = title.replace('\n', f'  |  WFI{sca:02d} of the first exposure\n', 1)
+    write_png(sci, MosaicGrid(wb, sci.shape[1], sci.shape[0]), b, png,
+              title=title, unit=mp.units, tool=tool, display=display)
+    return png
 
 
 # ---------------------------------------------------------------------------
@@ -891,7 +1266,7 @@ the group's first exposure. Dithers fill the chip gaps.
         <label>_binN.fits            whole mosaic, block-averaged
         <label>_binN.png             quick look, N/E compass
         <label>_nexp_binN.png        exposures per pixel
-        mosaic_members.csv, mosaic_inputs.csv
+        mosaic_members.csv, mosaic_inputs.csv, mosaic_footprint.csv
 
 Default <out-dir>: roman-phot's output root + <program>/mosaics/.
 Peak RAM is ~1.5-2.5 GB whatever the number of exposures; scratch disk is
@@ -909,6 +1284,15 @@ Examples:
 
   # View the full-resolution tiles in DS9
   ds9 -mosaic wcs <label>/tiles/*.fits
+
+  # Re-render the PNG from the tiles already on disk (no MAST): sqrt
+  # stretch, brighter top end, binned x8
+  roman-mosaic --from-tiles <out-dir>/<label> --stretch sqrt --hi-pct 99.9 --bin 8
+
+  # Full resolution around one position, or only the first exposure's
+  # SCA outlines (chip gaps left blank)
+  roman-mosaic --from-tiles <out-dir>/<label> --near 264.3 73.05 --radius 2
+  roman-mosaic --from-tiles <out-dir>/<label> --clip-to-scas
 """)
     add_list_data_args(p)
     p.add_argument('--exposures', default=None,
@@ -985,6 +1369,37 @@ Examples:
                    help='SCAs downloading at once (default 3, ~0.25 GB each).')
     p.add_argument('--list', action='store_true',
                    help='Show the groups and their members, stream nothing.')
+    p.add_argument('--from-tiles', nargs='+', default=None, metavar='DIR',
+                   help='Re-render the PNG of mosaic folder(s) already made '
+                        '(<label>/ with tiles/), with the display and '
+                        '--bin / --near / --clip-to-scas settings given. '
+                        'Nothing is streamed; MAST selection flags are '
+                        'ignored. The PNG goes next to the original, named '
+                        'after the settings, unless --png / --out-dir.')
+    p.add_argument('--clip-to-scas', action='store_true',
+                   help="--from-tiles: blank everything outside the first "
+                        "exposure's SCA outlines (mosaic_footprint.csv), "
+                        "i.e. the native SCA layout with the gaps empty.")
+    p.add_argument('--png', default=None, metavar='PATH',
+                   help='--from-tiles with one folder: PNG path.')
+    disp = p.add_argument_group(
+        'PNG display (new mosaics and --from-tiles)',
+        'Limits: sky + LO_SIGMA·rms up to the HI_PCT percentile, capped at '
+        'sky + HI_SIGMA·rms; --lo / --hi (in the mosaic units) override.')
+    disp.add_argument('--stretch', default='asinh',
+                      choices=('asinh', 'sqrt', 'log', 'linear'),
+                      help='Intensity stretch (default asinh).')
+    disp.add_argument('--lo-sigma', type=float, default=-1.0, metavar='K',
+                      help='Black level, sky + K·rms (default -1).')
+    disp.add_argument('--hi-pct', type=float, default=99.5, metavar='P',
+                      help='White level, P-th percentile (default 99.5).')
+    disp.add_argument('--hi-sigma', type=float, default=50.0, metavar='K',
+                      help='Cap the white level at sky + K·rms (default 50; '
+                           '0 = no cap).')
+    disp.add_argument('--lo', type=float, default=None, metavar='V',
+                      help='Black level in the mosaic units (MJy/sr).')
+    disp.add_argument('--hi', type=float, default=None, metavar='V',
+                      help='White level in the mosaic units (MJy/sr).')
     p.add_argument('--max-rows', type=int, default=50,
                    help='Rows in the --list summary (default 50).')
     args = p.parse_args()
@@ -992,6 +1407,23 @@ Examples:
     bin_arg = str(args.bin).strip().lower()
     if bin_arg != 'auto' and not (bin_arg.isdigit() and int(bin_arg) >= 1):
         p.error(f"--bin must be 'auto' or a positive integer, got {args.bin!r}")
+    display = dict(stretch=args.stretch, lo_sigma=args.lo_sigma,
+                   hi_pct=args.hi_pct, hi_sigma=args.hi_sigma or None,
+                   lo=args.lo, hi=args.hi)
+    if args.from_tiles:
+        if args.png and len(args.from_tiles) > 1:
+            p.error('--png takes one --from-tiles folder')
+        for d in args.from_tiles:
+            try:
+                render_tiles(d, bin_=bin_arg, near=args.near,
+                             radius_arcmin=args.radius,
+                             clip_to_scas=args.clip_to_scas, display=display,
+                             png=args.png, out_dir=args.out_dir)
+            except (ValueError, FileNotFoundError) as e:
+                _log(f"{d}: {e}")
+        return
+    if args.clip_to_scas or args.png:
+        p.error('--clip-to-scas and --png apply with --from-tiles')
     args.sca_only = True
     res = list_data_from_args(args)
     if res.n_exposures == 0:
@@ -1055,7 +1487,8 @@ Examples:
                 max_shift_reg=args.max_shift, sky=args.sky,
                 tile=args.tile_size, bin_=args.bin, png=not args.no_png,
                 compress=args.compress, workers=args.workers,
-                max_mpix=args.max_mpix, scratch_dir=args.scratch_dir))
+                max_mpix=args.max_mpix, scratch_dir=args.scratch_dir,
+                display=display))
         except (ValueError, RuntimeError) as e:
             _log(f"{name}: {e}")
     for s in summaries:
