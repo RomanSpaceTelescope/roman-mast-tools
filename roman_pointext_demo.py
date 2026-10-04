@@ -710,8 +710,27 @@ def two_pass_detection(bkgd, err):
     return src_p, segm_p, src_e, segm_e
 
 
+# Pass-1 kernel override: a 2-D array (roman-phot --epsf-lib sets the
+# library ePSF at native sampling, with DET_NSIGMA_POINT rescaled by
+# kernel_noise_ratio). None = the FWHM_POINT_PIX Gaussian.
+POINT_KERNEL = None
+
+
+def kernel_noise_ratio(kernel, fwhm_pix):
+    """Noise of the image smoothed by `kernel` over the noise smoothed by
+    the fwhm_pix Gaussian (both unit sum). Multiplying the detection
+    threshold by this keeps the same false-detection rate on pure noise."""
+    from astropy.convolution import Gaussian2DKernel
+    from astropy.stats import gaussian_fwhm_to_sigma
+    g = Gaussian2DKernel(fwhm_pix * gaussian_fwhm_to_sigma).array
+    g = g / g.sum()
+    k = np.asarray(kernel, float) / np.sum(kernel)
+    return float(np.sqrt((k ** 2).sum() / (g ** 2).sum()))
+
+
 def detect_point_pass(bkgd, err):
-    print("[detect] pass 1: point-optimized")
+    print("[detect] pass 1: point-optimized" +
+          ("" if POINT_KERNEL is None else " (library ePSF kernel)"))
     src_p, segm_p = detect_sources_segmentation(
         bkgd['data_sub'], bkgd['bkg_rms'],
         bad_mask=bkgd['full_bad'],
@@ -721,6 +740,7 @@ def detect_point_pass(bkgd, err):
         deblend_max_area=DEBLEND_MAX_AREA,
         kernel_fwhm=FWHM_POINT_PIX,
         error=err,
+        kernel=POINT_KERNEL,
     )
     print(f"  pass 1 detected {len(src_p)} sources")
     return src_p, segm_p

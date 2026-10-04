@@ -524,6 +524,56 @@ Columns in `point_sources.csv` and `bright_stars.csv`:
 Without an ePSF (`--no-epsf`, or too few stars), the aperture fluxes are
 kept.
 
+### ePSF library (`--epsf-lib`, `roman-epsf-lib`)
+
+By default each SCA's ePSF is rebuilt from that exposure's own stars. An
+ePSF library is built once from exposures you choose and then used for
+every run: 9 ePSFs per filter and SCA (a 3x3 grid of zones), each from up
+to 200 stars taken in turn from every exposure collected.
+
+```bash
+# 1. Collect clean stars from the exposures you trust (catalogs unchanged).
+roman-phot --program 1043 --execution-plan 3 --epsf-lib-add ~/epsf_lib
+# 2. Build (or rebuild) the library; --programs / --exclude / --since / --until pick the stars.
+roman-epsf-lib build ~/epsf_lib
+roman-epsf-lib status ~/epsf_lib
+# 3. Detect and PSF-fit with it.
+roman-phot --program 1062 --execution-plan 1 --epsf-lib ~/epsf_lib
+```
+
+To add data later, run step 1 on the new exposures and step 2 again: the
+stars of every earlier run are kept in `LIB/stars/`. A run can use the
+library and add to it at once (`--epsf-lib LIB --epsf-lib-add LIB`).
+
+With `--epsf-lib`, each star is fitted with the library ePSF interpolated
+to its position, and point sources are detected with the middle zone's
+ePSF as the smoothing kernel (a matched filter; the pass-1 threshold is
+scaled so noise crosses it as often as with the `--fwhm` Gaussian;
+`--no-epsf-lib-detect` keeps the Gaussian). Star/galaxy classification
+still measures the PSF width on the exposure. SCAs or filters missing
+from the library fall back to the exposure ePSF (`epsf_source` in the
+summary).
+
+Fit quality is reported for every run, library or not, from point
+sources with SNR >= 50 fitted in the 7x7 box:
+
+- `{exp}_psf_fit.csv`: one row per SCA zone (zone -1 = whole SCA):
+  `chi2r_med`, `resid_frac` (summed |mean normalised residual| over the
+  7x7 box: the fraction of flux the model gets systematically wrong),
+  `core_resid` (> 0: the model is broader than these stars, < 0:
+  sharper), `dx_med`/`dy_med` (fit minus catalogue position), the
+  library's own values, and `flag`: `resid_high` (above 5 % and twice the
+  library's value), `chi2_high` (twice the library's chi2), `few_stars`.
+- summary columns `epsf_source`, `psf_fit_chi2r`, `psf_fit_resid`,
+  `psf_fit_n_flagged`.
+
+`roman-epsf-lib build` writes `LIB/epsf/FILTER/scaNN.fits` (cube of 9
+ePSFs + ZONES and EXPOSURES tables) and, in `LIB/report/`,
+`FILTER_zones.csv`, `FILTER_exposures.csv` (each contributing exposure's
+stars fitted with the library; `resid_high` marks exposures whose PSF
+differs, e.g. after a focus change, to drop with `--exclude`),
+`FILTER_epsf_grid.png` and `history.csv`.
+
 ### Outputs
 
 All outputs land in `{visit_id}_{exposure_num}/`:
