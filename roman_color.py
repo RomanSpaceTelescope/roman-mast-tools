@@ -97,7 +97,7 @@ from scipy.signal import fftconvolve
 from roman_mast import list_data, close_streams, parse_int_spec
 from roman_fits import (
     stream_materialized, stack_exposures_same_sca,
-    mosaic_grid, stitch_mosaic, write_mosaic_fits,
+    mosaic_grid, stitch_mosaic, write_mosaic_fits, SequentialFitsWriter,
     _write_hdulist,
 )
 
@@ -805,7 +805,7 @@ def _focal_plane_png(sca_layers, limits, png_path, *, decimate=4,
 
 def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
                      png_path=None, channel_meta=None, png_wcs=False,
-                     png_bin=4, title=None):
+                     png_bin=4, title=None, fits_layout='split'):
     """Stitch each channel's per-SCA aligned arrays into one focal-plane image.
 
     All three channels land on the same celestial grid (derived from blue's
@@ -824,6 +824,11 @@ def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
 
     Channels are processed one at a time and dropped before the next so
     only one ~0.8 GB full-focal-plane array is resident.
+
+    `fits_layout` picks the FITS files: 'split' (one stitched_{channel}.fits
+    each), 'mef' (one stitched_rgb.fits with RED, GREEN and BLUE image
+    extensions on the shared WCS, which image viewers can show as an RGB
+    composite), or 'both'.
     """
     if png_path is not None and not png_wcs:
         # Default PNG: fixed focal-plane tiling. Cheap, and no blank corners
@@ -843,6 +848,7 @@ def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
     # so they share its WCS.
     common_wcs = common_shape = None
     rgb = None
+    mef = None
     for idx, channel in enumerate(('red', 'green', 'blue')):
         tiles = _tiles(channel)
         if not tiles:
@@ -869,10 +875,22 @@ def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
                 extra['VISITID'] = (meta['visit_id'], 'Roman visit ID')
                 extra['EXPNUM'] = (meta['exp'], 'Exposure number within visit')
                 extra['OBSNUM'] = (meta['obs'], 'Observation number')
-            write_mosaic_fits(
-                os.path.join(fits_dir, f'stitched_{channel}.fits'),
-                mosaic, common_wcs, extra=extra,
-            )
+            if fits_layout in ('split', 'both'):
+                write_mosaic_fits(
+                    os.path.join(fits_dir, f'stitched_{channel}.fits'),
+                    mosaic, common_wcs, extra=extra,
+                )
+            if fits_layout in ('mef', 'both'):
+                if mef is None:
+                    primary = {'ORIGIN': ('roman-mast-tools', 'roman-color stitched RGB mosaic')}
+                    if meta:
+                        primary['VISITID'] = (meta['visit_id'], 'Roman visit ID')
+                    mef = SequentialFitsWriter(os.path.join(fits_dir, 'stitched_rgb.fits'), primary)
+                hdr = common_wcs.to_header()
+                hdr['EXTNAME'] = (channel.upper(), 'RGB channel')
+                for key, val in extra.items():
+                    hdr[key] = val
+                mef.add_image(mosaic, hdr)
 
         if png_path is not None:
             binned = _block_mean(mosaic, png_bin)
@@ -882,6 +900,12 @@ def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
             rgb[:, :, idx] = 255 * _asinh_scale(binned, lo, hi) + 0.5
             del binned
         del mosaic
+
+    if mef is not None:
+        mef.close()
+        size_mb = os.path.getsize(mef.path) / 1e6
+        print(f'[rgb] wrote {mef.path} ({common_shape[0]}x{common_shape[1]} x3, {size_mb:.0f} MB)',
+              file=sys.stderr)
 
     if png_path is not None and rgb is not None:
         # Astropy WCS puts DEC increasing in array Y; flip vertically so
@@ -936,7 +960,7 @@ def _run_ds9_mosaic(sca_layers, limits, ref_hdrs, out_dir=None):
 
 def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
                save_png=None, save_fits=False, no_ds9=False, png_wcs=False,
-               png_bin=4, png_dir=None):
+               png_bin=4, png_dir=None, fits_layout='split'):
     """Stream all 18 SCAs for each of the three channels, align per-SCA
     (blue as pivot), then: write per-SCA aligned FITS, optionally stitch
     each channel into one full-focal-plane image (`save_fits` → plain FITS,
@@ -991,7 +1015,8 @@ def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
                          fits_dir=out_dir if save_fits else None,
                          png_path=save_png, png_wcs=png_wcs,
                          png_bin=png_bin,
-                         title=save_png and _rgb_title(cached, limits))
+                         title=save_png and _rgb_title(cached, limits),
+                         fits_layout=fits_layout)
         if not no_ds9:
             _push_ds9(_run_ds9_mosaic, sca_layers, limits, ref_hdrs,
                       out_dir=out_dir,
@@ -1070,7 +1095,8 @@ def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
     _stitch_channels(sca_layers, limits, ref_hdrs,
                      fits_dir=out_dir if save_fits else None,
                      png_path=save_png, channel_meta=channel_meta,
-                     png_wcs=png_wcs, png_bin=png_bin, title=title)
+                     png_wcs=png_wcs, png_bin=png_bin, title=title,
+                     fits_layout=fits_layout)
     if not no_ds9:
         _push_ds9(_run_ds9_mosaic, sca_layers, limits, ref_hdrs,
                   out_dir=out_dir, file_outputs=bool(save_png or save_fits))
@@ -1314,9 +1340,10 @@ def _gray_sca_png(arr, lo, hi, png_path, *, png_bin=1, title='', unit='',
     _write_pil_png(im, png_path)
 
 
-def _pointing_lines(exp):
+def _pointing_lines(exp, *, start=None):
     """roman-phot's RA/DEC/start, ecliptic/galactic and pitch/roll title
-    lines for one exposure."""
+    lines for one exposure. `start` replaces the displayed start time (a
+    stack shows its first → last start); pitch/roll still use `exp`'s."""
     from roman_phot import _mosaic_title_lines
     pitch = roll = None
     try:
@@ -1325,7 +1352,8 @@ def _pointing_lines(exp):
     except Exception as e:  # optional roman_opup_tools, or missing metadata
         print(f'[rgb] WARNING: could not compute pitch/roll: {e}',
               file=sys.stderr)
-    start = str(exp.exposure_start_time) if exp.exposure_start_time else None
+    if start is None and exp.exposure_start_time:
+        start = str(exp.exposure_start_time)
     return _mosaic_title_lines(ra=exp.ra_v1, dec=exp.dec_v1,
                                exp_start=start, pitch=pitch, roll=roll)
 
@@ -1710,9 +1738,10 @@ def _load_stack_dir_mjy(stack_dir, scas=None):
     data by PHOTMJSR so it matches what `fetch_sca` / `fetch_exposure` return.
 
     Returns `({sca: {'data': arr, 'hdr': Header}}, meta_dict)` where meta has
-    `filter`, `visit_id`, `exp` (list of exposure numbers if available in the
-    header, else ``[0]``), `exp_label`, `start_time`, `exptime`, `stack_dir`.
-    `scas`, if given, restricts the returned SCAs.
+    `filter`, `visit_id`, `exp_label`, `start_time`, `exptime`, `stack_dir`,
+    plus what `_stack_meta` reads for the title (members, stack method,
+    V1 pointing, image centre). `scas`, if given, restricts the returned
+    SCAs.
     """
     from roman_phot import load_stack_dir
     arrays = load_stack_dir(stack_dir)
@@ -1748,39 +1777,200 @@ def _load_stack_dir_mjy(stack_dir, scas=None):
         'stack_dir': stack_dir,
         'exp_label': label,
     }
+    meta.update(_stack_meta(stack_dir, hdr0,
+                            [d['hdr'] for d in per_sca.values()]))
     return per_sca, meta
 
 
+def _stack_meta(stack_dir, hdr, sca_hdrs) -> dict:
+    """Title metadata of a roman-fits --stack directory.
+
+    `members`: one dict (visit_id, exposure, start, exptime) per input
+    exposure, from stack_members.csv (reprojected stacks) or the STKnnn
+    header cards; start/exptime are None when only the cards exist.
+    `n_combine` falls back to the `_stackNN` directory suffix for stacks
+    written before same-SCA stacks carried NCOMBINE. `method` is
+    'reproject' or 'same-sca' (no STKMETH card = an older same-SCA stack).
+    `ra_v1` / `dec_v1` / `pa_v3` come from the header when roman-fits wrote
+    them; `centre` is the sky position of the loaded SCAs' centre, for
+    stacks without them.
+    """
+    def _float(key):
+        try:
+            v = float(hdr.get(key))
+        except (TypeError, ValueError):
+            return None
+        return v if np.isfinite(v) else None
+
+    members = []
+    csv_path = os.path.join(stack_dir, 'stack_members.csv')
+    if os.path.exists(csv_path):
+        import csv
+        with open(csv_path, newline='') as f:
+            for row in csv.DictReader(f):
+                try:
+                    t = float(row.get('exptime'))
+                except (TypeError, ValueError):
+                    t = None
+                start = row.get('start')
+                members.append({
+                    'visit_id': row.get('visit_id', ''),
+                    'exposure': int(row['exposure']),
+                    'start': start if start not in (None, '', 'None') else None,
+                    'exptime': t})
+    if not members:
+        for j in range(1, 1000):
+            card = hdr.get(f'STK{j:03d}')
+            if card is None:
+                break
+            visit, _, expn = str(card).rpartition('_')
+            if expn.isdigit():
+                members.append({'visit_id': visit, 'exposure': int(expn),
+                                'start': None, 'exptime': None})
+    n = hdr.get('NCOMBINE')
+    if n is None:
+        m = re.search(r'_stack(\d+)$',
+                      os.path.basename(os.path.normpath(stack_dir)))
+        n = len(members) or (int(m.group(1)) if m else None)
+    ref = str(hdr.get('STKREF') or '')
+    try:
+        expnum = int(hdr.get('EXPNUM'))
+    except (TypeError, ValueError):
+        expnum = None
+    return {
+        'members': members,
+        'n_combine': int(n) if n is not None else None,
+        'method': str(hdr.get('STKMETH') or 'same-sca'),
+        'ref': ref,
+        'registered': bool(hdr.get('STKREG', False)),
+        'expnum': expnum,
+        'ra_v1': _float('RA_V1'), 'dec_v1': _float('DEC_V1'),
+        'pa_v3': _float('PA_V3'),
+        'centre': None if _float('RA_V1') is not None
+        else _image_centre(sca_hdrs),
+    }
+
+
+def _image_centre(hdrs):
+    """(ra, dec) in degrees of the mean of the SCA centres in `hdrs` (FITS
+    SIP headers), or None."""
+    import warnings
+    from astropy.wcs import WCS
+    vecs = []
+    for h in hdrs:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                ra, dec = WCS(h).all_pix2world(
+                    (h['NAXIS1'] - 1) / 2.0, (h['NAXIS2'] - 1) / 2.0, 0)
+        except Exception:
+            continue
+        ra, dec = np.radians(float(ra)), np.radians(float(dec))
+        vecs.append((np.cos(dec) * np.cos(ra), np.cos(dec) * np.sin(ra),
+                     np.sin(dec)))
+    if not vecs:
+        return None
+    x, y, z = np.mean(vecs, axis=0)
+    return (float(np.degrees(np.arctan2(y, x)) % 360.0),
+            float(np.degrees(np.arctan2(z, np.hypot(x, y)))))
+
+
+def _stack_exposure_line(meta) -> str:
+    """'WFI <visit>  Exp: 0001,0002,0003  F158  3×139.8s', roman-phot's
+    exposure title line for the exposures in a --stack-dir. A stack across
+    visits (dithers) names the first visit and how many more."""
+    members = meta.get('members') or []
+    n = meta.get('n_combine') or len(members) or 1
+    visit = meta.get('visit_id') or (members[0]['visit_id'] if members
+                                     else '?')
+    visits = list(dict.fromkeys(m['visit_id'] for m in members))
+    if len(visits) > 1:
+        ids = f'WFI {visits[0]} +{len(visits) - 1} visits  {n} exp'
+    elif members:
+        ids = (f'WFI {visits[0]}  Exp: '
+               + ','.join(f'{m["exposure"]:04d}' for m in members))
+    elif meta.get('expnum') is not None:
+        ids = (f'WFI {visit}  Exp: {meta["expnum"]:04d}'
+               + (f' +{n - 1} more' if n > 1 else ''))
+    else:
+        ids = f'WFI {visit}'
+    times = [m['exptime'] for m in members]
+    if not times or any(t is None for t in times):
+        times = ([meta['exptime']] * n if meta.get('exptime') is not None
+                 else [])
+    if not times:
+        exptime = ''
+    elif len({round(t, 1) for t in times}) > 1:
+        exptime = f'  {sum(times):.1f}s total'
+    elif len(times) > 1:
+        exptime = f'  {len(times)}×{times[0]:.1f}s'
+    else:
+        exptime = f'  {times[0]:.1f}s'
+    return f'{ids}  {meta.get("filter") or "?"}{exptime}'
+
+
+def _stack_method_line(meta) -> str:
+    """'Stack of 3 exposures  |  reprojected onto Exp 0001, registered  |
+    <dir name>'."""
+    n = meta.get('n_combine')
+    bits = [f'Stack of {n} exposures' if n else 'Stack']
+    if meta.get('method') == 'reproject':
+        visit, _, expn = (meta.get('ref') or '').rpartition('_')
+        if visit and visit == meta.get('visit_id') and expn.isdigit():
+            ref = f'Exp {int(expn):04d}'
+        else:
+            ref = meta.get('ref') or 'the first exposure'
+        bits.append(f'reprojected onto {ref}'
+                    + (', registered' if meta.get('registered') else ''))
+    else:
+        bits.append('same-SCA, no resampling')
+    if meta.get('exp_label'):
+        bits.append(meta['exp_label'])
+    return '  |  '.join(bits)
+
+
+def _stack_pointing_lines(meta):
+    """roman-phot's RA/DEC/start, ecliptic/galactic and pitch/roll lines for
+    a --stack-dir: the V1 pointing of the reference exposure when the
+    headers carry it (as --gray), else the image centre from the WCS, marked
+    as such (no pitch/roll then). Start is the first → last member start."""
+    from roman_phot import _mosaic_title_lines
+    starts = sorted(str(m['start']).split('.')[0]
+                    for m in meta.get('members') or [] if m.get('start'))
+    if not starts and meta.get('start_time') not in (None, '', 'None'):
+        starts = [str(meta['start_time']).split('.')[0]]
+    start = None
+    if starts:
+        start = (starts[0] if starts[0] == starts[-1]
+                 else f'{starts[0]} → {starts[-1]}')
+    if meta.get('ra_v1') is not None and meta.get('dec_v1') is not None:
+        exp = SimpleNamespace(ra_v1=meta['ra_v1'], dec_v1=meta['dec_v1'],
+                              pa_v3=meta.get('pa_v3'),
+                              exposure_start_time=starts[0] if starts
+                              else None)
+        return _pointing_lines(exp, start=start)
+    centre = meta.get('centre')
+    if centre is None:
+        return _mosaic_title_lines(exp_start=start)
+    lines = _mosaic_title_lines(ra=centre[0], dec=centre[1], exp_start=start)
+    dec = f'DEC: {centre[1]:.3f}°'
+    lines[0] = lines[0].replace(dec, f'{dec} (image centre)', 1)
+    return lines
+
+
 def _stack_title(meta, *, sca=None):
-    """Grayscale/RGB title line for a --stack-dir source. No pointing lines
-    (ra/dec aren't in the stacked header), just the headline info."""
-    bits = [meta.get('exp_label') or 'stack']
-    if meta.get('visit_id'):
-        bits.append(f'visit {meta["visit_id"]}')
-    if meta.get('filter'):
-        bits.append(meta['filter'])
-    if meta.get('exptime') is not None:
-        bits.append(f'{meta["exptime"]:.1f}s')
-    if sca is not None:
-        bits.append(f'WFI{sca:02d}')
-    return '  '.join(bits)
+    """Grayscale title for a --stack-dir source, laid out like --gray's:
+    the exposure line (+ WFInn), the stack line, then the pointing lines."""
+    head = _stack_exposure_line(meta) + (f'  WFI{sca:02d}' if sca is not None
+                                         else '')
+    return '\n'.join([head, _stack_method_line(meta)]
+                     + _stack_pointing_lines(meta))
 
 
 def _stack_channel_desc(meta) -> str:
     """One-line channel description for an RGB title when the source is a
     --stack-dir."""
-    bits = []
-    if meta.get('visit_id'):
-        bits.append(f'visit {meta["visit_id"]}')
-    label = meta.get('exp_label')
-    if label:
-        bits.append(label)
-    if meta.get('filter'):
-        bits.append(meta['filter'])
-    if meta.get('exptime') is not None:
-        bits.append(f'{meta["exptime"]:.1f}s')
-    bits.append('(stack)')
-    return '  '.join(bits)
+    return _stack_exposure_line(meta) + '  (stack)'
 
 
 def run_gray_stack(stack_dir, *, sca=None, out_dir=None, config=None,
@@ -1892,7 +2082,7 @@ def _run_rgb_from_stacks(stack_dirs, args, *, png_bin):
             if ch in weights:
                 lines.append(f'{tag}: {sources_for_title[ch]}  '
                              f'weight {weights[ch]:.2f}')
-        return '\n'.join(lines)
+        return '\n'.join(lines + _stack_pointing_lines(stack_metas['blue']))
 
     if args.mosaic:
         # Align each SCA independently (blue pivot).
@@ -1939,7 +2129,8 @@ def _run_rgb_from_stacks(stack_dirs, args, *, png_bin):
                          fits_dir=out_dir if args.save_fits else None,
                          png_path=save_png, png_wcs=args.png_wcs,
                          png_bin=png_bin,
-                         title=save_png and _rgb_title_stack(limits))
+                         title=save_png and _rgb_title_stack(limits),
+                         fits_layout=args.fits_layout)
         if not args.no_ds9:
             _push_ds9(_run_ds9_mosaic, sca_layers, limits, ref_hdrs,
                       out_dir=out_dir,
@@ -2148,7 +2339,15 @@ def main():
                     help='(--mosaic only) Stitch each channel\'s 18 aligned '
                          'SCAs into one full-focal-plane image on a common '
                          'WCS and write it as plain uncompressed float32 '
-                         'FITS: stitched_{red,green,blue}.fits in --out-dir.')
+                         'FITS: stitched_{red,green,blue}.fits in --out-dir '
+                         '(see --fits-layout).')
+    ap.add_argument('--fits-layout', choices=('split', 'mef', 'both'),
+                    default='split',
+                    help='(--save-fits) split: one stitched_{channel}.fits '
+                         'per channel (default). mef: one stitched_rgb.fits '
+                         'with RED/GREEN/BLUE extensions on the shared WCS, '
+                         'which Pixel Clarity opens as an RGB composite. '
+                         'both: write both.')
     ap.add_argument('--no-ds9', action='store_true',
                     help='Skip the DS9 push entirely (both modes). Not '
                          'required just to get files: if DS9 is unavailable '
@@ -2314,6 +2513,7 @@ def main():
             png_wcs=args.png_wcs,
             png_bin=png_bin,
             png_dir=_png_dir(args.out_dir) if args.save_png else None,
+            fits_layout=args.fits_layout,
         )
         return
 
