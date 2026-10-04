@@ -22,6 +22,11 @@ per-detection table roman-catalog writes, this tool answers two questions:
 Positive change = brighter than the reference. Ice on the detector would
 show up as a growing loss in the filters where ice absorbs.
 
+An exposure whose zeropoint is far off the rest of its visit (on 1043 the
+first exposure of some visits is ~0.2 mag faint with a broader PSF) moves
+its epoch's mean. --max-zp-offset or --drop-exposures leave such exposures
+out of the trend; the repeatability tables always use every exposure.
+
 Outputs (PROGRAM/analysis/trend/, prefix = 5-digit program or --name):
 
     {prefix}_repeat_filters.csv    per filter: floor, faint pull scatter,
@@ -29,7 +34,9 @@ Outputs (PROGRAM/analysis/trend/, prefix = 5-digit program or --name):
     {prefix}_repeat_mag.csv        per filter and magnitude bin: observed and
                                    expected scatter of one detection
     {prefix}_repeat_visits.csv     per filter and visit (same stats per epoch)
-    {prefix}_repeat_exposures.csv  per exposure: zeropoint vs its visit
+    {prefix}_repeat_exposures.csv  per exposure: zeropoint vs its visit, plus the
+                                   median over SCAs of roman-phot's PSF width,
+                                   PSF flux scale and background
     {prefix}_trend.csv             per filter, epoch and region (sca 0 = all
                                    SCAs; cell -1 = whole SCA): median change
     {prefix}_repeat.png            scatter vs magnitude, one panel per filter
@@ -46,6 +53,7 @@ Usage
     roman-trend /data/phot/01043 --filter F158,F213 --cell 512
     roman-trend /data/phot/01043 --region 10:1024:2048:1024:2048   # SCA 10 box
     roman-trend /data/phot/01043 --ref-epoch "EP3 P2" --epoch-by pass
+    roman-trend /data/phot/01043 --max-zp-offset 20      # trend without outlier exposures
 
 The notebook notebooks/photometry_trending.ipynb drives the same functions
 interactively (pick filter, SCA, cell size and box).
@@ -203,6 +211,38 @@ def load_detections(path, *, filters=None, kinds=('point',), scas=None, exposure
     return df
 
 
+_SUMMARY_COLS = ('zp_ab', 'fwhm_psf', 'epsf_fwhm', 'epsf_ee50', 'epsf_ee80', 'psf_flux_scale',
+                 'bkg_level_mjysr', 'n_point')
+
+
+def exposure_summaries(det_path, labels, quiet=False):
+    """Per exposure and SCA: roman-phot's {exp_label}_summary.csv columns that
+    help explain a zeropoint offset (PSF width, PSF flux scale, background,
+    zeropoint). Empty when the exposure folders are not next to the catalog.
+    Warns when zp_ab differs between exposures of one filter and SCA: the
+    trend would then show the zeropoint change."""
+    import pandas as pd
+    prog = os.path.dirname(os.path.dirname(os.path.abspath(det_path)))
+    rows = []
+    for lab in labels:
+        p = os.path.join(prog, 'exposures', lab, f'{lab}_summary.csv')
+        if os.path.exists(p):
+            t = pd.read_csv(p, usecols=lambda c: c in ('sca',) + _SUMMARY_COLS)
+            rows.append(t.assign(exp_label=lab))
+    if not rows:
+        return pd.DataFrame(columns=['exp_label', 'sca'])
+    t = pd.concat(rows, ignore_index=True)
+    if 'zp_ab' in t and not quiet:
+        t['filter'] = t['exp_label'].str.extract(_LABEL_RE)['filter']
+        n = t.groupby(['filter', 'sca'])['zp_ab'].nunique()
+        if (n > 1).any():
+            _log('WARNING zp_ab differs between exposures for (filter, SCA) '
+                 f'{", ".join(f"{f.upper()}/{s}" for f, s in n[n > 1].index)}: the trend '
+                 f'includes that zeropoint change')
+        t = t.drop(columns='filter')
+    return t
+
+
 def epochs_table(df):
     """One row per epoch and filter: start time and exposure / visit counts."""
     g = df.groupby(['epoch_key', 'epoch', 'filter'])
@@ -335,6 +375,41 @@ def repeatability(df, *, floor_err=0.01, faint_err=(0.02, 0.2), zp_err=0.02, bin
             else pd.DataFrame(vrows),
             'mag': srt(pd.DataFrame(mrows), ['filter', 'mag']) if mrows else pd.DataFrame(mrows),
             'exposures': srt(ex, ['filter', 'epoch_key', 'exposure'])}
+
+
+def outlier_exposures(exposures, max_offset_mmag):
+    """exp_labels whose zeropoint is off its visit by more than max_offset_mmag.
+
+    Iterative per visit: drop the worst exposure, re-reference the others to
+    the mean of those left, repeat while one is still off and more than two
+    remain. One bad exposure in four drags the visit mean, so a single pass
+    would also flag the good ones.
+    """
+    bad = []
+    for _, g in exposures.groupby(['filter', 'visit_id']):
+        off = dict(zip(g['exp_label'], g['zp_offset_mmag']))
+        while len(off) > 2:
+            mean = np.mean(list(off.values()))
+            worst = max(off, key=lambda k: abs(off[k] - mean))
+            if abs(off[worst] - mean) <= max_offset_mmag:
+                break
+            bad.append(worst)
+            del off[worst]
+    return bad
+
+
+def drop_exposures(df, *, numbers=None, labels=None, quiet=False):
+    """df without the exposures numbered `numbers` (within each visit, e.g. [1])
+    or listed in `labels` (exp_label)."""
+    keep = np.ones(len(df), bool)
+    if numbers:
+        keep &= ~df['exposure'].isin([int(n) for n in numbers])
+    if labels:
+        keep &= ~df['exp_label'].isin(list(labels))
+    if not quiet and not keep.all():
+        gone = sorted(df.loc[~keep, 'exp_label'].unique())
+        _log(f'dropped {len(gone)} exposure(s) from the trend: {", ".join(gone)}')
+    return df[keep].reset_index(drop=True)
 
 
 def epoch_fluxes(df):
@@ -747,6 +822,12 @@ def build_parser():
                     help='Stars in the trend need an epoch-mean mag error below this')
     ap.add_argument('--floor-err', type=float, default=0.01,
                     help='Repeatability floor from stars with visit-mean mag error below this')
+    ap.add_argument('--drop-exposures', default=None, metavar='N,...',
+                    help='Leave these exposure numbers (within each visit) out of the trend, '
+                         'e.g. 1')
+    ap.add_argument('--max-zp-offset', type=float, default=None, metavar='MMAG',
+                    help='Leave out of the trend every exposure whose zeropoint is more than '
+                         'this off the rest of its visit (iterative)')
     ap.add_argument('--cell', type=int, default=None,
                     help='Also trend per superpixel cell of this many pixels (on the 4096 '
                          'grid; 128 = one readout channel) and map the last epoch')
@@ -794,6 +875,10 @@ def main(argv=None):
     if rep['offsets'].empty:
         _log('no star seen twice in one visit: no repeatability')
     else:
+        summ = exposure_summaries(det_path, rep['exposures']['exp_label'].unique())
+        if len(summ):
+            med = summ.drop(columns='sca').groupby('exp_label').median()
+            rep['exposures'] = rep['exposures'].join(med, on='exp_label')
         for k in ('filters', 'mag', 'visits', 'exposures'):
             rep[k].to_csv(out(f'repeat_{k}.csv'), index=False, float_format='%.4f')
             _log(f'wrote {out(f"repeat_{k}.csv")}')
@@ -805,6 +890,17 @@ def main(argv=None):
     if df['epoch_key'].nunique() < 2:
         _log('one epoch only: no trend')
         return 0
+    bad = []
+    if args.max_zp_offset is not None and zp_err is not None:
+        bad = outlier_exposures(rep['exposures'], args.max_zp_offset)
+    if bad or args.drop_exposures:
+        df = drop_exposures(df, labels=bad, numbers=args.drop_exposures.split(',')
+                            if args.drop_exposures else None)
+        rep2 = repeatability(df, floor_err=args.floor_err)
+        zp_err = epoch_zp_errors(rep2['exposures']) if not rep2['offsets'].empty else None
+        if zp_err is not None:
+            _log('repeatability of the exposures left:\n' + rep2['filters'].to_string(
+                index=False, float_format=lambda v: f'{v:.2f}'))
     ch = changes_vs_reference(epoch_fluxes(df), ref_epoch=args.ref_epoch,
                               max_err=args.max_mag_err)
     tr = trend(ch, cell=args.cell, region=args.region, min_n=args.min_stars, zp_errors=zp_err)
