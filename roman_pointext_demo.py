@@ -279,6 +279,51 @@ SPIKE_MAX_CONTRAST  = 5.0     # G2: a source whose centre is brighter than this 
                               #     there may be a real object a spike crosses: kept
                               #     extended, ext_flag 'on_spike' (1062: bare spike pieces
                               #     0.7-3.6; compact sources on a spike 10-190)
+# Fix H (2026-10-03, issue #62, program 1055 = M13 on WFI02, F146): crowded
+# regions such as globular clusters.
+# H1: the 128 px background mesh (median-filtered over 5 boxes) can't follow
+#     a cluster's unresolved light: on M13 it gave 0.9 MJy/sr where the core
+#     sits at 10-17, so the whole core (2.8 Mpx) was one segment above the
+#     detection threshold, too big to deblend, and came out as one artifact.
+#     Inside crowded islands, a second background on a CROWD_BOX mesh is
+#     subtracted as well. An island is a connected patch of boxes that are
+#     both bright (local background CROWD_EXCESS_NSIG x sky rms above the
+#     global fit) and dense (CROWD_MIN_PEAKS stars per box), covering at least
+#     CROWD_MIN_BOXES boxes. Bright-star halos are as bright but only dense
+#     near their spikes, and cover < 100 boxes each (1031, 1020: no island),
+#     so sparse fields are unchanged.
+# H2: the Gaussian width fitted to a star grows with its SNR (the error
+#     weights shift from the core to the wings as the star gets brighter;
+#     M13 F146: 1.40 px at SNR 10-30, 1.79 px at 300-1000). With more than
+#     PSF_MAX_STARS candidates the PSF stars are all very bright, so ordinary
+#     stars came out narrower than 'the PSF' and 45 % of them became
+#     'too_sharp' artifacts (LMC: 7-9 %). Then the reference width (and its
+#     scatter) is taken as a function of SNR, from all candidates in bins of
+#     PSF_TREND_BIN_STARS, and each source is compared at its own SNR.
+# H3: Fix B raises the halo threshold by the crowding level of the whole SCA
+#     (BS_CROWD_MIN_EXCESS). In a cluster core the neighbours keep every
+#     annulus above that, so halos ran to BS_R_MAX and ~28 000 core stars
+#     became bs_halo / bs_spike artifacts. The seeds (pixels above
+#     BS_PEAK_NSIGMA x sky rms) were worse: most of the core is above that,
+#     so 2600 stars' seeds merged into blobs, one of 2e5 px whose halo
+#     claimed every star within 280 px. Inside islands the crowding level is
+#     local: the same 90th-percentile excess, per box, averaged over
+#     CROWD_LEVEL_BOXES^2 boxes; it is added to the seed and peak thresholds
+#     too. A halo also ends BS_HALO_NSIGMA x the local confusion noise (the
+#     clipped rms of each box, 60-90 x the sky rms in the M13 core) above it,
+#     not BS_HALO_NSIGMA x the sky rms.
+CROWD_BOX           = 32      # H1: px; mesh of the local background
+CROWD_FILTER        = 3       # H1: median filter over that mesh (boxes)
+CROWD_EXCESS_NSIG   = 3.0     # H1: bright box: local background above this x sky rms
+CROWD_PEAK_NSIG     = 10.0    # H1: stars counted: peaks above this x bkg_rms (kernel-smoothed)
+CROWD_MIN_PEAKS     = 5.0     # H1: dense box: this many stars per box (mean over
+CROWD_DENSITY_BOXES = 4       #     CROWD_DENSITY_BOXES^2 boxes; M13 outskirts 5-10,
+                              #     core 20; 1031 bright-star cores up to ~10)
+CROWD_MIN_BOXES     = 250     # H1: an island covers at least this many boxes (0.26 Mpx;
+                              #     1031 bright-star patches: <= 100 each)
+CROWD_FEATHER_BOXES = 2       # H1: the local background fades in over this many boxes
+CROWD_LEVEL_BOXES   = 4       # H3: local crowding level averaged over this many boxes (128 px)
+PSF_TREND_BIN_STARS = 200     # H2: PSF candidates per SNR bin (>= 2 bins for a trend)
 
 # DQ bits that mark reference-file defects. These can carry SATURATED too,
 # but they are not stars.
@@ -492,11 +537,14 @@ def _make_synthetic_wfi_image(shape=(1024, 1024),
 
 # %%
 def build_masks_and_background(img, sat_dilate=None, flux_ceil_sigma=None,
-                               hot_pixels=False):
+                               hot_pixels=False, crowded=False):
     """Bad-pixel mask, iterative background and saturation mask.
 
     `hot_pixels=True` (Fix A) replaces the flux ceiling with
-    `hot_pixel_mask`. Defaults are the SAT_DILATE_PIX / FLUX_CEIL_SIGMA
+    `hot_pixel_mask`. `crowded=True` (Fix H1) also subtracts a local
+    background inside crowded islands (`crowded_islands`); 'crowd_info'
+    says what was found, 'crowd_level' is the local crowding level for
+    find_bright_stars (H3). Defaults are the SAT_DILATE_PIX / FLUX_CEIL_SIGMA
     module constants.
     """
     sat_dilate = SAT_DILATE_PIX if sat_dilate is None else sat_dilate
@@ -517,6 +565,11 @@ def build_masks_and_background(img, sat_dilate=None, flux_ceil_sigma=None,
         flux_ceil_sigma=np.inf if hot_pixels else flux_ceil_sigma,
     )
     full_bad = bad_mask | sat_mask
+    crowd_info = crowd_level = None
+    if crowded:
+        local, crowd_level, crowd_info = crowded_islands(data_sub, bkg_rms, rms_med, full_bad)
+        if local is not None:
+            data_sub = data_sub - local
     hot_mask = None
     if hot_pixels:
         hot_mask = hot_pixel_mask(data_sub, rms_med)
@@ -528,7 +581,119 @@ def build_masks_and_background(img, sat_dilate=None, flux_ceil_sigma=None,
         'hot_mask': hot_mask,
         'bkg_level_med': float(np.median(bkg_map)),
         'sat_info': sat_info,
+        'crowd_info': crowd_info, 'crowd_level': crowd_level,
     }
+
+
+def _mesh_to_pixels(mesh, shape, box):
+    """Bilinear upsampling of a (my, mx) mesh of box x box cells to `shape`
+    (cell centres at (i + 0.5) * box - 0.5), as two small matrix products."""
+    def weights(n_pix, n_mesh):
+        u = np.clip((np.arange(n_pix) + 0.5) / box - 0.5, 0, n_mesh - 1)
+        i0 = np.minimum(np.floor(u).astype(int), max(n_mesh - 2, 0))
+        f = u - i0
+        w = np.zeros((n_pix, n_mesh), np.float32)
+        w[np.arange(n_pix), i0] = 1 - f
+        if n_mesh > 1:
+            w[np.arange(n_pix), i0 + 1] += f
+        return w
+    m = np.asarray(mesh, np.float32)
+    return weights(shape[0], m.shape[0]) @ m @ weights(shape[1], m.shape[1]).T
+
+
+def crowded_islands(data_sub, bkg_rms, rms, bad):
+    """Fix H1: the local background inside crowded islands, or None.
+
+    A Background2D on a CROWD_BOX mesh of the (globally) background-
+    subtracted image follows the unresolved light of a cluster. A box is
+    crowded if that local background is CROWD_EXCESS_NSIG x `rms` above zero
+    and it holds CROWD_MIN_PEAKS stars (peaks of the kernel-smoothed,
+    locally subtracted image above CROWD_PEAK_NSIG x bkg_rms; mean over
+    CROWD_DENSITY_BOXES^2 boxes). Connected crowded patches of at least
+    CROWD_MIN_BOXES boxes (holes filled) are islands; the local background
+    is returned there, faded out over CROWD_FEATHER_BOXES boxes around each.
+
+    Returns (local, level, info): `level` = dict(level, noise, box) for
+    find_bright_stars (H3), meshes averaged over CROWD_LEVEL_BOXES^2 boxes:
+    the 90th percentile of each box of the locally subtracted image in
+    excess of pure noise (1.2816 x rms), times the island weight, and the
+    clipped rms of each box (the confusion noise; `rms` outside islands).
+    Both None without an island.
+    """
+    from photutils.background import Background2D, SExtractorBackground
+    from astropy.stats import SigmaClip
+    from astropy.convolution import Gaussian2DKernel
+    from astropy.stats import gaussian_fwhm_to_sigma
+    from scipy import ndimage as ndi
+    info = dict(crowd_frac=0.0, n_crowd_islands=0, crowd_peak_density=float('nan'),
+                crowd_excess_max=float('nan'))
+    box = CROWD_BOX
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        try:
+            fine = Background2D(data_sub, box_size=box, filter_size=CROWD_FILTER,
+                                sigma_clip=SigmaClip(sigma=3.0, maxiters=5),
+                                bkg_estimator=SExtractorBackground(), mask=bad,
+                                exclude_percentile=90)
+        except ValueError:
+            return None, None, info
+    fine_bkg = fine.background
+    excess = np.asarray(fine.background_mesh) / rms
+    info['crowd_excess_max'] = float(np.nanmax(excess))
+    if not np.any(excess > CROWD_EXCESS_NSIG):
+        return None, None, info
+    # Stars per box, counted on the image with the local background removed
+    # (otherwise a cluster core is one plateau with few separate peaks).
+    kernel = Gaussian2DKernel(FWHM_POINT_PIX * gaussian_fwhm_to_sigma)
+    kernel.normalize()
+    resid = data_sub - fine_bkg
+    conv = rp.convolve_separable(np.where(np.isfinite(resid), resid, 0.0), kernel, mask=bad)
+    peak = ((conv == ndi.maximum_filter(conv, size=3))
+            & (conv > CROWD_PEAK_NSIG * np.asarray(bkg_rms)) & ~bad)
+    del conv
+    yy, xx = np.nonzero(peak)
+    my, mx = excess.shape
+    counts = np.zeros((my, mx))
+    np.add.at(counts, (np.minimum(yy // box, my - 1), np.minimum(xx // box, mx - 1)), 1)
+    density = ndi.uniform_filter(counts, CROWD_DENSITY_BOXES, mode='nearest')
+    crowd = (excess > CROWD_EXCESS_NSIG) & (density >= CROWD_MIN_PEAKS)
+    lab, n = ndi.label(crowd)
+    if n == 0:
+        return None, None, info
+    sizes = ndi.sum(crowd, lab, np.arange(1, n + 1))
+    islands = np.isin(lab, 1 + np.flatnonzero(sizes >= CROWD_MIN_BOXES))
+    if not islands.any():
+        return None, None, info
+    islands = ndi.binary_fill_holes(islands)
+    f = CROWD_FEATHER_BOXES
+    w = ndi.uniform_filter(ndi.binary_dilation(islands, iterations=f).astype(float),
+                           2 * f + 1, mode='nearest')
+    w = np.maximum(w, islands)
+    weight = _mesh_to_pixels(w, data_sub.shape, box)
+    # H3: per-box 90th percentile (bad pixels left out), padded to the mesh.
+    ny, nx = data_sub.shape
+    pad = np.full((my * box, mx * box), np.nan, np.float32)
+    hh, ww = min(ny, my * box), min(nx, mx * box)
+    pad[:hh, :ww] = np.where(bad, np.nan, resid)[:hh, :ww]
+    del resid
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        p90 = np.nanpercentile(pad.reshape(my, box, mx, box).transpose(0, 2, 1, 3)
+                               .reshape(my, mx, -1), 90, axis=2)
+    del pad
+    p90 = ndi.uniform_filter(np.nan_to_num(p90, nan=0.0), CROWD_LEVEL_BOXES, mode='nearest')
+    level = np.maximum(p90 - 1.2816 * rms, 0.0) * w
+    noise = ndi.uniform_filter(np.nan_to_num(np.asarray(fine.background_rms_mesh), nan=rms),
+                               CROWD_LEVEL_BOXES, mode='nearest')
+    noise = rms + np.maximum(noise - rms, 0.0) * w
+    info.update(crowd_frac=float(np.mean(weight > 0.5)),
+                n_crowd_islands=int(ndi.label(islands)[1]),
+                crowd_peak_density=float(np.median(counts[islands])))
+    print(f"[crowded] {info['n_crowd_islands']} island(s), {info['crowd_frac']:.1%} of the "
+          f"SCA; median {info['crowd_peak_density']:.0f} stars per {box} px box; "
+          f"local background up to {info['crowd_excess_max']:.0f} x rms")
+    return (weight * np.nan_to_num(fine_bkg)).astype(np.float32), \
+        dict(level=level, noise=noise, box=box), info
 
 # %% [markdown]
 # ## Two-pass detection
@@ -983,7 +1148,7 @@ def _annulus_pctl_below(vals, rbin, R, pctl, thr, min_n=5):
     return below & (n >= min_n)
 
 
-def find_bright_stars(data_sub, dq, rms, hot_mask=None, adaptive=True):
+def find_bright_stars(data_sub, dq, rms, hot_mask=None, adaptive=True, crowd_level=None):
     """Fix B: bright stars and the reach of their halos.
 
     Seeds are DQ SATURATED pixels (not reference-file defects) or pixels
@@ -993,7 +1158,11 @@ def find_bright_stars(data_sub, dq, rms, hot_mask=None, adaptive=True):
     BS_HALO_PCTL percentile of each annulus drops below BS_HALO_NSIGMA x rms.
     `adaptive` (Fix E's companion; off reproduces 2026-09-26): add the
     crowding level to that threshold and require unsaturated seeds to show a
-    halo (BS_CROWD_MIN_EXCESS, BS_REQUIRE_HALO).
+    halo (BS_CROWD_MIN_EXCESS, BS_REQUIRE_HALO). `crowd_level` (Fix H3,
+    from crowded_islands): inside crowded islands the local crowding level
+    is added to the seed / peak thresholds, and a star's halo threshold is
+    the local level + BS_HALO_NSIGMA x the local confusion noise where that
+    is higher than the SCA's.
     """
     from scipy import ndimage as ndi
     cols = ('x', 'y', 'n_seed_pix', 'n_sat_pix', 'r_core', 'r_halo')
@@ -1005,7 +1174,10 @@ def find_bright_stars(data_sub, dq, rms, hot_mask=None, adaptive=True):
     notstar = (dq & DQ_DEFECT) > 0
     # Single-pixel events are never star seeds, masked for detection or not.
     notstar = notstar | (hot_pixel_mask(data_sub, rms) if hot_mask is None else hot_mask)
-    seed = (sat | (data_sub > BS_PEAK_NSIGMA * rms)) & ~notstar
+    thr = BS_PEAK_NSIGMA * rms
+    if crowd_level is not None:
+        thr = thr + _mesh_to_pixels(crowd_level['level'], data_sub.shape, crowd_level['box'])
+    seed = (sat | (data_sub > thr)) & ~notstar
     seed[:4, :] = seed[-4:, :] = seed[:, :4] = seed[:, -4:] = False
     lab, n = ndi.label(ndi.binary_dilation(seed))
     if n == 0:
@@ -1016,8 +1188,9 @@ def find_bright_stars(data_sub, dq, rms, hot_mask=None, adaptive=True):
     near = ndi.binary_dilation(lab > 0, iterations=2)
     lab2, n2 = ndi.label(near)
     ring = near & ~sat & ~notstar & np.isfinite(data_sub)
-    peak_near = ndi.maximum(np.where(ring, data_sub, -np.inf), lab2, np.arange(1, n2 + 1))
-    peak_ok = peak_near[ndi.maximum(lab2, lab, idx).astype(int) - 1] > BS_PEAK_NSIGMA * rms
+    # Peak above the threshold where it is: data_sub - thr is that excess.
+    peak_near = ndi.maximum(np.where(ring, data_sub - thr, -np.inf), lab2, np.arange(1, n2 + 1))
+    peak_ok = peak_near[ndi.maximum(lab2, lab, idx).astype(int) - 1] > 0
     cy, cx = np.array(ndi.center_of_mass(seed, lab, idx)).T
     finite = np.isfinite(data_sub)
     good = finite & ~notstar & ~sat
@@ -1029,20 +1202,30 @@ def find_bright_stars(data_sub, dq, rms, hot_mask=None, adaptive=True):
     # applied to seeds with enough saturated pixels to plausibly be a real
     # bright star (cosmic rays and hot pixels don't meet BS_RESCUE_MIN_SAT).
     R = int(BS_RESCUE_RADIUS)
-    thr = BS_PEAK_NSIGMA * rms
     for k in np.flatnonzero(~peak_ok & (nsat >= BS_RESCUE_MIN_SAT)):
         yi, xi = int(cy[k]), int(cx[k])
         i0, i1 = max(yi - R, 0), min(yi + R + 1, ny)
         j0, j1 = max(xi - R, 0), min(xi + R + 1, nx)
         win_ok = (~sat[i0:i1, j0:j1] & ~notstar[i0:i1, j0:j1]
                   & np.isfinite(data_sub[i0:i1, j0:j1]))
-        if win_ok.any() and np.nanmax(data_sub[i0:i1, j0:j1][win_ok]) > thr:
+        thr_w = thr[i0:i1, j0:j1][win_ok] if np.ndim(thr) else thr
+        if win_ok.any() and np.nanmax(data_sub[i0:i1, j0:j1][win_ok] - thr_w) > 0:
             peak_ok[k] = True
+    def halo_threshold(x0, y0):
+        if crowd_level is None:
+            return halo_thr
+        box = crowd_level['box']
+        i, j = (min(int(y0) // box, crowd_level['level'].shape[0] - 1),
+                min(int(x0) // box, crowd_level['level'].shape[1] - 1))
+        return max(halo_thr, BS_HALO_NSIGMA * float(crowd_level['noise'][i, j])
+                   + float(crowd_level['level'][i, j]))
+
     def halo_radius(x0, y0, r_core):
         # The halo radius is the first annulus outside the core whose profile
         # drops below threshold. Annulus r only uses pixels at radius r, so
         # search growing windows and stop at the first drop: same answer as
         # profiling out to BS_R_MAX, at a fraction of the cost for small halos.
+        thr_here = halo_threshold(x0, y0)
         for R in sorted({min(48, BS_R_MAX), min(128, BS_R_MAX), BS_R_MAX}):
             i0, i1 = int(max(y0 - R, 0)), int(min(y0 + R + 1, ny))
             j0, j1 = int(max(x0 - R, 0)), int(min(x0 + R + 1, nx))
@@ -1051,7 +1234,7 @@ def find_bright_stars(data_sub, dq, rms, hot_mask=None, adaptive=True):
             ok = finite[i0:i1, j0:j1] & ~sat[i0:i1, j0:j1] & (rr <= R)
             vals, rbin = data_sub[i0:i1, j0:j1][ok], rr[ok]
             below = np.flatnonzero((np.arange(R + 1) > r_core)
-                                   & _annulus_pctl_below(vals, rbin, R, BS_HALO_PCTL, halo_thr))
+                                   & _annulus_pctl_below(vals, rbin, R, BS_HALO_PCTL, thr_here))
             if len(below):
                 return float(below[0])
         return float(BS_R_MAX)
@@ -1474,9 +1657,20 @@ def stellar_locus(merged):
 
 
 def psf_star_sample(merged, locus=None):
-    """Fix D: (x, y) of clean PSF stars: pass-1 point, outside bright-star
-    zones, SNR >= PSF_SNR_MIN, no other detection within PSF_ISOLATION_PIX.
-    At most PSF_MAX_STARS, highest SNR first.
+    """Fix D: (x, y) of the PSF stars: `psf_star_candidates`, at most
+    PSF_MAX_STARS, highest SNR first."""
+    k = psf_star_candidates(merged, locus=locus)
+    if len(k) > PSF_MAX_STARS:
+        snr_all = np.asarray(merged['snr_est'], float)
+        k = np.sort(k[np.argsort(-snr_all[k], kind='stable')[:PSF_MAX_STARS]])
+    xy = _xy(merged)
+    return xy[k, 0], xy[k, 1]
+
+
+def psf_star_candidates(merged, locus=None):
+    """Fix D: row indices of the clean PSF stars: pass-1 point, outside
+    bright-star zones, SNR >= PSF_SNR_MIN, no other detection within
+    PSF_ISOLATION_PIX.
 
     With a Fix-E `locus`, the stars are the locus members instead (any
     class; 'bright_star' rows are usually the best-measured stars there are),
@@ -1509,10 +1703,7 @@ def psf_star_sample(merged, locus=None):
         # nearest *other* neighbour: skip the source itself when it is in nb
         dn = np.where(d2[:, 0] < 1e-6, d2[:, 1], d2[:, 0])
         sel[np.flatnonzero(sel)] = dn > PSF_ISOLATION_PIX
-    k = np.flatnonzero(sel)
-    if len(k) > PSF_MAX_STARS:
-        k = np.sort(k[np.argsort(-snr_all[k], kind='stable')[:PSF_MAX_STARS]])
-    return xy_all[k, 0], xy_all[k, 1]
+    return np.flatnonzero(sel)
 
 
 def measure_psf_fwhm(merged, data_sub, err, bad, locus=None, relax_chi2=False):
@@ -1540,6 +1731,57 @@ def measure_psf_fwhm(merged, data_sub, err, bad, locus=None, relax_chi2=False):
     return med, float(1.4826 * np.median(np.abs(fw[keep] - med))), int(keep.sum())
 
 
+def psf_width_trend(merged, data_sub, err, bad, locus=None, relax_chi2=False):
+    """Fix H2: the fitted PSF width as a function of SNR, or None.
+
+    Only when there are more PSF candidates than PSF_MAX_STARS (then the
+    Fix-D sample is the brightest stars only). Every candidate is fitted
+    with the batched fit classify_psf_relative applies to each source, the
+    fits are split by SNR into bins of PSF_TREND_BIN_STARS, and each bin
+    gives the 3-sigma clipped median width at its median log10(SNR), plus
+    the star-to-star scatter left after the fit errors (floor 0.02 px). The
+    chi2 cut is measure_psf_fwhm's, per bin: a Gaussian fits bright stars
+    worse.
+
+    Returns dict(log_snr, fwhm, scatter, n) with one entry per bin, or None
+    with fewer than two bins.
+    """
+    k = psf_star_candidates(merged, locus=locus)
+    if len(k) <= PSF_MAX_STARS:
+        return None
+    snr = np.asarray(merged['snr_est'], float)[k]
+    f = fit_psf_gaussian(data_sub, err, bad, *_xy(merged[k]).T)
+    with np.errstate(invalid='ignore'):
+        good = (f['ok'] & ~f['at_bound'] & (f['fwhm_err'] <= PSF_MAX_FIT_ERR)
+                & np.isfinite(f['chi2']) & (snr > 0))
+    nbins = int(good.sum()) // PSF_TREND_BIN_STARS
+    if nbins < 2:
+        return None
+    order = np.argsort(snr[good], kind='stable')
+    log_snr = np.log10(snr[good][order])
+    fw, fe, chi2 = (f[c][good][order] for c in ('fwhm', 'fwhm_err', 'chi2'))
+    nodes, n = [], 0
+    for b in np.array_split(np.arange(len(fw)), nbins):
+        chi2_max = max(25.0, 3.0 * float(np.median(chi2[b]))) if relax_chi2 else 25.0
+        b = b[chi2[b] < chi2_max]
+        if len(b) < PSF_MIN_STARS:
+            continue
+        n += len(b)
+        v = fw[b]
+        keep = np.ones(len(v), bool)
+        for _ in range(3):
+            med = np.median(v[keep])
+            keep = np.abs(v - med) <= 3 * max(1.4826 * np.median(np.abs(v[keep] - med)), 0.02)
+        med = float(np.median(v[keep]))
+        mad = 1.4826 * np.median(np.abs(v[keep] - med))
+        scatter = np.sqrt(max(mad ** 2 - float(np.median(fe[b][keep] ** 2)), 0.02 ** 2))
+        nodes.append((float(np.median(log_snr[b])), med, float(scatter)))
+    if len(nodes) < 2:
+        return None
+    ls, fwhm, sc = map(np.array, zip(*nodes))
+    return dict(log_snr=ls, fwhm=fwhm, scatter=sc, n=n)
+
+
 def top2_fraction(data_sub, x, y, r=3):
     """Fraction of the positive flux within r px held by the two brightest
     pixels: a sharpness measure that needs no PSF model and survives masked
@@ -1563,7 +1805,7 @@ def top2_fraction(data_sub, x, y, r=3):
 
 
 def classify_psf_relative(merged, data_sub, err, bad, fwhm_psf, scatter, locus=None,
-                          guards=False):
+                          guards=False, trend=None):
     """Fix D: classify each source by its own fitted width vs the PSF.
 
     Wider than the PSF by more than PSF_EXT_NSIGMA x (fit error (+) star
@@ -1581,6 +1823,10 @@ def classify_psf_relative(merged, data_sub, err, bad, fwhm_psf, scatter, locus=N
 
     `guards` (on whenever Fix E is, even without a locus): the width is only
     trusted with a clean core and no other detection inside the fit box.
+
+    `trend` (Fix H2, from psf_width_trend): compare each source with the PSF
+    width and scatter at its own SNR (linear in log10 SNR between the bins,
+    flat beyond them) instead of `fwhm_psf` / `scatter`.
     """
     m = merged.copy()
     n = len(m)
@@ -1609,7 +1855,13 @@ def classify_psf_relative(merged, data_sub, err, bad, fwhm_psf, scatter, locus=N
                 d2, _ = cKDTree(xy[real]).query(np.nan_to_num(xy[k], nan=-1e9), k=2)
                 dn = np.where(d2[:, 0] < 1e-6, d2[:, 1], d2[:, 0])
                 measured &= dn > PSF_FIT_HALF + 1.5
-        s_size = (f['fwhm'] - fwhm_psf) / np.hypot(f['fwhm_err'], scatter)
+        if trend is not None:
+            ls = np.log10(np.maximum(np.asarray(m['snr_est'], float)[k], 1.0))
+            ref = np.interp(ls, trend['log_snr'], trend['fwhm'])
+            ref_scatter = np.interp(ls, trend['log_snr'], trend['scatter'])
+        else:
+            ref, ref_scatter = fwhm_psf, scatter
+        s_size = (f['fwhm'] - ref) / np.hypot(f['fwhm_err'], ref_scatter)
         wide = measured & (s_size > PSF_EXT_NSIGMA)
         sharp = measured & ~wide & (-s_size > PSF_EXT_NSIGMA)
     m['fwhm_fit'][k[measured]] = f['fwhm'][measured]
@@ -1656,6 +1908,8 @@ def classify_psf_relative(merged, data_sub, err, bad, fwhm_psf, scatter, locus=N
     m['class'] = cls
     m['is_point'] = cls == 'point'
     m.meta['fwhm_psf'], m.meta['fwhm_psf_scatter'] = fwhm_psf, scatter
+    if trend is not None:
+        m.meta['fwhm_psf_trend'] = {k_: np.asarray(v).tolist() for k_, v in trend.items()}
     if locus is not None:
         m.meta['locus_conc'], m.meta['locus_conc_sigma'] = locus['conc'], locus['sigma']
         m.meta['n_locus_stars'] = locus['n']
@@ -2215,7 +2469,8 @@ def diagnose_misclassified(merged, snr_min=30.0, top=25):
 
 
 def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
-                        windowed=True, locus=True, screen=True, context=True, stage=None):
+                        windowed=True, locus=True, screen=True, context=True, crowded=False,
+                        stage=None):
     """Two-pass detection + classification, with Fixes B-E.
 
     Starts from the FWHM_POINT_PIX module value and restores it on return,
@@ -2224,7 +2479,8 @@ def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
     was measured. All off = the original detect/merge/morphology/
     classify sequence. `stage(name)` returns a timing context manager.
     `locus` (Fix E) needs `measure_fwhm`; `screen` (Fix F) needs `locus`;
-    `context` (Fix G) needs `screen`.
+    `context` (Fix G) needs `screen`. `crowded`: Fix H2 (needs `measure_fwhm`)
+    and H3 (bkgd['crowd_level'] from build_masks_and_background(crowded=True)).
 
     Returns dict(merged, segm_p, segm_e, n_p, n_e, stars, fwhm_psf,
     fwhm_psf_scatter, n_psf_stars, fwhm_iterations, fwhm_detect,
@@ -2245,7 +2501,8 @@ def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
         with stage('bright_stars'):
             stars = find_bright_stars(data_sub, dq, bkgd['rms_med'],
                                       hot_mask=bkgd.get('hot_mask'),
-                                      adaptive=locus and measure_fwhm)
+                                      adaptive=locus and measure_fwhm,
+                                      crowd_level=bkgd.get('crowd_level') if crowded else None)
 
     # --- D1 (diagnostic, read-only) ---
     if stars is not None:
@@ -2314,7 +2571,7 @@ def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
                n_psf_stars=0, fwhm_iterations=0, fwhm_detect=fwhm0,
                locus_conc=float('nan'), locus_conc_sigma=float('nan'),
                n_locus_stars=0, n_galaxy_seeds=0, n_shredded_rows=0,
-               ext_screen={}, win_big_locus=float('nan'))
+               ext_screen={}, win_big_locus=float('nan'), n_psf_trend_bins=0)
     try:
         merged = _classify(src_p, fwhm0, stars)
         if measure_fwhm:
@@ -2352,10 +2609,21 @@ def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
                 if loc is not None:
                     out.update(locus_conc=loc['conc'], locus_conc_sigma=loc['sigma'],
                                n_locus_stars=loc['n'])
+                trend = None
+                if crowded:
+                    with stage('psf_trend'):
+                        trend = psf_width_trend(merged, data_sub, err, bad, locus=loc,
+                                                relax_chi2=use_locus)
+                    if trend is not None:
+                        out['n_psf_trend_bins'] = len(trend['fwhm'])
+                        ls, fw = trend['log_snr'], trend['fwhm']
+                        print(f"[crowded] PSF width vs SNR from {trend['n']} stars in "
+                              f"{len(fw)} bins: {fw[0]:.2f} px at SNR {10 ** ls[0]:.0f} to "
+                              f"{fw[-1]:.2f} px at SNR {10 ** ls[-1]:.0f}")
                 with stage('psf_classify'):
                     merged = classify_psf_relative(merged, data_sub, err, bad,
                                                    meas[0], meas[1], locus=loc,
-                                                   guards=use_locus)
+                                                   guards=use_locus, trend=trend)
                 if use_locus:
                     with stage('consolidate'):
                         merged, out['n_shredded_rows'] = consolidate_shredded(

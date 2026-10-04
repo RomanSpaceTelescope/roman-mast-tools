@@ -427,6 +427,11 @@ DEFAULT_PHOT_PARAMS = dict(
     psf_phot=True,
     conc_ext_nsigma=3.0,           # E: extended if this many sigma below the stellar concentration
     psf_ext_nsigma=2.0,            # D/E: extended if this many sigma wider than the PSF
+    # H (roman_pointext_demo, Fix H notes): crowded fields such as globular
+    # clusters. A local background inside crowded islands, and the PSF width
+    # as a function of SNR when there are more PSF stars than the sample cap.
+    # Inert on sparse fields.
+    crowded=True,
 )
 
 
@@ -490,7 +495,7 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     apply_pam       = bool(phot_kwargs.get('apply_pam', False))
     fixes = {k: bool(phot_kwargs.get(k, d[k]))
              for k in ('hot_pixel_mask', 'bright_stars', 'windowed_size', 'measure_fwhm',
-                       'stellar_locus', 'ext_screen', 'ext_context')}
+                       'stellar_locus', 'ext_screen', 'ext_context', 'crowded')}
 
     diag = {'detector': detector, 'filter': filter_name}
 
@@ -530,8 +535,10 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     with _stage(timer, 'background'):
         bkgd = build_masks_and_background(
             img, sat_dilate=int(phot_kwargs.get('sat_dilate', d['sat_dilate'])),
-            hot_pixels=fixes['hot_pixel_mask'])
+            hot_pixels=fixes['hot_pixel_mask'], crowded=fixes['crowded'])
     diag['bkg_level'] = bkgd['bkg_level_med']
+    for k, v in (bkgd['crowd_info'] or {}).items():
+        diag[k] = v
     diag['bkg_rms_median'] = bkgd['rms_med']
     diag['n_hot_pixels_masked'] = bkgd['sat_info'].get('hot_pixels_masked', 0)
 
@@ -548,7 +555,7 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
             bkgd, err, dq, bright_stars=fixes['bright_stars'],
             measure_fwhm=fixes['measure_fwhm'], windowed=fixes['windowed_size'],
             locus=fixes['stellar_locus'], screen=fixes['ext_screen'],
-            context=fixes['ext_context'],
+            context=fixes['ext_context'], crowded=fixes['crowded'],
             stage=lambda name: _stage(timer, name))
         merged, segm_p, segm_e = res['merged'], res['segm_p'], res['segm_e']
         # STEP 0b diagnostics
@@ -559,7 +566,7 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
         diag['n_bright_stars'] = len(res['stars']) if res['stars'] is not None else 0
         for k in ('fwhm_psf', 'fwhm_psf_scatter', 'n_psf_stars', 'fwhm_iterations',
                   'fwhm_detect', 'locus_conc', 'locus_conc_sigma', 'n_locus_stars',
-                  'n_galaxy_seeds', 'n_shredded_rows', 'win_big_locus'):
+                  'n_galaxy_seeds', 'n_shredded_rows', 'win_big_locus', 'n_psf_trend_bins'):
             diag[k] = res[k]
         for k, v in res['ext_screen'].items():
             diag[f'n_ext_screen_{k}'] = int(v)
@@ -3279,6 +3286,10 @@ def build_summary(results, sca_maps_full_fit=None):
                 # Fix F: large-window stellar size locus and what the extended
                 # screen changed (roman_pointext_demo.screen_extended).
                 'win_big_locus': float(diag.get('win_big_locus', float('nan'))),
+                # Fix H: share of the SCA treated as a crowded island, and
+                # SNR bins of the PSF-width trend (0 = one width).
+                'crowd_frac': float(diag.get('crowd_frac', float('nan'))),
+                'n_psf_trend_bins': int(diag.get('n_psf_trend_bins', 0)),
                 **{f'n_ext_screen_{k}': int(diag.get(f'n_ext_screen_{k}', 0))
                    for k in _EXT_SCREEN_REASONS},
             })
@@ -4163,6 +4174,12 @@ def build_parser():
                          'diffraction spike, and do not flag spike-crossed sources or pieces '
                          'of a galaxy that has its own whole-segment row (ext_flag on_spike / '
                          'fragment, hidden from the zoo).')
+    ap.add_argument('--no-crowded', action='store_true',
+                    help='Fix H off: no local background in crowded islands (globular '
+                         'clusters: the core is then one undeblended segment) and one PSF '
+                         'width for all SNRs, even when the PSF stars are only the brightest '
+                         '(then ordinary stars come out too_sharp artifacts). Sparse fields '
+                         'are the same either way.')
     ap.add_argument('--no-psf-phot', action='store_true',
                     help='Measure point sources and bright stars with aperture photometry '
                          '(the pre-2026-09-29 fluxes) instead of the ePSF fit. Bright-star '
@@ -4386,6 +4403,7 @@ def phot_kwargs_from_args(args):
         psf_phot=not (args.no_psf_phot or args.no_epsf),
         conc_ext_nsigma=args.conc_ext_nsigma,
         psf_ext_nsigma=args.psf_ext_nsigma,
+        crowded=not (args.no_crowded or args.legacy_classify),
     )
 
 
