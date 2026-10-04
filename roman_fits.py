@@ -130,6 +130,54 @@ def _write_hdulist(hdul: fits.HDUList, path: str, *, overwrite: bool = True) -> 
         f.write(buf.getbuffer())
 
 
+class SequentialFitsWriter:
+    """Write a multi-extension FITS file one image HDU at a time, front to back.
+
+    For files too big for `_write_hdulist`'s in-memory buffer (three ~0.8 GB
+    stitched channels): headers and data go out through plain ``write`` calls
+    on one file object, in row blocks, with no seeks and no dup'd descriptors,
+    so it is safe on Mountpoint-S3 mounts and holds only one channel in RAM.
+
+        with SequentialFitsWriter(path, primary_cards) as w:
+            w.add_image(array, header)
+    """
+
+    _BLOCK = 2880
+
+    def __init__(self, path: str, primary_cards: Optional[dict] = None, *, overwrite: bool = True):
+        if os.path.exists(path):
+            if not overwrite:
+                raise FileExistsError(f"{path} exists (overwrite=False)")
+            os.remove(path)
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self.path = path
+        self._f = open(path, 'wb')
+        primary = fits.PrimaryHDU()
+        for key, val in (primary_cards or {}).items():
+            primary.header[key] = val
+        self._f.write(primary.header.tostring().encode('ascii'))
+
+    def add_image(self, data, header: fits.Header, *, rows_per_write: int = 2048) -> None:
+        data = np.asarray(data, dtype=np.float32)
+        hdr = fits.ImageHDU(data=data, header=header).header  # fills XTENSION/BITPIX/NAXISn
+        self._f.write(hdr.tostring().encode('ascii'))
+        for r0 in range(0, data.shape[0], rows_per_write):
+            self._f.write(data[r0:r0 + rows_per_write].astype('>f4').tobytes())
+        pad = -data.nbytes % self._BLOCK
+        if pad:
+            self._f.write(b'\0' * pad)
+
+    def close(self) -> None:
+        if not self._f.closed:
+            self._f.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
 # DQ bit flags sourced from roman_datamodels.dqflags.pixel — populated lazily
 # so import-time failure in the flags module (rare) doesn't break the rest
 # of roman_fits.
@@ -1670,6 +1718,15 @@ def _sca_header_from_sip(dm, exposure: Exposure, scanum: int, sip_hdr,
     hdr['VISITID'] = (exposure.visit_id, 'Roman visit ID')
     hdr['EXPNUM']  = (exposure.exposure, 'Exposure number within visit')
     hdr['SCANUM']  = (scanum, 'SCA number (1-18)')
+    # V1 pointing from MAST, so tools reading the FITS later (roman-color
+    # --stack-dir titles) can show the same RA/DEC and pitch/roll as the
+    # streamed products.
+    for key, val, comment in (
+            ('RA_V1', getattr(exposure, 'ra_v1', None), 'V1 (telescope) axis RA [deg]'),
+            ('DEC_V1', getattr(exposure, 'dec_v1', None), 'V1 (telescope) axis Dec [deg]'),
+            ('PA_V3', getattr(exposure, 'pa_v3', None), 'V3 position angle E of N [deg]')):
+        if val is not None and np.isfinite(float(val)):
+            hdr[key] = (float(val), comment)
 
     for src, dest, comment in _META_KEYWORDS:
         try:
@@ -1702,6 +1759,7 @@ def to_fits_files(
     compress: bool = False,
     sip_degree: int = 4,
     overwrite: bool = True,
+    extra_header=None,
 ) -> str:
     """Write each streamed SCA to its own FITS file, one per SCA.
 
@@ -1722,6 +1780,8 @@ def to_fits_files(
         SIP polynomial degree for the gwcs → FITS approximation. Default 4.
     overwrite : bool
         If True, overwrite existing files. Default True.
+    extra_header : list of (keyword, value, comment), optional
+        Cards added to every SCA header (the --stack member list).
 
     Returns
     -------
@@ -1745,6 +1805,8 @@ def to_fits_files(
         dm = _open_dm(af)
         data = np.asarray(dm.data[...]).astype(np.float32)
         hdr = _build_sca_header(dm, exposure, scanum, sip_degree)
+        for key, val, comment in extra_header or ():
+            hdr[key] = (val, comment)
 
         if compress:
             comp = fits.CompImageHDU(
@@ -3387,11 +3449,19 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
             )
             try:
                 if args.to == 'fits':
+                    # Same member cards as a reprojected stack, so
+                    # readers (roman-color titles) know what went in.
+                    members = [('NCOMBINE', len(exps), 'Exposures in the stack'),
+                               ('STKMETH', 'same-sca', 'roman-fits --stack method'),
+                               ('STKWGHT', args.stack_weight, 'Stack weighting')]
+                    members += [(f'STK{j:03d}', f'{e.visit_id}_{e.exposure:04d}', '')
+                                for j, e in enumerate(exps[:999], start=1)]
                     to_fits_files(
                         stacked, first,
                         out_dir=exp_dir,
                         compress=args.compress,
                         sip_degree=args.sip_degree,
+                        extra_header=members,
                     )
                 else:  # ds9 (only reachable when len(groups) == 1)
                     to_ds9(
