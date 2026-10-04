@@ -333,8 +333,24 @@ roman-mosaic --program 1084 --filter F158 --near 264.35 73.18 --radius 4 --north
 Per group (`<out-dir>/<label>/`, default `<output_root>/<program>/mosaics/`):
 `tiles/*.fits` (full resolution, SCI + ERR + NEXP, 4096 px), `<label>_binN.fits`
 (whole mosaic, block-averaged), `<label>_binN.png` (quick look with N/E compass),
-`<label>_nexp_binN.png` (exposures per pixel), `mosaic_members.csv` and
-`mosaic_inputs.csv` (one row per input SCA: sky level, weight, registration).
+`<label>_nexp_binN.png` (exposures per pixel), `mosaic_members.csv`,
+`mosaic_inputs.csv` (one row per input SCA: sky level, weight, registration)
+and `mosaic_footprint.csv` (the first exposure's SCA outlines on the grid).
+
+Re-render the PNG later from the tiles on disk, with other display settings,
+without streaming anything (`--stretch asinh|sqrt|log|linear`, `--lo-sigma`,
+`--hi-pct`, `--hi-sigma`, or `--lo` / `--hi` in MJy/sr; the same flags set the
+PNG of a new mosaic). The new PNG goes next to the old one, named after the
+settings (`<label>_bin8_sqrt_hi99.9p.png`):
+
+```bash
+roman-mosaic --from-tiles <out-dir>/<label> --stretch sqrt --hi-pct 99.9 --bin 8
+roman-mosaic --from-tiles <out-dir>/<label> --near 264.35 73.18 --radius 2   # full-res crop
+roman-mosaic --from-tiles <out-dir>/<label> --clip-to-scas   # first exposure's SCAs only
+```
+
+`roman-color` reads the same folders (`--mosaic-dir` for grayscale,
+`--blue-mosaic/--green-mosaic/--red-mosaic` for RGB), see below.
 
 - The grid is native 0.11"/px, aligned with the first exposure's detectors
   (`--north-up` for north up; it costs up to 2x the resampling memory).
@@ -954,6 +970,17 @@ roman-color --mosaic --program 1047 --pass 1 --from-cache --save-png \
     --blue  filter=F087,exposure=2 \
     --green filter=F129,exposure=2 \
     --red   filter=F184,exposure=2
+
+# From roman-mosaic folders (no MAST, PNG only). Grayscale with the --gray
+# stretch flags, or RGB with one mosaic per channel: green and red are
+# resampled onto the blue mosaic's grid (WCS, then a cross-correlation
+# shift). Whole mosaic binned to < 8192 px by default; --sca N = the blue
+# mosaic's first-exposure SCA N at full resolution, gap-filled; with
+# --clip-to-scas only the first exposure's SCA outlines are kept.
+roman-color --mosaic-dir mosaics/prog01043_filter_F062_dither01_n12 --gray-stretch sqrt
+roman-color --blue-mosaic  mosaics/prog01043_filter_F062_dither01_n12 \
+            --green-mosaic mosaics/prog01043_filter_F129_dither01_n12 \
+            --red-mosaic   mosaics/prog01043_filter_F213_dither01_n12 --sca 7
 ```
 
 ### What it does, step by step
