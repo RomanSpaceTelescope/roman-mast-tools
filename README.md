@@ -776,6 +776,44 @@ Colors use every filter's mag error < `--max-mag-err` (0.2, SNR 5). Magnitudes
 are only as good as the zeropoints `roman-phot` used; with its fallback
 `zp_ab = 27.5` the Gaia offset shows how far off they are.
 
+## `roman-trend` — Photometry Trends Over Epochs
+
+For programs that revisit one field (the 1043 ice monitor: every pass has one
+visit per filter, four exposures back to back, same pointing and roll). It
+reads the `roman-catalog` detections table (no MAST) and answers two questions:
+how well do back-to-back exposures repeat, and how does each filter's flux
+change from epoch to epoch, for the whole field, per SCA and per detector region.
+`notebooks/photometry_trending.ipynb` does the same interactively.
+
+```bash
+roman-catalog /data/phot/01043 --execution-plan 3      # input: {prefix}_detections.csv
+roman-trend /data/phot/01043                            # -> 01043/analysis/trend/
+roman-trend /data/phot/01043 --filter F158,F213 --cell 512      # + per-cell trends and maps
+roman-trend /data/phot/01043 --region 10:1024:2048:1024:2048    # one box on SCA 10
+roman-trend /data/phot/01043 --ref-epoch "EP3 P2"               # change vs another epoch
+```
+
+| File | What it shows |
+| --- | --- |
+| `{prefix}_repeat.png` | Each star detection minus the star's mean in that visit (scaled to one detection), observed and expected ±1σ vs magnitude, per filter |
+| `{prefix}_repeat_filters.csv` | Per filter: floor (scatter of one detection, bright unsaturated stars) and its expected value, faint-star pull scatter (1 = errors right), scatter of the exposure zeropoints about their visit |
+| `{prefix}_repeat_mag.csv` | The same scatter per filter and 0.5 mag bin |
+| `{prefix}_repeat_visits.csv` | The same statistics per filter and visit (does repeatability change over time?) |
+| `{prefix}_repeat_exposures.csv`, `{prefix}_repeat_exposures.png` | Each exposure's zeropoint vs its visit (median of its stars with error < 20 mmag), by exposure number |
+| `{prefix}_trend.csv`, `{prefix}_trend.png` | Median flux change of stars vs the reference epoch (default the first), per filter and epoch: whole field (`sca` 0), per SCA, per cell (`cell_x`, `cell_y` with `--cell`) |
+| `{prefix}_trend_cells_{filter}.png` | Focal-plane map of each cell's change at the last epoch minus the whole field's (needs `--cell`) |
+
+An epoch is a pass of the execution plan by default (`--epoch-by visit|day`
+for other programs). Changes are in % of flux, positive = brighter, so ice
+shows up as a growing negative %. Trend errors combine the stars' scatter with
+the epoch's zeropoint error from its exposure-to-exposure scatter (that part does
+not average down with more stars). Only point sources are used by default
+(`--kinds point,bright_star` adds the saturated stars' ePSF fluxes). Cells follow
+the 4096-pixel detector grid, so 128 is one readout channel; small cells hold
+few stars (`--min-stars`, 10). The trend is only as stable as the zeropoints
+`roman-phot` used: keep them the same for all epochs (don't mix CRDS and the
+27.5 fallback).
+
 ## `roman-sky` — Where Every Program Points on the Sky
 
 Walks every program folder in a `roman-phot` output root and puts all of them on
@@ -1554,6 +1592,7 @@ roman_view_sca.py   ← interactive single-SCA viewer + background/photometry
 roman_phot.py       ← batch photometry across all 18 SCAs + focal-plane mosaics
 roman_catalog.py    ← per-program catalog: cross-match roman_phot outputs + Gaia names
 roman_catalog_plots.py ← diagnostic plots of that catalog (Hess, color-color, depth, ...)
+roman_trend.py      ← repeatability and epoch-to-epoch trends from the catalog's detections
 ```
 
 **Telemetry pipeline**
