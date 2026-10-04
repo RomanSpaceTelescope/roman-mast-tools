@@ -148,6 +148,7 @@ class Drizzle:
                 mode='w+', dtype=dtype, shape=shape)
 
         self._mm = mm
+        self._scratch = scratch
 
         self.sum_wa = mm('sum_wa', np.float32)
         self.sum_wad = mm('sum_wad', np.float32)
@@ -322,13 +323,13 @@ class Drizzle:
 
     def write(self, path: str, header: fits.Header, *, compress=False,
               overwrite=True, extra=()) -> dict:
-        from roman_fits import _write_hdulist
+        import shutil
 
         x0, x1, y0, y1 = self.box
         # In row blocks onto scratch memmaps: a whole SCA at x2 is 67 Mpx,
         # and five full-size arrays at once would not fit in a few GB.
         sci, err = self._mm('sci', np.float32), self._mm('err', np.float32)
-        dq = self._mm('dq', np.uint32)
+        dq = self._mm('dq', np.uint8)
         wht = self.sum_wa
         for j in range(0, self.ny, 512):
             w = np.asarray(wht[j:j + 512])
@@ -362,7 +363,7 @@ class Drizzle:
                 fits.PrimaryHDU(),
                 fits.CompImageHDU(data=sci, header=hdr, **kw),
                 fits.CompImageHDU(data=err, name='ERR', **kw),
-                fits.CompImageHDU(data=dq.astype(np.int32), name='DQ'),
+                fits.CompImageHDU(data=dq, name='DQ'),
                 fits.CompImageHDU(data=nexp, name='NEXP'),
                 fits.CompImageHDU(data=wht, name='WHT', **kw),
             ])
@@ -374,7 +375,19 @@ class Drizzle:
                 fits.ImageHDU(data=nexp, name='NEXP'),
                 fits.ImageHDU(data=wht, name='WHT'),
             ])
-        _write_hdulist(hdul, path, overwrite=overwrite)
+        # Not roman_fits._write_hdulist: it serialises the file in RAM
+        # (1.2 GB for a whole SCA at x2). astropy streams from the memmaps
+        # into scratch; the copy is still one sequential open/write/close,
+        # which is what S3-mounted output dirs need.
+        if os.path.exists(path) and not overwrite:
+            raise FileExistsError(f"{path} exists (overwrite=False)")
+        tmp = os.path.join(self._scratch, f'drz{self.out.sca:02d}_out.fits')
+        hdul.writeto(tmp, overwrite=True)
+        hdul.close()
+        if os.path.exists(path):
+            os.remove(path)
+        shutil.copyfile(tmp, path)
+        os.remove(tmp)
         _log(f"  SCA {self.out.sca:02d}: wrote {path}  ({self.nx}x{self.ny}, "
              f"x{self.s}, pixfrac {self.pixfrac:g}; phase cells "
              f"{info['phase_cells']}/{self.s * self.s}, holes "

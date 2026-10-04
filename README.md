@@ -333,7 +333,8 @@ each exposure's pixels fall inside a native pixel) and `sca_NN_phases.png`.
 Check the phase plot first: N × N cells should all be hit, otherwise the
 fine grid only interpolates. `--stack-pixfrac` (default 0.7) shrinks the
 input pixels; lower is sharper but noisier. `--stack-box` keeps memory and
-scratch small (the whole SCA at N = 2 is 8176 px square, ~1 GB of scratch).
+scratch small (the whole SCA at N = 2 is 8176 px square, a 1 GB FITS file, ~6 GB of
+scratch in TMPDIR, ~20 s per exposure).
 
 ---
 

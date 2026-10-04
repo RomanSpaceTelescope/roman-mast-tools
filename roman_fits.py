@@ -3261,8 +3261,8 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
                    help='--stack-oversample: drizzle only this box of the '
                         'reference SCA (pixels, end-exclusive), e.g. '
                         '1532 2556 1532 2556 for the central 1024 px. The '
-                        'whole SCA at N=2 is 8176 px square (~1 GB of '
-                        'scratch per SCA).')
+                        'whole SCA at N=2 is 8176 px square (a 1 GB FITS '
+                        'file and ~6 GB of scratch per SCA).')
     p.add_argument('--dither-radius', type=float, default=600.0,
                    metavar='ARCSEC',
                    help='--group-by dither: largest boresight offset from a '
