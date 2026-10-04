@@ -23,7 +23,7 @@ adds back the reference frame's, so slow background changes don't flicker.
 Products in <out>/<label>/:
 
     <label>_cube.fits     frames (time, y, x) + MEDIAN frame + FRAMES table;
-                          `ds9 -cube` plays it
+                          `ds9 -cube` plays it (NaN where no data)
     <label>_frames.csv    one row per frame: time, visit, sky, registration
     <label>.gif           the movie (frames resized to --gif-width)
     <label>_diff.gif      each frame minus the median frame (variables,
@@ -32,7 +32,9 @@ Products in <out>/<label>/:
     <label>.html          player: play/pause, slider, arrow keys, speed,
                           direct/difference toggle; reads frames/*.png
     frames/, frames_diff/ one annotated PNG per frame (time, Δt, visit,
-                          exposure, compass, scale bar, timeline)
+                          exposure, compass, scale bar, timeline); small
+                          NaN holes such as saturated star cores are filled
+                          from their neighbours for display only
 
 ``--combine visit`` (or ``observation``) turns each visit into one frame,
 the median of its registered exposures: fewer, cleaner frames.
@@ -283,8 +285,13 @@ def _register(ref: np.ndarray, img: np.ndarray, region: _Region,
     info = dict(registered=False, n_tiles=len(pts), dx_fit=np.nan,
                 dy_fit=np.nan, dx_post=np.nan, dy_post=np.nan, note='')
     if not pts:
-        info['note'] = 'nothing to register on; WCS only'
-        return img, info
+        # Box only partly covered (a large dither): one shift from the
+        # largest square of common coverage instead of half-empty tiles.
+        one = _measure_shift(ref, img, min_size=min(128, side))
+        if one is None:
+            info['note'] = 'nothing to register on; WCS only'
+            return img, info
+        pts = [(region.nx / 2.0, region.ny / 2.0, one[0], one[1])]
     pts = [(x + region.x0, y + region.y0, dx, dy) for x, y, dx, dy in pts]
     sh, n, _ = _fit_shift(pts)
     d = sh(region.x0 + region.nx / 2.0, region.y0 + region.ny / 2.0)
@@ -612,6 +619,7 @@ class FrameRenderer:
 
     def _gray(self, img):
         from roman_color import _asinh_scale
+        img = fill_holes(img)
         g = (255 * _asinh_scale(img, self.lo, self.hi, self.stretch)
              + 0.5).astype(np.uint8)
         g[~np.isfinite(img)] = _BG
@@ -664,10 +672,27 @@ class FrameRenderer:
         return im
 
 
+def fill_holes(img, size=5, min_frac=0.2):
+    """Display only: NaN pixels with enough finite neighbours take the
+    mean of the finite pixels in a `size` box. Saturated star cores
+    (DO_NOT_USE) and single bad pixels would otherwise show as black dots;
+    big gaps (off the SCA, the guide-window box) stay empty but for a
+    2-px rim."""
+    from scipy.ndimage import uniform_filter
+    bad = ~np.isfinite(img)
+    if not bad.any():
+        return img
+    ok = (~bad).astype(np.float32)
+    s = uniform_filter(np.where(bad, 0.0, img).astype(np.float32), size)
+    n = uniform_filter(ok, size)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        return np.where(bad & (n >= min_frac), s / n, img).astype(np.float32)
+
+
 def _frame_lines(row, k, n, t_h, prefix=''):
     when = str(row.get('start_utc', ''))[:19].replace('T', ' ')
     exp = row.get('exposure', '')
-    what = (f"visit {row['visit_id']} exp {exp}" if 'n_combined' not in row
+    what = (f"visit {row['visit_id']} exp {exp}" if not row.get('n_combined')
             else f"visit {row['visit_id']} ({row['n_combined']} exp)")
     return f"{prefix}{when} UTC  (+{t_h:.2f} h)   {what}   frame {k + 1}/{n}"
 
