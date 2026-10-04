@@ -316,6 +316,39 @@ aperture photometry.
 
 ---
 
+## `roman-mosaic` — Gap-Filled Sky Mosaics Straight from MAST
+
+`roman-fits --stack` keeps products on detector footprints, so the chip gaps stay
+empty. `roman-mosaic` resamples every selected exposure onto **one** sky grid per
+group, so gap-filling dithers fill the gaps, and writes products for looking at
+the sky. Groups use the same `--group-by` fields as roman-fits (default `dither`:
+same program + filter, boresights within 10').
+
+```bash
+roman-mosaic --program 1084 --filter F158 --list           # groups + members, nothing streamed
+roman-mosaic --program 1084 --filter F158                  # one mosaic per dither group
+roman-mosaic --program 1084 --filter F158 --near 264.35 73.18 --radius 4 --north-up
+```
+
+Per group (`<out-dir>/<label>/`, default `<output_root>/<program>/mosaics/`):
+`tiles/*.fits` (full resolution, SCI + ERR + NEXP, 4096 px), `<label>_binN.fits`
+(whole mosaic, block-averaged), `<label>_binN.png` (quick look with N/E compass),
+`<label>_nexp_binN.png` (exposures per pixel), `mosaic_members.csv` and
+`mosaic_inputs.csv` (one row per input SCA: sky level, weight, registration).
+
+- The grid is native 0.11"/px, aligned with the first exposure's detectors
+  (`--north-up` for north up; it costs up to 2x the resampling memory).
+- Data are in MJy/sr (each SCA's PHOTMJSR). `--sky match` (default) sets every
+  input SCA's sky to the group median so detector outlines don't show.
+- Each input SCA is registered against what is already on the grid (affine
+  fit in 1024-px tiles); inputs still > 0.5 px off are left out.
+- Peak RAM (~1.5-2.5 GB) does not grow with the number of exposures: the sums
+  live in memmaps in TMPDIR (18 bytes per grid pixel, ~9 GB for a full field
+  with 3' dithers; `--scratch-dir` to move them). Streaming dominates the run
+  time: about 10 s per SCA file with 3 workers.
+
+---
+
 ## `roman-view-sca` — Stream and Visualize a Single SCA
 
 Thin wrapper around `roman_mast` + `roman_fits` for interactive single-SCA
@@ -544,6 +577,8 @@ All outputs land in `{visit_id}_{exposure_num}/`:
 | `sca{NN}.png` | with MAST mode + `--bkg`/`--phot` | Per-SCA image with sources overlaid |
 | `zodi_mosaic.png` | with `--bkg-mosaic`, unless `--no-zodi` | Predicted zodiacal light (MJy/sr) across the focal plane |
 | `bkg_over_zodi_mosaic.png` | with `--bkg-mosaic`, unless `--no-zodi` | Measured background ÷ predicted zodi |
+| `rbt_mosaic.png` | with `--bkg-mosaic`, unless `--no-rbt` | Predicted total sky from the STScI Roman Background Tool (MJy/sr) |
+| `bkg_over_rbt_mosaic.png` | with `--bkg-mosaic`, unless `--no-rbt` | Measured background ÷ rbt predicted sky |
 
 ### Predicted zodiacal light (`roman-zodi`)
 
@@ -575,6 +610,45 @@ Stand-alone, for any pointing and time:
 roman-zodi --ra 268.0 --dec 65.5 --time 2026-09-20T12:00:00          # every filter
 roman-zodi --filter F158 --csv pointings.csv                           # columns ra, dec, time
 ```
+
+### Predicted total sky (`roman-rbt`)
+
+`roman-phot` also predicts the whole sky background with the STScI Roman
+Background Tool
+([rbt.py](https://github.com/spacetelescope/roman_notebooks/blob/main/notebooks/background_visualization_tool/rbt.py)),
+on the same superpixel grid. rbt reads a precomputed cache hosted at STScI
+(one file per 0.46° HEALPix pixel, every day of the year) and adds three parts:
+
+| Part | What it means |
+| --- | --- |
+| zodi | zodiacal light on that calendar day (Jan 1 = day 0) |
+| ism | in-field galactic light (diffuse starlight scattered by dust) |
+| thermal | Roman's own thermal emission (fixed spectrum, R. Ryan 2020); dominates F213 |
+
+A NIRCam-based correction scales the model down below 1.67 µm (0.66× at
+0.7 µm), as rbt does. `roman_rbt.py` re-implements rbt's data path (no
+healpy needed) and matches rbt's spectra to machine precision; it adds band
+averaging (same bands and weights as `roman-zodi`) and linear interpolation
+between HEALPix pixel centres.
+
+- `summary.csv` gains `rbt_mjysr` (total), `rbt_zodi_mjysr`, `rbt_ism_mjysr`,
+  `rbt_thermal_mjysr` and `bkg_over_rbt` per SCA.
+- `metadata.csv` gains `rbt_exp_mjysr`, `rbt_{zodi,ism,thermal}_exp_mjysr`,
+  `bkg_over_rbt_exp`, `rbt_model` and `rbt_day`.
+- `mosaic_data.npz` stores the total maps as `rbt_NN`.
+
+The first use of a sky pixel downloads ~0.6 MB (about 10–20 files per
+exposure); files are kept in `$ROMAN_RBT_CACHE` (default
+`~/.cache/roman-mast-tools/rbt`). `--no-rbt` skips it.
+
+```bash
+roman-rbt --ra 268.0 --dec 65.5 --time 2026-09-20T12:00:00           # every filter
+roman-rbt --filter F158 --csv pointings.csv                            # columns ra, dec, time
+```
+
+`plot_wfi_background.py` adds a row of measured / rbt vs pitch and roll under
+the zodipy row; `plot_bkg_vs_zodi.py --model rbt` and `plot_filter_summary.py`
+show it too.
 
 ### Photometry parameters
 
@@ -685,6 +759,37 @@ roman-catalog-plots /data/phot/01062/catalog/01062_catalog.csv --out-dir plots -
 Colors use every filter's mag error < `--max-mag-err` (0.2, SNR 5). Magnitudes
 are only as good as the zeropoints `roman-phot` used; with its fallback
 `zp_ab = 27.5` the Gaia offset shows how far off they are.
+
+## `roman-sky` — Where Every Program Points on the Sky
+
+Walks every program folder in a `roman-phot` output root and puts all of them on
+one all-sky map, in equatorial, galactic and ecliptic coordinates. The galactic
+plane (with |b| = 10° lines), the ecliptic and the edges of the Roman continuous
+viewing zones (|ecliptic latitude| = 54°) are always drawn. It reads only the
+CSVs `roman-phot` already wrote (no MAST) and takes seconds.
+
+```bash
+roman-sky /data/phot                          # -> /data/phot/analysis/sky/
+roman-sky /data/phot --programs 1043,1062     # only some programs
+roman-sky /data/phot --bin-deg 5              # coarser fields
+roman-sky /data/phot --positions v1           # skip the source tables (faster, less exact)
+```
+
+Each program's exposures are grouped into fields: an exposure joins the field
+whose first exposure is within `--bin-deg` (2°). Each field is one marker. A
+program is a color plus a marker shape (8 colors × 9 shapes), and marker area
+grows with the number of exposures. Positions come from each exposure's source
+table: field centre = median source position, RA/Dec range = min/max of the
+sources. Exposures without one fall back to the V1 pointing in
+`*_metadata.csv`, which is about 0.6° from the WFI centre.
+
+| File | What it shows |
+| --- | --- |
+| `sky_equatorial.png`, `sky_galactic.png`, `sky_ecliptic.png` | Mollweide maps, east to the left, programs labelled at their biggest field |
+| `sky_map.html` | Interactive map: switch frame and projection (Mollweide, Aitoff, globe), zoom, hover a field for its range, filters, passes and dates, click legend entries to hide programs, load a CSV of RA/Dec (e.g. a target list) as an overlay. Uses plotly.js from its CDN, so it needs internet access to open |
+| `sky_exposures.csv` | One row per exposure: centre, RA/Dec range, galactic and ecliptic coordinates, V1 pointing, filter, time |
+| `sky_fields.csv` | One row per field: centre, range, in-CVZ flag, exposures, visits, filters, passes, first/last time |
+| `sky_programs.csv` | One row per program: fields, exposures, filters, dates, fraction in the CVZ, closest approach to the galactic plane |
 
 ## `roman-ext-vet` — Flag Extended-Source Artifacts Across Exposures
 
@@ -990,6 +1095,14 @@ and pads the frame with the blank corners that come from the roll angle.
 `--no-ds9` skips step 6; if DS9 turns out to be unavailable after
 `--save-png` / `--save-fits` were written, the run warns and exits
 cleanly instead of failing.
+
+`--save-fits` writes each stitched channel as `stitched_{red,green,blue}.fits`.
+Add `--fits-layout mef` to write one `stitched_rgb.fits` instead, with
+`RED`, `GREEN` and `BLUE` image extensions on the shared WCS (`both` writes
+both). Pixel Clarity (the VS Code FITS viewer) opens that file as an RGB
+composite with per-channel stretch and an RA/Dec readout, and streams it
+over Remote-SSH without copying it. It is written front to back in one
+pass, so it works on S3 mounts and holds one channel in memory at a time.
 
 ### PNG file names
 
