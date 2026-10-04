@@ -791,6 +791,7 @@ roman-trend /data/phot/01043                            # -> 01043/analysis/tren
 roman-trend /data/phot/01043 --filter F158,F213 --cell 512      # + per-cell trends and maps
 roman-trend /data/phot/01043 --region 10:1024:2048:1024:2048    # one box on SCA 10
 roman-trend /data/phot/01043 --ref-epoch "EP3 P2"               # change vs another epoch
+roman-trend /data/phot/01043 --max-zp-offset 20                 # trend without outlier exposures
 ```
 
 | File | What it shows |
@@ -799,9 +800,16 @@ roman-trend /data/phot/01043 --ref-epoch "EP3 P2"               # change vs anot
 | `{prefix}_repeat_filters.csv` | Per filter: floor (scatter of one detection, bright unsaturated stars) and its expected value, faint-star pull scatter (1 = errors right), scatter of the exposure zeropoints about their visit |
 | `{prefix}_repeat_mag.csv` | The same scatter per filter and 0.5 mag bin |
 | `{prefix}_repeat_visits.csv` | The same statistics per filter and visit (does repeatability change over time?) |
-| `{prefix}_repeat_exposures.csv`, `{prefix}_repeat_exposures.png` | Each exposure's zeropoint vs its visit (median of its stars with error < 20 mmag), by exposure number |
+| `{prefix}_repeat_exposures.csv`, `{prefix}_repeat_exposures.png` | Each exposure's zeropoint vs its visit (median of its stars with error < 20 mmag), by exposure number, with roman-phot's PSF width (`epsf_ee50`, `epsf_ee80`), PSF flux scale and background for that exposure |
 | `{prefix}_trend.csv`, `{prefix}_trend.png` | Median flux change of stars vs the reference epoch (default the first), per filter and epoch: whole field (`sca` 0), per SCA, per cell (`cell_x`, `cell_y` with `--cell`) |
 | `{prefix}_trend_cells_{filter}.png` | Focal-plane map of each cell's change at the last epoch minus the whole field's (needs `--cell`) |
+
+An exposure far off the rest of its visit moves its epoch's mean: on 1043 the
+first exposure of the first visit after the slew is up to 0.09 mag faint with a
+broader PSF in 3 of 4 passes. `--max-zp-offset MMAG` drops, per visit, the
+exposure furthest from the others while it is more than MMAG off;
+`--drop-exposures 1` drops exposure numbers outright. Only the trend changes;
+the repeatability tables always use every exposure.
 
 An epoch is a pass of the execution plan by default (`--epoch-by visit|day`
 for other programs). Changes are in % of flux, positive = brighter, so ice
