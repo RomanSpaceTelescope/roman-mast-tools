@@ -698,31 +698,23 @@ def _sca_sky(arr) -> float | None:
     return float(med) if np.isfinite(med) else None
 
 
-def _match_sca_skies(arrays, *, levels=None, target=None, tag='sky'):
-    """`--sky match`, in place: add one offset per SCA so its sky lands on
-    one common level, as roman-mosaic --sky match. An offset, not a scale,
-    so sources keep their MJy/sr above the sky.
+def _match_sca_skies(arrays, *, tag='sky'):
+    """`--sky match`, in place: add one offset per SCA so its sky
+    (`_sca_sky`) lands on the median of the SCA skies, as roman-mosaic
+    --sky match. An offset, not a scale, so sources keep their MJy/sr above
+    the sky.
 
     arrays : {sca: float32 ndarray}, changed in place.
-    levels : {sca: sky} measured elsewhere (roman-phot summary); SCAs not
-        in it are measured here with `_sca_sky`.
-    target : common level; default the median of the SCA skies.
 
     Returns (common level, {sca: offset added}), or (None, {}) with fewer
     than two SCAs: one SCA has nothing to be matched to."""
     if len(arrays) < 2:
         return None, {}
-    skies = {}
-    for s, arr in arrays.items():
-        b = (levels or {}).get(s)
-        if b is None or not np.isfinite(b):
-            b = _sca_sky(arr)
-        if b is not None:
-            skies[s] = float(b)
+    skies = {s: b for s, b in ((s, _sca_sky(a)) for s, a in arrays.items())
+             if b is not None}
     if len(skies) < 2:
         return None, {}
-    if target is None:
-        target = float(np.median(list(skies.values())))
+    target = float(np.median(list(skies.values())))
     offsets = {s: target - b for s, b in skies.items()}
     for s, off in offsets.items():
         if arrays[s].flags.writeable:
@@ -1783,10 +1775,9 @@ def run_gray(spec, *, sca=None, workers=4, out_dir=None, config=None,
     the source distribution set the top. Otherwise the pooled sigma-clipped
     stats of the streamed pixels with GAIN_SIGMA['gray']. `save_png` is a path (absolute or relative to the
     output dir) or None for {exp_label}_gray_mosaic.png / _gray_scaNN.png.
-    `sky='match'` (focal plane only) moves every SCA's sky to one level:
-    roman-phot's per-SCA background and its median when the summary is on
-    disk, else each SCA's clipped median and their median. 'keep' shows
-    the SCAs as calibrated."""
+    `sky='match'` (focal plane only) moves every SCA's clipped-median sky
+    to their median, which then stands in for the roman-phot background in
+    the stretch. 'keep' shows the SCAs as calibrated."""
     scas = [sca] if sca is not None else ALL_SCAS
     exps, missions, _ = _resolve_exposure(spec)
     exp = exps[0]
@@ -1813,19 +1804,22 @@ def run_gray(spec, *, sca=None, workers=4, out_dir=None, config=None,
     png_path = _resolve_png_path(save_png or _AUTO_PNG, out_dir, auto)
 
     phot_bkg = _lookup_phot_bkg(exp_label, program, config, unit, sca=sca)
+    level = None
     if sky == 'match' and sca is None:
         # Move each SCA's background onto one level so the mosaic reads as
         # one exposure instead of an 18-panel patchwork. An offset, not a
         # scale (as roman-mosaic --sky match): sources keep their MJy/sr
-        # above the sky, and the colorbar says the sky was moved.
-        level, _ = _match_sca_skies(
-            data, levels=phot_bkg[2] if phot_bkg else None,
-            target=phot_bkg[0] if phot_bkg else None,
-            tag='gray sky match' + (' (roman-phot bkg)' if phot_bkg else ''))
+        # above the sky, and the colorbar says the sky was moved. Measured
+        # on the pixels shown, not taken from roman-phot's per-SCA
+        # background: on 1043 F213 that sat 5-15 % below the streamed
+        # data's sky, by a different amount per SCA, and left the steps in.
+        level, _ = _match_sca_skies(data, tag='gray sky match')
         if level is not None:
             unit = _sky_unit_label(unit, level)
     if phot_bkg is not None:
         med, rms, _ = phot_bkg
+        if level is not None:
+            med = level  # the black level follows the sky the SCAs now share
         # High end from the actual pixel distribution (99.5th percentile),
         # so the bright end is set by how the sources actually populate
         # this exposure — not by an N-sigma multiple that saturates most
@@ -2727,9 +2721,8 @@ def main():
                     help='Focal-plane mosaics (--mosaic, also from '
                          '--*-stack / --stack-dir): match = add one offset '
                          'per SCA (and per channel) so every SCA\'s sky '
-                         '(sigma-clipped median, or the roman-phot '
-                         'background for --gray when its summary is on '
-                         'disk) sits at the median of the SCA skies, as '
+                         '(sigma-clipped median) sits at the median of the '
+                         'SCA skies, as '
                          'roman-mosaic --sky match: no SCA-shaped steps or '
                          'colour tints, sources keep their MJy/sr above the '
                          'sky. keep = as calibrated. Default: match for '
