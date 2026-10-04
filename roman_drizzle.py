@@ -147,6 +147,8 @@ class Drizzle:
                 os.path.join(scratch, f'drz{out.sca:02d}_{name}.npy'),
                 mode='w+', dtype=dtype, shape=shape)
 
+        self._mm = mm
+
         self.sum_wa = mm('sum_wa', np.float32)
         self.sum_wad = mm('sum_wad', np.float32)
         self.sum_w2a2v = mm('sum_w2a2v', np.float32)
@@ -298,21 +300,24 @@ class Drizzle:
             # Cells centred on the ideal phases k / s (0, ±1/2 for s = 2).
             cells.add((int(np.rint(r['phase_x'] * s)) % s,
                        int(np.rint(r['phase_y'] * s)) % s))
-        wht = np.asarray(self.sum_wa)
         # Ignore a 2-native-pixel frame (input edges, dither-shift slivers).
         e = 2 * s
-        core = wht[e:-e or None, e:-e or None]
-        covered = core > 0
+        core = self.sum_wa[e:-e or None, e:-e or None]
+        n_hole, vals = 0, []
+        for j in range(0, core.shape[0], 512):
+            blk = np.asarray(core[j:j + 512])
+            n_hole += int((blk <= 0).sum())
+            vals.append(blk[blk > 0][::7])
+        vals = np.concatenate(vals) if vals else np.zeros(0)
         rel = np.nan
-        if covered.any():
-            vals = core[covered]
+        if vals.size:
             med = float(np.median(vals))
             if med > 0:
                 p5, p95 = np.percentile(vals, [5, 95])
                 rel = float((p95 - p5) / med)
         return dict(n_inputs=len(self.rows), phase_cells=len(cells),
                     phase_cells_total=s * s,
-                    hole_frac=float(1.0 - covered.mean()) if core.size else np.nan,
+                    hole_frac=n_hole / core.size if core.size else np.nan,
                     wht_p5_p95_over_median=rel)
 
     def write(self, path: str, header: fits.Header, *, compress=False,
@@ -320,15 +325,20 @@ class Drizzle:
         from roman_fits import _write_hdulist
 
         x0, x1, y0, y1 = self.box
-        wht = np.asarray(self.sum_wa)
-        covered = wht > 0
-        with np.errstate(divide='ignore', invalid='ignore'):
-            sci = np.where(covered, np.asarray(self.sum_wad) / wht,
-                           np.nan).astype(np.float32)
-            err = np.where(covered, np.sqrt(np.asarray(self.sum_w2a2v)) / wht,
-                           np.nan).astype(np.float32)
-        dq = np.where(covered, 0, _DO_NOT_USE).astype(np.uint32)
-        nexp = np.asarray(self.nexp, dtype=np.int16)
+        # In row blocks onto scratch memmaps: a whole SCA at x2 is 67 Mpx,
+        # and five full-size arrays at once would not fit in a few GB.
+        sci, err = self._mm('sci', np.float32), self._mm('err', np.float32)
+        dq = self._mm('dq', np.uint32)
+        wht = self.sum_wa
+        for j in range(0, self.ny, 512):
+            w = np.asarray(wht[j:j + 512])
+            ok = w > 0
+            with np.errstate(divide='ignore', invalid='ignore'):
+                sci[j:j + 512] = np.where(ok, self.sum_wad[j:j + 512] / w, np.nan)
+                err[j:j + 512] = np.where(
+                    ok, np.sqrt(self.sum_w2a2v[j:j + 512]) / w, np.nan)
+            dq[j:j + 512] = np.where(ok, 0, _DO_NOT_USE)
+        nexp = self.nexp
         info = self.summary()
 
         hdr = scale_sip_header(header, self.s, x0, y0)
@@ -354,7 +364,7 @@ class Drizzle:
                 fits.CompImageHDU(data=err, name='ERR', **kw),
                 fits.CompImageHDU(data=dq.astype(np.int32), name='DQ'),
                 fits.CompImageHDU(data=nexp, name='NEXP'),
-                fits.CompImageHDU(data=wht.astype(np.float32), name='WHT', **kw),
+                fits.CompImageHDU(data=wht, name='WHT', **kw),
             ])
         else:
             hdul = fits.HDUList([
@@ -362,7 +372,7 @@ class Drizzle:
                 fits.ImageHDU(data=err, name='ERR'),
                 fits.ImageHDU(data=dq, name='DQ'),
                 fits.ImageHDU(data=nexp, name='NEXP'),
-                fits.ImageHDU(data=wht.astype(np.float32), name='WHT'),
+                fits.ImageHDU(data=wht, name='WHT'),
             ])
         _write_hdulist(hdul, path, overwrite=overwrite)
         _log(f"  SCA {self.out.sca:02d}: wrote {path}  ({self.nx}x{self.ny}, "

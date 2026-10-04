@@ -69,6 +69,7 @@ SCA_SIZE = 4088
 FIELD_RADIUS_ARCSEC = 1800.0
 _DO_NOT_USE = 1
 _COARSE_STEP = 32          # pixel spacing of the gwcs evaluation grid
+_BAND_ROWS = 512           # output rows resampled at a time
 # WFI chip gaps are ≥ 340 px (roman_phot._WFI_SCA_LAYOUT: 44.3 mm pitch,
 # 40.9 mm detectors). An unpadded output SCA can only be reached by the
 # same-numbered input SCA when the exposure moves less than this.
@@ -443,24 +444,30 @@ def _resample(out: _Output, inp: _Input, shift=None, identity=False):
     c0, c1 = max(cols[0] - 1, 0), min(cols[-1] + 1, len(out.cx) - 1)
     y0, y1 = int(out.cy[r0]), int(out.cy[r1]) + 1
     x0, x1 = int(out.cx[c0]), int(out.cx[c1]) + 1
-    my = _lin_matrix(np.arange(y0, y1, dtype=float), out.cy[r0:r1 + 1])
     mx = _lin_matrix(np.arange(x0, x1, dtype=float), out.cx[c0:c1 + 1])
-    xin = _upsample(xi[r0:r1 + 1, c0:c1 + 1], my, mx)
-    yin = _upsample(yi[r0:r1 + 1, c0:c1 + 1], my, mx)
-    coords = np.array([yin, xin])
-    del xin, yin
-
-    def interp(arr):
-        return map_coordinates(arr, coords, output=np.float32, order=1,
-                               mode='constant', cval=0.0, prefilter=False)
-
-    B = interp(inp.mask)
+    gx = xi[r0:r1 + 1, c0:c1 + 1] @ mx.T
+    gy = yi[r0:r1 + 1, c0:c1 + 1] @ mx.T
+    shape = (y1 - y0, x1 - x0)
+    A, B, C, J = (np.empty(shape, np.float32) for _ in range(4))
+    dm, vm = inp.data * inp.mask, inp.var * inp.mask
+    # In row bands: full-SCA float64 coordinates alone would be 0.5 GB.
+    for a in range(0, shape[0], _BAND_ROWS):
+        rows = np.arange(y0 + a, min(y0 + a + _BAND_ROWS, y1), dtype=float)
+        my = _lin_matrix(rows, out.cy[r0:r1 + 1])
+        coords = np.array([my @ gy, my @ gx])
+        sl = slice(a, a + len(rows))
+        for dst, arr in ((B, inp.mask), (A, dm), (C, vm), (J, inp.jump)):
+            map_coordinates(arr, coords, output=dst[sl], order=1,
+                            mode='constant', cval=0.0, prefilter=False)
+    del dm, vm
     if not (B > 0).any():
         return None
-    A = interp(inp.data * inp.mask)
-    C = interp(inp.var * inp.mask)
-    f = np.where(interp(inp.jump) > 0, STACK_JUMP_WEIGHT, 1.0).astype(np.float32)
-    return slice(y0, y1), slice(x0, x1), A * f, B * f, C * f
+    f = np.where(J > 0, STACK_JUMP_WEIGHT, 1.0).astype(np.float32)
+    del J
+    A *= f
+    B *= f
+    C *= f
+    return slice(y0, y1), slice(x0, x1), A, B, C
 
 
 def _phase_shift(ref, img, m, upsample=20):
