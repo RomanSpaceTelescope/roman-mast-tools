@@ -73,6 +73,7 @@ import csv
 import math
 import os
 import shutil
+import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -1247,7 +1248,8 @@ def _cli():
 
     from roman_fits import (_check_group_homogeneity, _dither_kwargs,
                             _group_exposures, _phot_output_root,
-                            _resolve_exposure_keys)
+                            _resolve_exposure_keys, _select_groups,
+                            write_groups_json)
     from roman_mast import (add_list_data_args, list_data_from_args,
                             parse_int_spec, print_summary)
 
@@ -1369,6 +1371,10 @@ Examples:
                    help='SCAs downloading at once (default 3, ~0.25 GB each).')
     p.add_argument('--list', action='store_true',
                    help='Show the groups and their members, stream nothing.')
+    p.add_argument('--groups-json', default=None, metavar='PATH',
+                   help='With --list: also write the groups and their '
+                        'members to PATH as JSON (what roman-group-batch '
+                        'plans its SLURM array from).')
     p.add_argument('--from-tiles', nargs='+', default=None, metavar='DIR',
                    help='Re-render the PNG of mosaic folder(s) already made '
                         '(<label>/ with tiles/), with the display and '
@@ -1424,11 +1430,16 @@ Examples:
         return
     if args.clip_to_scas or args.png:
         p.error('--clip-to-scas and --png apply with --from-tiles')
+    if args.groups_json and not args.list:
+        p.error('--groups-json goes with --list')
     args.sca_only = True
     res = list_data_from_args(args)
     if res.n_exposures == 0:
         print_summary(res, max_rows=args.max_rows)
         print("\nNo exposures match — nothing to mosaic.")
+        if args.groups_json and args.list:
+            write_groups_json(args.groups_json, 'roman-mosaic', [],
+                              group_by=args.group_by)
         return
     try:
         indices = _resolve_exposure_keys(res, args.exposures)
@@ -1438,19 +1449,17 @@ Examples:
     gb = None if args.group_by.strip().lower() in ('', 'none') else [
         s.strip() for s in args.group_by.split(',') if s.strip()]
     try:
-        groups = _group_exposures(exps, gb, **_dither_kwargs(args))
+        groups = _select_groups(
+            _group_exposures(exps, gb, **_dither_kwargs(args)), args.groups)
     except ValueError as e:
         p.error(str(e))
-    if args.groups:
-        keep = set(parse_int_spec(args.groups))
-        groups = [g for k, g in enumerate(groups, start=1) if k in keep]
     scas = parse_int_spec(args.scas) if args.scas else None
 
     if args.list:
         print_summary(res, max_rows=args.max_rows)
         print(f"\nroman-mosaic: {len(exps)} exposure(s) → {len(groups)} "
               f"mosaic(s)" + (f" by {','.join(gb)}" if gb else ''))
-        for k, (label, members) in enumerate(groups, start=1):
+        for k, label, members in groups:
             n_files = sum(len([s for s in m.scas if scas is None or s in scas])
                           for m in members)
             print(f"  {k}. {label}: {len(members)} exposure(s), "
@@ -1462,10 +1471,15 @@ Examples:
                          f'dPA={off[3]:+.3f}°')
                 print(f"     - {m.visit_id} exp {m.exposure:04d} "
                       f"{m.optical_element or '?'}  {where}")
+        if args.groups_json:
+            write_groups_json(args.groups_json, 'roman-mosaic', groups,
+                              group_by=gb, scas=scas,
+                              names={k: f'{label}_n{len(m):02d}'
+                                     for k, label, m in groups})
         return
 
-    summaries = []
-    for label, members in groups:
+    summaries, failed = [], []
+    for _k, label, members in groups:
         _check_group_homogeneity(members, label,
                                  allow_mixed_filter=args.allow_mixed_filter,
                                  reproject=True)
@@ -1491,6 +1505,7 @@ Examples:
                 display=display))
         except (ValueError, RuntimeError) as e:
             _log(f"{name}: {e}")
+            failed.append(name)
     for s in summaries:
         cov = s['coverage']
         print(f"{s['label']}: {s['grid'][0]}x{s['grid'][1]} px, "
@@ -1498,6 +1513,11 @@ Examples:
               f"covered {cov.get('covered_px', 0) / 1e6:.0f} Mpx, "
               f"≥2 exposures on {100 * cov.get('frac_ge2', 0):.1f}%, "
               f"{s['minutes']:.1f} min")
+    if failed:
+        # Non-zero exit, so a batch job or script sees the failure.
+        _log(f"{len(failed)} of {len(groups)} mosaic(s) failed: "
+             f"{', '.join(failed)}")
+        sys.exit(1)
 
 
 main = _cli
