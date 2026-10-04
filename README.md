@@ -358,6 +358,15 @@ roman-mosaic --from-tiles <out-dir>/<label> --clip-to-scas   # first exposure's 
   input SCA's sky to the group median so detector outlines don't show.
 - Each input SCA is registered against what is already on the grid (affine
   fit in 1024-px tiles); inputs still > 0.5 px off are left out.
+- `--destripe` (here) and `--stack-destripe` (`roman-fits --stack`) subtract
+  each input SCA's row stripes before resampling: one offset per detector row,
+  measured from the clipped sky of the 32 readout channels and high-passed
+  along y over `--destripe-window` rows (default 513), so sky gradients and
+  extended light stay. On 1084 F158 the stripes are ~0.0017 DN/s rms per
+  exposure and ~80 % the same in every exposure (a fixed detector row
+  pattern), so stacking alone does not remove them. Rows where the channels
+  disagree (crowded fields: M13) are left mostly alone. Off by default;
+  `stripe_rms` (DN/s) goes to `mosaic_inputs.csv` / `stack_alignment.csv`.
 - Peak RAM (~1.5-2.5 GB) does not grow with the number of exposures: the sums
   live in memmaps in TMPDIR (18 bytes per grid pixel, ~9 GB for a full field
   with 3' dithers; `--scratch-dir` to move them). Streaming dominates the run
