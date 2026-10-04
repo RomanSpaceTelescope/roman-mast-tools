@@ -59,7 +59,9 @@ resampling, one scalar inverse-variance weight. In addition:
 * ``--sky match`` (default) subtracts each input SCA's sigma-clipped median
   and adds back the median over all inputs, so detector-to-detector and
   exposure-to-exposure sky offsets don't draw the SCA outlines into the
-  mosaic. ``--sky keep`` leaves the data as is.
+  mosaic. Values stay MJy/sr, but the background is that common level
+  everywhere; the PNG colorbar label says so. ``--sky keep`` leaves the
+  data as is.
 * registration: each input SCA is cross-correlated (1024-px tiles, affine
   fit) against what is already on the grid, which starts as the first
   exposure and grows as registered inputs fill new sky. An SCA landing on
@@ -692,6 +694,14 @@ def _compass(draw, cd, x, y, length, fs, fill=255):
                   fill=fill, font=font, anchor='mm')
 
 
+def unit_label(units, sky, sky0) -> str:
+    """Colorbar label: `units`, plus a note when --sky replaced each input
+    SCA's sky with the common level `sky0` (pixel values are still `units`,
+    but the background is sky0 everywhere, not what each detector saw)."""
+    from roman_color import _sky_unit_label
+    return _sky_unit_label(units, None if sky == 'keep' else sky0)
+
+
 def write_png(sci, grid: MosaicGrid, b: int, path: str, *, title: str,
               unit: str, tool='roman-mosaic', display=None):
     """Grayscale PNG of the binned mosaic (grid row 0 at the bottom), with
@@ -916,7 +926,8 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
         bgrid = MosaicGrid(bw, sci_b.shape[1], sci_b.shape[0])
         title = mosaic_title(label, exps, grid, units, b)
         pngs.append(write_png(sci_b, bgrid, b, stem + '.png', title=title,
-                              unit=units, display=display))
+                              unit=unit_label(units, sky, sky0),
+                              display=display))
         pngs.append(write_nexp_png(
             nexp_b, os.path.join(out_dir, f'{label}_nexp_bin{b}.png'),
             title=title.replace('\n', '   ', 1).split('\n')[0]))
@@ -1034,6 +1045,8 @@ class MosaicProducts:
         self.grid = MosaicGrid(w, hdr.get('MOSNX', nx), hdr.get('MOSNY', ny))
         self.label = hdr.get('MOSLABEL') or os.path.basename(path)
         self.units = hdr.get('BUNIT', '')
+        self.sky = str(hdr.get('MOSSKY', 'keep'))
+        self.sky0 = float(hdr.get('SKYLEVEL', 0.0))
         self.filter = str(hdr.get('FILTER', '?'))
         self.members = _read_csv(os.path.join(path, 'mosaic_members.csv'))
         self.footprint = {}
@@ -1232,7 +1245,8 @@ def render_tiles(path, *, bin_='auto', near=None, radius_arcmin=0.0, sca=None,
     if sca is not None:
         title = title.replace('\n', f'  |  WFI{sca:02d} of the first exposure\n', 1)
     write_png(sci, MosaicGrid(wb, sci.shape[1], sci.shape[0]), b, png,
-              title=title, unit=mp.units, tool=tool, display=display)
+              title=title, unit=unit_label(mp.units, mp.sky, mp.sky0),
+              tool=tool, display=display)
     return png
 
 
