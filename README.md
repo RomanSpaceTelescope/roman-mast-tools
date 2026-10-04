@@ -314,6 +314,27 @@ headers only, so we approximate `gwcs → FITS SIP` via
 to ~0.1 pixel across a Roman SCA — plenty for DS9 mosaicking and typical
 aperture photometry.
 
+### Oversampled stacks of sub-pixel dithers (drizzle)
+
+Roman's 0.11" pixels undersample the PSF. When a group is dithered by
+fractions of a pixel, `--stack-oversample N` also drizzles it onto the
+reference SCA grid with each pixel split N × N (2 → 0.055"/px):
+
+```bash
+# 1055 SCA 2 (M13 core), F146 observation 4, central 1024 px at 0.055"/px
+roman-fits --program 1055 --filter F146 --observation 4 --scas 2 \
+    --stack --to fits --stack-oversample 2 --stack-box 1532 2556 1532 2556
+```
+
+Output goes to `drizzle_xN/` inside the stack folder (the native stack is
+still written): `sca_NN.fits` (SCI in DN/s per native pixel area, so sum an
+aperture and divide by N²; ERR, DQ, NEXP, WHT), `drizzle_inputs.csv` (where
+each exposure's pixels fall inside a native pixel) and `sca_NN_phases.png`.
+Check the phase plot first: N × N cells should all be hit, otherwise the
+fine grid only interpolates. `--stack-pixfrac` (default 0.7) shrinks the
+input pixels; lower is sharper but noisier. `--stack-box` keeps memory and
+scratch small (the whole SCA at N = 2 is 8176 px square, ~1 GB of scratch).
+
 ---
 
 ## `roman-mosaic` — Gap-Filled Sky Mosaics Straight from MAST
