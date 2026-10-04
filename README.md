@@ -710,6 +710,37 @@ Colors use every filter's mag error < `--max-mag-err` (0.2, SNR 5). Magnitudes
 are only as good as the zeropoints `roman-phot` used; with its fallback
 `zp_ab = 27.5` the Gaia offset shows how far off they are.
 
+## `roman-sky` — Where Every Program Points on the Sky
+
+Walks every program folder in a `roman-phot` output root and puts all of them on
+one all-sky map, in equatorial, galactic and ecliptic coordinates. The galactic
+plane (with |b| = 10° lines), the ecliptic and the edges of the Roman continuous
+viewing zones (|ecliptic latitude| = 54°) are always drawn. It reads only the
+CSVs `roman-phot` already wrote (no MAST) and takes seconds.
+
+```bash
+roman-sky /data/phot                          # -> /data/phot/analysis/sky/
+roman-sky /data/phot --programs 1043,1062     # only some programs
+roman-sky /data/phot --bin-deg 5              # coarser fields
+roman-sky /data/phot --positions v1           # skip the source tables (faster, less exact)
+```
+
+Each program's exposures are grouped into fields: an exposure joins the field
+whose first exposure is within `--bin-deg` (2°). Each field is one marker. A
+program is a color plus a marker shape (8 colors × 9 shapes), and marker area
+grows with the number of exposures. Positions come from each exposure's source
+table: field centre = median source position, RA/Dec range = min/max of the
+sources. Exposures without one fall back to the V1 pointing in
+`*_metadata.csv`, which is about 0.6° from the WFI centre.
+
+| File | What it shows |
+| --- | --- |
+| `sky_equatorial.png`, `sky_galactic.png`, `sky_ecliptic.png` | Mollweide maps, east to the left, programs labelled at their biggest field |
+| `sky_map.html` | Interactive map: switch frame and projection (Mollweide, Aitoff, globe), zoom, hover a field for its range, filters, passes and dates, click legend entries to hide programs, load a CSV of RA/Dec (e.g. a target list) as an overlay. Uses plotly.js from its CDN, so it needs internet access to open |
+| `sky_exposures.csv` | One row per exposure: centre, RA/Dec range, galactic and ecliptic coordinates, V1 pointing, filter, time |
+| `sky_fields.csv` | One row per field: centre, range, in-CVZ flag, exposures, visits, filters, passes, first/last time |
+| `sky_programs.csv` | One row per program: fields, exposures, filters, dates, fraction in the CVZ, closest approach to the galactic plane |
+
 ## `roman-ext-vet` — Flag Extended-Source Artifacts Across Exposures
 
 `roman-phot` finds extended sources one exposure at a time, so detector
