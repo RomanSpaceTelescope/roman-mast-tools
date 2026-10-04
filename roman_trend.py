@@ -23,7 +23,7 @@ Positive change = brighter than the reference. Ice on the detector would
 show up as a growing loss in the filters where ice absorbs.
 
 An exposure whose zeropoint is far off the rest of its visit (on 1043 the
-first exposure of some visits is ~0.2 mag faint with a broader PSF) moves
+first exposure of some visits is 0.1-0.2 mag faint with a broader PSF) moves
 its epoch's mean. --max-zp-offset or --drop-exposures leave such exposures
 out of the trend; the repeatability tables always use every exposure.
 

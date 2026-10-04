@@ -805,8 +805,8 @@ roman-trend /data/phot/01043 --max-zp-offset 20                 # trend without 
 | `{prefix}_trend_cells_{filter}.png` | Focal-plane map of each cell's change at the last epoch minus the whole field's (needs `--cell`) |
 
 An exposure far off the rest of its visit moves its epoch's mean: on 1043 the
-first exposure of the first visit after the slew is up to 0.09 mag faint with a
-broader PSF in 3 of 4 passes. `--max-zp-offset MMAG` drops, per visit, the
+first exposure of the first visit after the slew reads 0.1–0.2 mag faint (more
+for bright stars) with a broader PSF in 3 of 4 passes. `--max-zp-offset MMAG` drops, per visit, the
 exposure furthest from the others while it is more than MMAG off;
 `--drop-exposures 1` drops exposure numbers outright. Only the trend changes;
 the repeatability tables always use every exposure.
