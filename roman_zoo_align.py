@@ -30,6 +30,7 @@ from typing import Optional
 import numpy as np
 
 from roman_zoo_stamps import read_zoo_stamps_fits
+import roman_cmdlog
 
 
 _DEFAULT_NEXUS = '/home/mrizzo/roman-mast-tools/s3-nexus'
@@ -694,6 +695,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
+@roman_cmdlog.logged('roman-zoo-align')
 def main(argv=None):
     args = _build_parser().parse_args(argv)
     prog_dir = _program_dir(args.program, args.nexus_dir)

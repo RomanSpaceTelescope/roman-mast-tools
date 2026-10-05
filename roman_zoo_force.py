@@ -44,6 +44,7 @@ import threading
 import numpy as np
 
 import roman_ext_vet as vet_mod
+import roman_cmdlog
 
 _DEFAULT_VERDICTS = ('confirmed', 'same_pixel', 'blend_split', 'single', 'unseen_faint')
 
@@ -668,6 +669,7 @@ def build_parser():
     return ap
 
 
+@roman_cmdlog.logged('roman-zoo-force')
 def main(argv=None):
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from astropy.table import Table

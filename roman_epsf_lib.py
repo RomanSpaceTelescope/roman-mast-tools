@@ -37,6 +37,7 @@ import warnings
 import numpy as np
 
 import roman_epsf
+import roman_cmdlog
 
 GRID_N = 3                 # zones per SCA axis: 3x3 = 9 ePSFs per SCA
 STARS_PER_ZONE_ADD = 40    # stamps saved per zone per exposure (brightest)
@@ -709,6 +710,7 @@ def status(lib):
     return rows
 
 
+@roman_cmdlog.logged('roman-epsf-lib')
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog='roman-epsf-lib',

@@ -69,6 +69,8 @@ import sys
 
 import numpy as np
 
+import roman_cmdlog
+
 AB_UJY_ZP = 23.9
 SIGMA_TO_MAGERR = 2.5 / np.log(10)
 _SCA_FULL = 4096            # detector grid the cells follow (science array + 4 ref px)
@@ -842,6 +844,7 @@ def build_parser():
     return ap
 
 
+@roman_cmdlog.logged('roman-trend')
 def main(argv=None):
     import matplotlib
     matplotlib.use('Agg')

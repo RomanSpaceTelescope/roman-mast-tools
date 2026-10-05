@@ -122,6 +122,7 @@ from roman_fits import (
     mosaic_grid, stitch_mosaic, write_mosaic_fits, SequentialFitsWriter,
     _write_hdulist,
 )
+import roman_cmdlog
 
 # pyds9 is optional (not a declared dependency) — --no-ds9 / --save-png /
 # --save-fits must work on machines without DS9. Same guard as roman_fits.
@@ -2531,6 +2532,7 @@ def _main_mosaic_dirs(ap, args, mosaic_dirs):
         raise SystemExit(f'[roman_color] {e}')
 
 
+@roman_cmdlog.logged('roman-color')
 def main():
     ap = argparse.ArgumentParser(
         description=__doc__,

@@ -27,6 +27,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+import roman_cmdlog
+
 WAVELENGTH_ORDER = ["f062", "f087", "f106", "f129", "f146", "f158", "f184", "f213"]
 
 
@@ -160,6 +162,7 @@ def plot(df: pd.DataFrame, out_path: Path, *, metric: str = "ratio",
     print(f"Wrote {out_path}")
 
 
+@roman_cmdlog.logged('plot_bkg_vs_zodi.py')
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)

@@ -1611,6 +1611,47 @@ The label color matches the program's shaded bands — follow color → shaded r
 
 ---
 
+## `roman-cmdlog` — What Was Run, and What It Wrote
+
+Every `roman-*` command (and the `plot_*.py` scripts) logs itself, with no
+flags needed:
+
+- **Central log** `~/.roman-mast-tools/commands.jsonl` (folder:
+  `$ROMAN_CMDLOG_DIR`): one line when a command starts (full command line,
+  working folder, time, user, host, code version = git commit/branch and how
+  many files had uncommitted changes, SLURM job/task) and one when it ends
+  (ok / error / interrupted, run time, error message, and the files written:
+  each file when there are at most 20, otherwise the folders with file
+  counts). A run killed by SLURM or the OOM killer has no end line and shows
+  as `unfinished`, with the files it got to.
+- **`roman_commands.log` in each output folder**: a readable entry per
+  command that wrote there, starting with a `cd ... && roman-... ` line you can
+  paste to re-run it.
+
+Written files are found by watching the Python process (and its workers and
+roman-* subprocesses) open files for writing, so every tool is covered. Files
+that are deleted before the end (scratch, memmaps in `TMPDIR`) and caches
+(`~/.cache`, `~/.astropy`, `$CRDS_PATH`, ...) are left out.
+
+```bash
+roman-cmdlog                                   # last 20 commands
+roman-cmdlog --tool roman-phot -n 50           # last 50 roman-phot runs
+roman-cmdlog --find out/01043/exposures/EXP    # which commands wrote this file or folder?
+roman-cmdlog --failed --since 2026-10-01       # errors and unfinished runs
+roman-cmdlog --shell --grep 1043               # just the re-runnable command lines
+roman-cmdlog --full                            # every output, code version, host, SLURM ids
+```
+
+| Variable | What it means |
+|---|---|
+| `ROMAN_CMDLOG=0` | turn logging off |
+| `ROMAN_CMDLOG_DIR` | where `commands.jsonl` lives (default `~/.roman-mast-tools`) |
+| `ROMAN_CMDLOG_FOLDER_LOGS=0` | no `roman_commands.log` in output folders |
+| `ROMAN_CMDLOG_MAX_FILES` | list each file up to this many (default 20), else folders only |
+| `ROMAN_CMDLOG_IGNORE` | extra folders whose files never count as outputs (`:`-separated) |
+
+---
+
 ## Architecture
 
 ### Module hierarchy
@@ -1714,6 +1755,7 @@ Environment variables (`~`, `$HOME`, etc.) are expanded.
 |---|---|
 | `MAST_API_TOKEN` | MAST auth token (`mast.stsci.edu`) |
 | `AWS_PROFILE` | Optional; anonymous S3 works without any AWS credentials |
+| `ROMAN_CMDLOG`, `ROMAN_CMDLOG_DIR`, ... | Command log, see [`roman-cmdlog`](#roman-cmdlog--what-was-run-and-what-it-wrote) |
 
 Tokens can also be passed explicitly via `--api-token` on the CLI or the
 `api_token=` kwarg in the Python API.

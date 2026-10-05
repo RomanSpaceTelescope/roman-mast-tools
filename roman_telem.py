@@ -36,6 +36,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import pandas as pd
 import numpy as np
 
+import roman_cmdlog
+
 
 # ---------------------------------------------------------------------------
 # MASTEngDBQuery (inlined from mast_eng_db_query.py)
@@ -1217,6 +1219,7 @@ def _resolve_default_groups_file() -> Optional[str]:
     return None
 
 
+@roman_cmdlog.logged('roman-telem')
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)

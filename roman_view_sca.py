@@ -55,6 +55,8 @@ import s3fs
 from astropy.io import fits
 from astropy.wcs import WCS
 
+import roman_cmdlog
+
 # ---------------------------------------------------------------------------
 # Focal-plane rotation table. All SCAs are already correctly oriented in
 # MAST data, so no rotation is applied during display.
@@ -707,6 +709,7 @@ def display_residuals_mpl(data_sub, detector, *, bkg_fit=None, bkg_level=0.0,
 # CLI
 # ---------------------------------------------------------------------------
 
+@roman_cmdlog.logged('roman-view-sca')
 def main():
     ap = argparse.ArgumentParser(
         description=(

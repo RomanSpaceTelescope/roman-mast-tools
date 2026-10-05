@@ -93,6 +93,7 @@ from roman_stack import (
     _axis_samples, _iter_inputs, _register_pair, _resample, _row, _value,
     pointing_offset,
 )
+import roman_cmdlog
 
 DEFAULT_PIXEL_SCALE = 0.11       # arcsec / px, the WFI's own
 _BYTES_PER_PX = 18               # 3 float32 sums + int16 NEXP + float32 ref
@@ -1277,6 +1278,7 @@ def render_tiles(path, *, bin_='auto', near=None, radius_arcmin=0.0, sca=None,
 # CLI
 # ---------------------------------------------------------------------------
 
+@roman_cmdlog.logged('roman-mosaic')
 def _cli():
     import argparse
     import warnings

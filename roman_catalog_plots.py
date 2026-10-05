@@ -46,6 +46,8 @@ import sys
 
 import numpy as np
 
+import roman_cmdlog
+
 AB_UJY_ZP = 23.9
 SIGMA_TO_MAGERR = 2.5 / np.log(10)        # mag error of a 1-sigma flux error, per 1/SNR
 
@@ -745,6 +747,7 @@ def build_parser():
     return ap
 
 
+@roman_cmdlog.logged('roman-catalog-plots')
 def main(argv=None):
     from astropy.table import Table
     args = build_parser().parse_args(argv)

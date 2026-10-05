@@ -86,6 +86,8 @@ matplotlib.use('Agg')
 
 import numpy as np
 
+import roman_cmdlog
+
 # ---------------------------------------------------------------------------
 # WFI focal-plane constants
 # ---------------------------------------------------------------------------
@@ -4912,6 +4914,7 @@ def _remake_mosaics(args):
         )
 
 
+@roman_cmdlog.logged('roman-phot')
 def main(argv=None):
     args = build_parser().parse_args(argv)
     _setup_quiet(args)

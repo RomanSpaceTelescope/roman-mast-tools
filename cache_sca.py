@@ -29,7 +29,10 @@ import shutil
 
 import s3fs
 
+import roman_cmdlog
 
+
+@roman_cmdlog.logged('cache_sca.py')
 def main():
     ap = argparse.ArgumentParser(
         description='Download and cache a Roman WFI SCA ASDF file for local development.',

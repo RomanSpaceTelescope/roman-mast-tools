@@ -44,6 +44,8 @@ import sys
 import tempfile
 import time
 
+import roman_cmdlog
+
 # tool → (module, sub-folder of <root>/<program>/ it writes into)
 TOOLS = {
     'roman-fits': ('roman_fits', 'exposures'),
@@ -380,6 +382,7 @@ def cmd_report(argv):
 COMMANDS = {'plan': cmd_plan, 'run': cmd_run, 'report': cmd_report}
 
 
+@roman_cmdlog.logged('roman-group-batch')
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if not argv or argv[0] not in COMMANDS:

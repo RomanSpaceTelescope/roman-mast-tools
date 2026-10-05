@@ -176,6 +176,9 @@ done
   lists failures per task.
 - `roman-phot-batch report --output-root $ROMAN_PHOT_OUTPUT_ROOT` summarizes
   everything processed so far into CSVs in the output root.
+- `roman-cmdlog --failed --since YYYY-MM-DD` lists tasks that errored or
+  were killed (timeout, OOM: no end record), with their SLURM job/task ids
+  (`--full`). Every task logs to `~/.roman-mast-tools/commands.jsonl`.
 
 Things to know:
 

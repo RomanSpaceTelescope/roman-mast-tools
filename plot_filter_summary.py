@@ -6,6 +6,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+import roman_cmdlog
+
 WAVELENGTH_ORDER = ["f062", "f087", "f106", "f129", "f146", "f158", "f184", "f213"]
 
 # Non-numeric / provenance columns that should not be coerced to float.
@@ -310,6 +312,7 @@ def plot_dashboard(df, out_path, program=None, obs_prefix=None):
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
+@roman_cmdlog.logged('plot_filter_summary.py')
 def main():
     ap = argparse.ArgumentParser(description="Plot per-filter roman-phot summary.")
     ap.add_argument("csv", type=Path, help="Per-filter summary CSV.")

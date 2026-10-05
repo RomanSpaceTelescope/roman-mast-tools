@@ -72,6 +72,8 @@ from typing import Any, Optional
 from astroquery.mast import MastMissions, Conf
 from requests.adapters import HTTPAdapter as _HTTPAdapter
 
+import roman_cmdlog
+
 
 # ---------------------------------------------------------------------------
 # Diagnostics
@@ -2109,6 +2111,7 @@ def _export_csv(res: DataResults, path: str, *, pitch_roll: bool = False) -> Non
     _log(f"wrote {res.n_exposures} exposure(s) to {path}")
 
 
+@roman_cmdlog.logged('roman-mast')
 def _cli():
     import argparse
 

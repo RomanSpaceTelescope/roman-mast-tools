@@ -69,6 +69,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+import roman_cmdlog
+
 _ARCSEC = 1.0 / 3600.0
 _PIX_ARCSEC = 0.11          # WFI plate scale
 _SCA_NPIX = 4088            # cal image side, reference pixels trimmed
@@ -878,6 +880,7 @@ def build_parser():
     return ap
 
 
+@roman_cmdlog.logged('roman-ext-vet')
 def main(argv=None):
     args = build_parser().parse_args(argv)
     filters = [f.strip() for f in args.filter.split(',')] if args.filter else None
