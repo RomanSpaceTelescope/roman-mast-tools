@@ -1211,8 +1211,21 @@ def _draw_colorbar(im, draw, lo, hi, unit, *, x0, y0, width, fs,
         im.paste(rot, (px, py), rot)
         max_label_h = max(max_label_h, rh)
     unit_y = y0 + bar_h + 0.4 * fs + max_label_h + 0.2 * fs
-    draw.text((x0 + width / 2, unit_y), unit, fill=255,
-              font=font, anchor='ma')
+    # A long label (sky note, see _sky_unit_label) shrinks to stay on the
+    # image, centred under the bar.
+    cx = x0 + width / 2
+    font, _ = _fit_text(draw, unit, fs, 2 * min(cx, im.width - cx) - fs)
+    draw.text((cx, unit_y), unit, fill=255, font=font, anchor='ma')
+
+
+def _sky_unit_label(unit, sky=None):
+    """Colorbar label for data whose per-SCA sky offsets were removed and
+    replaced by one common level `sky` (same units): values stay `unit`, but
+    the background is that level everywhere, not the sky each detector
+    measured. `sky` None = data as calibrated, plain `unit`."""
+    if sky is None or not unit or not np.isfinite(sky):
+        return unit
+    return f'{unit}  (SCA sky offsets removed, sky = {sky:.4g})'
 
 
 def _draw_watermark(im, draw, fs, tool='roman-color', fill=_GRAY_LABEL):
@@ -1700,18 +1713,21 @@ def run_gray(spec, *, sca=None, workers=4, out_dir=None, config=None,
     phot_bkg = _lookup_phot_bkg(exp_label, program, config, unit, sca=sca)
     if phot_bkg is not None:
         med, rms, per_sca_bkg = phot_bkg
-        # Flat-field visually: scale each SCA so its mean background lands
-        # on the common `med`. Purely cosmetic — makes the mosaic read as
-        # one exposure instead of an 18-panel patchwork.
+        # Move each SCA's background onto the common `med` so the mosaic
+        # reads as one exposure instead of an 18-panel patchwork. An offset,
+        # not a scale (as roman-mosaic --sky match): sources keep their
+        # MJy/sr above the sky, and the colorbar says the sky was moved.
         if per_sca_bkg and sca is None:
             n_scaled = 0
             for s, arr in data.items():
                 b = per_sca_bkg.get(s)
                 if b and np.isfinite(b) and b > 0:
-                    data[s] = arr * (med / b)
+                    data[s] = arr + np.float32(med - b)
                     n_scaled += 1
-            print(f'[rgb] gray: flat-fielded {n_scaled}/{len(data)} SCAs '
-                  f'to common bkg={med:.4g}', file=sys.stderr)
+            if n_scaled:
+                unit = _sky_unit_label(unit, med)
+            print(f'[rgb] gray: moved {n_scaled}/{len(data)} SCA '
+                  f'backgrounds to common bkg={med:.4g}', file=sys.stderr)
         # High end from the actual pixel distribution (99.5th percentile),
         # so the bright end is set by how the sources actually populate
         # this exposure — not by an N-sigma multiple that saturates most
@@ -2004,10 +2020,11 @@ def run_gray_stack(stack_dir, *, sca=None, out_dir=None, config=None,
     if not data:
         raise RuntimeError('--gray --stack-dir: no SCA data loaded')
 
-    # Flat-field: no roman-phot summary exists for a stacked exposure, so
-    # measure each SCA's sky with sigma-clipped stats and rescale every SCA
-    # to the median across SCAs. Cosmetic — same intent as the streaming
-    # path's per_sca_bkg scaling: make the mosaic read as one exposure.
+    # No roman-phot summary exists for a stacked exposure, so measure each
+    # SCA's sky with sigma-clipped stats and move every SCA's sky to the
+    # median across SCAs: an offset, as the streaming path, so sources keep
+    # their MJy/sr above the sky.
+    unit = 'MJy/sr'
     per_bkg = {}
     for s, arr in data.items():
         _, med_s, _ = sigma_clipped_stats(arr, sigma=3.0, maxiters=5)
@@ -2019,10 +2036,11 @@ def run_gray_stack(stack_dir, *, sca=None, out_dir=None, config=None,
         for s in list(data.keys()):
             b = per_bkg.get(s)
             if b and np.isfinite(b) and b > 0:
-                data[s] = data[s] * (target / b)
+                data[s] = data[s] + np.float32(target - b)
                 n_scaled += 1
-        print(f'[rgb] gray --stack-dir: flat-fielded {n_scaled}/{len(data)} '
-              f'SCAs to common bkg={target:.4g} MJy/sr', file=sys.stderr)
+        unit = _sky_unit_label(unit, target)
+        print(f'[rgb] gray --stack-dir: moved {n_scaled}/{len(data)} SCA '
+              f'backgrounds to common bkg={target:.4g} MJy/sr', file=sys.stderr)
 
     if out_dir:
         out_dir = os.path.abspath(out_dir)
@@ -2053,10 +2071,10 @@ def run_gray_stack(stack_dir, *, sca=None, out_dir=None, config=None,
     title = _stack_title(meta, sca=sca)
     if sca is not None:
         _gray_sca_png(data[sca], lo, hi, png_path, png_bin=png_bin,
-                      title=title, unit='MJy/sr')
+                      title=title, unit=unit)
     else:
         _gray_focal_plane_png(data, lo, hi, png_path, decimate=png_bin,
-                              title=title, unit='MJy/sr')
+                              title=title, unit=unit)
     print(f'[rgb] gray --stack-dir done: {png_path}', file=sys.stderr)
     return png_path
 
