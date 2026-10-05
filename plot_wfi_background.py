@@ -667,10 +667,12 @@ def plot_mjysr_ratio(
     if np.isfinite(med_pred):
         info.append(f"median {name} = {med_pred:.3f} MJy/sr")
     if info:
-        ax.text(0.02, 0.97, "\n".join(info), transform=ax.transAxes,
-                ha="left", va="top", fontsize=8,
-                bbox=dict(boxstyle="round,pad=0.25",
-                          facecolor="white", edgecolor="#999", alpha=0.85))
+        # A handle-less legend, so loc="best" keeps the note off the points
+        # (a fixed corner hid the highest ratios, e.g. prism near pitch -8).
+        ax.legend(handles=[mlines.Line2D([], [], linestyle="None", label=s)
+                           for s in info],
+                  loc="best", fontsize=8, handlelength=0, handletextpad=0,
+                  borderpad=0.4, framealpha=0.85, edgecolor="#999")
 
     ax.set_ylabel(f"measured sky / {name} prediction", fontsize=11)
 
