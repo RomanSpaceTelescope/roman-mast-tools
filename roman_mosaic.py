@@ -46,7 +46,9 @@ writes a new PNG with other display settings (``--stretch``, ``--lo-sigma``,
 ``--hi-pct``, ``--hi-sigma``, ``--lo``/``--hi``), bin, crop (``--near``) or
 only the first exposure's SCA outlines (``--clip-to-scas``), one tile at a
 time. roman-color uses the same reader for ``--mosaic-dir`` and
-``--blue/--green/--red-mosaic``.
+``--blue/--green/--red-mosaic``. ``--zoom`` (new mosaics and
+``--from-tiles``) also exports the full-resolution mosaic as a deep-zoom
+tile pyramid for web browsers (`roman_zoom`).
 
 Per input SCA
 -------------
@@ -1146,8 +1148,11 @@ class MosaicProducts:
                 f"{self.root}: no full-resolution tiles (made with "
                 f"--tile-size 0?); only the whole grid binned x"
                 f"{sorted(self.binned)} can be shown")
-        s = np.zeros((nyb, nxb), np.float32)
-        n = np.zeros((nyb, nxb), np.float32)
+        if b == 1:              # full resolution: tiles don't overlap, copy
+            s = np.full((nyb, nxb), np.nan, np.float32)
+        else:
+            s = np.zeros((nyb, nxb), np.float32)
+            n = np.zeros((nyb, nxb), np.float32)
         xe, ye = x0 + nxb * b, y0 + nyb * b
         n_read = 0
         for f, tx, ty, tw, th in self.tiles:
@@ -1159,6 +1164,10 @@ class MosaicProducts:
                 d = np.asarray(_sci_hdu(hdul).data[iy0 - ty:iy1 - ty,
                                                    ix0 - tx:ix1 - tx],
                                dtype=np.float32)
+            n_read += 1
+            if b == 1:
+                s[iy0 - y0:iy1 - y0, ix0 - x0:ix1 - x0] = d
+                continue
             ok = np.isfinite(d)
             d[~ok] = 0.0
             jx = (np.arange(ix0, ix1) - x0) // b
@@ -1169,10 +1178,12 @@ class MosaicProducts:
             for acc, v in ((s, d), (n, ok.astype(np.float32))):
                 acc[out] += np.add.reduceat(np.add.reduceat(
                     v, rs, axis=0, dtype=np.float64), cs, axis=1)
-            n_read += 1
             del d, ok
-        with np.errstate(divide='ignore', invalid='ignore'):
-            sci = np.where(n > 0, s / n, np.nan).astype(np.float32)
+        if b == 1:
+            sci = s
+        else:
+            with np.errstate(divide='ignore', invalid='ignore'):
+                sci = np.where(n > 0, s / n, np.nan).astype(np.float32)
         _log(f"{self.label}: {nxb}x{nyb} px (bin {b}) from {n_read} tile(s)")
         return sci, wb
 
@@ -1277,6 +1288,35 @@ def render_tiles(path, *, bin_='auto', near=None, radius_arcmin=0.0, sca=None,
 # CLI
 # ---------------------------------------------------------------------------
 
+def add_display_args(p, title):
+    """--stretch/--lo-sigma/--hi-pct/--hi-sigma/--lo/--hi (DISPLAY_DEFAULTS),
+    shared with roman-zoom."""
+    disp = p.add_argument_group(
+        title,
+        'Limits: sky + LO_SIGMA·rms up to the HI_PCT percentile, capped at '
+        'sky + HI_SIGMA·rms; --lo / --hi (in the mosaic units) override.')
+    disp.add_argument('--stretch', default='asinh',
+                      choices=('asinh', 'sqrt', 'log', 'linear'),
+                      help='Intensity stretch (default asinh).')
+    disp.add_argument('--lo-sigma', type=float, default=-1.0, metavar='K',
+                      help='Black level, sky + K·rms (default -1).')
+    disp.add_argument('--hi-pct', type=float, default=99.5, metavar='P',
+                      help='White level, P-th percentile (default 99.5).')
+    disp.add_argument('--hi-sigma', type=float, default=50.0, metavar='K',
+                      help='Cap the white level at sky + K·rms (default 50; '
+                           '0 = no cap).')
+    disp.add_argument('--lo', type=float, default=None, metavar='V',
+                      help='Black level in the mosaic units (MJy/sr).')
+    disp.add_argument('--hi', type=float, default=None, metavar='V',
+                      help='White level in the mosaic units (MJy/sr).')
+
+
+def display_from_args(args) -> dict:
+    return dict(stretch=args.stretch, lo_sigma=args.lo_sigma,
+                hi_pct=args.hi_pct, hi_sigma=args.hi_sigma or None,
+                lo=args.lo, hi=args.hi)
+
+
 def _cli():
     import argparse
     import warnings
@@ -1305,6 +1345,7 @@ the group's first exposure. Dithers fill the chip gaps.
         <label>_binN.png             quick look, N/E compass
         <label>_nexp_binN.png        exposures per pixel
         mosaic_members.csv, mosaic_inputs.csv, mosaic_footprint.csv
+        <label>_zoom/index.html      --zoom: full resolution in a browser
 
 Default <out-dir>: roman-phot's output root + <program>/mosaics/.
 Peak RAM is ~1.5-2.5 GB whatever the number of exposures; scratch disk is
@@ -1331,6 +1372,10 @@ Examples:
   # SCA outlines (chip gaps left blank)
   roman-mosaic --from-tiles <out-dir>/<label> --near 264.3 73.05 --radius 2
   roman-mosaic --from-tiles <out-dir>/<label> --clip-to-scas
+
+  # Full resolution in a web browser: <label>/<label>_zoom/index.html
+  # (tile pyramid; also --zoom html,mbtiles,tiff). See roman-zoom.
+  roman-mosaic --from-tiles <out-dir>/<label> --zoom
 """)
     add_list_data_args(p)
     p.add_argument('--exposures', default=None,
@@ -1440,24 +1485,16 @@ Examples:
                         'original binned FITS). Bare --fits picks a default name '
                         'next to the mosaic folder (e.g. '
                         '<label>_binN[_near.../_scaNN/_scas].fits); PATH overrides it.')
-    disp = p.add_argument_group(
-        'PNG display (new mosaics and --from-tiles)',
-        'Limits: sky + LO_SIGMA·rms up to the HI_PCT percentile, capped at '
-        'sky + HI_SIGMA·rms; --lo / --hi (in the mosaic units) override.')
-    disp.add_argument('--stretch', default='asinh',
-                      choices=('asinh', 'sqrt', 'log', 'linear'),
-                      help='Intensity stretch (default asinh).')
-    disp.add_argument('--lo-sigma', type=float, default=-1.0, metavar='K',
-                      help='Black level, sky + K·rms (default -1).')
-    disp.add_argument('--hi-pct', type=float, default=99.5, metavar='P',
-                      help='White level, P-th percentile (default 99.5).')
-    disp.add_argument('--hi-sigma', type=float, default=50.0, metavar='K',
-                      help='Cap the white level at sky + K·rms (default 50; '
-                           '0 = no cap).')
-    disp.add_argument('--lo', type=float, default=None, metavar='V',
-                      help='Black level in the mosaic units (MJy/sr).')
-    disp.add_argument('--hi', type=float, default=None, metavar='V',
-                      help='White level in the mosaic units (MJy/sr).')
+    p.add_argument('--zoom', nargs='?', const='html', default=None,
+                   metavar='FMT[,FMT]',
+                   help='Also export the full-resolution mosaic as a deep-zoom '
+                        'tile pyramid (roman-zoom): html (default; '
+                        '<label>_zoom/index.html opens in any web browser), '
+                        'mbtiles, tiff (pyramidal BigTIFF). New mosaics and '
+                        '--from-tiles (with its --near / --clip-to-scas).')
+    from roman_zoom import add_zoom_args
+    add_zoom_args(p)
+    add_display_args(p, 'PNG display (new mosaics, --from-tiles, --zoom)')
     p.add_argument('--max-rows', type=int, default=50,
                    help='Rows in the --list summary (default 50).')
     args = p.parse_args()
@@ -1465,9 +1502,17 @@ Examples:
     bin_arg = str(args.bin).strip().lower()
     if bin_arg != 'auto' and not (bin_arg.isdigit() and int(bin_arg) >= 1):
         p.error(f"--bin must be 'auto' or a positive integer, got {args.bin!r}")
-    display = dict(stretch=args.stretch, lo_sigma=args.lo_sigma,
-                   hi_pct=args.hi_pct, hi_sigma=args.hi_sigma or None,
-                   lo=args.lo, hi=args.hi)
+    display = display_from_args(args)
+    zoom = None
+    if args.zoom:
+        from roman_zoom import parse_formats
+        try:
+            zoom = dict(formats=parse_formats(args.zoom),
+                        tile_format=args.tile_format, quality=args.quality,
+                        workers=args.zoom_workers, display=display,
+                        tool='roman-mosaic')
+        except ValueError as e:
+            p.error(f'--zoom: {e}')
     if args.from_tiles:
         if args.png and len(args.from_tiles) > 1:
             p.error('--png takes one --from-tiles folder')
@@ -1480,7 +1525,12 @@ Examples:
                              clip_to_scas=args.clip_to_scas, display=display,
                              png=args.png, out_dir=args.out_dir,
                              fits_out=args.fits)
-            except (ValueError, FileNotFoundError) as e:
+                if zoom:
+                    from roman_zoom import export
+                    export(d, near=args.near, radius_arcmin=args.radius,
+                           clip_to_scas=args.clip_to_scas,
+                           out_dir=args.out_dir, **zoom)
+            except (ValueError, FileNotFoundError, RuntimeError) as e:
                 _log(f"{d}: {e}")
         return
     if args.clip_to_scas or args.png or args.fits:
@@ -1560,6 +1610,12 @@ Examples:
                 max_mpix=args.max_mpix, scratch_dir=args.scratch_dir,
                 display=display,
                 destripe=destripe_kwargs(args.destripe, args.destripe_window)))
+            if zoom and args.tile_size:
+                from roman_zoom import export
+                export(out_dir, **zoom)
+            elif zoom:
+                _log(f"{name}: --zoom needs the full-resolution tiles "
+                     f"(--tile-size 0 given); skipped")
         except (ValueError, RuntimeError) as e:
             _log(f"{name}: {e}")
             failed.append(name)

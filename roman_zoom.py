@@ -1,0 +1,921 @@
+"""Deep-zoom export of very large images, for `roman-zoom` and
+`roman-mosaic --zoom`.
+
+A full-resolution roman-mosaic is ~28000 x 18000 px (500 Mpx). That is too
+big for one PNG: Pillow refuses images above 179 Mpx, web browsers fail to
+decode them or run out of memory, and most viewers load the whole image.
+Instead, this module cuts the image into a pyramid of 256-px tiles (full
+resolution, then 2x, 4x, ... coarser, down to one tile for the whole
+image), so a viewer only loads the tiles on screen. One pass writes any of:
+
+    html     <name>_zoom/index.html + tiles/{z}/{x}/{y}.jpg. Open
+             index.html in any web browser (double-click; it works from
+             disk) or copy the folder to any static web host. Pan and zoom
+             down to single pixels, RA/Dec under the cursor, go to a
+             position, the first exposure's SCA outlines, colorbar and N/E
+             compass. Leaflet (map viewer, ~40 kB) comes from a CDN.
+    mbtiles  <name>.mbtiles: the same tiles in one SQLite file (MBTiles
+             1.3, XYZ pyramid with the image in the top-left corner of the
+             "world"), for tile servers (tileserver-gl, mbview, ...), QGIS,
+             or to hand around as one file.
+    tiff     <name>_pyramid.tif: tiled BigTIFF (deflate), the coarser
+             levels as reduced-resolution pages (the layout of vips /
+             GDAL overviews / Cloud-Optimized GeoTIFF). Opens in QGIS,
+             GDAL, vips, QuPath, Fiji. The FITS WCS of the image (row 0 at
+             the top) is in the ImageDescription. Needs `tifffile`.
+
+Inputs: a roman-mosaic output folder (read from the full-resolution FITS
+tiles, 1024 rows at a time, and stretched with roman-mosaic's display
+flags: limits measured on full-resolution pixels), any 2-D FITS image
+(stretched the same way; its TAN WCS gives RA/Dec), or an image already
+rendered (PNG/JPEG/TIFF from roman-color, roman-fits, roman-phot, ...;
+loaded whole). All are shown with FITS row 0 at the bottom, like the PNGs.
+
+Memory: besides the input strip, only the half-resolution level stays in
+RAM (8 bits per pixel: ~130 MB for a full-field mosaic, x3 for RGB).
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import math
+import os
+import shutil
+import sqlite3
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+from astropy.io import fits
+
+from roman_mast import _log
+
+TILE = 256
+STRIP_TILES = 4                 # full-resolution rows per read: 4 tiles
+BG = 26                         # roman_color._GRAY_BG, '#1a1a1a'
+FORMATS = ('html', 'mbtiles', 'tiff')
+LEAFLET = 'https://unpkg.com/leaflet@1.9.4/dist'
+
+
+# ---------------------------------------------------------------------------
+# Inputs: width, height, bands and read(r0, r1) -> uint8 display rows
+# (row 0 = top of the picture = the last FITS row)
+# ---------------------------------------------------------------------------
+
+class _Stretched:
+    """Shared part of the FITS-backed inputs: float rows -> uint8 with
+    roman-mosaic's display limits."""
+    bands = 1
+
+    def _set_stretch(self, sample, display):
+        from roman_mosaic import _display, _stretch
+        self.display = _display(display)
+        self.lo, self.hi, self.sky, self.rms = _stretch(sample, display)
+        _log(f"{self.name}: stretch sky={self.sky:.4g} rms={self.rms:.4g} → "
+             f"[{self.lo:.4g}, {self.hi:.4g}] {self.unit} "
+             f"({self.display['stretch']}, full-resolution pixels)")
+
+    def _to_uint8(self, sci):
+        from roman_color import _asinh_scale
+        out = (255 * _asinh_scale(sci, self.lo, self.hi,
+                                  self.display['stretch']) + 0.5).astype(np.uint8)
+        out[~np.isfinite(sci)] = BG
+        return out
+
+    def colorbar(self):
+        return _colorbar_png(self.lo, self.hi, self.unit, self.display['stretch'])
+
+
+class MosaicSource(_Stretched):
+    """A roman-mosaic folder (MosaicProducts), whole or a --near box, at
+    full resolution from its FITS tiles."""
+
+    def __init__(self, path, *, near=None, radius_arcmin=0.0,
+                 clip_to_scas=False, display=None):
+        from roman_mosaic import MosaicProducts, unit_label
+        mp = path if isinstance(path, MosaicProducts) else MosaicProducts(path)
+        if not mp.tiles:
+            raise ValueError(f"{mp.root}: no full-resolution tiles (made with "
+                             f"--tile-size 0?); export its binned FITS instead")
+        self.mp = mp
+        self.box = (mp.box_near(near[0], near[1], radius_arcmin)
+                    if near is not None else mp.whole())
+        x0, x1, y0, y1 = self.box
+        self.width, self.height = x1 - x0, y1 - y0
+        self.clip = bool(clip_to_scas)
+        if self.clip:
+            mp.outline(min(mp.footprint) if mp.footprint else 1)  # raises if none
+        bits = [mp.label]
+        if near is not None:
+            bits.append(f'near{near[0]:.4f}{near[1]:+.4f}')
+        if self.clip:
+            bits.append('scas')
+        self.name = '_'.join(bits)
+        self.out_dir = mp.root
+        self.unit = unit_label(mp.units, mp.sky, mp.sky0)
+        self.title = mp.title(1, self.box).replace('shown binned x1',
+                                                   'zoom to full resolution')
+        self.wcs = mp.grid.wcs
+        self._set_stretch(self._sample(), display)
+
+    def _sample(self, n=2_000_000):
+        """Full-resolution pixels on a regular sub-grid of the box (no block
+        averaging, so the rms is the per-pixel noise the tiles show)."""
+        x0, x1, y0, y1 = self.box
+        step = max(1, int(math.sqrt(self.width * self.height / n)))
+        out = []
+        for f, tx, ty, tw, th in self.mp.tiles:
+            ix0, ix1 = max(tx, x0), min(tx + tw, x1)
+            iy0, iy1 = max(ty, y0), min(ty + th, y1)
+            if ix1 <= ix0 or iy1 <= iy0:
+                continue
+            from roman_mosaic import _sci_hdu
+            with fits.open(f, memmap=True) as hdul:
+                d = np.asarray(_sci_hdu(hdul).data[iy0 - ty:iy1 - ty:step,
+                                                   ix0 - tx:ix1 - tx:step],
+                               dtype=np.float32)
+            out.append(d[np.isfinite(d)])
+        return np.concatenate(out) if out else np.zeros(0, np.float32)
+
+    def read(self, r0, r1):
+        x0, x1, _, y1 = self.box
+        box = (x0, x1, y1 - r1, y1 - r0)
+        sci, _ = self.mp.load(1, box)
+        if self.clip:
+            sci[~self.mp.outline_mask(sci.shape, 1, box)] = np.nan
+        return self._to_uint8(np.flipud(sci))
+
+    def to_grid(self):
+        """(x0, y1): grid x = x0 + u − 0.5, y = y1 − 0.5 − v for display
+        coordinates (u, v) (pixel edges, v down from the top)."""
+        return self.box[0], self.box[3]
+
+    def outlines(self):
+        """{sca: (u, v)} of the first exposure's SCAs in display coords."""
+        x0, y1 = self.to_grid()
+        return {sca: ([x - x0 + 0.5 for x in xs], [y1 - 0.5 - y for y in ys])
+                for sca, (xs, ys) in sorted(self.mp.footprint.items())}
+
+
+class FitsSource(_Stretched):
+    """A 2-D FITS image (first HDU with 2-D data, or `hdu`)."""
+
+    def __init__(self, path, *, hdu=None, display=None):
+        from astropy.wcs import WCS
+        self.hdul = fits.open(path, memmap=True)
+        ext = hdu
+        if ext is None:
+            ext = next((k for k, h in enumerate(self.hdul)
+                        if h.is_image and h.data is not None
+                        and np.squeeze(h.data).ndim == 2), None)
+            if ext is None:
+                raise ValueError(f"{path}: no 2-D image HDU")
+        elif str(ext).isdigit():
+            ext = int(ext)
+        h = self.hdul[ext]
+        self.data = h.data
+        while self.data.ndim > 2 and self.data.shape[0] == 1:
+            self.data = self.data[0]
+        if self.data.ndim != 2:
+            raise ValueError(f"{path}[{ext}]: data are {self.data.ndim}-D")
+        self.height, self.width = self.data.shape
+        hdr = h.header
+        self.name = os.path.basename(path).split('.fits')[0]
+        self.out_dir = os.path.dirname(os.path.abspath(path))
+        self.unit = str(hdr.get('BUNIT', self.hdul[0].header.get('BUNIT', '')))
+        self.wcs = None
+        try:
+            w = WCS(hdr, naxis=2)
+            if w.has_celestial and all(c.split('-')[-1] == 'TAN'
+                                       or c.endswith('TAN-SIP')
+                                       for c in w.wcs.ctype):
+                self.wcs = w
+        except Exception:
+            pass
+        bits = [os.path.basename(path)]
+        for k in ('FILTER', 'OPT_ELEM'):
+            v = hdr.get(k, self.hdul[0].header.get(k))
+            if v:
+                bits.append(str(v))
+                break
+        bits.append(f'{self.width}x{self.height} px')
+        self.title = '  |  '.join(bits)
+        step = max(1, int(math.sqrt(self.width * self.height / 2_000_000)))
+        sample = np.asarray(self.data[::step, ::step], dtype=np.float32)
+        self._set_stretch(sample[np.isfinite(sample)], display)
+
+    def read(self, r0, r1):
+        rows = np.asarray(self.data[self.height - r1:self.height - r0],
+                          dtype=np.float32)
+        return self._to_uint8(np.flipud(rows))
+
+    def to_grid(self):
+        return 0, self.height
+
+    def outlines(self):
+        return {}
+
+
+class ImageSource:
+    """An image already rendered (PNG, JPEG, TIFF, ...), loaded whole."""
+
+    def __init__(self, path):
+        from PIL import Image
+        limit = Image.MAX_IMAGE_PIXELS
+        Image.MAX_IMAGE_PIXELS = None       # big on purpose
+        try:
+            im = Image.open(path)
+            mode = 'L' if im.mode in ('L', 'LA', '1') else 'RGB'
+            if im.mode != mode:
+                im = im.convert(mode)
+            self.img = np.asarray(im)
+            del im
+        finally:
+            Image.MAX_IMAGE_PIXELS = limit
+        self.height, self.width = self.img.shape[:2]
+        self.bands = 1 if self.img.ndim == 2 else 3
+        self.name = os.path.splitext(os.path.basename(path))[0]
+        self.out_dir = os.path.dirname(os.path.abspath(path))
+        self.title = f'{os.path.basename(path)}  |  {self.width}x{self.height} px'
+        self.wcs = None
+
+    def read(self, r0, r1):
+        return self.img[r0:r1]
+
+    def colorbar(self):
+        return None
+
+    def to_grid(self):
+        return 0, self.height
+
+    def outlines(self):
+        return {}
+
+
+def open_source(path, *, near=None, radius_arcmin=0.0, clip_to_scas=False,
+                display=None, hdu=None):
+    """MosaicSource for a roman-mosaic folder (or its tiles/), FitsSource
+    for a .fits/.fits.fz/.fit file, ImageSource otherwise."""
+    p = os.path.abspath(os.path.expanduser(path))
+    low = p.lower()
+    if os.path.isdir(p):
+        return MosaicSource(p, near=near, radius_arcmin=radius_arcmin,
+                            clip_to_scas=clip_to_scas, display=display)
+    if near is not None or clip_to_scas:
+        raise ValueError(f"{path}: --near / --clip-to-scas need a roman-mosaic folder")
+    if low.endswith(('.fits', '.fits.fz', '.fit', '.fts', '.fits.gz')):
+        return FitsSource(p, hdu=hdu, display=display)
+    return ImageSource(p)
+
+
+# ---------------------------------------------------------------------------
+# Legend images (base64 PNG in the HTML)
+# ---------------------------------------------------------------------------
+
+def _png_uri(im) -> str:
+    buf = io.BytesIO()
+    im.save(buf, 'PNG')
+    return 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode()
+
+
+def _crop_to_content(im, pad=6):
+    a = np.asarray(im)
+    ys, xs = np.nonzero(a != BG)
+    if ys.size == 0:
+        return im
+    return im.crop((max(xs.min() - pad, 0), max(ys.min() - pad, 0),
+                    min(xs.max() + pad + 1, im.width),
+                    min(ys.max() + pad + 1, im.height)))
+
+
+def _colorbar_png(lo, hi, unit, stretch) -> str:
+    """roman-color's PNG colorbar, alone on a small image."""
+    from PIL import Image, ImageDraw
+    from roman_color import _draw_colorbar
+    im = Image.new('L', (440, 150), BG)
+    draw = ImageDraw.Draw(im)
+    _draw_colorbar(im, draw, lo, hi, unit, x0=40, y0=8, width=360, fs=14,
+                   stretch=stretch)
+    return _png_uri(_crop_to_content(im))
+
+
+def _compass_png(cd) -> str:
+    """roman-mosaic's N/E compass (picture row 0 = top, FITS row 0 at the
+    bottom) for the pixel scale matrix `cd`."""
+    from PIL import Image, ImageDraw
+    from roman_mosaic import _compass
+    im = Image.new('L', (120, 120), BG)
+    _compass(ImageDraw.Draw(im), cd, 60, 60, 32, 15)
+    return _png_uri(_crop_to_content(im))
+
+
+# ---------------------------------------------------------------------------
+# Tile sinks
+# ---------------------------------------------------------------------------
+
+class _DirSink:
+    """tiles/{z}/{x}/{y}.ext (XYZ: y down from the top)."""
+
+    def __init__(self, root, ext):
+        self.root, self.ext, self.made = root, ext, set()
+
+    def put(self, z, x, y, data):
+        d = os.path.join(self.root, str(z), str(x))
+        if d not in self.made:
+            os.makedirs(d, exist_ok=True)
+            self.made.add(d)
+        with open(os.path.join(d, f'{y}.{self.ext}'), 'wb') as f:
+            f.write(data)
+
+    def close(self):
+        pass
+
+
+class _MBTilesSink:
+    """MBTiles 1.3 (SQLite; TMS rows: y up from the bottom of the world)."""
+
+    def __init__(self, path, metadata):
+        if os.path.exists(path):
+            os.remove(path)
+        self.db = sqlite3.connect(path)
+        self.db.executescript(
+            'CREATE TABLE metadata (name text, value text);'
+            'CREATE TABLE tiles (zoom_level integer, tile_column integer, '
+            'tile_row integer, tile_data blob);'
+            'CREATE UNIQUE INDEX tile_index on tiles '
+            '(zoom_level, tile_column, tile_row);')
+        self.db.executemany('INSERT INTO metadata VALUES (?, ?)',
+                            [(k, str(v)) for k, v in metadata.items()])
+
+    def put(self, z, x, y, data):
+        self.db.execute('INSERT INTO tiles VALUES (?, ?, ?, ?)',
+                        (z, x, (1 << z) - 1 - y, sqlite3.Binary(data)))
+
+    def close(self):
+        self.db.commit()
+        self.db.close()
+
+
+def _mbtiles_metadata(name, title, w, h, zmax, ext):
+    """MBTiles metadata; `bounds` = where the picture sits on the Web
+    Mercator world, which is 2^zmax tiles wide at full resolution."""
+    world = TILE * (1 << zmax)
+
+    def lon(x):
+        return x / world * 360.0 - 180.0
+
+    def lat(y):
+        return math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * y / world))))
+
+    b = (lon(0), lat(h), lon(w), lat(0))
+    return dict(name=name, format=ext, type='baselayer', version='1.3',
+                minzoom=0, maxzoom=zmax,
+                bounds=','.join(f'{v:.6f}' for v in b),
+                center=f'{(b[0] + b[2]) / 2:.6f},{(b[1] + b[3]) / 2:.6f},'
+                       f'{max(zmax - 3, 0)}',
+                description=title.replace('\n', ' | '),
+                attribution='roman-zoom (roman-mast-tools)')
+
+
+# ---------------------------------------------------------------------------
+# The pyramid
+# ---------------------------------------------------------------------------
+
+def n_levels(w, h, tile=TILE) -> int:
+    """Highest zoom level: at 0 the whole picture fits in one tile, each
+    level doubles the size, the last one is full resolution."""
+    return max(0, math.ceil(math.log2(max(w, h) / tile)))
+
+
+def _down2(a):
+    """2x2 block mean of an even-sized uint8 picture, rounded."""
+    s = (a[0::2, 0::2].astype(np.uint16) + a[1::2, 0::2] + a[0::2, 1::2]
+         + a[1::2, 1::2])
+    return ((s + 2) >> 2).astype(np.uint8)
+
+
+def _padded(a, nty, ntx):
+    """`a` padded with BG to nty x ntx tiles."""
+    if a.shape[0] == nty * TILE and a.shape[1] == ntx * TILE:
+        return a
+    out = np.full((nty * TILE, ntx * TILE) + a.shape[2:], BG, np.uint8)
+    out[:a.shape[0], :a.shape[1]] = a[:nty * TILE, :ntx * TILE]
+    return out
+
+
+def _encoder(fmt, quality):
+    from PIL import Image
+
+    def enc(t):
+        buf = io.BytesIO()
+        im = Image.fromarray(np.ascontiguousarray(t))
+        if fmt == 'png':
+            im.save(buf, 'PNG')
+        else:
+            im.save(buf, 'JPEG', quality=quality)
+        return buf.getvalue()
+    return enc
+
+
+class _Writer:
+    """Encodes every tile of each level array in threads and hands them to
+    the sinks (empty ones too: a missing tile is a 404 on a web server)."""
+
+    def __init__(self, sinks, fmt, quality, workers):
+        self.sinks = sinks
+        self.enc = _encoder(fmt, quality)
+        self.pool = ThreadPoolExecutor(max(1, workers)) if sinks else None
+        self.n = self.bytes = 0
+
+    def level(self, a, z, ty0=0):
+        if not self.sinks:
+            return
+        jobs = []
+        for ty in range(a.shape[0] // TILE):
+            for tx in range(a.shape[1] // TILE):
+                jobs.append((tx, ty0 + ty,
+                             a[ty * TILE:(ty + 1) * TILE, tx * TILE:(tx + 1) * TILE]))
+        for (tx, ty, _), data in zip(jobs, self.pool.map(lambda j: self.enc(j[2]),
+                                                          jobs)):
+            for s in self.sinks:
+                s.put(z, tx, ty, data)
+            self.n += 1
+            self.bytes += len(data)
+
+    def close(self):
+        if self.pool:
+            self.pool.shutdown()
+        for s in self.sinks:
+            s.close()
+
+
+def build_pyramid(src, writer, *, tiff=None, tiff_desc=''):
+    """Write every level of `src` through `writer` (and to the BigTIFF
+    `tiff`). Full resolution is read STRIP_TILES tiles of rows at a time;
+    the half-resolution level is kept in RAM and halved again from there."""
+    w, h, zmax = src.width, src.height, n_levels(src.width, src.height)
+    ntx, nty = math.ceil(w / TILE), math.ceil(h / TILE)
+    nx2, ny2 = math.ceil(ntx / 2), math.ceil(nty / 2)
+    shape = () if src.bands == 1 else (src.bands,)
+    half = np.full((ny2 * TILE, nx2 * TILE) + shape, BG, np.uint8)
+    strip = STRIP_TILES * TILE
+
+    def full_res():
+        """Strips of the full-resolution level, padded to whole tiles;
+        tiles go to the writer, tile rows to the TIFF, halves to `half`."""
+        for r0 in range(0, nty * TILE, strip):
+            r1 = min(r0 + strip, nty * TILE)
+            a = np.full((r1 - r0, ntx * TILE) + shape, BG, np.uint8)
+            a[:min(r1, h) - r0, :w] = src.read(r0, min(r1, h))
+            writer.level(a, zmax, ty0=r0 // TILE)
+            if zmax > 0:
+                half[r0 // 2:r1 // 2, :ntx * TILE // 2] = _down2(a)
+            _log(f"{src.name}: full resolution rows {r0}-{min(r1, h)} of {h}"
+                 f" ({writer.n} tiles so far)")
+            for ty in range((r1 - r0) // TILE):
+                for tx in range(ntx):
+                    yield a[ty * TILE:(ty + 1) * TILE, tx * TILE:(tx + 1) * TILE]
+
+    tw = None
+    if tiff:
+        import tifffile
+        tw = tifffile.TiffWriter(tiff, bigtiff=True)
+        topts = dict(tile=(TILE, TILE), compression='zlib', metadata=None,
+                     photometric='minisblack' if src.bands == 1 else 'rgb')
+        tw.write(full_res(), shape=(h, w) + shape, dtype=np.uint8,
+                 description=tiff_desc, **topts)
+    else:
+        for _ in full_res():
+            pass
+    a, z = half, zmax - 1
+    while z >= 0:
+        writer.level(a, z)
+        if tw is not None:
+            k = 1 << (zmax - z)
+            tw.write(np.ascontiguousarray(a[:math.ceil(h / k), :math.ceil(w / k)]),
+                     subfiletype=1, **topts)
+        if z > 0:
+            nty_z, ntx_z = a.shape[0] // TILE, a.shape[1] // TILE
+            a = _padded(_down2(a), math.ceil(nty_z / 2), math.ceil(ntx_z / 2))
+        z -= 1
+    if tw is not None:
+        tw.close()
+    return zmax
+
+
+# ---------------------------------------------------------------------------
+# WCS helpers
+# ---------------------------------------------------------------------------
+
+def _wcs_json(w):
+    """TAN (+ SIP A/B as [p, q, coef] terms) for the viewer's RA/Dec."""
+    if w is None:
+        return None
+
+    def terms(m):
+        return [[int(i), int(j), float(m[i, j])]
+                for i, j in zip(*np.nonzero(m))]
+    sip = getattr(w, 'sip', None)
+    return dict(crpix=[float(v) for v in w.wcs.crpix],
+                crval=[float(v) for v in w.wcs.crval],
+                cd=[[float(v) for v in row] for row in w.pixel_scale_matrix],
+                a=terms(sip.a) if sip is not None else [],
+                b=terms(sip.b) if sip is not None else [])
+
+
+def picture_wcs(w, x0, y1):
+    """FITS WCS of the exported picture (row 0 at the top, 1-based), from
+    the grid WCS `w` and the grid offset (x0, y1) of `to_grid()`."""
+    from astropy.wcs import WCS
+    out = WCS(naxis=2)
+    out.wcs.ctype = [c.replace('-SIP', '') for c in w.wcs.ctype]
+    out.wcs.crval = list(w.wcs.crval)
+    out.wcs.cunit = ['deg', 'deg']
+    cd = np.array(w.pixel_scale_matrix)
+    cd[:, 1] *= -1                      # picture rows run down
+    out.wcs.cd = cd
+    # Picture pixel i (1-based) = grid FITS x − x0; row j = y1 + 1 − grid y.
+    out.wcs.crpix = [w.wcs.crpix[0] - x0, y1 + 1 - w.wcs.crpix[1]]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# The HTML viewer
+# ---------------------------------------------------------------------------
+
+_HTML = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<link rel="stylesheet" href="__LEAFLET__/leaflet.css">
+<script src="__LEAFLET__/leaflet.js"></script>
+<style>
+html, body, #map { height: 100%; margin: 0; background: #1a1a1a; }
+.leaflet-container { background: #1a1a1a; font: 12px/1.35 "DejaVu Sans", Arial, sans-serif; }
+.leaflet-tile { image-rendering: pixelated; }
+.rz { background: rgba(0, 0, 0, 0.7); color: #ddd; padding: 5px 8px; border-radius: 4px; }
+.rz-title { white-space: pre; text-align: center; font-size: 13px; }
+.rz-coords { font-family: "DejaVu Sans Mono", Menlo, monospace; white-space: pre; min-width: 22em; }
+.rz-goto input { width: 17em; background: #222; color: #eee; border: 1px solid #555; }
+.rz-goto button { background: #333; color: #eee; border: 1px solid #555; }
+.rz-legend { background: #1a1a1a; }
+.rz-legend img { display: block; margin: 2px auto; }
+.rz-sca { background: none; border: none; box-shadow: none; color: #9cf; font-weight: bold; }
+.rz-sca::before { display: none; }
+</style></head>
+<body><div id="map"></div>
+<script>
+const C = __CONFIG__;
+const BLANK = "data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==";
+const D2R = Math.PI / 180;
+
+// TAN (gnomonic) projection of the grid WCS with its SIP distortion, as
+// astropy's all_pix2world. Grid pixels are 0-based; picture coordinates
+// (u, v) are pixel edges from the top-left corner, so grid x = x0 + u - 0.5,
+// y = y1 - 0.5 - v.
+function poly(t, p, q) { let s = 0; for (const [i, j, c] of t) s += c * Math.pow(p, i) * Math.pow(q, j); return s; }
+function pix2world(x, y) {
+  const w = C.wcs, p0 = x + 1 - w.crpix[0], q0 = y + 1 - w.crpix[1];
+  const p = p0 + poly(w.a, p0, q0), q = q0 + poly(w.b, p0, q0);
+  const xi = (w.cd[0][0] * p + w.cd[0][1] * q) * D2R;
+  const eta = (w.cd[1][0] * p + w.cd[1][1] * q) * D2R;
+  const a0 = w.crval[0] * D2R, d0 = w.crval[1] * D2R;
+  const den = Math.cos(d0) - eta * Math.sin(d0);
+  let ra = (a0 + Math.atan2(xi, den)) / D2R;
+  const dec = Math.atan2(Math.sin(d0) + eta * Math.cos(d0), Math.hypot(xi, den)) / D2R;
+  ra = ((ra % 360) + 360) % 360;
+  return [ra, dec];
+}
+function world2pix(ra, dec) {
+  const w = C.wcs, a = ra * D2R, d = dec * D2R;
+  const a0 = w.crval[0] * D2R, d0 = w.crval[1] * D2R;
+  const cosc = Math.sin(d0) * Math.sin(d) + Math.cos(d0) * Math.cos(d) * Math.cos(a - a0);
+  if (cosc <= 0) return null;
+  const xi = Math.cos(d) * Math.sin(a - a0) / cosc / D2R;
+  const eta = (Math.cos(d0) * Math.sin(d) - Math.sin(d0) * Math.cos(d) * Math.cos(a - a0)) / cosc / D2R;
+  const m = w.cd, det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+  const P = (m[1][1] * xi - m[0][1] * eta) / det, Q = (-m[1][0] * xi + m[0][0] * eta) / det;
+  let p = P, q = Q;   // undo SIP: p + A(p, q) = P, q + B(p, q) = Q
+  for (let k = 0; k < 50 && (w.a.length || w.b.length); k++) {
+    const pn = P - poly(w.a, p, q), qn = Q - poly(w.b, p, q);
+    const done = Math.abs(pn - p) + Math.abs(qn - q) < 1e-9;
+    p = pn; q = qn; if (done) break;
+  }
+  return [p + w.crpix[0] - 1, q + w.crpix[1] - 1];
+}
+function sexa(v, hours) {
+  let x = hours ? v / 15 : Math.abs(v);
+  const s = hours ? "" : (v < 0 ? "-" : "+");
+  let h = Math.floor(x), m = Math.floor((x - h) * 60), sec = ((x - h) * 60 - m) * 60;
+  const nd = hours ? 2 : 1;
+  if (sec.toFixed(nd) >= 60) { sec = 0; m += 1; } if (m >= 60) { m = 0; h += 1; }
+  return s + String(h).padStart(2, "0") + ":" + String(m).padStart(2, "0") + ":" +
+         sec.toFixed(nd).padStart(3 + nd, "0");
+}
+function parseRaDec(text) {
+  const n = text.trim().replace(/[,hdms:°'"]/g, " ").split(/\s+/).filter(Boolean).map(Number);
+  if (n.some(isNaN)) return null;
+  if (n.length === 2) return n;
+  if (n.length === 6) {
+    const sign = /^\s*\S+\s+\S+\s+\S+\s+-/.test(text.replace(/[:hdms°'"]/g, " ")) || n[3] < 0 ? -1 : 1;
+    return [15 * (n[0] + n[1] / 60 + n[2] / 3600), sign * (Math.abs(n[3]) + n[4] / 60 + n[5] / 3600)];
+  }
+  return null;
+}
+
+const map = L.map("map", { crs: L.CRS.Simple, minZoom: 0, maxZoom: C.zmax + 3,
+                           zoomSnap: 1, attributionControl: false });
+const un = (u, v) => map.unproject([u, v], C.zmax);
+const toUV = (ll) => map.project(ll, C.zmax);
+const bounds = L.latLngBounds(un(0, C.height), un(C.width, 0));
+L.tileLayer("tiles/{z}/{x}/{y}." + C.ext, { tileSize: C.tile, minZoom: 0,
+  maxNativeZoom: C.zmax, maxZoom: C.zmax + 3, noWrap: true, bounds: bounds,
+  errorTileUrl: BLANK }).addTo(map);
+map.setMaxBounds(bounds.pad(0.5));
+
+function panel(pos, cls, html) {
+  const c = L.control({ position: pos });
+  c.onAdd = () => { const d = L.DomUtil.create("div", "rz " + cls); d.innerHTML = html;
+                    L.DomEvent.disableClickPropagation(d); L.DomEvent.disableScrollPropagation(d); return d; };
+  c.addTo(map); return c;
+}
+const esc = (s) => s.replace(/[&<>]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[ch]));
+panel("topright", "rz-title", esc(C.title));
+if (C.colorbar || C.compass)
+  panel("bottomright", "rz-legend", (C.compass ? '<img src="' + C.compass + '">' : "") +
+                                    (C.colorbar ? '<img src="' + C.colorbar + '">' : "") +
+                                    '<div style="text-align:right;color:#888;font-size:10px">' + esc(C.tool) + "</div>");
+const coords = panel("bottomleft", "rz-coords", C.wcs ? "move the cursor over the image" : "").getContainer();
+
+function describe(u, v) {
+  const z = map.getZoom(), per = Math.pow(2, C.zmax - z);
+  let s;
+  if (C.wcs) {
+    const x = C.x0 + u - 0.5, y = C.y1 - 0.5 - v, rd = pix2world(x, y);
+    s = "RA " + rd[0].toFixed(5) + "  Dec " + (rd[1] >= 0 ? "+" : "") + rd[1].toFixed(5) +
+        "\n   " + sexa(rd[0], true) + "  " + sexa(rd[1], false) +
+        "\nx " + x.toFixed(1) + "  y " + y.toFixed(1) + "  (0-based, " + C.pixname + ")";
+  } else {
+    s = "x " + u.toFixed(1) + "  y " + v.toFixed(1) + "  (px from the top left)";
+  }
+  return s + "\nzoom " + z + ": 1 screen px = " + (per >= 1 ? per + " image px" : "1/" + (1 / per) + " image px") +
+         (C.scale ? " (" + (per * C.scale).toPrecision(3) + '")' : "");
+}
+map.on("mousemove", (e) => { const p = toUV(e.latlng); coords.textContent = describe(p.x, p.y); });
+
+let marker = null;
+function goTo(u, v, z) {
+  if (marker) marker.remove();
+  marker = L.circleMarker(un(u, v), { radius: 12, color: "#ff5", weight: 2, fill: false }).addTo(map);
+  map.setView(un(u, v), z === undefined ? Math.max(map.getZoom(), C.zmax) : z);
+}
+if (C.wcs) {
+  const g = panel("topleft", "rz-goto",
+    '<input placeholder="RA Dec (deg, or hh:mm:ss ±dd:mm:ss)"> <button>go</button><div class="msg"></div>').getContainer();
+  const inp = g.querySelector("input"), msg = g.querySelector(".msg");
+  const go = () => {
+    const rd = parseRaDec(inp.value), xy = rd && world2pix(rd[0], rd[1]);
+    if (!xy) { msg.textContent = "not a position"; return; }
+    const u = xy[0] - C.x0 + 0.5, v = C.y1 - 0.5 - xy[1];
+    msg.textContent = (u < 0 || v < 0 || u > C.width || v > C.height) ? "outside the image" : "";
+    goTo(u, v);
+  };
+  g.querySelector("button").onclick = go;
+  inp.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+}
+
+const overlays = {};
+if (C.outlines.length) {
+  const grp = L.layerGroup();
+  for (const o of C.outlines) {
+    L.polygon(o.u.map((u, k) => un(u, o.v[k])), { color: "#69c", weight: 1, fill: false, interactive: false })
+      .bindTooltip("WFI" + String(o.sca).padStart(2, "0"), { permanent: true, direction: "center", className: "rz-sca" })
+      .addTo(grp);
+  }
+  overlays["SCA outlines (first exposure)"] = grp;
+  L.control.layers(null, overlays, { position: "topright", collapsed: false }).addTo(map);
+}
+
+// View in the URL (#zoom/u/v): copy the address to share this view.
+function fromHash() {
+  const m = location.hash.match(/^#(-?\d+)\/(-?[\d.]+)\/(-?[\d.]+)$/);
+  if (!m) return false;
+  map.setView(un(+m[2], +m[3]), +m[1]); return true;
+}
+if (!fromHash()) map.fitBounds(bounds);
+map.on("moveend", () => { const p = toUV(map.getCenter());
+  history.replaceState(null, "", "#" + map.getZoom() + "/" + p.x.toFixed(0) + "/" + p.y.toFixed(0)); });
+window.RZ = { pix2world, world2pix, parseRaDec, map, C };
+</script></body></html>
+"""
+
+
+def write_html(path, src, *, zmax, ext, tool):
+    x0, y1 = src.to_grid()
+    w = src.wcs
+    cfg = dict(
+        title=src.title, width=src.width, height=src.height, zmax=zmax,
+        tile=TILE, ext=ext, tool=tool, x0=x0, y1=y1, wcs=_wcs_json(w),
+        pixname=('mosaic grid' if isinstance(src, MosaicSource)
+                 else 'FITS array'),
+        scale=(None if w is None else
+               round(abs(np.linalg.det(w.pixel_scale_matrix)) ** 0.5 * 3600, 5)),
+        colorbar=src.colorbar(),
+        compass=None if w is None else _compass_png(w.pixel_scale_matrix),
+        outlines=[dict(sca=int(k), u=[round(x, 1) for x in u],
+                       v=[round(y, 1) for y in v])
+                  for k, (u, v) in src.outlines().items()])
+    title = src.title.split('\n')[0]
+    html = (_HTML.replace('__CONFIG__', json.dumps(cfg))
+            .replace('__LEAFLET__', LEAFLET)
+            .replace('__TITLE__', title.replace('&', '&amp;').replace('<', '&lt;')))
+    with open(path, 'w') as f:
+        f.write(html)
+
+
+# ---------------------------------------------------------------------------
+# One input, end to end
+# ---------------------------------------------------------------------------
+
+def parse_formats(spec) -> list:
+    fmts = [s.strip().lower() for s in str(spec).split(',') if s.strip()]
+    bad = [f for f in fmts if f not in FORMATS]
+    if bad or not fmts:
+        raise ValueError(f"unknown export format(s) {bad or spec!r}; "
+                         f"choose from {', '.join(FORMATS)}")
+    return fmts
+
+
+def export(path_or_src, *, formats=('html',), out_dir=None, name=None,
+           near=None, radius_arcmin=0.0, clip_to_scas=False, display=None,
+           hdu=None, tile_format='jpg', quality=90, workers=4,
+           tool='roman-zoom') -> dict:
+    """Write the deep-zoom products of one input (see the module doc).
+    Returns {format: path}."""
+    import time
+    t0 = time.perf_counter()
+    if 'tiff' in formats:
+        try:
+            import tifffile  # noqa: F401
+        except ImportError:
+            raise RuntimeError("--format tiff needs tifffile "
+                               "(pip install tifffile)") from None
+    src = (path_or_src if hasattr(path_or_src, 'read') else
+           open_source(path_or_src, near=near, radius_arcmin=radius_arcmin,
+                       clip_to_scas=clip_to_scas, display=display, hdu=hdu))
+    if name is None:
+        name = src.name
+        if isinstance(src, _Stretched):
+            from roman_mosaic import _display_tag
+            tag = _display_tag(display)
+            name += f'_{tag}' if tag else ''
+    out_dir = out_dir or src.out_dir
+    os.makedirs(out_dir, exist_ok=True)
+    zmax = n_levels(src.width, src.height)
+    ext = 'png' if tile_format == 'png' else 'jpg'
+    _log(f"{name}: {src.width}x{src.height} px, {src.bands} band(s), "
+         f"zoom 0-{zmax} ({TILE}-px {ext} tiles) → {', '.join(formats)}")
+    sinks, out = [], {}
+    if 'html' in formats:
+        zdir = os.path.join(out_dir, f'{name}_zoom')
+        tiles = os.path.join(zdir, 'tiles')
+        # Only clear a folder this tool wrote (a smaller image or another
+        # tile format would leave stale tiles behind).
+        if os.path.exists(os.path.join(zdir, 'index.html')) and os.path.isdir(tiles):
+            shutil.rmtree(tiles)
+        os.makedirs(tiles, exist_ok=True)
+        sinks.append(_DirSink(tiles, ext))
+        out['html'] = os.path.join(zdir, 'index.html')
+    if 'mbtiles' in formats:
+        out['mbtiles'] = os.path.join(out_dir, f'{name}.mbtiles')
+        sinks.append(_MBTilesSink(out['mbtiles'], _mbtiles_metadata(
+            name, src.title, src.width, src.height, zmax, ext)))
+    tiff_desc = ''
+    if 'tiff' in formats:
+        out['tiff'] = os.path.join(out_dir, f'{name}_pyramid.tif')
+        meta = {'title': src.title, 'tool': tool}
+        if src.wcs is not None:
+            meta['wcs'] = dict(picture_wcs(src.wcs, *src.to_grid()).to_header())
+        if isinstance(src, _Stretched):
+            meta.update(unit=src.unit, lo=src.lo, hi=src.hi,
+                        stretch=src.display['stretch'])
+        tiff_desc = json.dumps(meta)
+    writer = _Writer(sinks, ext, quality, workers)
+    try:
+        build_pyramid(src, writer, tiff=out.get('tiff'), tiff_desc=tiff_desc)
+    finally:
+        writer.close()
+    if 'html' in out:
+        write_html(out['html'], src, zmax=zmax, ext=ext, tool=tool)
+    el = time.perf_counter() - t0
+    _log(f"{name}: {writer.n} tiles, {writer.bytes / 1e6:.0f} MB, "
+         f"{el / 60:.1f} min")
+    for f, p in out.items():
+        _log(f"  {f}: {p}")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def add_zoom_args(p):
+    """--tile-format/--quality/--zoom-workers (roman-zoom and roman-mosaic
+    --zoom share them)."""
+    g = p.add_argument_group('deep-zoom tiles (roman-zoom, roman-mosaic --zoom)')
+    g.add_argument('--tile-format', choices=('jpg', 'png'), default='jpg',
+                   help='Tile images: jpg (default, much smaller) or png '
+                        '(lossless).')
+    g.add_argument('--quality', type=int, default=90,
+                   help='JPEG quality of the tiles (default 90).')
+    g.add_argument('--zoom-workers', type=int, default=4, metavar='N',
+                   help='Tile-encoding threads (default 4).')
+
+
+def _cli():
+    import argparse
+    import warnings
+    warnings.filterwarnings('ignore')
+    from roman_mosaic import add_display_args, display_from_args
+
+    p = argparse.ArgumentParser(
+        description="Export very large images (roman-mosaic folders, FITS "
+                    "images, big PNGs) as a deep-zoom tile pyramid that web "
+                    "browsers open, plus MBTiles / pyramidal BigTIFF.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""\
+PATH is a roman-mosaic folder (<label>/ with tiles/), a 2-D FITS image or an
+image file (PNG, JPEG, TIFF, ...). Products go next to the input (--out-dir):
+
+    <name>_zoom/index.html + tiles/{z}/{x}/{y}.jpg   --format html (default)
+    <name>.mbtiles                                    --format mbtiles
+    <name>_pyramid.tif                                --format tiff
+
+Open index.html in a web browser (it works straight from disk; Leaflet is
+loaded from unpkg.com), or copy the whole <name>_zoom/ folder to a web
+server. The address bar keeps the view (#zoom/x/y), to share a spot.
+
+Examples:
+  # Whole mosaic, browser viewer
+  roman-zoom <out-dir>/<label>
+
+  # All three formats, sqrt stretch, around one position
+  roman-zoom <out-dir>/<label> --format html,mbtiles,tiff --stretch sqrt \\
+      --near 264.35 73.18 --radius 6
+
+  # A roman-color RGB PNG or a roman-fits stack SCA
+  roman-zoom rgb_full.png
+  roman-zoom stack/sca_04.fits
+""")
+    p.add_argument('paths', nargs='+', metavar='PATH')
+    p.add_argument('--format', default='html', metavar='FMT[,FMT]',
+                   help="What to write: html (folder with index.html + "
+                        "tiles, opens in any browser), mbtiles (one SQLite "
+                        "file of the same tiles), tiff (pyramidal BigTIFF, "
+                        "needs tifffile). Comma-separated; default html.")
+    p.add_argument('--out-dir', default=None,
+                   help='Where the products go (default: next to the input; '
+                        'the mosaic folder for a mosaic).')
+    p.add_argument('--name', default=None,
+                   help='Product name (one PATH only; default from the input, '
+                        'region and display settings).')
+    p.add_argument('--near', nargs=2, type=float, metavar=('RA', 'DEC'),
+                   default=None, help='Mosaic: only a box around this position.')
+    p.add_argument('--radius', type=float, default=0.0, metavar='ARCMIN',
+                   help='--near: half-width of the box (default: half an SCA).')
+    p.add_argument('--clip-to-scas', action='store_true',
+                   help="Mosaic: blank everything outside the first "
+                        "exposure's SCA outlines.")
+    p.add_argument('--hdu', default=None,
+                   help='FITS: HDU number or name (default: the first 2-D image).')
+    add_zoom_args(p)
+    add_display_args(p, 'display (mosaics and FITS; image files are used as is)')
+    args = p.parse_args()
+    try:
+        formats = parse_formats(args.format)
+    except ValueError as e:
+        p.error(str(e))
+    if args.name and len(args.paths) > 1:
+        p.error('--name takes one PATH')
+    failed = 0
+    for path in args.paths:
+        try:
+            export(path, formats=formats, out_dir=args.out_dir, name=args.name,
+                   near=args.near, radius_arcmin=args.radius,
+                   clip_to_scas=args.clip_to_scas,
+                   display=display_from_args(args), hdu=args.hdu,
+                   tile_format=args.tile_format, quality=args.quality,
+                   workers=args.zoom_workers)
+        except (ValueError, FileNotFoundError, RuntimeError, OSError) as e:
+            _log(f"{path}: {e}")
+            failed += 1
+    if failed:
+        sys.exit(1)
+
+
+main = _cli
+
+if __name__ == '__main__':
+    _cli()
