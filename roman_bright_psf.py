@@ -1124,6 +1124,13 @@ def main(argv=None):
     if getattr(args, 'npz', None) is None and args.cmd in ('add', 'mask'):
         if not (args.visit_id and args.exposure and args.filter):
             ap.error('give --visit-id, --exposure and --filter, or --npz')
+    # Anchor relative output paths at output_root from config.ini (see roman_phot.load_config)
+    from roman_phot import load_config
+    root = Path(load_config(quiet=True))
+    if not Path(args.lib).is_absolute():
+        args.lib = str(root / args.lib)
+    if args.cmd == 'mask' and not Path(args.out).is_absolute():
+        args.out = str(root / args.out)
     args.func(args)
 
 
