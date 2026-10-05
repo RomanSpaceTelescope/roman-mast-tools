@@ -9,7 +9,11 @@ location, and produces a two-panel figure:
   - Right panel: background vs roll (same encoding; shows roll dependence)
   - When roman-phot's prediction columns are present, one more row each for
     measured sky / zodipy zodi and measured sky / rbt (STScI Roman
-    Background Tool: zodi + galactic light + thermal), both in MJy/sr
+    Background Tool: zodi + galactic light + thermal), both in MJy/sr.
+    GRISM/PRISM are on these rows too: their L2 files have no MJy/sr
+    conversion, so the measured sky uses the one roman_zodi derives from
+    their CRDS effective areas (the sky per pixel is the band integral, as
+    through a filter)
 
 Background aggregation:
   - Per-SCA: biweight_location (robust, ~95% efficient vs mean)
@@ -48,6 +52,8 @@ from matplotlib.legend import Legend
 from matplotlib.ticker import ScalarFormatter
 from astropy.stats import biweight_location, biweight_scale
 
+from roman_zodi import dispersed_photmjsr
+
 # ────────────────────────────────────────────────────────────────────────────
 # Constants
 # ────────────────────────────────────────────────────────────────────────────
@@ -61,7 +67,8 @@ MOSAIC_SUFFIX = "_mosaic_data.npz"
 # DN/s/pix per-SCA values, from roman-phot's zodi commit (summary CSV).
 # v4: rbt_mjysr / bkg_over_rbt / exp_rbt_mjysr (STScI Roman Background Tool);
 # bkg_location is the median over all SCAs on every row of an exposure.
-CACHE_SCHEMA_VERSION = 4
+# v5: GRISM/PRISM bkg_mjysr from their derived DN/s -> MJy/sr conversion.
+CACHE_SCHEMA_VERSION = 5
 
 # Suffixes that are NOT science filters (prism is now a filter, so removed)
 NON_SCIENCE_SUFFIXES = frozenset({"background", "image", "postage-stamp"})
@@ -219,6 +226,14 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
     for sca_idx in range(1, n_sca + 1):
         key = f"{NPZ_BKG_PREFIX}{sca_idx:02d}"
         bkg_mjysr = sca_bkg_mjysr.get(sca_idx, np.nan)
+        # GRISM/PRISM written before roman-phot converted them: same
+        # median of the fitted map x conversion that roman-phot uses.
+        conv = dispersed_photmjsr(filter_name, sca_idx)
+        if conv and not np.isfinite(bkg_mjysr) and key in npz:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                bkg_mjysr = float(np.nanmedian(npz[key])) * conv
+            sca_bkg_mjysr[sca_idx] = bkg_mjysr
         zodi_mjysr = sca_zodi_mjysr.get(sca_idx, np.nan)
         rbt_mjysr = sca_rbt_mjysr.get(sca_idx, np.nan)
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -652,10 +667,12 @@ def plot_mjysr_ratio(
     if np.isfinite(med_pred):
         info.append(f"median {name} = {med_pred:.3f} MJy/sr")
     if info:
-        ax.text(0.02, 0.97, "\n".join(info), transform=ax.transAxes,
-                ha="left", va="top", fontsize=8,
-                bbox=dict(boxstyle="round,pad=0.25",
-                          facecolor="white", edgecolor="#999", alpha=0.85))
+        # A handle-less legend, so loc="best" keeps the note off the points
+        # (a fixed corner hid the highest ratios, e.g. prism near pitch -8).
+        ax.legend(handles=[mlines.Line2D([], [], linestyle="None", label=s)
+                           for s in info],
+                  loc="best", fontsize=8, handlelength=0, handletextpad=0,
+                  borderpad=0.4, framealpha=0.85, edgecolor="#999")
 
     ax.set_ylabel(f"measured sky / {name} prediction", fontsize=11)
 

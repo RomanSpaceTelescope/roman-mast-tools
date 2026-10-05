@@ -1493,9 +1493,18 @@ def _superpixel_sky(results, superpixel):
     return ras, decs, scas
 
 
+def _sky_photmjsr(r):
+    """DN/s -> MJy/sr for comparing r's background with the sky models: the
+    L2 conversion, or for GRISM/PRISM (none in L2) the one derived from their
+    CRDS effective areas. Images and catalogs stay in their own units."""
+    import roman_zodi
+    return r.get('conversion_megajanskys') or roman_zodi.dispersed_photmjsr(
+        r.get('filter'), r.get('sca'))
+
+
 def _set_bkg_fit_mjysr(r):
     """r['bkg_fit_mjysr']: measured sky (MJy/sr), median of bkg_map_fit."""
-    bkg, conv = r.get('bkg_map_fit'), r.get('conversion_megajanskys')
+    bkg, conv = r.get('bkg_map_fit'), _sky_photmjsr(r)
     if bkg is not None and conv and np.isfinite(bkg).any():
         r['bkg_fit_mjysr'] = float(np.nanmedian(bkg)) * conv
 
@@ -1521,7 +1530,7 @@ def predict_zodi_maps(results, superpixel, quiet=False):
     ref = scas[0]
     vals, info = roman_zodi.zodi_mjysr(np.stack(ras), np.stack(decs), ref['start_time'],
                                        ref.get('filter', 'UNKNOWN'))
-    if not np.isfinite(vals).any():   # PRISM/GRISM/dark: no band to predict
+    if not np.isfinite(vals).any():   # dark: no band to predict
         return {}, info
     maps = {}
     for r, m in zip(scas, vals):
@@ -3963,7 +3972,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
         zodi_note = None
         if zodi_meta and zodi_meta['zodi_exp_mjysr'] is not None:
             z = zodi_meta['zodi_exp_mjysr']
-            convs = [r['conversion_megajanskys'] for r in results if r.get('conversion_megajanskys')]
+            convs = [c for c in map(_sky_photmjsr, results) if c]
             # Short lines: the note sits in the narrow gap under WFI18.
             zodi_note = f'Predicted zodi ({zodi_meta["zodi_model"]}, L2)\n{z:.3g} MJy/sr'
             if convs:
@@ -3972,7 +3981,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                 zodi_note += f'\n{zodi_meta["zodi_extrap_frac"]:.0%} of band extrapolated < 1.25 µm'
         if rbt_meta and rbt_meta['rbt_exp_mjysr'] is not None:
             t = rbt_meta['rbt_exp_mjysr']
-            convs = [r['conversion_megajanskys'] for r in results if r.get('conversion_megajanskys')]
+            convs = [c for c in map(_sky_photmjsr, results) if c]
             rbt_note = f'rbt (zodi+gal+thermal)\n{t:.3g} MJy/sr'
             if convs:
                 rbt_note += f' ≈ {t / np.median(convs):.3g} DN/s'
@@ -4010,7 +4019,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
             # pure zodi; above 1 from stray light or telescope thermal (F184/F213).
             ratio_maps = {}
             for r in results:
-                z, b, conv = zodi_maps.get(r['sca']), r.get('bkg_map_fit'), r.get('conversion_megajanskys')
+                z, b, conv = zodi_maps.get(r['sca']), r.get('bkg_map_fit'), _sky_photmjsr(r)
                 if z is not None and b is not None and conv and np.isfinite(b).any():
                     ratio_maps[r['sca']] = b * conv / z
             zodi_views = ('zodi_mosaic',) + (('bkg_over_zodi_mosaic',) if ratio_maps else ())
@@ -4032,7 +4041,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
             # ~1 if the model explains the whole sky, F184/F213 included.
             ratio_maps = {}
             for r in results:
-                t, b, conv = rbt_maps.get(r['sca']), r.get('bkg_map_fit'), r.get('conversion_megajanskys')
+                t, b, conv = rbt_maps.get(r['sca']), r.get('bkg_map_fit'), _sky_photmjsr(r)
                 if t is not None and b is not None and conv and np.isfinite(b).any():
                     ratio_maps[r['sca']] = b * conv / t
             zodi_views += ('rbt_mosaic',) + (('bkg_over_rbt_mosaic',) if ratio_maps else ())
