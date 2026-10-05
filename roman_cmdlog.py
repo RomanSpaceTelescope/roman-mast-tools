@@ -19,8 +19,9 @@ Written files are caught with a Python audit hook (every `open` for writing,
 rename, symlink), in the command itself and in its spawn workers or roman-*
 subprocesses, so no tool has to report its outputs. Not caught: files
 written by non-Python programs. Files that are gone by the end (scratch,
-memmaps in TMPDIR) and caches (~/.cache, ~/.astropy, TMPDIR, $CRDS_PATH, ...;
-add more with `$ROMAN_CMDLOG_IGNORE`, os.pathsep-separated) are left out.
+memmaps in TMPDIR), tempfile-named files (TMPDIR/tmp*) and caches (~/.cache,
+~/.astropy, $CRDS_PATH, ...; add more with `$ROMAN_CMDLOG_IGNORE`,
+os.pathsep-separated) are left out; /tmp/my_run/ is an output like any other.
 `ROMAN_CMDLOG=0` turns logging off. Logging never stops a command: any error
 in it prints one warning and the command carries on.
 
@@ -159,16 +160,7 @@ if _env_sink and enabled():
     _install_hook()
 
 
-def _ignored_prefixes():
-    home = os.path.expanduser('~')
-    dirs = [tempfile.gettempdir(), os.environ.get('TMPDIR'), '/dev/shm', log_dir(),
-            os.path.join(home, '.cache'), os.path.join(home, '.astropy'),
-            os.path.join(home, '.config'), os.path.join(home, '.matplotlib'),
-            os.path.join(home, '.local'), os.path.join(home, '.ipython'),
-            os.environ.get('XDG_CACHE_HOME'), os.environ.get('MPLCONFIGDIR'),
-            os.environ.get('CRDS_PATH'), os.environ.get('ROMAN_APCORR_CACHE_DIR'),
-            os.environ.get('ROMAN_RBT_CACHE')]
-    dirs += os.environ.get('ROMAN_CMDLOG_IGNORE', '').split(os.pathsep)
+def _as_prefixes(dirs):
     out = set()
     for d in dirs:
         if d:
@@ -176,6 +168,27 @@ def _ignored_prefixes():
             out.add(os.path.join(d, ''))
             out.add(os.path.join(os.path.realpath(d), ''))
     return tuple(sorted(out))
+
+
+def _ignored_prefixes():
+    home = os.path.expanduser('~')
+    dirs = ['/dev/shm', log_dir(),
+            os.path.join(home, '.cache'), os.path.join(home, '.astropy'),
+            os.path.join(home, '.config'), os.path.join(home, '.matplotlib'),
+            os.path.join(home, '.local'), os.path.join(home, '.ipython'),
+            os.environ.get('XDG_CACHE_HOME'), os.environ.get('MPLCONFIGDIR'),
+            os.environ.get('CRDS_PATH'), os.environ.get('ROMAN_APCORR_CACHE_DIR'),
+            os.environ.get('ROMAN_RBT_CACHE')]
+    dirs += os.environ.get('ROMAN_CMDLOG_IGNORE', '').split(os.pathsep)
+    return _as_prefixes(dirs)
+
+
+def _is_scratch(path, tmp_prefixes):
+    """Under TMPDIR in a tempfile-made name (tmpXXXX); /tmp/my_run/ still counts."""
+    for pre in tmp_prefixes:
+        if path.startswith(pre):
+            return any(part.startswith('tmp') for part in path[len(pre):].split(os.sep))
+    return False
 
 
 def _read_sink(sink):
@@ -189,9 +202,10 @@ def _read_sink(sink):
 def _keep_outputs(paths):
     """Written paths that still exist and are not scratch/cache, sorted."""
     ignore = _ignored_prefixes()
+    tmp = _as_prefixes([tempfile.gettempdir(), os.environ.get('TMPDIR')])
     return sorted({p for p in paths
-                   if not p.startswith(ignore) and os.path.lexists(p)
-                   and not os.path.isdir(p)})
+                   if not p.startswith(ignore) and not _is_scratch(p, tmp)
+                   and os.path.lexists(p) and not os.path.isdir(p)})
 
 
 def _collapse_dirs(counts, max_dirs=MAX_DIRS):
