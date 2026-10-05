@@ -18,10 +18,11 @@ Every roman-* command (and the plot_*.py scripts) records itself when it runs:
 Written files are caught with a Python audit hook (every `open` for writing,
 rename, symlink), in the command itself and in its spawn workers or roman-*
 subprocesses, so no tool has to report its outputs. Not caught: files
-written by non-Python programs. Files that are gone by the end (scratch,
-memmaps in TMPDIR), tempfile-named files (TMPDIR/tmp*) and caches (~/.cache,
-~/.astropy, $CRDS_PATH, ...; add more with `$ROMAN_CMDLOG_IGNORE`,
-os.pathsep-separated) are left out; /tmp/my_run/ is an output like any other.
+written by non-Python programs. Left out: files that are gone by the end
+(memmaps in TMPDIR), tempfile-named files and folders in TMPDIR (tmp*,
+roman_stack_*, ...), and caches (~/.cache, ~/.astropy, $CRDS_PATH, ...; add
+more with `$ROMAN_CMDLOG_IGNORE`, os.pathsep-separated). /tmp/my_run/ is an
+output like any other.
 `ROMAN_CMDLOG=0` turns logging off. Logging never stops a command: any error
 in it prints one warning and the command carries on.
 
@@ -45,6 +46,7 @@ import argparse
 import functools
 import json
 import os
+import re
 import shlex
 import socket
 import subprocess
@@ -183,11 +185,15 @@ def _ignored_prefixes():
     return _as_prefixes(dirs)
 
 
+# tempfile names: tmpXXXXXXXX[.suffix], or mkdtemp(prefix='roman_stack_') etc.
+_SCRATCH_NAME = re.compile(r'^(tmp|roman_[a-z]+_[a-z0-9_]{8}$)')
+
+
 def _is_scratch(path, tmp_prefixes):
-    """Under TMPDIR in a tempfile-made name (tmpXXXX); /tmp/my_run/ still counts."""
+    """Under TMPDIR in a tempfile-made name; /tmp/my_run/ still counts."""
     for pre in tmp_prefixes:
         if path.startswith(pre):
-            return any(part.startswith('tmp') for part in path[len(pre):].split(os.sep))
+            return any(_SCRATCH_NAME.match(part) for part in path[len(pre):].split(os.sep))
     return False
 
 
