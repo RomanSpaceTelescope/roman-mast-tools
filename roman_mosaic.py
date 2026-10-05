@@ -1218,7 +1218,7 @@ def _auto_bin(box, max_side=8192) -> int:
 
 def render_tiles(path, *, bin_='auto', near=None, radius_arcmin=0.0, sca=None,
                  clip_to_scas=False, display=None, png=None, out_dir=None,
-                 max_side=8192, tool='roman-mosaic', name=None):
+                 max_side=8192, tool='roman-mosaic', name=None, fits_out=None):
     """Grayscale PNG of a mosaic already on disk (no MAST; `path` may also
     be a MosaicProducts): the whole grid,
     a box around `near` = (ra, dec), or the first exposure's SCA `sca`
@@ -1239,17 +1239,30 @@ def render_tiles(path, *, bin_='auto', near=None, radius_arcmin=0.0, sca=None,
     if sca is not None or clip_to_scas:
         sci[~mp.outline_mask(sci.shape, b, box,
                              scas=None if sca is None else [sca])] = np.nan
+    base_bits = [mp.label, f'bin{b}']
+    if sca is not None:
+        base_bits.append(f'sca{sca:02d}')
+    elif near is not None:
+        base_bits.append(f'near{near[0]:.4f}{near[1]:+.4f}')
+    if clip_to_scas and sca is None:
+        base_bits.append('scas')
+    if fits_out:
+        fits_path = (fits_out if isinstance(fits_out, str)
+                     else os.path.join(out_dir or mp.root, '_'.join(base_bits) + '.fits'))
+        hdr = wb.to_header()
+        for k in ('BUNIT', 'FILTER', 'MOSLABEL', 'MOSWGHT', 'MOSREG', 'MOSSKY',
+                  'MOSDSTRP', 'SKYLEVEL', 'MOSREF', 'MOSNX', 'MOSNY'):
+            if mp.header is not None and k in mp.header:
+                hdr[k] = (mp.header[k], mp.header.comments[k])
+        hdr['MOSBIN'] = (b, 'Block-average factor from the mosaic grid')
+        from roman_fits import _write_hdulist
+        _write_hdulist(fits.HDUList([fits.PrimaryHDU(data=sci, header=hdr)]),
+                       fits_path)
+        _log(f"wrote {fits_path} ({sci.shape[1]}x{sci.shape[0]})")
     if png is None:
         if name is None:
-            bits = [mp.label, f'bin{b}']
-            if sca is not None:
-                bits.append(f'sca{sca:02d}')
-            elif near is not None:
-                bits.append(f'near{near[0]:.4f}{near[1]:+.4f}')
-            if clip_to_scas and sca is None:
-                bits.append('scas')
             tag = _display_tag(display)
-            name = '_'.join(bits + ([tag] if tag else [])) + '.png'
+            name = '_'.join(base_bits + ([tag] if tag else [])) + '.png'
         png = os.path.join(out_dir or mp.root, name)
     title = mp.title(b, box)
     if sca is not None:
@@ -1421,6 +1434,12 @@ Examples:
                         "i.e. the native SCA layout with the gaps empty.")
     p.add_argument('--png', default=None, metavar='PATH',
                    help='--from-tiles with one folder: PNG path.')
+    p.add_argument('--fits', nargs='?', const=True, default=None, metavar='PATH',
+                   help='--from-tiles: also write a FITS of the loaded region at '
+                        'the requested --bin (SCI only, same header style as the '
+                        'original binned FITS). Bare --fits picks a default name '
+                        'next to the mosaic folder (e.g. '
+                        '<label>_binN[_near.../_scaNN/_scas].fits); PATH overrides it.')
     disp = p.add_argument_group(
         'PNG display (new mosaics and --from-tiles)',
         'Limits: sky + LO_SIGMA·rms up to the HI_PCT percentile, capped at '
@@ -1452,17 +1471,20 @@ Examples:
     if args.from_tiles:
         if args.png and len(args.from_tiles) > 1:
             p.error('--png takes one --from-tiles folder')
+        if isinstance(args.fits, str) and len(args.from_tiles) > 1:
+            p.error('--fits PATH takes one --from-tiles folder (use bare --fits for many)')
         for d in args.from_tiles:
             try:
                 render_tiles(d, bin_=bin_arg, near=args.near,
                              radius_arcmin=args.radius,
                              clip_to_scas=args.clip_to_scas, display=display,
-                             png=args.png, out_dir=args.out_dir)
+                             png=args.png, out_dir=args.out_dir,
+                             fits_out=args.fits)
             except (ValueError, FileNotFoundError) as e:
                 _log(f"{d}: {e}")
         return
-    if args.clip_to_scas or args.png:
-        p.error('--clip-to-scas and --png apply with --from-tiles')
+    if args.clip_to_scas or args.png or args.fits:
+        p.error('--clip-to-scas, --png and --fits apply with --from-tiles')
     if args.groups_json and not args.list:
         p.error('--groups-json goes with --list')
     args.sca_only = True

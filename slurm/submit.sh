@@ -37,12 +37,34 @@ if ! flock -n 9; then
     exit 0
 fi
 
+# Pull --epsf-lib-add DIR out of our args and forward it to roman-phot (after --),
+# anchoring relative DIRs at ROMAN_PHOT_OUTPUT_ROOT so the library lands there.
+PLAN_ARGS=()
+PHOT_EXTRA=()
+SEEN_DOUBLE_DASH=0
+while [[ $# -gt 0 ]]; do
+    if [[ $SEEN_DOUBLE_DASH -eq 0 && "$1" == "--epsf-lib-add" ]]; then
+        [[ $# -ge 2 ]] || { echo "submit.sh: --epsf-lib-add needs a DIR" >&2; exit 2; }
+        DIR="$2"; shift 2
+        [[ "$DIR" = /* ]] || DIR="$ROMAN_PHOT_OUTPUT_ROOT/$DIR"
+        mkdir -p "$DIR"
+        PHOT_EXTRA+=(--epsf-lib-add "$DIR")
+    else
+        [[ "$1" == "--" ]] && SEEN_DOUBLE_DASH=1
+        PLAN_ARGS+=("$1"); shift
+    fi
+done
+if [[ ${#PHOT_EXTRA[@]} -gt 0 ]]; then
+    if [[ $SEEN_DOUBLE_DASH -eq 0 ]]; then PLAN_ARGS+=(--); fi
+    PLAN_ARGS+=("${PHOT_EXTRA[@]}")
+fi
+
 RUN_DIR="$RUN_ROOT/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$RUN_DIR/logs"
 MANIFEST="$RUN_DIR/manifest.jsonl"
 
 N_TASKS=$(roman-phot-batch plan --manifest "$MANIFEST" --chunk "$CHUNK" \
-          --output-root "$ROMAN_PHOT_OUTPUT_ROOT" --runs-root "$RUN_ROOT" "$@" | tail -n 1)
+          --output-root "$ROMAN_PHOT_OUTPUT_ROOT" --runs-root "$RUN_ROOT" "${PLAN_ARGS[@]}" | tail -n 1)
 if [[ "$N_TASKS" == "0" ]]; then
     echo "submit.sh: nothing to do"
     rm -rf "$RUN_DIR"
