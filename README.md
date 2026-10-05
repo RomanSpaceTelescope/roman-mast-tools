@@ -367,6 +367,14 @@ roman-mosaic --from-tiles <out-dir>/<label> --clip-to-scas   # first exposure's 
   pattern), so stacking alone does not remove them. Rows where the channels
   disagree (crowded fields: M13) are left mostly alone. Off by default;
   `stripe_rms` (DN/s) goes to `mosaic_inputs.csv` / `stack_alignment.csv`.
+- `--drop-sca18-bottom [ROWS]` leaves out SCA 18's bottom 512 detector rows
+  (or ROWS) in every exposure. They read 15-30 % below the sky at row 0,
+  fading to ~1-4 % by row 512 (1043, 1062, 1084; F062 to F184), and each
+  dither repeats that dark band somewhere else in the mosaic. Other exposures
+  fill the area, or it stays empty at the mosaic edge. `--drop-region
+  SCA:X0:X1:Y0:Y1` (repeatable; science-array pixels, end exclusive) leaves
+  out any other detector box. Off by default; `dropped_px` goes to
+  `mosaic_inputs.csv`, the boxes to the `MOSDROP` header keyword.
 - Peak RAM (~1.5-2.5 GB) does not grow with the number of exposures: the sums
   live in memmaps in TMPDIR (18 bytes per grid pixel, ~9 GB for a full field
   with 3' dithers; `--scratch-dir` to move them). Streaming dominates the run

@@ -54,6 +54,12 @@ The same steps as `roman_stack` (and its functions): DQ bad-pixel bits
 dropped, JUMP_DET as a tie-break, gwcs-exact pixel maps, normalized bilinear
 resampling, one scalar inverse-variance weight. In addition:
 
+* ``--drop-sca18-bottom [ROWS]`` / ``--drop-region SCA:X0:X1:Y0:Y1``
+  (off by default) treat a detector box as bad pixels, so other exposures
+  fill it or it stays empty. SCA 18's bottom ~450-800 rows read 15-30 %
+  below the sky (deepest at row 0, fading upwards), in every program and
+  filter looked at; each dither repeats that dark band elsewhere in the
+  mosaic. ``dropped_px`` in mosaic_inputs.csv, header MOSDROP;
 * ``--destripe`` (off by default) first subtracts the SCA's row stripes on
   its own detector grid (`roman_destripe`; ``stripe_rms`` in
   mosaic_inputs.csv, DN/s);
@@ -99,6 +105,10 @@ _BYTES_PER_PX = 18               # 3 float32 sums + int16 NEXP + float32 ref
 _EDGE = np.array([0.0, 0.5, 1.0, 1.0, 1.0, 0.5, 0.0, 0.0])
 _EDGE_X = _EDGE * (SCA_SIZE - 1)
 _EDGE_Y = np.roll(_EDGE, 2) * (SCA_SIZE - 1)
+# SCA 18's dark bottom rows (science-array y < 512): 15-30 % below the sky
+# at row 0, ~1-4 % by row 512 (1043, 1062, 1084; F062-F184). A few % tail
+# reaches row ~800 in some exposures (short 1043 F062, 1062 F158).
+SCA18_BOTTOM_ROWS = 512
 
 
 # ---------------------------------------------------------------------------
@@ -342,6 +352,32 @@ def _window_for(acc: _Accumulators, inp, margin: float) -> Optional[_Window]:
 # Per-input preparation
 # ---------------------------------------------------------------------------
 
+def parse_region(spec) -> tuple:
+    """'SCA:X0:X1:Y0:Y1' → (sca, x0, x1, y0, y1) ints: science-array pixels,
+    end exclusive (as roman-trend --region)."""
+    try:
+        parts = tuple(int(p) for p in str(spec).replace(',', ':').split(':'))
+    except ValueError:
+        parts = ()
+    if len(parts) != 5 or parts[1] >= parts[2] or parts[3] >= parts[4]:
+        raise ValueError(f"region {spec!r}: need SCA:X0:X1:Y0:Y1 with "
+                         f"X0 < X1 and Y0 < Y1")
+    return parts
+
+
+def drop_boxes(regions) -> Optional[dict]:
+    """[(sca, x0, x1, y0, y1)] → {sca: [(x0, x1, y0, y1), ...]} (None if
+    empty), the form `roman_stack._iter_inputs` takes."""
+    out = {}
+    for sca, *box in regions or ():
+        out.setdefault(int(sca), []).append(tuple(int(v) for v in box))
+    return out or None
+
+
+def region_spec(regions) -> str:
+    return ' '.join('{}:{}:{}:{}:{}'.format(*r) for r in regions or ())
+
+
 def _photcal(inp) -> Optional[float]:
     try:
         v = float(inp.header['PHOTMJSR'])
@@ -393,11 +429,12 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                      *, predicted=None, scas=None, weight='ivar',
                      register=True, max_shift_reg=50.0, max_post=0.5,
                      sky='match', max_workers=3, retry_waits=(60, 180),
-                     destripe=None):
+                     destripe=None, drop=None):
     """Resample every SCA of `exposures` onto `grid` and add it to `acc`.
     SCAs that fail to stream (MAST has 401/5xx spells lasting minutes) are
     tried again after each wait in `retry_waits` (seconds). `destripe`:
-    None, or `roman_destripe.row_offsets` keyword arguments.
+    None, or `roman_destripe.row_offsets` keyword arguments. `drop`: detector
+    boxes to leave out, see `drop_boxes`.
     Returns (members rows, input rows, units string, sky0) where sky0 is the
     level to add back at write time (median of the subtracted sky levels)."""
     exposures = list(exposures)
@@ -429,7 +466,8 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
         seen = set()
         for inp in _inputs_with_retry(exp, missions, expected, seen,
                                       weight=weight, max_workers=max_workers,
-                                      waits=retry_waits, destripe=destripe):
+                                      waits=retry_waits, destripe=destripe,
+                                      drop=drop):
             t_in = time.perf_counter()
             seen.add(inp.sca)
             if mjy is None:
@@ -476,7 +514,7 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                 _fill_ref(acc, res)
                 skies.append(level)
             row.pop('out_sca', None)
-            row.update(photmjsr=cal, sky=round(level, 6),
+            row.update(photmjsr=cal, sky=round(level, 6), dropped_px=inp.dropped,
                        x0=res[1].start if res is not None else -1,
                        y0=res[0].start if res is not None else -1,
                        seconds=round(time.perf_counter() - t_in, 1))
@@ -500,7 +538,7 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
 
 
 def _inputs_with_retry(exp, missions, expected, seen, *, weight, max_workers,
-                       waits, destripe=None):
+                       waits, destripe=None, drop=None):
     """`_iter_inputs` over the `expected` SCAs; the ones not yet in `seen`
     (filled by the caller) get another round after each wait."""
     todo = sorted(expected)
@@ -514,7 +552,7 @@ def _inputs_with_retry(exp, missions, expected, seen, *, weight, max_workers,
             time.sleep(waits[k - 1])
         yield from _iter_inputs(exp, missions, scas=todo, weight_mode=weight,
                                 sip_degree=4, max_workers=max_workers,
-                                destripe=destripe)
+                                destripe=destripe, drop=drop)
 
 
 def _borrowed(fits_done):
@@ -850,8 +888,10 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
                 max_shift_reg=50.0, sky='match', tile=4096, bin_='auto',
                 max_side=8192, png=True, compress=False, workers=3,
                 max_mpix=1500.0, scratch_dir=None, display=None,
-                destripe=None):
-    """Plan, accumulate and write one mosaic. Returns a summary dict."""
+                destripe=None, drop_regions=None):
+    """Plan, accumulate and write one mosaic. Returns a summary dict.
+    `drop_regions`: [(sca, x0, x1, y0, y1), ...] detector boxes (science-
+    array pixels, end exclusive) left out of every exposure."""
     t0 = time.perf_counter()
     exps = list(exps)
     os.makedirs(out_dir, exist_ok=True)
@@ -885,7 +925,8 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
         members, rows, units, sky0 = accumulate_group(
             exps, missions, grid, acc, predicted=predicted, scas=scas,
             weight=weight, register=register, max_shift_reg=max_shift_reg,
-            sky=sky, max_workers=workers, destripe=destripe)
+            sky=sky, max_workers=workers, destripe=destripe,
+            drop=drop_boxes(drop_regions))
         if not rows:
             raise RuntimeError(f"{label}: no input SCA landed on the grid")
         used = [r for r in rows if r['used']]
@@ -903,6 +944,8 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
             'MOSSKY': (sky, "'match': per-SCA sky set to SKYLEVEL"),
             'MOSDSTRP': ((destripe or {}).get('window', 0),
                          'Row destripe window (rows); 0 = off'),
+            'MOSDROP': (region_spec(drop_regions) or 'none',
+                        'Detector boxes left out, SCA:X0:X1:Y0:Y1'),
             'SKYLEVEL': (round(sky0, 6), f'Common sky level [{units}]'),
             'MOSREF': (f'{exps[0].visit_id}_{exps[0].exposure:04d}',
                        'First exposure (registration reference)'),
@@ -1320,6 +1363,9 @@ Examples:
   # Only around one position (5' half-width box), north up
   roman-mosaic --program 1084 --filter F158 --near 264.3 73.05 --radius 5 --north-up
 
+  # Leave out SCA 18's dark bottom rows (512 by default) and another box
+  roman-mosaic --program 1084 --filter F158 --drop-sca18-bottom --drop-region 7:0:200:3900:4088
+
   # View the full-resolution tiles in DS9
   ds9 -mosaic wcs <label>/tiles/*.fits
 
@@ -1380,6 +1426,19 @@ Examples:
                    help="'match' (default): subtract each input SCA's "
                         "sigma-clipped median, add back the median over all "
                         "inputs (no SCA-shaped steps). 'keep': as calibrated.")
+    p.add_argument('--drop-sca18-bottom', nargs='?', type=int,
+                   const=SCA18_BOTTOM_ROWS, default=None, metavar='ROWS',
+                   help="Leave out SCA 18's bottom ROWS detector rows "
+                        f"(default {SCA18_BOTTOM_ROWS}) in every exposure. "
+                        "They read 15-30%% below the sky and each dither "
+                        "repeats that dark band elsewhere in the mosaic; "
+                        "other exposures fill the area or it stays empty. "
+                        "Off by default.")
+    p.add_argument('--drop-region', action='append', default=[],
+                   metavar='SCA:X0:X1:Y0:Y1',
+                   help='Leave out any detector box (science-array pixels, '
+                        '0-based, end exclusive; the x, y of roman-phot) in '
+                        'every exposure. Repeat for more boxes.')
     p.add_argument('--destripe', action='store_true',
                    help="Subtract each input SCA's row stripes (offsets "
                         "common to a whole detector row) before resampling. "
@@ -1485,6 +1544,14 @@ Examples:
         return
     if args.clip_to_scas or args.png or args.fits:
         p.error('--clip-to-scas, --png and --fits apply with --from-tiles')
+    try:
+        drop_regions = [parse_region(r) for r in args.drop_region]
+    except ValueError as e:
+        p.error(f'--drop-region: {e}')
+    if args.drop_sca18_bottom is not None:
+        if args.drop_sca18_bottom < 1:
+            p.error('--drop-sca18-bottom needs ROWS >= 1')
+        drop_regions.append((18, 0, SCA_SIZE, 0, args.drop_sca18_bottom))
     if args.groups_json and not args.list:
         p.error('--groups-json goes with --list')
     args.sca_only = True
@@ -1559,7 +1626,8 @@ Examples:
                 compress=args.compress, workers=args.workers,
                 max_mpix=args.max_mpix, scratch_dir=args.scratch_dir,
                 display=display,
-                destripe=destripe_kwargs(args.destripe, args.destripe_window)))
+                destripe=destripe_kwargs(args.destripe, args.destripe_window),
+                drop_regions=drop_regions))
         except (ValueError, RuntimeError) as e:
             _log(f"{name}: {e}")
             failed.append(name)

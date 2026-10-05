@@ -201,13 +201,16 @@ class _Input:
     center: tuple           # (ra, dec) of the SCA centre
     origin: tuple = (0, 0)  # (x0, y0) of data[0, 0] in SCA pixels (crops)
     stripes: Optional[dict] = None  # roman_destripe info when destriped
+    dropped: int = 0        # pixels left out by `drop` boxes (_reduce_dm)
 
 
-def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None):
+def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None,
+               drop=None):
     """Pull data / mask / variance / gwcs / header out of a streamed SCA.
     `destripe`: None, or keyword arguments for `roman_destripe.row_offsets`
     (row stripes are measured and subtracted on the detector grid, before
-    any resampling)."""
+    any resampling). `drop`: (x0, x1, y0, y1) boxes in science-array pixels
+    (end exclusive) treated as bad pixels, e.g. SCA 18's dark bottom rows."""
     from roman_fits import _sca_header_from_sip, get_sip_wcs, stack_dq_classes
 
     data = np.asarray(dm.data[...], dtype=np.float32)
@@ -225,6 +228,12 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None):
     # spikes in a 5-exposure stack. JUMP_DET pixels stay in the data and
     # down-weight the output pixels they touch (`_resample`).
     bad, jump = stack_dq_classes(dq, data)
+    dropped = 0
+    for x0, x1, y0, y1 in drop or ():
+        box = (slice(max(y0, 0), max(y1, 0)), slice(max(x0, 0), max(x1, 0)))
+        dropped += int(np.count_nonzero(~bad[box]))
+        bad[box] = True
+        jump[box] = False
     stripes = None
     if destripe is not None:
         from roman_destripe import log_stripes, row_offsets
@@ -252,18 +261,19 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None):
     header = _sca_header_from_sip(dm, exp, sca, sip, sip_degree)
     return _Input(exp=exp, sca=sca, data=data, mask=mask,
                   jump=jump.astype(np.uint8), var=var, weight=weight, gwcs=gw, header=header, center=_dm_center(dm),
-                  stripes=stripes)
+                  stripes=stripes, dropped=dropped)
 
 
 def _iter_inputs(exp, missions, *, scas, weight_mode, sip_degree,
-                 max_workers, want=None, keep=None, destripe=None):
+                 max_workers, want=None, keep=None, destripe=None, drop=None):
     """Stream an exposure's SCAs and yield `_Input`s as they arrive.
 
     At most `max_workers` SCAs are downloading or waiting to be consumed, so
     peak RAM stays at a few SCAs no matter how slow the resampling is.
     `want(sca)` → False skips an SCA before streaming it; `keep(dm)` →
     False drops it after opening, before its arrays are downloaded.
-    `destripe`: see `_reduce_dm`.
+    `destripe`: see `_reduce_dm`. `drop`: {sca: [(x0, x1, y0, y1), ...]},
+    boxes passed to `_reduce_dm` for that SCA.
     """
     from roman_fits import _stream_one_sca
 
@@ -276,7 +286,8 @@ def _iter_inputs(exp, missions, *, scas, weight_mode, sip_degree,
             return None
         try:
             return _reduce_dm(dm, exp, sca, weight_mode, sip_degree,
-                              destripe=destripe)
+                              destripe=destripe,
+                              drop=(drop or {}).get(sca))
         except Exception as e:
             _log(f"  SCA {sca:02d} of {exp.visit_id}/{exp.exposure}: "
                  f"could not read ({type(e).__name__}: {e}); skipped")
@@ -419,7 +430,7 @@ def _crop_input(out: _Output, inp: _Input, margin: int) -> _Input:
                   weight=inp.weight, gwcs=inp.gwcs, header=None,
                   center=inp.center,
                   origin=(inp.origin[0] + x0, inp.origin[1] + y0),
-                  stripes=inp.stripes)
+                  stripes=inp.stripes, dropped=inp.dropped)
 
 
 def _resample(out: _Output, inp: _Input, shift=None, identity=False):
