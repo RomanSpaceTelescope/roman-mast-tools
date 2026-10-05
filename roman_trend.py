@@ -1,0 +1,929 @@
+#!/usr/bin/env python
+"""Trend a program's photometry over epochs (e.g. the 1043 ice monitor).
+
+A trending program points at the same field again and again. Each epoch
+(by default one pass of the execution plan) has a visit per filter, and
+each visit takes several exposures back to back. Starting from the
+per-detection table roman-catalog writes, this tool answers two questions:
+
+1. Short-term repeatability. For every star seen at least twice in one
+   visit, each detection minus the star's mean in that visit. Per filter:
+   the scatter of one detection vs magnitude (and the scatter the errors
+   predict), the floor for bright unsaturated stars, and the zeropoint of
+   each exposure relative to its visit (median offset of its bright stars).
+
+2. Epoch-to-epoch trend. Each star's flux per epoch (mean of its
+   back-to-back detections) relative to its flux in a reference epoch
+   (default the first). The median change per filter and epoch, for the
+   whole field, per SCA, and per detector region: superpixel cells of
+   --cell pixels on the 4096-pixel detector grid (128 = one readout
+   channel wide), or one box given with --region.
+
+Positive change = brighter than the reference. Ice on the detector would
+show up as a growing loss in the filters where ice absorbs.
+
+An exposure whose zeropoint is far off the rest of its visit (on 1043 the
+first exposure of some visits is 0.1-0.2 mag faint with a broader PSF) moves
+its epoch's mean. --max-zp-offset or --drop-exposures leave such exposures
+out of the trend; the repeatability tables always use every exposure.
+
+Outputs (PROGRAM/analysis/trend/, prefix = 5-digit program or --name):
+
+    {prefix}_repeat_filters.csv    per filter: floor, faint pull scatter,
+                                   exposure zeropoint scatter
+    {prefix}_repeat_mag.csv        per filter and magnitude bin: observed and
+                                   expected scatter of one detection
+    {prefix}_repeat_visits.csv     per filter and visit (same stats per epoch)
+    {prefix}_repeat_exposures.csv  per exposure: zeropoint vs its visit, plus the
+                                   median over SCAs of roman-phot's PSF width,
+                                   PSF flux scale and background
+    {prefix}_trend.csv             per filter, epoch and region (sca 0 = all
+                                   SCAs; cell -1 = whole SCA): median change
+    {prefix}_repeat.png            scatter vs magnitude, one panel per filter
+    {prefix}_repeat_exposures.png  exposure zeropoints within each visit
+    {prefix}_trend.png             change vs time, one panel per filter, a line
+                                   per SCA plus the whole field
+    {prefix}_trend_cells_{filter}.png  focal-plane map of the change per cell
+                                   at the last epoch (needs --cell)
+
+Usage
+-----
+    roman-catalog /data/phot/01043 --execution-plan 3      # the input
+    roman-trend /data/phot/01043                            # -> 01043/analysis/trend/
+    roman-trend /data/phot/01043 --filter F158,F213 --cell 512
+    roman-trend /data/phot/01043 --region 10:1024:2048:1024:2048   # SCA 10 box
+    roman-trend /data/phot/01043 --ref-epoch "EP3 P2" --epoch-by pass
+    roman-trend /data/phot/01043 --max-zp-offset 20      # trend without outlier exposures
+
+The notebook notebooks/photometry_trending.ipynb drives the same functions
+interactively (pick filter, SCA, cell size and box).
+
+Only merge exposures with a good WCS in roman-catalog: a bad WCS splits
+one star into several sources and they drop out of the trend.
+"""
+
+import argparse
+import os
+import re
+import sys
+
+import numpy as np
+
+AB_UJY_ZP = 23.9
+SIGMA_TO_MAGERR = 2.5 / np.log(10)
+_SCA_FULL = 4096            # detector grid the cells follow (science array + 4 ref px)
+_REF_PIX = 4
+
+_LABEL_RE = re.compile(r'^(?P<visit_id>\d{19})_(?P<exposure>\d{4})_(?P<filter>[a-z0-9]+)$')
+EPOCH_BY = ('pass', 'visit', 'day')
+
+
+def _log(msg):
+    print(f'[roman_trend] {msg}', file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
+# Input
+# ---------------------------------------------------------------------------
+
+def find_inputs(path):
+    """(detections table, exposures table or None, default output folder) for a
+    program folder, its catalog/ folder, or a *_detections.* file."""
+    import glob
+    path = os.path.normpath(path)
+    if os.path.isfile(path):
+        det = path
+    else:
+        d = os.path.join(path, 'catalog') if os.path.isdir(os.path.join(path, 'catalog')) \
+            else path
+        hits = sorted(glob.glob(os.path.join(d, '*_detections.*')))
+        if not hits:
+            raise SystemExit(f'[roman_trend] no *_detections table in {d}; run roman-catalog '
+                             f'first (without --no-detections)')
+        det = hits[0]
+        if len(hits) > 1:
+            _log(f'several detection tables in {d}; using {os.path.basename(det)}')
+    m = re.match(r'^(?P<prefix>.+)_detections\.(?P<ext>csv|parquet|fits)$',
+                 os.path.basename(det))
+    exp = None
+    if m:
+        exp = os.path.join(os.path.dirname(det), f'{m["prefix"]}_exposures.{m["ext"]}')
+        exp = exp if os.path.exists(exp) else None
+    cat_dir = os.path.dirname(os.path.abspath(det))
+    prog = os.path.dirname(cat_dir)
+    out = (os.path.join(prog, 'analysis', 'trend')
+           if os.path.isdir(os.path.join(prog, 'exposures')) else cat_dir)
+    return det, exp, out
+
+
+def _read_table(path, columns=None):
+    import pandas as pd
+    if path.endswith('.csv'):
+        return pd.read_csv(path, usecols=(lambda c: c in columns) if columns else None,
+                           comment='#')
+    if path.endswith('.parquet'):
+        t = pd.read_parquet(path)
+        return t[[c for c in t.columns if c in columns]] if columns else t
+    from astropy.table import Table
+    t = Table.read(path)
+    return t[[c for c in t.colnames if not columns or c in columns]].to_pandas()
+
+
+def _iso_to_mjd(values):
+    from astropy.time import Time
+    out = np.full(len(values), np.nan)
+    for i, v in enumerate(values):
+        if isinstance(v, str) and v.strip():
+            try:
+                out[i] = Time(v.strip().replace(' ', 'T'), format='isot', scale='utc').mjd
+            except ValueError:
+                pass
+    return out
+
+
+def epoch_keys(visit_id, mjd, epoch_by='pass'):
+    """(sort key, label) per row for the epoch definition."""
+    vid = np.asarray(visit_id, str)
+    if epoch_by == 'pass':
+        ep = np.array([int(v[5:7]) for v in vid])
+        ps = np.array([int(v[7:10]) for v in vid])
+        return ep * 1000 + ps, np.array([f'EP{a} P{b}' for a, b in zip(ep, ps)])
+    if epoch_by == 'visit':
+        return np.array([int(v) for v in vid], dtype=np.int64), vid
+    if epoch_by == 'day':
+        from astropy.time import Time
+        day = np.floor(np.where(np.isfinite(mjd), mjd, 0)).astype(int)
+        labels = np.array([Time(d, format='mjd').iso[:10] if d else 'unknown'
+                           for d in day])
+        return day, labels
+    raise ValueError(f'epoch_by must be one of {EPOCH_BY}')
+
+
+def load_detections(path, *, filters=None, kinds=('point',), scas=None, exposures=None,
+                    epoch_by='pass', quiet=False):
+    """roman-catalog detections as a DataFrame, one row per usable detection.
+
+    Adds visit_id, exposure, epoch (label), epoch_key (sorts epochs), mjd,
+    mag, mag_err, and x_det / y_det (pixels on the 4096 detector grid).
+    `kinds` keeps only those detection kinds (point, bright_star, extended);
+    bright stars are saturated, so the default is point sources only.
+    """
+    want = ['roman_source_id', 'exp_label', 'filter', 'sca', 'kind', 'x', 'y',
+            'flux', 'flux_err', 'in_mean']
+    df = _read_table(path, want)
+    df['filter'] = df['filter'].astype(str).str.lower()
+    n0 = len(df)
+    keep = np.isfinite(df['flux']) & np.isfinite(df['flux_err']) & (df['flux'] > 0) \
+        & (df['flux_err'] > 0)
+    if 'in_mean' in df:
+        keep &= df['in_mean'].astype(str).str.lower().isin(['true', '1'])
+    if kinds:
+        keep &= df['kind'].isin(list(kinds))
+    if filters:
+        keep &= df['filter'].isin([f.lower() for f in filters])
+    if scas:
+        keep &= df['sca'].isin([int(s) for s in scas])
+    df = df[keep].reset_index(drop=True)
+    lab = df['exp_label'].astype(str).str.extract(_LABEL_RE)
+    df['visit_id'] = lab['visit_id']
+    df['exposure'] = lab['exposure'].astype(int)
+
+    mjd = {}
+    if exposures is not None:
+        ex = _read_table(exposures, ['exp_label', 'exp_start'])
+        mjd = dict(zip(ex['exp_label'], _iso_to_mjd(list(ex['exp_start']))))
+    df['mjd'] = df['exp_label'].map(mjd).astype(float)
+    if df['mjd'].isna().any() and not quiet:
+        _log(f'no start time for {df.loc[df["mjd"].isna(), "exp_label"].nunique()} '
+             f'exposure(s): trends use the epoch order for those')
+    key, label = epoch_keys(df['visit_id'].to_numpy(), df['mjd'].to_numpy(), epoch_by)
+    df['epoch_key'] = key
+    df['epoch'] = label
+    df['mag'] = AB_UJY_ZP - 2.5 * np.log10(df['flux'])
+    df['mag_err'] = SIGMA_TO_MAGERR * df['flux_err'] / df['flux']
+    df['x_det'] = df['x'] + _REF_PIX
+    df['y_det'] = df['y'] + _REF_PIX
+    if not quiet:
+        _log(f'{path}: {len(df)} of {n0} detections kept (kinds {",".join(kinds or ["all"])}); '
+             f'{df["filter"].nunique()} filter(s), {df["epoch"].nunique()} epoch(s), '
+             f'{df["exp_label"].nunique()} exposures, SCAs '
+             f'{",".join(str(s) for s in sorted(df["sca"].unique()))}')
+    return df
+
+
+_SUMMARY_COLS = ('zp_ab', 'fwhm_psf', 'epsf_fwhm', 'epsf_ee50', 'epsf_ee80', 'psf_flux_scale',
+                 'bkg_level_mjysr', 'n_point')
+
+
+def exposure_summaries(det_path, labels, quiet=False):
+    """Per exposure and SCA: roman-phot's {exp_label}_summary.csv columns that
+    help explain a zeropoint offset (PSF width, PSF flux scale, background,
+    zeropoint). Empty when the exposure folders are not next to the catalog.
+    Warns when zp_ab differs between exposures of one filter and SCA: the
+    trend would then show the zeropoint change."""
+    import pandas as pd
+    prog = os.path.dirname(os.path.dirname(os.path.abspath(det_path)))
+    rows = []
+    for lab in labels:
+        p = os.path.join(prog, 'exposures', lab, f'{lab}_summary.csv')
+        if os.path.exists(p):
+            t = pd.read_csv(p, usecols=lambda c: c in ('sca',) + _SUMMARY_COLS)
+            rows.append(t.assign(exp_label=lab))
+    if not rows:
+        return pd.DataFrame(columns=['exp_label', 'sca'])
+    t = pd.concat(rows, ignore_index=True)
+    if 'zp_ab' in t and not quiet:
+        t['filter'] = t['exp_label'].str.extract(_LABEL_RE)['filter']
+        n = t.groupby(['filter', 'sca'])['zp_ab'].nunique()
+        if (n > 1).any():
+            _log('WARNING zp_ab differs between exposures for (filter, SCA) '
+                 f'{", ".join(f"{f.upper()}/{s}" for f, s in n[n > 1].index)}: the trend '
+                 f'includes that zeropoint change')
+        t = t.drop(columns='filter')
+    return t
+
+
+def epochs_table(df):
+    """One row per epoch and filter: start time and exposure / visit counts."""
+    g = df.groupby(['epoch_key', 'epoch', 'filter'])
+    t = g.agg(mjd=('mjd', 'median'), n_visits=('visit_id', 'nunique'),
+              n_exposures=('exp_label', 'nunique'), n_det=('flux', 'size')).reset_index()
+    return t.sort_values(['epoch_key', 'filter']).reset_index(drop=True)
+
+
+# ---------------------------------------------------------------------------
+# Statistics
+# ---------------------------------------------------------------------------
+
+def robust_sigma(x):
+    x = np.asarray(x, float)
+    x = x[np.isfinite(x)]
+    if len(x) == 0:
+        return np.nan
+    return 1.4826 * np.median(np.abs(x - np.median(x)))
+
+
+def _ivar_mean(df, keys):
+    """Inverse-variance mean flux per group: DataFrame with F, S, n (+ keys)."""
+    w = 1.0 / df['flux_err'] ** 2
+    tmp = df[keys].copy()
+    tmp['w'] = w
+    tmp['wf'] = w * df['flux']
+    g = tmp.groupby(keys, sort=False)
+    out = g.agg(sw=('w', 'sum'), swf=('wf', 'sum'), n=('w', 'size'))
+    out['F'] = out['swf'] / out['sw']
+    out['S'] = 1.0 / np.sqrt(out['sw'])
+    return out[['F', 'S', 'n']]
+
+
+def visit_offsets(df):
+    """Per detection: offset from the star's mean over its back-to-back visit.
+
+    Groups are (star, filter, visit_id). For a detection i of a group with
+    mean F (error S, F includes f_i), f_i - F has variance sigma_i^2 - S^2, so
+    pull = (f_i - F) / sqrt(sigma_i^2 - S^2) has unit scatter when the errors
+    are right, and dmag1 = dmag * sigma_i / sqrt(sigma_i^2 - S^2) is the
+    offset scaled to the scatter of one detection. Returns the detections of
+    groups with n >= 2, with columns dmag, dmag1, pull, exp_err (expected
+    scatter of one detection in mag), mean_mag, mean_mag_err, n_visit.
+    """
+    keys = ['roman_source_id', 'filter', 'visit_id']
+    m = _ivar_mean(df, keys)
+    d = df.join(m, on=keys)
+    d = d[d['n'] >= 2].copy()
+    var = d['flux_err'] ** 2 - d['S'] ** 2
+    ok = (var > 0) & (d['F'] > 0)
+    d = d[ok]
+    var = var[ok]
+    d['dmag'] = -2.5 * np.log10(d['flux'] / d['F'])
+    d['pull'] = (d['flux'] - d['F']) / np.sqrt(var)
+    scale = d['flux_err'] / np.sqrt(var)
+    d['dmag1'] = d['dmag'] * scale
+    d['exp_err'] = SIGMA_TO_MAGERR * d['flux_err'] / d['F']
+    d['mean_mag'] = AB_UJY_ZP - 2.5 * np.log10(d['F'])
+    d['mean_mag_err'] = SIGMA_TO_MAGERR * d['S'] / d['F']
+    d['n_visit'] = d['n']
+    return d.drop(columns=['F', 'S', 'n']).reset_index(drop=True)
+
+
+def _repeat_stats(d, floor_err, faint_err, zp_err):
+    hi = d['mean_mag_err'] < floor_err
+    faint = (d['mean_mag_err'] >= faint_err[0]) & (d['mean_mag_err'] < faint_err[1])
+    zp = d[d['mean_mag_err'] < zp_err].groupby('exp_label')['dmag'].median()
+    return {'n_stars': d.groupby(['roman_source_id', 'visit_id']).ngroups,
+            'n_det': len(d),
+            'n_floor': int(hi.sum()),
+            'floor_mmag': 1000 * robust_sigma(d.loc[hi, 'dmag1']),
+            'floor_expected_mmag': 1000 * float(np.median(d.loc[hi, 'exp_err']))
+            if hi.any() else np.nan,
+            'pull_sigma_faint': robust_sigma(d.loc[faint, 'pull']),
+            'zp_rms_mmag': 1000 * float(np.std(zp)) if len(zp) > 1 else np.nan,
+            'zp_max_abs_mmag': 1000 * float(np.max(np.abs(zp))) if len(zp) else np.nan}
+
+
+def repeatability(df, *, floor_err=0.01, faint_err=(0.02, 0.2), zp_err=0.02, bin_mag=0.5,
+                  min_n=20):
+    """Short-term (back-to-back) repeatability.
+
+    Returns a dict of DataFrames:
+      offsets    per detection (visit_offsets)
+      filters    per filter: n_stars, floor_mmag (robust scatter of one detection
+                 for stars with visit-mean mag_err < floor_err), its expected
+                 value from the errors, pull_sigma_faint (faint_err range; 1 =
+                 errors right), zp_rms_mmag (scatter of the exposure zeropoints
+                 about their visits, from stars with mag_err < zp_err)
+      visits     the same per filter and visit (one row per epoch)
+      mag        per filter and mean-magnitude bin: observed and expected scatter
+                 of one detection, bias (median offset)
+      exposures  per exposure: zeropoint offset vs its visit (median dmag of its
+                 stars with mag_err < zp_err) and robust scatter
+    """
+    import pandas as pd
+    d = visit_offsets(df)
+    rows, vrows, mrows = [], [], []
+    for f, df_f in d.groupby('filter', sort=False):
+        rows.append({'filter': f, 'n_visits': df_f['visit_id'].nunique(),
+                     **_repeat_stats(df_f, floor_err, faint_err, zp_err)})
+        for (ek, ep, v), dv in df_f.groupby(['epoch_key', 'epoch', 'visit_id']):
+            vrows.append({'filter': f, 'epoch': ep, 'epoch_key': ek, 'visit_id': v,
+                          'mjd': dv['mjd'].median(), 'n_exposures': dv['exp_label'].nunique(),
+                          **_repeat_stats(dv, floor_err, faint_err, zp_err)})
+        lo, hi = np.nanpercentile(df_f['mean_mag'], [0.5, 99.5])
+        edges = np.arange(np.floor(lo / bin_mag) * bin_mag, hi + bin_mag, bin_mag)
+        idx = np.digitize(df_f['mean_mag'], edges) - 1
+        for i in range(len(edges) - 1):
+            b = df_f[idx == i]
+            if len(b) < min_n:
+                continue
+            mrows.append({'filter': f, 'mag_lo': edges[i], 'mag_hi': edges[i + 1],
+                          'mag': 0.5 * (edges[i] + edges[i + 1]), 'n_det': len(b),
+                          'sigma_obs_mmag': 1000 * robust_sigma(b['dmag1']),
+                          'sigma_exp_mmag': 1000 * float(np.median(b['exp_err'])),
+                          'bias_mmag': 1000 * float(np.median(b['dmag'])),
+                          'pull_sigma': robust_sigma(b['pull'])})
+    good = d[d['mean_mag_err'] < zp_err]
+    ex = good.groupby(['filter', 'epoch_key', 'epoch', 'visit_id', 'exposure', 'exp_label']) \
+        .agg(n_stars=('dmag', 'size'), mjd=('mjd', 'median'),
+             zp_offset_mmag=('dmag', lambda v: 1000 * float(np.median(v))),
+             sigma_mmag=('dmag1', lambda v: 1000 * robust_sigma(v))).reset_index()
+    order = {f: i for i, f in enumerate(filter_order(d['filter'].unique()))}
+    srt = lambda t, cols: t.sort_values(cols, key=lambda c: c.map(order) if c.name == 'filter'
+                                        else c).reset_index(drop=True)   # noqa: E731
+    return {'offsets': d,
+            'filters': srt(pd.DataFrame(rows), ['filter']) if rows else pd.DataFrame(rows),
+            'visits': srt(pd.DataFrame(vrows), ['filter', 'epoch_key']) if vrows
+            else pd.DataFrame(vrows),
+            'mag': srt(pd.DataFrame(mrows), ['filter', 'mag']) if mrows else pd.DataFrame(mrows),
+            'exposures': srt(ex, ['filter', 'epoch_key', 'exposure'])}
+
+
+def outlier_exposures(exposures, max_offset_mmag):
+    """exp_labels whose zeropoint is off its visit by more than max_offset_mmag.
+
+    Iterative per visit: drop the worst exposure, re-reference the others to
+    the mean of those left, repeat while one is still off and more than two
+    remain. One bad exposure in four drags the visit mean, so a single pass
+    would also flag the good ones.
+    """
+    bad = []
+    for _, g in exposures.groupby(['filter', 'visit_id']):
+        off = dict(zip(g['exp_label'], g['zp_offset_mmag']))
+        while len(off) > 2:
+            mean = np.mean(list(off.values()))
+            worst = max(off, key=lambda k: abs(off[k] - mean))
+            if abs(off[worst] - mean) <= max_offset_mmag:
+                break
+            bad.append(worst)
+            del off[worst]
+    return bad
+
+
+def drop_exposures(df, *, numbers=None, labels=None, quiet=False):
+    """df without the exposures numbered `numbers` (within each visit, e.g. [1])
+    or listed in `labels` (exp_label)."""
+    keep = np.ones(len(df), bool)
+    if numbers:
+        keep &= ~df['exposure'].isin([int(n) for n in numbers])
+    if labels:
+        keep &= ~df['exp_label'].isin(list(labels))
+    if not quiet and not keep.all():
+        gone = sorted(df.loc[~keep, 'exp_label'].unique())
+        _log(f'dropped {len(gone)} exposure(s) from the trend: {", ".join(gone)}')
+    return df[keep].reset_index(drop=True)
+
+
+def epoch_fluxes(df):
+    """Per star, filter, epoch and SCA: mean flux over the epoch's back-to-back
+    detections (F, S, n), its mean detector position (x_det, y_det) and time."""
+    keys = ['roman_source_id', 'filter', 'epoch_key', 'epoch', 'sca']
+    m = _ivar_mean(df, keys)
+    pos = df.groupby(keys, sort=False).agg(x_det=('x_det', 'median'), y_det=('y_det', 'median'),
+                                           mjd=('mjd', 'median'))
+    return m.join(pos).reset_index()
+
+
+def changes_vs_reference(ef, *, ref_epoch=None, max_err=0.02):
+    """Each star's change per epoch relative to the reference epoch.
+
+    ref_epoch: an epoch label, 'first' / None (the first epoch of each filter)
+    or 'mean' (the star's inverse-variance mean over all epochs). Only stars
+    with mag error < max_err in both the epoch and the reference count.
+    Returns the rows of `ef` with dmag (epoch - reference, mag; negative =
+    brighter), dmag_err, pct (flux change in %, positive = brighter) and
+    ref_epoch.
+    """
+    ef = ef[SIGMA_TO_MAGERR * ef['S'] / ef['F'] < max_err].copy()
+    skeys = ['roman_source_id', 'filter', 'sca']
+    if ref_epoch == 'mean':
+        w = 1.0 / ef['S'] ** 2
+        tmp = ef[skeys].assign(w=w, wf=w * ef['F'])
+        r = tmp.groupby(skeys).agg(sw=('w', 'sum'), swf=('wf', 'sum'))
+        ref = (r['swf'] / r['sw']).rename('F_ref').to_frame()
+        ref['S_ref'] = 0.0      # the mean includes the epoch itself
+        ref['ref_epoch'] = 'mean'
+        out = ef.join(ref, on=skeys)
+    else:
+        if ref_epoch in (None, 'first'):
+            first = ef.groupby('filter')['epoch_key'].min()
+            r = ef[ef['epoch_key'] == ef['filter'].map(first)]
+        else:
+            r = ef[ef['epoch'] == ref_epoch]
+            if r.empty:
+                raise SystemExit(f'[roman_trend] reference epoch {ref_epoch!r} not found; '
+                                 f'epochs: {", ".join(ef["epoch"].unique())}')
+        ref = r.set_index(skeys)[['F', 'S', 'epoch']].rename(
+            columns={'F': 'F_ref', 'S': 'S_ref', 'epoch': 'ref_epoch'})
+        out = ef.join(ref, on=skeys, how='inner')
+    out['dmag'] = -2.5 * np.log10(out['F'] / out['F_ref'])
+    out['dmag_err'] = SIGMA_TO_MAGERR * np.sqrt((out['S'] / out['F']) ** 2
+                                                + (out['S_ref'] / out['F_ref']) ** 2)
+    out['pct'] = 100.0 * (out['F'] / out['F_ref'] - 1.0)
+    return out.reset_index(drop=True)
+
+
+def cell_index(x_det, y_det, cell):
+    """Superpixel cell (ix, iy) on the 4096-pixel detector grid."""
+    n = _SCA_FULL // cell
+    ix = np.clip((np.asarray(x_det) // cell).astype(int), 0, n - 1)
+    iy = np.clip((np.asarray(y_det) // cell).astype(int), 0, n - 1)
+    return ix, iy
+
+
+def in_region(ch, region):
+    """Rows of a change table inside region = (sca, x0, x1, y0, y1), science-array
+    pixels (the x, y columns of roman-phot; end exclusive)."""
+    sca, x0, x1, y0, y1 = region
+    x, y = ch['x_det'] - _REF_PIX, ch['y_det'] - _REF_PIX
+    return (ch['sca'] == sca) & (x >= x0) & (x < x1) & (y >= y0) & (y < y1)
+
+
+def _summarize(ch, keys, min_n):
+    """Median change per group, error from the stars' robust scatter (1.2533 sigma / sqrt(n))."""
+    import pandas as pd
+    if ch.empty:
+        return pd.DataFrame()
+    g = ch.groupby(keys, sort=False)
+    med = g['dmag'].transform('median')
+    mad = (ch['dmag'] - med).abs().groupby([ch[k] for k in keys], sort=False).median()
+    out = g.agg(mjd=('mjd', 'median'), n_stars=('dmag', 'size'), med=('dmag', 'median'))
+    out['sig'] = 1.4826 * mad.reindex(out.index)
+    out = out[out['n_stars'] >= min_n]
+    out['dmag_mmag'] = 1000 * out['med']
+    out['star_err_mmag'] = 1000 * 1.2533 * out['sig'] / np.sqrt(out['n_stars'])
+    out['scatter_mmag'] = 1000 * out['sig']
+    out['pct'] = 100.0 * (10 ** (-0.4 * out['med']) - 1.0)
+    return out.drop(columns=['med', 'sig']).reset_index()
+
+
+def epoch_zp_errors(exposures):
+    """Per filter and epoch: error of the epoch's mean zeropoint, from the scatter
+    of its exposure zeropoints (repeatability()['exposures']): std / sqrt(n).
+    The stars of one exposure share its zeropoint, so this error does not shrink
+    with the number of stars."""
+    g = exposures.groupby(['filter', 'epoch'])['zp_offset_mmag']
+    return g.agg(lambda v: float(np.std(v, ddof=1) / np.sqrt(len(v))) if len(v) > 1
+                 else np.nan).rename('zp_err_mmag').reset_index()
+
+
+def trend(ch, *, cell=None, region=None, min_n=10, zp_errors=None):
+    """Median change per filter and epoch for the whole field (sca 0), per SCA
+    (cell -1) and, with `cell`, per superpixel cell (cell_x, cell_y); with
+    `region` = (sca, x0, x1, y0, y1), only for that box (sca = its SCA).
+    Groups with fewer than min_n stars are left out.
+
+    dmag_err_mmag / pct_err combine star_err_mmag (scatter of the stars) with
+    zp_err_mmag, the zeropoint error of the epoch and of the reference from
+    epoch_zp_errors() (0 where unknown)."""
+    import pandas as pd
+    base = ['filter', 'epoch_key', 'epoch', 'ref_epoch']
+    parts = []
+    if region is not None:
+        r = _summarize(ch[in_region(ch, region)], base, min_n)
+        if len(r):
+            parts.append(r.assign(sca=int(region[0]), cell_x=-1, cell_y=-1,
+                                  region='{}:{}:{}:{}:{}'.format(*region)))
+    else:
+        r = _summarize(ch, base, min_n)
+        if len(r):
+            parts.append(r.assign(sca=0, cell_x=-1, cell_y=-1))
+        r = _summarize(ch, base + ['sca'], min_n)
+        if len(r):
+            parts.append(r.assign(cell_x=-1, cell_y=-1))
+        if cell:
+            ix, iy = cell_index(ch['x_det'], ch['y_det'], cell)
+            r = _summarize(ch.assign(cell_x=ix, cell_y=iy), base + ['sca', 'cell_x', 'cell_y'],
+                           min_n)
+            if len(r):
+                parts.append(r)
+    if not parts:
+        return pd.DataFrame(columns=base + ['sca', 'cell_x', 'cell_y', 'n_stars', 'dmag_mmag'])
+    t = pd.concat(parts, ignore_index=True)
+    zp = np.zeros(len(t))
+    if zp_errors is not None and len(zp_errors):
+        z = {(f, e): v for f, e, v in zip(zp_errors['filter'], zp_errors['epoch'],
+                                          zp_errors['zp_err_mmag'])}
+        zk = np.array([z.get(k, np.nan) for k in zip(t['filter'], t['epoch'])])
+        zr = np.array([z.get(k, np.nan) for k in zip(t['filter'], t['ref_epoch'])])
+        zp = np.sqrt(np.nan_to_num(zk) ** 2 + np.nan_to_num(zr) ** 2)
+        zp[(t['epoch'] == t['ref_epoch']).to_numpy()] = 0.0
+    t['zp_err_mmag'] = zp
+    t['dmag_err_mmag'] = np.hypot(t['star_err_mmag'], zp)
+    t['pct_err'] = 100.0 * 0.4 * np.log(10) * t['dmag_err_mmag'] / 1000.0
+    order = {f: i for i, f in enumerate(filter_order(t['filter'].unique()))}
+    t = t.sort_values(['filter', 'sca', 'cell_x', 'cell_y', 'epoch_key'],
+                      key=lambda c: c.map(order) if c.name == 'filter' else c)
+    cols = ['filter', 'sca', 'cell_x', 'cell_y', 'epoch', 'epoch_key', 'ref_epoch', 'mjd',
+            'n_stars', 'dmag_mmag', 'dmag_err_mmag', 'star_err_mmag', 'zp_err_mmag',
+            'scatter_mmag', 'pct', 'pct_err']
+    if region is not None:
+        cols.append('region')
+    return t[cols].reset_index(drop=True)
+
+
+def cell_maps(tr, filt, epoch, cell, value='pct', relative=False):
+    """{sca: 2-D array (iy, ix) of `value`} for one filter and epoch from a trend
+    table built with the same cell size; NaN where a cell had too few stars.
+    relative: subtract the whole-field value of that filter and epoch, so the
+    map shows where the detector differs from the field's overall change."""
+    n = _SCA_FULL // cell
+    sel = (tr['filter'] == filt) & (tr['epoch'] == epoch)
+    t = tr[sel & (tr['cell_x'] >= 0)]
+    if relative:
+        whole = tr.loc[sel & (tr['sca'] == 0) & (tr['cell_x'] < 0), value]
+        t = t.assign(**{value: t[value] - (float(whole.iloc[0]) if len(whole) else np.nan)})
+    maps = {}
+    for sca, g in t.groupby('sca'):
+        a = np.full((n, n), np.nan)
+        a[g['cell_y'].to_numpy(int), g['cell_x'].to_numpy(int)] = g[value].to_numpy(float)
+        maps[int(sca)] = a
+    return maps
+
+
+# ---------------------------------------------------------------------------
+# Plots (dark style of roman-catalog-plots)
+# ---------------------------------------------------------------------------
+
+def filter_order(names):
+    from roman_catalog_plots import filter_order as _fo
+    return _fo(list(names))
+
+
+def _done(fig, path, title, legend):
+    """Legend + title; save and close when path is given, else return the figure."""
+    import matplotlib.pyplot as plt
+    import roman_catalog_plots as cp
+    title = title.lstrip(': ')
+    if path:
+        cp._finish(fig, plt, path, title, legend=legend)
+        return None
+    fig.legend(handles=legend, loc='lower center', ncol=min(10, len(legend)), frameon=False,
+               labelcolor=cp._TEXT, fontsize=9)
+    fig.suptitle(title, color=cp._INK, fontsize=11)
+    fig.tight_layout(rect=(0, 0.06, 1, 0.95))
+    return fig
+
+
+def _days(mjd, t0):
+    return np.asarray(mjd, float) - t0
+
+
+def plot_repeat(rep, path=None, *, title='', filters=None):
+    """Scatter of one detection about its visit mean vs magnitude, per filter.
+    Returns the figure when path is None (notebook), else saves it."""
+    from matplotlib.colors import LogNorm
+    import roman_catalog_plots as cp
+    import matplotlib.pyplot as plt
+    d, mag, st = rep['offsets'], rep['mag'], rep['filters'].set_index('filter')
+    filters = filters or filter_order(d['filter'].unique())
+    fig, axes = cp._grid(plt, len(filters))
+    for ax, f in zip(axes, filters):
+        df_f, mf = d[d['filter'] == f], mag[mag['filter'] == f]
+        ax.set_title(f.upper(), fontsize=10)
+        if df_f.empty:
+            continue
+        lo, hi = np.nanpercentile(df_f['mean_mag'], [0.2, 99.8])
+        h, xe, ye = np.histogram2d(df_f['mean_mag'], df_f['dmag1'], bins=(80, 80),
+                                   range=((lo, hi), (-0.15, 0.15)))
+        h = np.ma.masked_equal(h.T, 0)
+        if h.count():
+            ax.pcolormesh(xe, ye, h, cmap=cp._density_cmap(cp._STAR),
+                          norm=LogNorm(1, max(2, h.max())), rasterized=True)
+        for s in (1, -1):
+            ax.plot(mf['mag'], s * mf['sigma_obs_mmag'] / 1000, color=cp._INK, lw=1.5)
+            ax.plot(mf['mag'], s * mf['sigma_exp_mmag'] / 1000, color=cp._GALAXY, lw=1.5,
+                    ls='--')
+        ax.axhline(0, color=cp._TEXT, lw=0.6)
+        ax.set_xlim(lo, hi)
+        ax.set_ylim(-0.15, 0.15)
+        ax.set_xlabel(f'{f.upper()} visit mean (AB)', fontsize=9)
+        ax.set_ylabel('detection - visit mean (mag)', fontsize=9)
+        if f in st.index:
+            s = st.loc[f]
+            cp._note(ax, f'floor {s["floor_mmag"]:.1f} mmag (exp. {s["floor_expected_mmag"]:.1f},'
+                         f' N={int(s["n_floor"])})\nfaint pull σ {s["pull_sigma_faint"]:.2f}\n'
+                         f'exposure zp rms {s["zp_rms_mmag"]:.1f} mmag')
+    legend = cp._legend(plt, [(cp._INK, 'observed ±1σ (robust, one detection)', '', '-'),
+                              (cp._GALAXY, 'expected ±1σ from errors', '', '--')])
+    return _done(fig, path, f'{title}: back-to-back repeatability (stars, each visit)',
+                 legend)
+
+
+def _epoch_colors(keys):
+    import matplotlib
+    keys = sorted(set(keys))
+    cmap = matplotlib.colormaps['plasma']
+    return {k: cmap(0.15 + 0.7 * i / max(1, len(keys) - 1)) for i, k in enumerate(keys)}
+
+
+def plot_repeat_exposures(rep, path=None, *, title='', filters=None):
+    """Exposure zeropoint vs its visit, by exposure number, one line per epoch."""
+    import roman_catalog_plots as cp
+    import matplotlib.pyplot as plt
+    ex = rep['exposures']
+    filters = filters or filter_order(ex['filter'].unique())
+    colors = _epoch_colors(ex['epoch_key'])
+    labels = dict(zip(ex['epoch_key'], ex['epoch']))
+    fig, axes = cp._grid(plt, len(filters))
+    for ax, f in zip(axes, filters):
+        e = ex[ex['filter'] == f]
+        ax.set_title(f.upper(), fontsize=10)
+        for (ek, v), g in e.groupby(['epoch_key', 'visit_id']):
+            ax.plot(g['exposure'], g['zp_offset_mmag'], 'o-', color=colors[ek], ms=4, lw=1)
+        ax.axhline(0, color=cp._TEXT, lw=0.6)
+        ax.set_xlabel('exposure in visit', fontsize=9)
+        ax.set_ylabel('zeropoint vs visit (mmag)', fontsize=9)
+        if len(e):
+            ax.set_xticks(sorted(e['exposure'].unique()))
+            cp._note(ax, f'rms {np.std(e["zp_offset_mmag"]):.1f} mmag', loc='lower right')
+    legend = cp._legend(plt, [(colors[k], labels[k], 'o', '-') for k in sorted(colors)])
+    return _done(fig, path, f'{title}: exposure zeropoints within each visit (median of bright '
+                            f'stars; + = fainter)', legend[:10])
+
+
+def plot_trend(tr, path=None, *, title='', filters=None, scas=None, cells=None,
+               value='pct'):
+    """Change vs reference vs time, one panel per filter. Draws the whole field
+    (sca 0) in white and one line per SCA in `scas` (default all); `cells` =
+    list of (sca, cell_x, cell_y) adds those cells; a region table draws its box."""
+    import roman_catalog_plots as cp
+    import matplotlib.pyplot as plt
+    filters = filters or filter_order(tr['filter'].unique())
+    t0 = np.nanmin(tr['mjd']) if tr['mjd'].notna().any() else np.nan
+    use_time = np.isfinite(t0)
+    fig, axes = cp._grid(plt, len(filters), panel=(4.2, 3.2))
+    sca_list = sorted(s for s in tr['sca'].unique() if s > 0) if scas is None else list(scas)
+    import matplotlib
+    tab = matplotlib.colormaps['tab20']
+    col = {s: tab((s - 1) % 20) for s in range(1, 19)}
+    err = 'pct_err' if value == 'pct' else 'dmag_err_mmag'
+    val = value if value == 'pct' else 'dmag_mmag'
+    whole = tr[tr['cell_x'] < 0]
+    is_region = 'region' in tr.columns
+    items = []
+    for ax, f in zip(axes, filters):
+        t = whole[whole['filter'] == f]
+        ax.set_title(f.upper(), fontsize=10)
+        xs = (lambda g: _days(g['mjd'], t0)) if use_time else (lambda g: g['epoch_key'])
+        if is_region:
+            g = t
+            ax.errorbar(xs(g), g[val], g[err], fmt='o-', color=cp._INK, ms=4, lw=1.5,
+                        capsize=2)
+        else:
+            for s in sca_list:
+                g = t[t['sca'] == s]
+                if len(g):
+                    ax.errorbar(xs(g), g[val], g[err], fmt='o-', color=col[s], ms=3, lw=1,
+                                capsize=0, alpha=0.9)
+            g = t[t['sca'] == 0]
+            if len(g):
+                ax.errorbar(xs(g), g[val], g[err], fmt='s-', color=cp._INK, ms=4, lw=2,
+                            capsize=2, zorder=5)
+        for c in (cells or []):
+            g = tr[(tr['filter'] == f) & (tr['sca'] == c[0]) & (tr['cell_x'] == c[1])
+                   & (tr['cell_y'] == c[2])]
+            if len(g):
+                ax.errorbar(xs(g), g[val], g[err], fmt='d--', ms=4, lw=1, capsize=2,
+                            label=f'SCA{c[0]} cell {c[1]},{c[2]}')
+        ax.axhline(0, color=cp._TEXT, lw=0.6)
+        ax.set_xlabel('days since first epoch' if use_time else 'epoch', fontsize=9)
+        ax.set_ylabel('flux change vs ref (%)' if value == 'pct' else 'Δmag vs ref (mmag)',
+                      fontsize=9)
+        if not use_time and len(t):
+            ax.set_xticks(sorted(t['epoch_key'].unique()))
+            ax.set_xticklabels([dict(zip(t['epoch_key'], t['epoch']))[k]
+                                for k in sorted(t['epoch_key'].unique())], fontsize=7)
+    if is_region:
+        items = [(cp._INK, f'region {tr["region"].iloc[0]}' if len(tr) else 'region', 'o', '-')]
+    else:
+        items = [(cp._INK, 'all SCAs', 's', '-')] + [(col[s], f'SCA {s}', 'o', '-')
+                                                      for s in sca_list]
+    if cells:
+        for ax in axes:
+            if ax.get_legend_handles_labels()[0]:
+                ax.legend(fontsize=7, labelcolor=cp._TEXT, frameon=False)
+    ref = tr['ref_epoch'].iloc[0] if len(tr) else ''
+    return _done(fig, path, f'{title}: median change of stars vs {ref} (+ = brighter)',
+                 cp._legend(plt, items[:10]))
+
+
+def plot_cell_map(tr, filt, epoch, cell, path, *, title=None, value='pct', relative=True,
+                  lim=None):
+    """Focal-plane map of the change per cell (roman-phot's mosaic layout), by
+    default relative to the whole field's change (see cell_maps). lim caps the
+    colour range (default: 98th percentile of |value|)."""
+    import matplotlib
+    backend = matplotlib.get_backend()
+    from roman_phot import make_bkg_mosaic_png      # switches matplotlib to Agg
+    if matplotlib.get_backend() != backend:
+        matplotlib.use(backend)                     # keep a notebook's inline plots
+    maps = cell_maps(tr, filt, epoch, cell, value, relative=relative)
+    vals = np.concatenate([m[np.isfinite(m)] for m in maps.values()]) if maps else []
+    if not len(vals):
+        _log(f'{filt.upper()} {epoch}: no cells with enough stars; no map')
+        return None
+    ref = tr['ref_epoch'].iloc[0]
+    unit = '%' if value == 'pct' else 'mmag'
+    what = 'flux change' if value == 'pct' else 'Δmag'
+    sign = '+ = brighter' if value == 'pct' else '+ = fainter'
+    pct = 98
+    if lim is not None:
+        # make_bkg_mosaic_png stretches symmetrically to the largest |percentile|.
+        maps = {s: np.clip(m, -lim, lim) for s, m in maps.items()}
+        pct = 100
+    whole = tr.loc[(tr['filter'] == filt) & (tr['epoch'] == epoch) & (tr['sca'] == 0)
+                   & (tr['cell_x'] < 0), value]
+    note = f'{len(vals)} cells, robust σ {robust_sigma(vals):.2f} {unit}'
+    if len(whole):
+        note = f'whole field {float(whole.iloc[0]):+.2f} {unit}; ' + note
+    with matplotlib.rc_context():
+        make_bkg_mosaic_png(maps, path, superpixel=cell, stretch_mode='symmetric',
+                            pct_lo=100 - pct, pct_hi=pct, quiet=True,
+                            title=title or f'{filt.upper()} {epoch} vs {ref}, {cell}-px cells',
+                            cbar_label=f'{what} {"minus whole field " if relative else ""}'
+                                       f'({unit}; {sign})',
+                            note=note, dpi=130)
+    _log(f'wrote {path}')
+    return path
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def parse_region(spec):
+    """'SCA:X0:X1:Y0:Y1' -> (sca, x0, x1, y0, y1) ints."""
+    parts = [int(p) for p in spec.replace(',', ':').split(':')]
+    if len(parts) != 5:
+        raise argparse.ArgumentTypeError('--region needs SCA:X0:X1:Y0:Y1')
+    return tuple(parts)
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(
+        prog='roman-trend',
+        description='Short-term (back-to-back) repeatability and epoch-to-epoch trends of '
+                    'stellar photometry, per filter, SCA and detector region, from a '
+                    'roman-catalog detections table.',
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    ap.add_argument('path', metavar='PATH',
+                    help='roman-catalog output: the program folder, its catalog/ folder, or '
+                         'a *_detections.csv/.parquet/.fits file')
+    ap.add_argument('--filter', default=None, help='Filters, e.g. F158,F213 (default: all)')
+    ap.add_argument('--scas', default=None, help='SCAs to use, e.g. 1,10 (default: all)')
+    ap.add_argument('--kinds', default='point',
+                    help='Detection kinds to use: point, bright_star (saturated cores, ePSF '
+                         'flux), extended')
+    ap.add_argument('--epoch-by', choices=EPOCH_BY, default='pass',
+                    help='What one epoch is: a pass of the execution plan, one visit, or one '
+                         'UTC day')
+    ap.add_argument('--ref-epoch', default='first',
+                    help="Reference epoch label (e.g. 'EP3 P1'), 'first' or 'mean'")
+    ap.add_argument('--max-mag-err', type=float, default=0.02,
+                    help='Stars in the trend need an epoch-mean mag error below this')
+    ap.add_argument('--floor-err', type=float, default=0.01,
+                    help='Repeatability floor from stars with visit-mean mag error below this')
+    ap.add_argument('--drop-exposures', default=None, metavar='N,...',
+                    help='Leave these exposure numbers (within each visit) out of the trend, '
+                         'e.g. 1')
+    ap.add_argument('--max-zp-offset', type=float, default=None, metavar='MMAG',
+                    help='Leave out of the trend every exposure whose zeropoint is more than '
+                         'this off the rest of its visit (iterative)')
+    ap.add_argument('--cell', type=int, default=None,
+                    help='Also trend per superpixel cell of this many pixels (on the 4096 '
+                         'grid; 128 = one readout channel) and map the last epoch')
+    ap.add_argument('--region', type=parse_region, default=None, metavar='SCA:X0:X1:Y0:Y1',
+                    help='Trend only this box (science-array pixels, roman-phot x/y)')
+    ap.add_argument('--min-stars', type=int, default=10,
+                    help='Minimum stars per filter/epoch/region for a trend point')
+    ap.add_argument('--out-dir', default=None,
+                    help='Output folder (default: PROGRAM/analysis/trend)')
+    ap.add_argument('--name', default=None, help='File prefix (default: the catalog prefix)')
+    ap.add_argument('--title', default=None, help='Plot title prefix (default: the prefix)')
+    return ap
+
+
+def main(argv=None):
+    import matplotlib
+    matplotlib.use('Agg')
+    args = build_parser().parse_args(argv)
+    det_path, exp_path, out_dir = find_inputs(args.path)
+    out_dir = args.out_dir or out_dir
+    m = re.match(r'^(.+)_detections\.', os.path.basename(det_path))
+    name = args.name or (m[1] if m else 'trend')
+    if args.region is not None:
+        name += '_region_{}_{}-{}_{}-{}'.format(*args.region)
+    title = args.title or name
+    if args.cell and (args.cell < 16 or _SCA_FULL % args.cell):
+        raise SystemExit('[roman_trend] --cell must divide 4096 (e.g. 128, 256, 512, 1024)')
+
+    df = load_detections(det_path, exposures=exp_path,
+                         filters=args.filter.split(',') if args.filter else None,
+                         kinds=[k.strip() for k in args.kinds.split(',')],
+                         scas=[int(s) for s in args.scas.split(',')] if args.scas else None,
+                         epoch_by=args.epoch_by)
+    if df.empty:
+        _log('no detections left after the selection')
+        return 1
+    os.makedirs(out_dir, exist_ok=True)
+    out = lambda s: os.path.join(out_dir, f'{name}_{s}')     # noqa: E731
+
+    ep = epochs_table(df)
+    _log('epochs:\n' + ep.to_string(index=False))
+
+    rep = repeatability(df, floor_err=args.floor_err)
+    zp_err = None
+    if rep['offsets'].empty:
+        _log('no star seen twice in one visit: no repeatability')
+    else:
+        summ = exposure_summaries(det_path, rep['exposures']['exp_label'].unique())
+        if len(summ):
+            med = summ.drop(columns='sca').groupby('exp_label').median()
+            rep['exposures'] = rep['exposures'].join(med, on='exp_label')
+        for k in ('filters', 'mag', 'visits', 'exposures'):
+            rep[k].to_csv(out(f'repeat_{k}.csv'), index=False, float_format='%.4f')
+            _log(f'wrote {out(f"repeat_{k}.csv")}')
+        plot_repeat(rep, out('repeat.png'), title=title)
+        plot_repeat_exposures(rep, out('repeat_exposures.png'), title=title)
+        print(rep['filters'].to_string(index=False, float_format=lambda v: f'{v:.2f}'))
+        zp_err = epoch_zp_errors(rep['exposures'])
+
+    if df['epoch_key'].nunique() < 2:
+        _log('one epoch only: no trend')
+        return 0
+    bad = []
+    if args.max_zp_offset is not None and zp_err is not None:
+        bad = outlier_exposures(rep['exposures'], args.max_zp_offset)
+    if bad or args.drop_exposures:
+        df = drop_exposures(df, labels=bad, numbers=args.drop_exposures.split(',')
+                            if args.drop_exposures else None)
+        rep2 = repeatability(df, floor_err=args.floor_err)
+        zp_err = epoch_zp_errors(rep2['exposures']) if not rep2['offsets'].empty else None
+        if zp_err is not None:
+            _log('repeatability of the exposures left:\n' + rep2['filters'].to_string(
+                index=False, float_format=lambda v: f'{v:.2f}'))
+    ch = changes_vs_reference(epoch_fluxes(df), ref_epoch=args.ref_epoch,
+                              max_err=args.max_mag_err)
+    tr = trend(ch, cell=args.cell, region=args.region, min_n=args.min_stars, zp_errors=zp_err)
+    if tr.empty:
+        _log('no trend points (too few stars per epoch; try --min-stars or --max-mag-err)')
+        return 0
+    tr.to_csv(out('trend.csv'), index=False, float_format='%.4f')
+    _log(f'wrote {out("trend.csv")}')
+    plot_trend(tr, out('trend.png'), title=title)
+    whole = tr[(tr['cell_x'] < 0) & (tr['sca'] == (args.region[0] if args.region else 0))]
+    print(whole[['filter', 'epoch', 'n_stars', 'dmag_mmag', 'dmag_err_mmag', 'pct',
+                 'pct_err']].to_string(index=False, float_format=lambda v: f'{v:.2f}'))
+    if args.cell and args.region is None:
+        last = tr[tr['cell_x'] >= 0].groupby('filter')['epoch_key'].max()
+        for f, k in last.items():
+            e = tr.loc[(tr['filter'] == f) & (tr['epoch_key'] == k), 'epoch'].iloc[0]
+            if e == tr.loc[tr['filter'] == f, 'ref_epoch'].iloc[0]:
+                continue
+            plot_cell_map(tr, f, e, args.cell, out(f'trend_cells_{f}.png'),
+                          title=f'{title}: {f.upper()} {e} vs '
+                                f'{tr["ref_epoch"].iloc[0]}, {args.cell}-px cells')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
