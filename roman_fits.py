@@ -2834,6 +2834,67 @@ def _dither_kwargs(args) -> dict:
                 dither_max_roll=None if roll is None or roll < 0 else roll)
 
 
+def _select_groups(groups, spec):
+    """Number groups 1..N (the order --list shows) and keep those in `spec`
+    ('1', '2-4', None = all). Returns [(number, label, members), ...];
+    numbers stay those of the full grouping. Unknown numbers raise
+    ValueError."""
+    from roman_mast import parse_int_spec
+    numbered = [(k, label, members)
+                for k, (label, members) in enumerate(groups, start=1)
+                if members]     # 'all' is empty when nothing matched
+    keep = parse_int_spec(spec)
+    if keep is None:
+        return numbered
+    bad = sorted(set(keep) - set(range(1, len(groups) + 1)))
+    if bad:
+        raise ValueError(f"--groups {spec}: no group {bad} (there are "
+                         f"{len(groups)}; see --list)")
+    return [g for g in numbered if g[0] in keep]
+
+
+def write_groups_json(path, tool, numbered, *, group_by, scas=None,
+                      names=None, extra=None):
+    """--groups-json: the groups --list shows, as JSON (roman-group-batch
+    plans one SLURM array task per group from it). `names` maps a group
+    number to its output folder name."""
+    import json
+    names = names or {}
+    out = []
+    for k, label, members in numbered:
+        first = members[0]
+        out.append(dict(
+            number=k, label=label, out_name=names.get(k),
+            program=(int(first.program) if first.program is not None
+                     else None),
+            filters=sorted({m.optical_element or '?' for m in members}),
+            n_exposures=len(members),
+            n_sca_files=sum(len([s for s in m.scas
+                                 if scas is None or s in scas])
+                            for m in members),
+            members=[dict(visit_id=m.visit_id, exposure=int(m.exposure),
+                          optical_element=m.optical_element,
+                          start=(str(m.exposure_start_time)
+                                 if m.exposure_start_time is not None
+                                 else None))
+                     for m in members],
+            **(extra or {}).get(k, {})))
+    d = os.path.dirname(os.path.abspath(path))
+    os.makedirs(d, exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(dict(tool=tool, group_by=group_by, groups=out), f, indent=1)
+    os.replace(tmp, path)
+    _log(f"wrote {len(out)} group(s) → {path}")
+
+
+def _stack_label(first, label, n, group_by) -> str:
+    """Folder name of one --stack group."""
+    if group_by:
+        return f'v{first.visit_id}_{label}_stack{n:02d}'
+    return f'v{first.visit_id}_stack{n:02d}'
+
+
 def _stack_reprojects(args, members) -> bool:
     """Whether --stack reprojects this group (see --stack-reproject)."""
     mode = getattr(args, 'stack_reproject', 'auto')
@@ -3145,7 +3206,13 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
     p.add_argument('--groups', default=None,
                    help="--coadd: which visit coadds (visit + filter) to use, "
                         "by the '#' column of --list: '1', '1,3', '2-5'. "
+                        "--stack: which --group-by groups to stack, by the "
+                        "number `--stack --list` shows. "
                         "Default: every group the query returns.")
+    p.add_argument('--groups-json', default=None, metavar='PATH',
+                   help="--stack --list: also write the groups and their "
+                        "members to PATH as JSON (what roman-group-batch "
+                        "plans its SLURM array from).")
     p.add_argument('--skycells', default=None,
                    help="--coadd: keep only these skycell tiles, comma-"
                         "separated names or patterns, e.g. "
@@ -3283,6 +3350,8 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
         except ValueError:
             pass
 
+    if args.groups_json and not (args.list and args.stack):
+        p.error('--groups-json goes with --stack --list')
     if args.to in ('mosaic', 'png') and not getattr(args, 'coadd', False):
         p.error(f"--to {args.to} is for L3 coadds; add --coadd "
                 f"(per-SCA exposures: use roman-color --gray for a PNG)")
@@ -3327,21 +3396,26 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
             if getattr(args, 'group_by', None):
                 group_by = [s.strip() for s in args.group_by.split(',') if s.strip()]
             try:
-                groups = _group_exposures(all_exps, group_by,
-                                          **_dither_kwargs(args))
+                groups = _select_groups(
+                    _group_exposures(all_exps, group_by,
+                                     **_dither_kwargs(args)),
+                    args.groups)
             except ValueError as e:
                 print(f"\n[--stack preview] {e}")
+                if args.groups_json:
+                    raise SystemExit(1)
                 return
             from roman_stack import max_shift_px, pointing_offset
             gb_desc = (f" by {','.join(group_by)}" if group_by else "")
             print(f"\n--stack preview: {len(all_exps)} exposure(s) → "
                   f"{len(groups)} group(s){gb_desc}")
-            for label, members in groups:
+            methods = {}
+            for k, label, members in groups:
                 filters = sorted({(m.optical_element or '?') for m in members})
-                method = ('reproject' if _stack_reprojects(args, members)
-                          else 'same-SCA')
-                print(f"  {label}: {len(members)} exposure(s) "
-                      f"[{','.join(filters)}] → {method}")
+                methods[k] = ('reproject' if _stack_reprojects(args, members)
+                              else 'same-SCA')
+                print(f"  {k}. {label}: {len(members)} exposure(s) "
+                      f"[{','.join(filters)}] → {methods[k]}")
                 for m in members:
                     off = pointing_offset(m, members[0])
                     shift = max_shift_px(m, members[0])
@@ -3350,6 +3424,14 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
                              f'dPA={off[3]:+.3f}° (≤{shift:.1f} px)')
                     print(f"    - visit_id={m.visit_id} exp={m.exposure:04d} "
                           f"{m.optical_element or '?'}  {where}")
+            if args.groups_json:
+                from roman_mast import parse_int_spec
+                write_groups_json(
+                    args.groups_json, 'roman-fits', groups,
+                    group_by=group_by, scas=parse_int_spec(args.scas),
+                    names={k: _stack_label(m[0], label, len(m), group_by)
+                           for k, label, m in groups},
+                    extra={k: dict(method=v) for k, v in methods.items()})
         return
 
     # --coadd: L3 skycell tiles, one visit coadd (visit + filter) at a time.
@@ -3375,7 +3457,12 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
         group_by = None
         if getattr(args, 'group_by', None):
             group_by = [s.strip() for s in args.group_by.split(',') if s.strip()]
-        groups = _group_exposures(all_exps, group_by, **_dither_kwargs(args))
+        try:
+            groups = _select_groups(
+                _group_exposures(all_exps, group_by, **_dither_kwargs(args)),
+                args.groups)
+        except ValueError as e:
+            p.error(str(e))
         # When --out-dir is given, honor it verbatim (flat: one dir per group
         # directly under it). Otherwise mirror roman-phot's layout:
         #   <output_root>/<program>/exposures/<stack_label>/
@@ -3399,14 +3486,14 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
              + (f" by {','.join(group_by)}" if group_by else ""))
 
         reproject = {label: _stack_reprojects(args, exps)
-                     for label, exps in groups}
+                     for _k, label, exps in groups}
         if args.to == 'ds9' and any(reproject.values()):
             raise SystemExit(
                 '[roman_fits] ERROR: reprojected stacks are FITS-only; use '
                 '--to fits (or --stack-reproject never).'
             )
 
-        for label, exps in groups:
+        for _k, label, exps in groups:
             if len(exps) < 2:
                 _log(f"WARNING: group {label!r} has only {len(exps)} exposure(s); "
                      "proceeding (stack of 1 is just a pass-through).")
@@ -3416,10 +3503,7 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
             )
             first = exps[0]
             # Dir name: visit prefix + group tag (when grouping) + stackNN.
-            if group_by:
-                stack_label = f'v{first.visit_id}_{label}_stack{len(exps):02d}'
-            else:
-                stack_label = f'v{first.visit_id}_stack{len(exps):02d}'
+            stack_label = _stack_label(first, label, len(exps), group_by)
             if use_program_layout:
                 program = (f'{first.program:05d}' if first.program is not None
                            else first.visit_id[:5])
