@@ -54,6 +54,9 @@ The same steps as `roman_stack` (and its functions): DQ bad-pixel bits
 dropped, JUMP_DET as a tie-break, gwcs-exact pixel maps, normalized bilinear
 resampling, one scalar inverse-variance weight. In addition:
 
+* ``--destripe`` (off by default) first subtracts the SCA's row stripes on
+  its own detector grid (`roman_destripe`; ``stripe_rms`` in
+  mosaic_inputs.csv, DN/s);
 * data and err are converted to MJy/sr with each SCA's PHOTMJSR, because
   detectors with different gains now land on the same pixel;
 * ``--sky match`` (default) subtracts each input SCA's sigma-clipped median
@@ -389,10 +392,12 @@ def _fill_ref(acc: _Accumulators, res):
 def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                      *, predicted=None, scas=None, weight='ivar',
                      register=True, max_shift_reg=50.0, max_post=0.5,
-                     sky='match', max_workers=3, retry_waits=(60, 180)):
+                     sky='match', max_workers=3, retry_waits=(60, 180),
+                     destripe=None):
     """Resample every SCA of `exposures` onto `grid` and add it to `acc`.
     SCAs that fail to stream (MAST has 401/5xx spells lasting minutes) are
-    tried again after each wait in `retry_waits` (seconds).
+    tried again after each wait in `retry_waits` (seconds). `destripe`:
+    None, or `roman_destripe.row_offsets` keyword arguments.
     Returns (members rows, input rows, units string, sky0) where sky0 is the
     level to add back at write time (median of the subtracted sky levels)."""
     exposures = list(exposures)
@@ -424,7 +429,7 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
         seen = set()
         for inp in _inputs_with_retry(exp, missions, expected, seen,
                                       weight=weight, max_workers=max_workers,
-                                      waits=retry_waits):
+                                      waits=retry_waits, destripe=destripe):
             t_in = time.perf_counter()
             seen.add(inp.sca)
             if mjy is None:
@@ -495,7 +500,7 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
 
 
 def _inputs_with_retry(exp, missions, expected, seen, *, weight, max_workers,
-                       waits):
+                       waits, destripe=None):
     """`_iter_inputs` over the `expected` SCAs; the ones not yet in `seen`
     (filled by the caller) get another round after each wait."""
     todo = sorted(expected)
@@ -508,7 +513,8 @@ def _inputs_with_retry(exp, missions, expected, seen, *, weight, max_workers,
                  f"{waits[k - 1]:.0f} s")
             time.sleep(waits[k - 1])
         yield from _iter_inputs(exp, missions, scas=todo, weight_mode=weight,
-                                sip_degree=4, max_workers=max_workers)
+                                sip_degree=4, max_workers=max_workers,
+                                destripe=destripe)
 
 
 def _borrowed(fits_done):
@@ -843,7 +849,8 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
                 near_radius_arcmin=0.0, weight='ivar', register=True,
                 max_shift_reg=50.0, sky='match', tile=4096, bin_='auto',
                 max_side=8192, png=True, compress=False, workers=3,
-                max_mpix=1500.0, scratch_dir=None, display=None):
+                max_mpix=1500.0, scratch_dir=None, display=None,
+                destripe=None):
     """Plan, accumulate and write one mosaic. Returns a summary dict."""
     t0 = time.perf_counter()
     exps = list(exps)
@@ -878,7 +885,7 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
         members, rows, units, sky0 = accumulate_group(
             exps, missions, grid, acc, predicted=predicted, scas=scas,
             weight=weight, register=register, max_shift_reg=max_shift_reg,
-            sky=sky, max_workers=workers)
+            sky=sky, max_workers=workers, destripe=destripe)
         if not rows:
             raise RuntimeError(f"{label}: no input SCA landed on the grid")
         used = [r for r in rows if r['used']]
@@ -894,6 +901,8 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
             'MOSWGHT': (weight, 'Input weighting'),
             'MOSREG': (bool(register), 'Inputs registered to the mosaic'),
             'MOSSKY': (sky, "'match': per-SCA sky set to SKYLEVEL"),
+            'MOSDSTRP': ((destripe or {}).get('window', 0),
+                         'Row destripe window (rows); 0 = off'),
             'SKYLEVEL': (round(sky0, 6), f'Common sky level [{units}]'),
             'MOSREF': (f'{exps[0].visit_id}_{exps[0].exposure:04d}',
                        'First exposure (registration reference)'),
@@ -1358,6 +1367,16 @@ Examples:
                    help="'match' (default): subtract each input SCA's "
                         "sigma-clipped median, add back the median over all "
                         "inputs (no SCA-shaped steps). 'keep': as calibrated.")
+    p.add_argument('--destripe', action='store_true',
+                   help="Subtract each input SCA's row stripes (offsets "
+                        "common to a whole detector row) before resampling. "
+                        "Measured per row from the clipped sky of the 32 "
+                        "readout channels, high-passed along y; rows where "
+                        "the channels disagree (crowded fields) are left "
+                        "mostly alone. Off by default.")
+    p.add_argument('--destripe-window', type=int, default=None, metavar='ROWS',
+                   help='--destripe: running-median length along y (rows, '
+                        'default 513). Slower structure is kept as sky.')
     p.add_argument('--no-register', action='store_true',
                    help='Trust the WCS (default: cross-correlate each input '
                         'SCA against what is already on the grid, fit an '
@@ -1492,6 +1511,7 @@ Examples:
                                      for k, label, m in groups})
         return
 
+    from roman_destripe import destripe_kwargs
     summaries, failed = [], []
     for _k, label, members in groups:
         _check_group_homogeneity(members, label,
@@ -1516,7 +1536,8 @@ Examples:
                 tile=args.tile_size, bin_=args.bin, png=not args.no_png,
                 compress=args.compress, workers=args.workers,
                 max_mpix=args.max_mpix, scratch_dir=args.scratch_dir,
-                display=display))
+                display=display,
+                destripe=destripe_kwargs(args.destripe, args.destripe_window)))
         except (ValueError, RuntimeError) as e:
             _log(f"{name}: {e}")
             failed.append(name)

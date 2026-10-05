@@ -15,6 +15,8 @@ How one output SCA is built
 ---------------------------
 For every input SCA whose footprint overlaps it:
 
+0. Optional (``--stack-destripe``): subtract the SCA's row stripes on its
+   own detector grid first (`roman_destripe`).
 1. Map output pixels to input pixels with the two gwcs objects (exact to
    ~0.003 px, unlike the degree-4 SIP header, which is off by up to 0.05 px
    inside the SCA and more outside it). The map is evaluated on a 32-px grid
@@ -198,10 +200,14 @@ class _Input:
     header: Optional[fits.Header]
     center: tuple           # (ra, dec) of the SCA centre
     origin: tuple = (0, 0)  # (x0, y0) of data[0, 0] in SCA pixels (crops)
+    stripes: Optional[dict] = None  # roman_destripe info when destriped
 
 
-def _reduce_dm(dm, exp, sca, weight_mode, sip_degree):
-    """Pull data / mask / variance / gwcs / header out of a streamed SCA."""
+def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None):
+    """Pull data / mask / variance / gwcs / header out of a streamed SCA.
+    `destripe`: None, or keyword arguments for `roman_destripe.row_offsets`
+    (row stripes are measured and subtracted on the detector grid, before
+    any resampling)."""
     from roman_fits import _sca_header_from_sip, get_sip_wcs, stack_dq_classes
 
     data = np.asarray(dm.data[...], dtype=np.float32)
@@ -219,6 +225,12 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree):
     # spikes in a 5-exposure stack. JUMP_DET pixels stay in the data and
     # down-weight the output pixels they touch (`_resample`).
     bad, jump = stack_dq_classes(dq, data)
+    stripes = None
+    if destripe is not None:
+        from roman_destripe import log_stripes, row_offsets
+        off, stripes = row_offsets(data, ~bad & ~jump, **destripe)
+        data -= off[:, None]
+        log_stripes(f"{exp.visit_id}/{exp.exposure} SCA {sca:02d}", stripes)
     mask = np.where(bad, 0.0, 1.0).astype(np.float32)
     data = np.where(bad, 0.0, data).astype(np.float32)
     if err is not None:
@@ -239,17 +251,19 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree):
     sip = get_sip_wcs(dm) if sip_degree == 4 else None
     header = _sca_header_from_sip(dm, exp, sca, sip, sip_degree)
     return _Input(exp=exp, sca=sca, data=data, mask=mask,
-                  jump=jump.astype(np.uint8), var=var, weight=weight, gwcs=gw, header=header, center=_dm_center(dm))
+                  jump=jump.astype(np.uint8), var=var, weight=weight, gwcs=gw, header=header, center=_dm_center(dm),
+                  stripes=stripes)
 
 
 def _iter_inputs(exp, missions, *, scas, weight_mode, sip_degree,
-                 max_workers, want=None, keep=None):
+                 max_workers, want=None, keep=None, destripe=None):
     """Stream an exposure's SCAs and yield `_Input`s as they arrive.
 
     At most `max_workers` SCAs are downloading or waiting to be consumed, so
     peak RAM stays at a few SCAs no matter how slow the resampling is.
     `want(sca)` → False skips an SCA before streaming it; `keep(dm)` →
     False drops it after opening, before its arrays are downloaded.
+    `destripe`: see `_reduce_dm`.
     """
     from roman_fits import _stream_one_sca
 
@@ -261,7 +275,8 @@ def _iter_inputs(exp, missions, *, scas, weight_mode, sip_degree,
         if dm is None:
             return None
         try:
-            return _reduce_dm(dm, exp, sca, weight_mode, sip_degree)
+            return _reduce_dm(dm, exp, sca, weight_mode, sip_degree,
+                              destripe=destripe)
         except Exception as e:
             _log(f"  SCA {sca:02d} of {exp.visit_id}/{exp.exposure}: "
                  f"could not read ({type(e).__name__}: {e}); skipped")
@@ -403,7 +418,8 @@ def _crop_input(out: _Output, inp: _Input, margin: int) -> _Input:
                   var=inp.var[sl].copy(),
                   weight=inp.weight, gwcs=inp.gwcs, header=None,
                   center=inp.center,
-                  origin=(inp.origin[0] + x0, inp.origin[1] + y0))
+                  origin=(inp.origin[0] + x0, inp.origin[1] + y0),
+                  stripes=inp.stripes)
 
 
 def _resample(out: _Output, inp: _Input, shift=None, identity=False):
@@ -628,11 +644,22 @@ def _register_pair(out, inp, res, exp, max_shift, max_post, fits_done,
     return res2, row
 
 
+def _destripe_card(destripe) -> int:
+    """Header value for a destripe setting: the window in rows, 0 = off."""
+    if destripe is None:
+        return 0
+    from roman_destripe import DEFAULT_WINDOW
+    return int(destripe.get('window', DEFAULT_WINDOW))
+
+
 def _row(exp, inp, out, **kw):
     row = dict(visit_id=exp.visit_id, exposure=exp.exposure, in_sca=inp.sca,
                out_sca=out.sca, weight=inp.weight, used=True, registered=False,
                n_tiles=0, dx_fit=np.nan, dy_fit=np.nan, gradient_px=np.nan,
-               tile_rms=np.nan, dx_post=np.nan, dy_post=np.nan, note='')
+               tile_rms=np.nan, dx_post=np.nan, dy_post=np.nan,
+               stripe_rms=np.nan, note='')
+    if inp.stripes is not None:
+        row['stripe_rms'] = round(inp.stripes['rms'], 6)
     row.update(kw)
     return row
 
@@ -664,6 +691,7 @@ def stack_exposures_reproject(
     compress: bool = False,
     sip_degree: int = 4,
     overwrite: bool = True,
+    destripe: Optional[dict] = None,
 ) -> dict:
     """Reproject + co-add `exposures` onto the first one's SCA grids.
 
@@ -682,6 +710,11 @@ def stack_exposures_reproject(
     same output SCA, else the exposure's median. Everything is logged in
     stack_alignment.csv.
 
+    `destripe`: None, or keyword arguments for
+    `roman_destripe.row_offsets`; each input SCA's row stripes are then
+    subtracted before it is resampled (`stripe_rms` in
+    stack_alignment.csv, DN/s).
+
     Returns {'written': [paths], 'alignment': [rows], 'members': [rows]}.
     """
     import time
@@ -698,7 +731,9 @@ def stack_exposures_reproject(
     ref_exp = exposures[0]
     _log(f"Reprojected stack: {len(exposures)} exposure(s) onto the SCA grids "
          f"of {ref_exp.visit_id}/{ref_exp.exposure} (pad={pad}px, "
-         f"weight={weight}, register={register})")
+         f"weight={weight}, register={register}"
+         + (f", destripe window={destripe.get('window', 'default')}"
+            if destripe is not None else '') + ")")
 
     scratch = tempfile.mkdtemp(prefix='roman_stack_')
     outputs: dict = {}
@@ -722,7 +757,8 @@ def stack_exposures_reproject(
                 for inp in _iter_inputs(exp, missions, scas=wanted,
                                         weight_mode=weight,
                                         sip_degree=sip_degree,
-                                        max_workers=max_workers):
+                                        max_workers=max_workers,
+                                        destripe=destripe):
                     out = outputs[inp.sca] = _Output(inp, pad, scratch)
                     res = _resample(out, inp, identity=True)
                     _accumulate(out, res, inp.weight)
@@ -739,6 +775,7 @@ def stack_exposures_reproject(
             for inp in _iter_inputs(
                     exp, missions, scas=None, weight_mode=weight,
                     sip_degree=sip_degree, max_workers=max_workers,
+                    destripe=destripe,
                     want=(lambda s: s not in outputs) if is_ref else None,
                     keep=lambda dm: any(_may_overlap(o, _dm_center(dm))
                                         for o in outputs.values())):
@@ -815,6 +852,8 @@ def stack_exposures_reproject(
             hdr['STKPAD'] = (out.pad, 'Padding (px) around the reference SCA')
             hdr['STKWGHT'] = (weight, 'Stack weighting')
             hdr['STKREG'] = (bool(register), 'Inputs registered to reference')
+            hdr['STKDSTRP'] = (_destripe_card(destripe),
+                               'Row destripe window (rows); 0 = off')
             hdr['STKREF'] = (f'{ref_exp.visit_id}_{ref_exp.exposure:04d}',
                              'Reference exposure (grid + WCS)')
             hdr['BUNIT'] = 'DN/s'

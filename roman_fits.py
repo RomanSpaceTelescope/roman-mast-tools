@@ -506,6 +506,7 @@ def stack_exposures_same_sca(
     show_progress: bool = True,
     interpolate: bool = True,
     interp_sigma: float = 1.0,
+    destripe=None,
 ) -> dict:
     """Stack N exposures by same-SCA — streams one exposure at a time.
 
@@ -523,6 +524,9 @@ def stack_exposures_same_sca(
     STACK_JUMP_WEIGHT × the weight (see `stack_dq_classes`); other DQ bits
     don't change the weight. Pixels with weight 0 in every exposure are
     interpolated from their neighbours (`interpolate`).
+
+    `destripe`: None, or keyword arguments for `roman_destripe.row_offsets`;
+    each input SCA's row stripes are then subtracted before it is added.
 
     Returns {sca: carrier_dm} where carrier_dm is the first contributing
     exposure's DataModel with `.data` replaced by the stacked image and
@@ -577,6 +581,12 @@ def stack_exposures_same_sca(
                 # (GW_AFFECTED_DATA, PERSISTENCE, …) is a normal pixel.
                 bad, jump = stack_dq_classes(dq, data)
                 good = ~bad
+                if destripe is not None:
+                    from roman_destripe import log_stripes, row_offsets
+                    off, info = row_offsets(data, good & ~jump, **destripe)
+                    data -= off[:, None]
+                    log_stripes(f"{exp.visit_id}/{exp.exposure} SCA {sca:02d}",
+                                info)
 
                 w = None
                 if weight == 'ivar':
@@ -3304,6 +3314,20 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
                         'result is re-measured; inputs still off by > 0.5 px '
                         'are left out. Everything goes to '
                         'stack_alignment.csv.')
+    p.add_argument('--stack-destripe', action='store_true',
+                   help='Subtract each input SCA\'s row stripes (offsets '
+                        'common to a whole detector row, left by 1/f read '
+                        'noise and a fixed row pattern) before stacking. '
+                        'Measured per row from the clipped sky of the 32 '
+                        'readout channels, high-passed along y, so sky '
+                        'gradients and extended light stay; rows where the '
+                        'channels disagree (crowded fields) are left mostly '
+                        'alone. Off by default.')
+    p.add_argument('--stack-destripe-window', type=int, default=None,
+                   metavar='ROWS',
+                   help='--stack-destripe: running-median length along y '
+                        '(rows, default 513). Structure slower than this '
+                        'is kept as sky.')
     p.add_argument('--stack-max-shift', type=float, default=50.0, metavar='PX',
                    help='Largest registration correction (px) accepted; '
                         'inputs needing more are left out. Default 50.')
@@ -3487,6 +3511,9 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
 
         reproject = {label: _stack_reprojects(args, exps)
                      for _k, label, exps in groups}
+        from roman_destripe import destripe_kwargs
+        destripe = destripe_kwargs(args.stack_destripe,
+                                   args.stack_destripe_window)
         if args.to == 'ds9' and any(reproject.values()):
             raise SystemExit(
                 '[roman_fits] ERROR: reprojected stacks are FITS-only; use '
@@ -3523,6 +3550,7 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
                     max_shift_reg=args.stack_max_shift,
                     max_workers=min(args.workers, 3),
                     compress=args.compress, sip_degree=args.sip_degree,
+                    destripe=destripe,
                 )
                 continue
 
@@ -3530,6 +3558,7 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
                 exps, res.missions, scas=scas,
                 max_workers=args.workers, weight=args.stack_weight,
                 interpolate=not args.no_stack_interpolate,
+                destripe=destripe,
             )
             try:
                 if args.to == 'fits':
@@ -3537,7 +3566,9 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
                     # readers (roman-color titles) know what went in.
                     members = [('NCOMBINE', len(exps), 'Exposures in the stack'),
                                ('STKMETH', 'same-sca', 'roman-fits --stack method'),
-                               ('STKWGHT', args.stack_weight, 'Stack weighting')]
+                               ('STKWGHT', args.stack_weight, 'Stack weighting'),
+                               ('STKDSTRP', (destripe or {}).get('window', 0),
+                                'Row destripe window (rows); 0 = off')]
                     members += [(f'STK{j:03d}', f'{e.visit_id}_{e.exposure:04d}', '')
                                 for j, e in enumerate(exps[:999], start=1)]
                     to_fits_files(
