@@ -1,7 +1,9 @@
 # roman-phot on SLURM
 
 Runs `roman-phot` on every exposure as a SLURM job array, on a schedule, and
-tells you where the time went.
+tells you where the time went. `roman-fits --stack` and `roman-mosaic` can
+also run one `--group-by` group per array task, see
+[Stacks and mosaics](#stacks-and-mosaics-one-task-per-group).
 
 ```
 submit.sh ─► roman-phot-batch plan  ─► manifest.jsonl (exposures not yet done)
@@ -14,7 +16,8 @@ submit.sh ─► roman-phot-batch plan  ─► manifest.jsonl (exposures not yet
 
 ## One-time setup
 
-1. `pip install -e .[profile]` into the cluster environment (installs `roman-phot-batch`).
+1. `pip install -e .[profile]` into the cluster environment (installs `roman-phot-batch`
+   and `roman-group-batch`).
 2. `cp slurm/env.sh.example /shared/roman/env.sh`, then set the environment
    activation, `ROMAN_PHOT_OUTPUT_ROOT`, the shared cache paths (`CRDS_PATH`,
    `STPSF_PATH`, `ROMAN_APCORR_CACHE_DIR`) and the MAST token file.
@@ -230,6 +233,73 @@ slurm/submit.sh --program 1047 --reprocess -- --no-stpsf
 
 `roman-phot-batch run --force` still exists to re-run one task's slice by
 hand. `--include-done` is an old name for a bare `--reprocess`.
+
+## Stacks and mosaics: one task per group
+
+`roman-fits --stack` and `roman-mosaic` make their `--group-by` groups one
+after the other. `submit_groups.sh` runs each group as its own array task
+instead, so a program's dither groups run side by side:
+
+```
+submit_groups.sh ─► roman-group-batch plan  ─► the tool's --list → manifest.jsonl (one line per group)
+                 ─► sbatch group_array.sbatch  (--array=0-N%THROTTLE; one group per task)
+                       └─ roman-group-batch run --index $SLURM_ARRAY_TASK_ID
+                             lists the groups again, checks this one's members,
+                             runs the same command with --groups <its number>
+                 ─► sbatch group_report.sbatch (afterany) ─► groups_summary.csv, retry.txt
+```
+
+Give the tool name and its usual arguments. Check the groups first with the
+tool's own `--list`:
+
+```bash
+export ROMAN_PHOT_ENV=/shared/roman/env.sh
+roman-mosaic --program 1084 --filter F158 --group-by pass,dither --list      # what the groups are
+slurm/submit_groups.sh roman-mosaic --program 1084 --filter F158 --group-by pass,dither
+slurm/submit_groups.sh roman-fits --stack --group-by observation --program 1031 --pass 3 --sca-only
+# submit_groups.sh: tasks 0-11 -> array 1234, report 1235, run dir .../_runs/groups-20261004T120000Z
+```
+
+- **Where outputs go:** where the tool puts them. Without `--out-dir`, that
+  is `$ROMAN_PHOT_OUTPUT_ROOT/<program>/mosaics/<label>_nNN/` and
+  `.../<program>/exposures/v<visit>_<label>_stackNN/`, as for a single run.
+  The run folder (`_runs/groups-<time>/`) holds the manifest, `logs/` (one
+  log per group), `status/` and the report.
+- **Picking groups:** the tool's `--groups 2-5` limits the run to those
+  groups, numbered as `--list` shows them. `roman-fits --stack` now takes
+  `--groups` too.
+- **If MAST changes in between:** group numbers follow the order MAST
+  returns the exposures in. Each task lists the groups again and runs the
+  one whose exposures match the plan. If new exposures joined that group,
+  the task stops with state `changed` rather than make a different stack;
+  submit again to plan with the new data.
+- **After the run:** `groups_summary.csv` has one row per group: `ok`,
+  `failed`, `missing` (the task never finished, e.g. hit its time limit),
+  or `changed`, with minutes, peak memory and the output folder. Failed
+  and missing tasks are listed in `retry.txt`;
+  `slurm/submit_groups.sh --retry <run dir>` reruns just those.
+- **Sizing:** each task asks for 4 CPUs, 16 GB and 8 h (`CPUS=`, `MEM=`,
+  `TIME=` in front of `submit_groups.sh` change them). A mosaic needs
+  ~1.7 GB plus page cache, whatever the number of exposures. Most of the
+  time is MAST downloads, about 2.7 min per exposure with the default
+  3 download threads (`--workers`), so a 36-exposure group takes ~1.6 h.
+  `THROTTLE` (default 6) caps the number of groups running at once, and so
+  the load on MAST.
+- **Scratch:** mosaics and reprojected stacks keep their sums in memmaps in
+  TMPDIR, 18 bytes per mosaic pixel (~9 GB for a 12-exposure 1084 group).
+  Set `ROMAN_SCRATCH` in `env.sh` if node-local `/tmp` is small; each task
+  then uses (and removes) its own folder there.
+- `slurm/run_tool.sbatch` is still there for a single run of any tool as
+  one job.
+
+Without SLURM, the same steps run one group after another:
+
+```bash
+RUN=$ROMAN_PHOT_OUTPUT_ROOT/_runs/groups-test; mkdir -p "$RUN"
+N=$(roman-group-batch plan --manifest "$RUN/manifest.jsonl" roman-mosaic --program 1084 --filter F158 | tail -n 1)
+for ((i = 0; i < N; i++)); do roman-group-batch run --manifest "$RUN/manifest.jsonl" --index $i; done
+roman-group-batch report --manifest "$RUN/manifest.jsonl"
+```
 
 ## Sizing
 

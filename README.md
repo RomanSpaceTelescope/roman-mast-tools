@@ -384,6 +384,10 @@ roman-mosaic --from-tiles <out-dir>/<label> --clip-to-scas   # first exposure's 
   live in memmaps in TMPDIR (18 bytes per grid pixel, ~9 GB for a full field
   with 3' dithers; `--scratch-dir` to move them). Streaming dominates the run
   time: about 10 s per SCA file with 3 workers.
+- Many groups (a whole program)? `slurm/submit_groups.sh roman-mosaic <args>`
+  runs one SLURM array task per group; the same works for
+  `roman-fits --stack --group-by ...`. See
+  [slurm/README.md](slurm/README.md#stacks-and-mosaics-one-task-per-group).
 
 ---
 
@@ -1039,6 +1043,17 @@ roman-color --mosaic --program 1047 --pass 1 --workers 8 \
 # --mosaic --from-cache re-uses the 54 aligned FITS without re-streaming.
 # --save-png writes ..._f087-f129-f184_rgb_mosaic.png (focal-plane layout).
 roman-color --mosaic --program 1047 --pass 1 --from-cache --save-png \
+    --blue  filter=F087,exposure=2 \
+    --green filter=F129,exposure=2 \
+    --red   filter=F184,exposure=2
+
+# --sky match: one offset per SCA and channel puts every SCA's sky
+# (sigma-clipped median) on the median of the SCA skies, as roman-mosaic
+# --sky match, so the mosaic has no SCA-shaped steps or colour tints.
+# Default for --gray focal planes; RGB defaults to --sky keep (as
+# calibrated). The aligned per-SCA FITS stay as calibrated.
+roman-color --mosaic --program 1047 --pass 1 --from-cache --save-png \
+    --sky match \
     --blue  filter=F087,exposure=2 \
     --green filter=F129,exposure=2 \
     --red   filter=F184,exposure=2

@@ -77,6 +77,16 @@ the SCA outlines + labels and an asinh colorbar. PNG only (no FITS, DS9):
     roman-color --gray F062 --exposure 4 --program 1043 --mosaic
     roman-color --gray filter=F062,exposure=4 --program 1043 --sca 7
 
+Each SCA has its own sky level (a fixed per-detector pattern of up to
+~15 %), so a focal-plane mosaic reads as 18 panels and an RGB one gets a
+colour tint per SCA. --sky match adds one offset per SCA and channel so
+every SCA's sky sits at the median of the 18 (as roman-mosaic --sky
+match; the default for --gray), --sky keep shows them as calibrated (the
+default for RGB):
+
+    roman-color --mosaic --program 1043 --exposure 4 --filters F062,F129,F213 \\
+        --sky match --no-ds9 --save-png
+
 From roman-mosaic folders (no MAST): --mosaic-dir for grayscale, or one
 mosaic per channel for RGB. The blue mosaic's grid is the frame, binned to
 stay under 8192 px (--png-bin to choose); --sca N shows the first
@@ -677,6 +687,61 @@ def _stretch_per_channel(all_arrays_by_channel):
     return limits
 
 
+def _sca_sky(arr) -> float | None:
+    """Sigma-clipped median of every 13th finite pixel of one SCA (as
+    roman-mosaic's per-SCA sky); None when too few pixels are left."""
+    vals = arr.ravel()[::13]
+    vals = vals[np.isfinite(vals)]
+    if vals.size < 100:
+        return None
+    _, med, _ = sigma_clipped_stats(vals, sigma=3.0, maxiters=5)
+    return float(med) if np.isfinite(med) else None
+
+
+def _match_sca_skies(arrays, *, tag='sky'):
+    """`--sky match`, in place: add one offset per SCA so its sky
+    (`_sca_sky`) lands on the median of the SCA skies, as roman-mosaic
+    --sky match. An offset, not a scale, so sources keep their MJy/sr above
+    the sky.
+
+    arrays : {sca: float32 ndarray}, changed in place.
+
+    Returns (common level, {sca: offset added}), or (None, {}) with fewer
+    than two SCAs: one SCA has nothing to be matched to."""
+    if len(arrays) < 2:
+        return None, {}
+    skies = {s: b for s, b in ((s, _sca_sky(a)) for s, a in arrays.items())
+             if b is not None}
+    if len(skies) < 2:
+        return None, {}
+    target = float(np.median(list(skies.values())))
+    offsets = {s: target - b for s, b in skies.items()}
+    for s, off in offsets.items():
+        if arrays[s].flags.writeable:
+            arrays[s] += np.float32(off)
+        else:  # e.g. a read-only view of a closed datamodel
+            arrays[s] = arrays[s] + np.float32(off)
+    lo, hi = min(offsets.values()), max(offsets.values())
+    print(f'[rgb] {tag}: moved {len(offsets)}/{len(arrays)} SCA skies to '
+          f'{target:.4g} (offsets {lo:+.3g} .. {hi:+.3g})', file=sys.stderr)
+    return target, offsets
+
+
+def _match_channel_skies(sca_layers, sky):
+    """`_match_sca_skies` for each RGB channel of `sca_layers` ({sca:
+    {channel: array}}) when `sky` is 'match'. Returns {channel: common
+    level} for the channels that were matched (empty for 'keep')."""
+    if sky != 'match':
+        return {}
+    levels = {}
+    for ch in ('blue', 'green', 'red'):
+        arrays = {s: lyr[ch] for s, lyr in sca_layers.items() if ch in lyr}
+        level, _ = _match_sca_skies(arrays, tag=f'sky match {ch}')
+        if level is not None:
+            levels[ch] = level
+    return levels
+
+
 def _build_channel_mef(sca_layers, ref_hdrs, channel: str,
                        out_path: str | None = None) -> bytes:
     """Build a multi-extension FITS (one ImageHDU per SCA) for one RGB channel.
@@ -819,7 +884,8 @@ def _focal_plane_png(sca_layers, limits, png_path, *, decimate=4,
 
 def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
                      png_path=None, channel_meta=None, png_wcs=False,
-                     png_bin=4, title=None, fits_layout='split'):
+                     png_bin=4, title=None, fits_layout='split',
+                     sky_levels=None):
     """Stitch each channel's per-SCA aligned arrays into one focal-plane image.
 
     All three channels land on the same celestial grid (derived from blue's
@@ -843,6 +909,10 @@ def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
     each), 'mef' (one stitched_rgb.fits with RED, GREEN and BLUE image
     extensions on the shared WCS, which image viewers can show as an RGB
     composite), or 'both'.
+
+    `sky_levels` ({channel: level}, from `_match_channel_skies`) marks the
+    FITS of channels whose SCA skies were moved to one level, with
+    roman-mosaic's MOSSKY / SKYLEVEL keywords.
     """
     if png_path is not None and not png_wcs:
         # Default PNG: fixed focal-plane tiling. Cheap, and no blank corners
@@ -883,6 +953,10 @@ def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
                 'NTILES': (len(tiles), 'Number of SCA tiles stitched'),
                 'COMBINE': ('mean', 'reproject_and_coadd combine_function'),
             }
+            if channel in (sky_levels or {}):
+                extra['MOSSKY'] = ('match', "per-SCA sky set to SKYLEVEL")
+                extra['SKYLEVEL'] = (round(sky_levels[channel], 6),
+                                     'Common sky level (data units)')
             meta = (channel_meta or {}).get(channel)
             if meta:
                 extra['FILTER'] = (meta['filter'], 'Optical element / filter')
@@ -974,7 +1048,7 @@ def _run_ds9_mosaic(sca_layers, limits, ref_hdrs, out_dir=None):
 
 def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
                save_png=None, save_fits=False, no_ds9=False, png_wcs=False,
-               png_bin=4, png_dir=None, fits_layout='split'):
+               png_bin=4, png_dir=None, fits_layout='split', sky='keep'):
     """Stream all 18 SCAs for each of the three channels, align per-SCA
     (blue as pivot), then: write per-SCA aligned FITS, optionally stitch
     each channel into one full-focal-plane image (`save_fits` → plain FITS,
@@ -985,7 +1059,11 @@ def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
 
     `save_png` is a path (relative ones go under `png_dir`, default
     `out_dir`) or `_AUTO_PNG` for `_rgb_png_name` of the channels' exposures
-    (or cached FITS) in `png_dir`."""
+    (or cached FITS) in `png_dir`.
+
+    `sky='match'` moves each SCA's sky to the median of the 18, per channel
+    (`_match_channel_skies`), after the aligned per-SCA FITS are written, so
+    the cache stays as calibrated and --from-cache can match again."""
     import glob as _glob
 
     if from_cache:
@@ -1022,6 +1100,7 @@ def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
             raise FileNotFoundError(
                 f'--from-cache --mosaic: no aligned FITS found in {out_dir}'
             )
+        sky_levels = _match_channel_skies(sca_layers, sky)
         limits = _stretch_per_channel(pool)
         save_png = _resolve_png_path(save_png, png_dir or out_dir,
                                      _rgb_png_name(cached, specs=specs))
@@ -1029,8 +1108,9 @@ def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
                          fits_dir=out_dir if save_fits else None,
                          png_path=save_png, png_wcs=png_wcs,
                          png_bin=png_bin,
-                         title=save_png and _rgb_title(cached, limits),
-                         fits_layout=fits_layout)
+                         title=save_png and _rgb_title(
+                             cached, limits, sky_matched=bool(sky_levels)),
+                         fits_layout=fits_layout, sky_levels=sky_levels)
         if not no_ds9:
             _push_ds9(_run_ds9_mosaic, sca_layers, limits, ref_hdrs,
                       out_dir=out_dir,
@@ -1100,17 +1180,20 @@ def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
             }, sca)
             write_fits(os.path.join(out_dir, name), arr, hdr)
 
+    # After the cache is written: the per-SCA FITS stay as calibrated.
+    sky_levels = _match_channel_skies(sca_layers, sky)
     # One stretch shared across all SCAs so the mosaic looks uniform.
     limits = _stretch_per_channel(pool)
     sources = {ch: m['exps'] for ch, m in channel_meta.items()}
     save_png = _resolve_png_path(save_png, png_dir or out_dir,
                                  _rgb_png_name(sources))
-    title = save_png and _rgb_title(sources, limits)
+    title = save_png and _rgb_title(sources, limits,
+                                    sky_matched=bool(sky_levels))
     _stitch_channels(sca_layers, limits, ref_hdrs,
                      fits_dir=out_dir if save_fits else None,
                      png_path=save_png, channel_meta=channel_meta,
                      png_wcs=png_wcs, png_bin=png_bin, title=title,
-                     fits_layout=fits_layout)
+                     fits_layout=fits_layout, sky_levels=sky_levels)
     if not no_ds9:
         _push_ds9(_run_ds9_mosaic, sca_layers, limits, ref_hdrs,
                   out_dir=out_dir, file_outputs=bool(save_png or save_fits))
@@ -1211,8 +1294,21 @@ def _draw_colorbar(im, draw, lo, hi, unit, *, x0, y0, width, fs,
         im.paste(rot, (px, py), rot)
         max_label_h = max(max_label_h, rh)
     unit_y = y0 + bar_h + 0.4 * fs + max_label_h + 0.2 * fs
-    draw.text((x0 + width / 2, unit_y), unit, fill=255,
-              font=font, anchor='ma')
+    # A long label (sky note, see _sky_unit_label) shrinks to stay on the
+    # image, centred under the bar.
+    cx = x0 + width / 2
+    font, _ = _fit_text(draw, unit, fs, 2 * min(cx, im.width - cx) - fs)
+    draw.text((cx, unit_y), unit, fill=255, font=font, anchor='ma')
+
+
+def _sky_unit_label(unit, sky=None):
+    """Colorbar label for data whose per-SCA sky offsets were removed and
+    replaced by one common level `sky` (same units): values stay `unit`, but
+    the background is that level everywhere, not the sky each detector
+    measured. `sky` None = data as calibrated, plain `unit`."""
+    if sky is None or not unit or not np.isfinite(sky):
+        return unit
+    return f'{unit}  (SCA sky offsets removed, sky = {sky:.4g})'
 
 
 def _draw_watermark(im, draw, fs, tool='roman-color', fill=_GRAY_LABEL):
@@ -1387,6 +1483,10 @@ def _gray_title(exp, sca=None):
     return exp_label, '\n'.join([head] + _pointing_lines(exp))
 
 
+# RGB title note for --sky match (RGB PNGs have no colorbar to carry it).
+_SKY_MATCHED_NOTE = 'SCA skies matched'
+
+
 def _channel_weights(limits) -> dict:
     """Relative weight of each RGB channel. The asinh stretch maps
     [lo, hi] to [0, 1], so a channel's data is scaled by 1 / (hi - lo);
@@ -1428,7 +1528,7 @@ def _channel_desc(src) -> str:
     return f'{ids}  {first.optical_element or "?"}{exptime}'
 
 
-def _rgb_title(sources, limits, *, sca=None) -> str:
+def _rgb_title(sources, limits, *, sca=None, sky_matched=False) -> str:
     """Title for an RGB PNG: one line per channel (R, G, B) naming the
     exposure(s) in it and the channel's weight (`_channel_weights`), then
     the pointing lines of the blue exposure, which the other channels are
@@ -1436,13 +1536,16 @@ def _rgb_title(sources, limits, *, sca=None) -> str:
 
     `sources[channel]` is the list of Exposures stacked into that channel,
     or for --from-cache the path of one of its cached aligned FITS.
+    `sky_matched` adds a note that the SCA skies were moved to one level
+    (--sky match).
     """
     weights = _channel_weights(limits)
     blue = sources.get('blue')
     pointing = (_pointing_lines(blue[0])
                 if isinstance(blue, (list, tuple)) and blue else [])
     head = ('RGB composite' + (f'  WFI{sca:02d}' if sca is not None else '')
-            + ('  (pointing: B)' if pointing else ''))
+            + ('  (pointing: B)' if pointing else '')
+            + (f'  {_SKY_MATCHED_NOTE}' if sky_matched else ''))
     lines = [head]
     for ch, tag in (('red', 'R'), ('green', 'G'), ('blue', 'B')):
         if sources.get(ch) is not None and ch in weights:
@@ -1664,14 +1767,17 @@ def _lookup_phot_bkg(exp_label, program, config, unit, *, sca=None):
 
 def run_gray(spec, *, sca=None, workers=4, out_dir=None, config=None,
              save_png=None, png_bin=1, hi_pct=99.5, lo_sigma=1.0,
-             hi_mjysr=None):
+             hi_mjysr=None, sky='match'):
     """Stream one exposure (all 18 SCAs, or just `sca`) and write it as a
     grayscale PNG with a roman-phot style title. When a matching roman-phot
     `{exp_label}_summary.csv` already exists, the stretch is (bkg + 2*rms,
     99.5th percentile of streamed pixels) — clip sky at ~2sigma below, let
     the source distribution set the top. Otherwise the pooled sigma-clipped
     stats of the streamed pixels with GAIN_SIGMA['gray']. `save_png` is a path (absolute or relative to the
-    output dir) or None for {exp_label}_gray_mosaic.png / _gray_scaNN.png."""
+    output dir) or None for {exp_label}_gray_mosaic.png / _gray_scaNN.png.
+    `sky='match'` (focal plane only) moves every SCA's clipped-median sky
+    to their median, which then stands in for the roman-phot background in
+    the stretch. 'keep' shows the SCAs as calibrated."""
     scas = [sca] if sca is not None else ALL_SCAS
     exps, missions, _ = _resolve_exposure(spec)
     exp = exps[0]
@@ -1698,20 +1804,22 @@ def run_gray(spec, *, sca=None, workers=4, out_dir=None, config=None,
     png_path = _resolve_png_path(save_png or _AUTO_PNG, out_dir, auto)
 
     phot_bkg = _lookup_phot_bkg(exp_label, program, config, unit, sca=sca)
+    level = None
+    if sky == 'match' and sca is None:
+        # Move each SCA's background onto one level so the mosaic reads as
+        # one exposure instead of an 18-panel patchwork. An offset, not a
+        # scale (as roman-mosaic --sky match): sources keep their MJy/sr
+        # above the sky, and the colorbar says the sky was moved. Measured
+        # on the pixels shown, not taken from roman-phot's per-SCA
+        # background: on 1043 F213 that sat 5-15 % below the streamed
+        # data's sky, by a different amount per SCA, and left the steps in.
+        level, _ = _match_sca_skies(data, tag='gray sky match')
+        if level is not None:
+            unit = _sky_unit_label(unit, level)
     if phot_bkg is not None:
-        med, rms, per_sca_bkg = phot_bkg
-        # Flat-field visually: scale each SCA so its mean background lands
-        # on the common `med`. Purely cosmetic — makes the mosaic read as
-        # one exposure instead of an 18-panel patchwork.
-        if per_sca_bkg and sca is None:
-            n_scaled = 0
-            for s, arr in data.items():
-                b = per_sca_bkg.get(s)
-                if b and np.isfinite(b) and b > 0:
-                    data[s] = arr * (med / b)
-                    n_scaled += 1
-            print(f'[rgb] gray: flat-fielded {n_scaled}/{len(data)} SCAs '
-                  f'to common bkg={med:.4g}', file=sys.stderr)
+        med, rms, _ = phot_bkg
+        if level is not None:
+            med = level  # the black level follows the sky the SCAs now share
         # High end from the actual pixel distribution (99.5th percentile),
         # so the bright end is set by how the sources actually populate
         # this exposure — not by an N-sigma multiple that saturates most
@@ -1994,35 +2102,26 @@ def _stack_channel_desc(meta) -> str:
 
 def run_gray_stack(stack_dir, *, sca=None, out_dir=None, config=None,
                    save_png=None, png_bin=1, hi_pct=99.5, lo_sigma=1.0,
-                   hi_mjysr=None):
+                   hi_mjysr=None, sky='match'):
     """`--gray --stack-dir`: read a roman-fits --stack output directory and
     render it as grayscale PNG. Same stretch logic as run_gray; no roman-phot
-    summary lookup (no exp_label mapping exists for a stacked exposure)."""
+    summary lookup (no exp_label mapping exists for a stacked exposure).
+    `sky` as in run_gray."""
     scas = [sca] if sca is not None else ALL_SCAS
     data_per_sca, meta = _load_stack_dir_mjy(stack_dir, scas=scas)
     data = {s: d['data'] for s, d in data_per_sca.items()}
     if not data:
         raise RuntimeError('--gray --stack-dir: no SCA data loaded')
 
-    # Flat-field: no roman-phot summary exists for a stacked exposure, so
-    # measure each SCA's sky with sigma-clipped stats and rescale every SCA
-    # to the median across SCAs. Cosmetic — same intent as the streaming
-    # path's per_sca_bkg scaling: make the mosaic read as one exposure.
-    per_bkg = {}
-    for s, arr in data.items():
-        _, med_s, _ = sigma_clipped_stats(arr, sigma=3.0, maxiters=5)
-        if np.isfinite(med_s) and med_s > 0:
-            per_bkg[s] = float(med_s)
-    if len(per_bkg) >= 2 and sca is None:
-        target = float(np.nanmedian(list(per_bkg.values())))
-        n_scaled = 0
-        for s in list(data.keys()):
-            b = per_bkg.get(s)
-            if b and np.isfinite(b) and b > 0:
-                data[s] = data[s] * (target / b)
-                n_scaled += 1
-        print(f'[rgb] gray --stack-dir: flat-fielded {n_scaled}/{len(data)} '
-              f'SCAs to common bkg={target:.4g} MJy/sr', file=sys.stderr)
+    # No roman-phot summary exists for a stacked exposure, so measure each
+    # SCA's sky with sigma-clipped stats and move every SCA's sky to the
+    # median across SCAs: an offset, as the streaming path, so sources keep
+    # their MJy/sr above the sky.
+    unit = 'MJy/sr'
+    if sky == 'match' and sca is None:
+        level, _ = _match_sca_skies(data, tag='gray --stack-dir sky match')
+        if level is not None:
+            unit = _sky_unit_label(unit, level)
 
     if out_dir:
         out_dir = os.path.abspath(out_dir)
@@ -2053,10 +2152,10 @@ def run_gray_stack(stack_dir, *, sca=None, out_dir=None, config=None,
     title = _stack_title(meta, sca=sca)
     if sca is not None:
         _gray_sca_png(data[sca], lo, hi, png_path, png_bin=png_bin,
-                      title=title, unit='MJy/sr')
+                      title=title, unit=unit)
     else:
         _gray_focal_plane_png(data, lo, hi, png_path, decimate=png_bin,
-                              title=title, unit='MJy/sr')
+                              title=title, unit=unit)
     print(f'[rgb] gray --stack-dir done: {png_path}', file=sys.stderr)
     return png_path
 
@@ -2091,11 +2190,12 @@ def _run_rgb_from_stacks(stack_dirs, args, *, png_bin):
     sources_for_title = {ch: _stack_channel_desc(stack_metas[ch])
                          for ch in channels}
 
-    def _rgb_title_stack(limits, *, sca=None):
+    def _rgb_title_stack(limits, *, sca=None, sky_matched=False):
         weights = _channel_weights(limits)
         head = ('RGB composite'
                 + (f'  WFI{sca:02d}' if sca is not None else '')
-                + '  (pointing: B)')
+                + '  (pointing: B)'
+                + (f'  {_SKY_MATCHED_NOTE}' if sky_matched else ''))
         lines = [head]
         for ch, tag in (('red', 'R'), ('green', 'G'), ('blue', 'B')):
             if ch in weights:
@@ -2140,6 +2240,7 @@ def _run_rgb_from_stacks(stack_dirs, args, *, png_bin):
         if not sca_layers:
             raise RuntimeError('--*-stack --mosaic: no SCAs survived alignment')
 
+        sky_levels = _match_channel_skies(sca_layers, args.sky)
         limits = _stretch_per_channel(pool)
 
         save_png = _resolve_png_path(args.save_png, out_dir,
@@ -2148,8 +2249,9 @@ def _run_rgb_from_stacks(stack_dirs, args, *, png_bin):
                          fits_dir=out_dir if args.save_fits else None,
                          png_path=save_png, png_wcs=args.png_wcs,
                          png_bin=png_bin,
-                         title=save_png and _rgb_title_stack(limits),
-                         fits_layout=args.fits_layout)
+                         title=save_png and _rgb_title_stack(
+                             limits, sky_matched=bool(sky_levels)),
+                         fits_layout=args.fits_layout, sky_levels=sky_levels)
         if not args.no_ds9:
             _push_ds9(_run_ds9_mosaic, sca_layers, limits, ref_hdrs,
                       out_dir=out_dir,
@@ -2397,7 +2499,9 @@ def _main_mosaic_dirs(ap, args, mosaic_dirs):
                       ('--stack-dir', args.stack_dir),
                       ('--*-stack', args.blue_stack or args.green_stack
                        or args.red_stack),
-                      ('--png-wcs', args.png_wcs)):
+                      ('--png-wcs', args.png_wcs),
+                      ('--sky (set when roman-mosaic made the folder)',
+                       args.sky)):
         if val:
             ap.error(f'{flag} does not apply with roman-mosaic folders')
     if args.save_fits and not rgb:
@@ -2613,12 +2717,26 @@ def main():
                          'with RED/GREEN/BLUE extensions on the shared WCS, '
                          'which Pixel Clarity opens as an RGB composite. '
                          'both: write both.')
+    ap.add_argument('--sky', choices=('match', 'keep'), default=None,
+                    help='Focal-plane mosaics (--mosaic, also from '
+                         '--*-stack / --stack-dir): match = add one offset '
+                         'per SCA (and per channel) so every SCA\'s sky '
+                         '(sigma-clipped median) sits at the median of the '
+                         'SCA skies, as '
+                         'roman-mosaic --sky match: no SCA-shaped steps or '
+                         'colour tints, sources keep their MJy/sr above the '
+                         'sky. keep = as calibrated. Default: match for '
+                         '--gray, keep for RGB. The per-SCA aligned FITS '
+                         'cache is always as calibrated; --save-fits and '
+                         'the DS9 frames carry the matched data. Not used '
+                         'with --sca N or roman-mosaic folders.')
     ap.add_argument('--no-ds9', action='store_true',
                     help='Skip the DS9 push entirely (both modes). Not '
                          'required just to get files: if DS9 is unavailable '
                          'after --save-png / --save-fits were written, the '
                          'run warns and exits cleanly anyway.')
     args = ap.parse_args()
+    sky_given = args.sky is not None
 
     mosaic_dirs = {'blue': args.blue_mosaic, 'green': args.green_mosaic,
                    'red': args.red_mosaic}
@@ -2627,6 +2745,12 @@ def main():
         return
     if args.clip_to_scas:
         ap.error('--clip-to-scas applies with --mosaic-dir / --*-mosaic')
+    if args.sky is None:
+        args.sky = 'match' if args.gray is not None else 'keep'
+    if sky_given and args.sky == 'match' and args.sca is not None \
+            and not args.mosaic:
+        print('[rgb] --sky match: one SCA (--sca), nothing to match it to; '
+              'shown as calibrated', file=sys.stderr)
 
     if args.gray is not None:
         if args.filters or args.blue or args.green or args.red:
@@ -2654,6 +2778,7 @@ def main():
                 hi_pct=args.gray_hi_pct,
                 lo_sigma=args.gray_lo_sigma,
                 hi_mjysr=args.gray_hi_mjysr,
+                sky=args.sky,
             )
             return
         gray = args.gray.strip()
@@ -2680,7 +2805,8 @@ def main():
                  png_bin=args.png_bin or 1,
                  hi_pct=args.gray_hi_pct,
                  lo_sigma=args.gray_lo_sigma,
-                 hi_mjysr=args.gray_hi_mjysr)
+                 hi_mjysr=args.gray_hi_mjysr,
+                 sky=args.sky)
         return
 
     stack_dirs = {'blue': args.blue_stack, 'green': args.green_stack,
@@ -2787,6 +2913,7 @@ def main():
             png_bin=png_bin,
             png_dir=_png_dir(args.out_dir) if args.save_png else None,
             fits_layout=args.fits_layout,
+            sky=args.sky,
         )
         return
 
