@@ -204,7 +204,9 @@ def _claimed_labels(runs_root, this_manifest, stale_hours):
             _, items = read_manifest(m)
         except (OSError, ValueError):
             continue
-        claimed.update(it['exp_label'] for it in items)
+        # Skip manifests from other tools (roman-group-batch's items are
+        # groups, not exposures, so they have no 'exp_label').
+        claimed.update(it['exp_label'] for it in items if 'exp_label' in it)
     return claimed
 
 

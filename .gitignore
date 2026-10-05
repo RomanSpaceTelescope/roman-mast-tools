@@ -33,3 +33,4 @@ s3-nexus
 roman-phot_error_7780.txt
 tree.txt
 .claude/settings.json
+*.out
