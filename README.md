@@ -352,6 +352,9 @@ roman-mosaic --from-tiles <out-dir>/<label> --clip-to-scas   # first exposure's 
 `roman-color` reads the same folders (`--mosaic-dir` for grayscale,
 `--blue-mosaic/--green-mosaic/--red-mosaic` for RGB), see below.
 
+To look at the whole mosaic at full resolution in a web browser, add `--zoom`
+(to a new mosaic or to `--from-tiles`); see [`roman-zoom`](#roman-zoom--very-large-images-in-a-web-browser).
+
 - The grid is native 0.11"/px, aligned with the first exposure's detectors
   (`--north-up` for north up; it costs up to 2x the resampling memory).
 - Data are in MJy/sr (each SCA's PHOTMJSR). `--sky match` (default) sets every
@@ -375,6 +378,43 @@ roman-mosaic --from-tiles <out-dir>/<label> --clip-to-scas   # first exposure's 
   runs one SLURM array task per group; the same works for
   `roman-fits --stack --group-by ...`. See
   [slurm/README.md](slurm/README.md#stacks-and-mosaics-one-task-per-group).
+
+---
+
+## `roman-zoom` — Very Large Images in a Web Browser
+
+A full-field mosaic at native resolution is ~28000 x 18000 px. As one PNG
+it is too big for browsers and most viewers (Pillow refuses > 179 Mpx).
+`roman-zoom` cuts it into a pyramid of 256-px tiles, like an online map, so
+a viewer only loads what is on screen. It reads a roman-mosaic folder, any
+2-D FITS image (stacks, `--fits` cut-outs, L2 SCAs) or an image already
+rendered (roman-color RGB PNGs, ...).
+
+```bash
+roman-zoom <out-dir>/<label>                         # mosaic → <label>/<label>_zoom/index.html
+roman-zoom <out-dir>/<label> --format html,mbtiles,tiff --stretch sqrt
+roman-zoom <out-dir>/<label> --near 264.35 73.18 --radius 6 --clip-to-scas
+roman-zoom stack/sca_04.fits                         # FITS: same stretch flags, its WCS for RA/Dec
+roman-zoom rgb_full.png                              # PNG/JPEG/TIFF: used as is
+roman-mosaic --from-tiles <out-dir>/<label> --zoom   # same as the first line, plus the PNG
+```
+
+| `--format` | what you get | opens in |
+|---|---|---|
+| `html` (default) | `<name>_zoom/index.html` + `tiles/{z}/{x}/{y}.jpg` | any web browser, straight from disk, or copy the folder to any web server |
+| `mbtiles` | `<name>.mbtiles`: the same tiles in one SQLite file | tile servers (tileserver-gl, mbview), QGIS; one file to hand around |
+| `tiff` | `<name>_pyramid.tif`: tiled pyramidal BigTIFF | QGIS/GDAL, vips, QuPath, Fiji (needs `pip install tifffile`) |
+
+The browser viewer pans and zooms down to single pixels, shows RA/Dec under
+the cursor (TAN + SIP, same as astropy), goes to a typed position, draws the
+first exposure's SCA outlines, and has the colorbar and N/E compass. The
+address bar keeps the view, so a link can point at one spot. Leaflet (the
+viewer library) is loaded from unpkg.com, so the page needs internet access.
+Mosaics and FITS use roman-mosaic's display flags (`--stretch`, `--lo-sigma`,
+`--hi-pct`, `--hi-sigma`, `--lo/--hi`), with limits measured on
+full-resolution pixels. JPEG tiles by default (`--tile-format png` for
+lossless, ~2x bigger). A 512 Mpx mosaic takes ~20 s, ~1 GB of RAM and ~200 MB
+of tiles (~10000 files).
 
 ---
 
