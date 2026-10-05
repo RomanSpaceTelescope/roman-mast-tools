@@ -1,6 +1,7 @@
 #!/bin/bash
 # One array task = one --group-by group of a roman-fits --stack or
-# roman-mosaic command (manifest line SLURM_ARRAY_TASK_ID). Submitted by
+# roman-mosaic command (manifest line SLURM_ARRAY_TASK_ID), or with
+# submit_groups.sh --split one stage of a split mosaic (ref, part or merge). Submitted by
 # submit_groups.sh, which sets --array, --output and MANIFEST; CPUS / MEM /
 # TIME / PARTITION there override the defaults below.
 #
@@ -27,4 +28,6 @@ if [[ -n "${ROMAN_SCRATCH:-}" ]]; then
 fi
 
 echo "[$(date -u +%FT%TZ)] task ${SLURM_ARRAY_TASK_ID} on $(hostname): ${SLURM_CPUS_PER_TASK} CPUs, TMPDIR=${TMPDIR:-/tmp}"
-roman-group-batch run --manifest "$MANIFEST" --index "$SLURM_ARRAY_TASK_ID"
+# STAGE (ref / part / merge) is set for split runs (submit_groups.sh --split).
+roman-group-batch run --manifest "$MANIFEST" --index "$SLURM_ARRAY_TASK_ID" \
+    ${STAGE:+--stage "$STAGE"}

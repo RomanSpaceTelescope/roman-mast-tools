@@ -292,6 +292,54 @@ slurm/submit_groups.sh roman-fits --stack --group-by observation --program 1031 
 - `slurm/run_tool.sbatch` is still there for a single run of any tool as
   one job.
 
+### Splitting one big mosaic: `--split N`
+
+One task per group doesn't help when the program is one big group (1084
+F158 is a single 36-exposure dither group, ~1.6 h in one task).
+`--split N` (roman-mosaic only) cuts every group into three stages, each
+its own array, started one after the other:
+
+```
+submit_groups.sh --split N ─► plan: groups → manifest (ref, parts, merge per group)
+   ─► ref array    one task per group: plans the grid, puts the first exposure on it
+   ─► part array   (after ref) N other exposures per task, registered against
+                   the first exposure; all parts of all groups run side by side
+   ─► merge array  (after parts) one task per group: adds the parts, writes the
+                   usual tiles / binned FITS / PNGs / CSVs, removes _split/
+   ─► report       groups_summary.csv (one row per task, with stage and part)
+```
+
+```bash
+slurm/submit_groups.sh --split 4 roman-mosaic --program 1084 --filter F158
+# submit_groups.sh: ref 0-0 -> array 1234;part 0-8 -> array 1235;merge 0-0 -> array 1236; report 1237, ...
+```
+
+- **Same mosaic, faster:** a 36-exposure group with `--split 4` is one
+  ref task (one exposure), 9 parts of 4 exposures, one merge. At ~2.7 min
+  per exposure that is roughly 3 + 11 min plus the merge (reading the
+  parts back and writing the tiles) instead of ~1.6 h, if 9 tasks can run
+  at once (`THROTTLE`). An estimate: not yet timed at that size.
+- **What differs from a single run:** registration. A single run
+  registers each SCA against everything already on the grid; a part only
+  has the first exposure plus its own exposures, so sky the first exposure
+  never covered is registered against fewer inputs. Within a pointing
+  pattern that overlaps the first exposure this changes nothing that
+  matters (see the PR for the comparison). Sums are added in another
+  order, so pixel values differ in the last float32 bits.
+- **Disk:** the stages hand over their sums in `<mosaic>/_split/` on the
+  output storage (or a `<mosaic>` folder in `--split-dir`), 14 bytes per
+  pixel of each part's bounding box: up to the whole grid per part when its exposures span the
+  pattern (~7 GB for the 1084 12-exposure grid). The merge removes it.
+  Each part and the merge also need the usual 18 bytes per grid pixel of
+  TMPDIR scratch.
+- **Retry:** the report writes `retry_ref.txt`, `retry_part.txt` and
+  `retry_merge.txt`; `submit_groups.sh --retry RUN_DIR` resubmits them in
+  that order. A merge fails (and is listed) when any part of its group
+  failed.
+- **By hand:** the same stages are roman-mosaic flags: `--groups K
+  --split-chunk N --split-stage ref`, then `--split-stage 1`, `2`, ...,
+  then `--split-stage merge`, all with the same other arguments.
+
 Without SLURM, the same steps run one group after another:
 
 ```bash

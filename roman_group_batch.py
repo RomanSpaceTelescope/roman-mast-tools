@@ -27,6 +27,14 @@ task therefore lists the groups again and runs the one whose members match
 the plan; if none does, it fails and says so rather than make something
 other than what was planned (--no-verify skips the check).
 
+One big group (a 36-exposure dither group is ~1.6 h of downloads) can be
+split too, for roman-mosaic: plan --split N gives every group a 'ref' task
+(plans the grid, puts the first exposure on it), part tasks of N other
+exposures each, registered against that first exposure and run side by
+side, and a 'merge' task that adds the parts up and writes the mosaic.
+run --stage ref|part|merge picks the task list; submit_groups.sh chains the
+three arrays with dependencies.
+
 Outputs land where the tool would put them. Without --out-dir in the tool's
 arguments, plan's --output-root (default $ROMAN_PHOT_OUTPUT_ROOT) gives the
 same layout the tools use by default:
@@ -137,6 +145,39 @@ def group_out_root(header, group):
     return os.path.join(root, program, TOOLS[header['tool']][1])
 
 
+STAGES = ('ref', 'part', 'merge')
+
+
+def _n_parts(n_exposures, chunk):
+    """Part tasks of a split group (besides ref and merge)."""
+    return -(-(int(n_exposures) - 1) // int(chunk))
+
+
+def stage_tasks(header, items, stage=None):
+    """The array tasks of one stage, as (group item, part number or None).
+    stage None = the whole-group tasks of an unsplit manifest."""
+    if not header.get('split_chunk'):
+        if stage is not None:
+            raise ValueError('this manifest is not split; leave out --stage')
+        return [(it, None) for it in items]
+    if stage not in STAGES:
+        raise ValueError(f'split manifest: --stage must be one of {STAGES}')
+    if stage == 'part':
+        return [(it, k) for it in items for k in range(1, it['n_parts'] + 1)]
+    return [(it, None) for it in items]
+
+
+def _status_name(stage, index):
+    return f'{stage or "group"}_{index:05d}.json'
+
+
+def _split_args(header, stage, part):
+    if not header.get('split_chunk'):
+        return []
+    return ['--split-stage', str(part) if stage == 'part' else stage,
+            '--split-chunk', str(header['split_chunk'])]
+
+
 # ---------------------------------------------------------------------------
 # Manifest I/O (same JSONL shape as roman-phot-batch: header line + items)
 # ---------------------------------------------------------------------------
@@ -190,6 +231,10 @@ def cmd_plan(argv):
                          '$ROMAN_PHOT_OUTPUT_ROOT; unset = the tool\'s own '
                          'default: config.ini output_root, else the job\'s '
                          'working directory).')
+    ap.add_argument('--split', type=int, default=None, metavar='N',
+                    help='roman-mosaic: split every group into a ref task, '
+                         'part tasks of N exposures each and a merge task. '
+                         'The last stdout line is then "<groups> <parts>".')
     ap.add_argument('tool', choices=sorted(TOOLS))
     ap.add_argument('tool_args', nargs=argparse.REMAINDER,
                     help='The tool\'s arguments, as on the command line.')
@@ -198,6 +243,17 @@ def cmd_plan(argv):
     err = check_tool_args(args.tool, args.tool_args)
     if err:
         ap.error(err)
+    if args.split is not None:
+        if args.tool != 'roman-mosaic':
+            ap.error('--split is for roman-mosaic')
+        if args.split < 1:
+            ap.error('--split N needs N >= 1')
+    for opt in ('--split-stage', '--split-chunk'):
+        if _opt_value(args.tool_args, opt) is not None:
+            ap.error(f'{opt} is added per task; use plan --split N')
+    if (_opt_value(args.tool_args, '--split-dir') is not None
+            and args.split is None):
+        ap.error('--split-dir goes with plan --split N')
     run_dir = os.path.dirname(os.path.abspath(args.manifest))
     os.makedirs(run_dir, exist_ok=True)
     listing = list_groups(args.tool, args.tool_args,
@@ -211,9 +267,13 @@ def cmd_plan(argv):
                         else os.path.abspath(args.output_root)),
         'group_by': listing.get('group_by'),
         'n_groups': len(groups),
+        'split_chunk': args.split,
         'planned_utc': _utc_now(),
     }
     items = [{'index': i, **g} for i, g in enumerate(groups)]
+    if args.split:
+        for it in items:
+            it['n_parts'] = _n_parts(it['n_exposures'], args.split)
     write_manifest(args.manifest, header, items)
     if not own_out and not header['output_root']:
         _log('no --out-dir and no --output-root/$ROMAN_PHOT_OUTPUT_ROOT: '
@@ -223,9 +283,14 @@ def cmd_plan(argv):
         out = group_out_root(header, it)
         _log(f"task {it['index']}: group {it['number']} {it['label']} "
              f"({it['n_exposures']} exp, {it['n_sca_files']} SCA files)"
+             + (f", ref + {it['n_parts']} part(s) + merge"
+                if args.split else '')
              + (f" → {os.path.join(out, it['out_name'])}" if out else ''))
     _log(f'{len(items)} group(s) → {args.manifest}')
-    print(len(items))
+    if args.split:
+        print(len(items), sum(it['n_parts'] for it in items))
+    else:
+        print(len(items))
 
 
 def cmd_run(argv):
@@ -236,6 +301,9 @@ def cmd_run(argv):
     ap.add_argument('--index', type=int,
                     default=int(os.environ.get('SLURM_ARRAY_TASK_ID', '0')),
                     help='0-based task index (default: $SLURM_ARRAY_TASK_ID).')
+    ap.add_argument('--stage', choices=STAGES, default=None,
+                    help='Split manifests (plan --split): which task list '
+                         '--index counts in.')
     ap.add_argument('--no-verify', action='store_true',
                     help='Use the planned group number without listing the '
                          'groups again (saves one MAST query; wrong group if '
@@ -243,11 +311,17 @@ def cmd_run(argv):
     args = ap.parse_args(argv)
 
     header, items = read_manifest(args.manifest)
-    if not 0 <= args.index < len(items):
-        sys.exit(f'--index {args.index}: manifest has {len(items)} group(s)')
-    item = items[args.index]
+    try:
+        tasks = stage_tasks(header, items, args.stage)
+    except ValueError as e:
+        ap.error(str(e))
+    if not 0 <= args.index < len(tasks):
+        sys.exit(f'--index {args.index}: manifest has {len(tasks)} '
+                 f'{args.stage or "group"} task(s)')
+    item, part = tasks[args.index]
     tool, tool_args = header['tool'], list(header['tool_args'])
-    status = {'index': args.index, 'planned_number': item['number'],
+    status = {'index': args.index, 'stage': args.stage, 'part': part,
+              'group_index': item['index'], 'planned_number': item['number'],
               'label': item['label'], 'out_name': item['out_name'],
               'host': socket.gethostname(),
               'job': os.environ.get('SLURM_ARRAY_JOB_ID')
@@ -262,9 +336,12 @@ def cmd_run(argv):
                       max_rss_gb=round(resource.getrusage(
                           resource.RUSAGE_CHILDREN).ru_maxrss / 1024 ** 2, 2),
                       **extra)
-        with open(os.path.join(sdir, f'group_{args.index:05d}.json'), 'w') as f:
+        with open(os.path.join(sdir, _status_name(args.stage, args.index)),
+                  'w') as f:
             json.dump(status, f, indent=1)
-        _log(f"task {args.index} ({item['label']}): {state}, exit {rc}, "
+        _log(f"{args.stage or ''} task {args.index} ({item['label']}"
+             + (f" part {part}" if part else '')
+             + f"): {state}, exit {rc}, "
              f"{status['wall_s'] / 60:.1f} min")
         if rc:
             sys.exit(rc)
@@ -299,13 +376,14 @@ def cmd_run(argv):
         number = g['number']
 
     cmd = [sys.executable, '-m', TOOLS[tool][0], *tool_args,
-           '--groups', str(number)]
+           '--groups', str(number), *_split_args(header, args.stage, part)]
     out_root = group_out_root(header, item)
     if out_root:
         cmd += ['--out-dir', out_root]
     status['number'] = number
     status['out_dir'] = (os.path.join(out_root, item['out_name'])
-                         if out_root and item.get('out_name') else None)
+                         if out_root and item.get('out_name')
+                         and args.stage in (None, 'merge') else None)
     status['command'] = [tool, *cmd[3:]]
     _log(f"task {args.index}: {' '.join(status['command'])}")
     rc = subprocess.run(cmd).returncode
@@ -315,33 +393,40 @@ def cmd_run(argv):
 def cmd_report(argv):
     ap = argparse.ArgumentParser(
         prog='roman-group-batch report',
-        description='Summarize a run: groups_summary.csv, retry.txt.')
+        description='Summarize a run: groups_summary.csv, retry.txt '
+                    '(split runs: retry_ref/part/merge.txt).')
     ap.add_argument('--manifest', required=True)
     args = ap.parse_args(argv)
 
     header, items = read_manifest(args.manifest)
     run_dir = os.path.dirname(os.path.abspath(args.manifest))
     sdir = _status_dir(args.manifest)
+    split = bool(header.get('split_chunk'))
     rows, counts = [], {}
-    for it in items:
-        path = os.path.join(sdir, f"group_{it['index']:05d}.json")
-        st = {}
-        if os.path.exists(path):
-            with open(path) as f:
-                st = json.load(f)
-        state = st.get('state', 'missing')
-        counts[state] = counts.get(state, 0) + 1
-        rows.append({
-            'index': it['index'], 'group': st.get('number', it['number']),
-            'label': it['label'], 'n_exposures': it['n_exposures'],
-            'n_sca_files': it['n_sca_files'], 'state': state,
-            'returncode': st.get('returncode'),
-            'wall_min': (round(st['wall_s'] / 60, 1)
-                         if 'wall_s' in st else None),
-            'max_rss_gb': st.get('max_rss_gb'),
-            'host': st.get('host'), 'out_dir': st.get('out_dir'),
-            'error': st.get('error'),
-        })
+    for stage in (STAGES if split else (None,)):
+        for index, (it, part) in enumerate(stage_tasks(header, items, stage)):
+            path = os.path.join(sdir, _status_name(stage, index))
+            st = {}
+            if os.path.exists(path):
+                with open(path) as f:
+                    st = json.load(f)
+            state = st.get('state', 'missing')
+            counts[state] = counts.get(state, 0) + 1
+            row = {'index': index}
+            if split:
+                row.update(stage=stage, part=part)
+            row.update({
+                'group': st.get('number', it['number']),
+                'label': it['label'], 'n_exposures': it['n_exposures'],
+                'n_sca_files': it['n_sca_files'], 'state': state,
+                'returncode': st.get('returncode'),
+                'wall_min': (round(st['wall_s'] / 60, 1)
+                             if 'wall_s' in st else None),
+                'max_rss_gb': st.get('max_rss_gb'),
+                'host': st.get('host'), 'out_dir': st.get('out_dir'),
+                'error': st.get('error'),
+            })
+            rows.append(row)
     with open(os.path.join(run_dir, 'groups_summary.csv'), 'w',
               newline='') as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]) if rows else ['index'])
@@ -349,27 +434,39 @@ def cmd_report(argv):
         w.writerows(rows)
 
     # Failed or never-finished tasks can be rerun as they are; 'changed'
-    # ones would fail again, they need a new plan.
-    retry = [r['index'] for r in rows if r['state'] in ('failed', 'missing')]
-    retry_path = os.path.join(run_dir, 'retry.txt')
-    if retry:
-        with open(retry_path, 'w') as f:
-            f.write(','.join(str(i) for i in retry) + '\n')
-    elif os.path.exists(retry_path):
-        os.remove(retry_path)
-    walls = [r['wall_min'] for r in rows if r['state'] == 'ok' and r['wall_min']]
-    _log(f"{header['tool']}: {len(items)} group(s): "
+    # ones would fail again, they need a new plan. A split group's merge
+    # fails when a part did, so rerunning every failed task of every stage
+    # (in stage order) finishes it.
+    retries = {}
+    for stage in (STAGES if split else (None,)):
+        name = f'retry_{stage}.txt' if stage else 'retry.txt'
+        retry = [r['index'] for r in rows if r.get('stage') == stage
+                 and r['state'] in ('failed', 'missing')]
+        retry_path = os.path.join(run_dir, name)
+        if retry:
+            retries[name] = retry
+            with open(retry_path, 'w') as f:
+                f.write(','.join(str(i) for i in retry) + '\n')
+        elif os.path.exists(retry_path):
+            os.remove(retry_path)
+    final = [r for r in rows if r.get('stage') in (None, 'merge')]
+    walls = [r['wall_min'] for r in final if r['state'] == 'ok' and r['wall_min']]
+    _log(f"{header['tool']}: {len(items)} group(s)"
+         + (f" in {len(rows)} task(s)" if split else '') + ': '
          + ', '.join(f'{n} {s}' for s, n in sorted(counts.items()))
          + (f"; ok groups took {min(walls):.1f}-{max(walls):.1f} min"
-            if walls else ''))
+            if walls and not split else ''))
     for r in rows:
         if r['state'] != 'ok':
-            _log(f"  task {r['index']} {r['label']}: {r['state']}"
+            _log(f"  {r.get('stage') or ''} task {r['index']} {r['label']}"
+                 + (f" part {r['part']}" if r.get('part') else '')
+                 + f": {r['state']}"
                  + (f" (exit {r['returncode']})" if r['returncode'] else '')
                  + (f" {r['error']}" if r['error'] else ''))
-    if retry:
-        _log(f'rerun tasks {",".join(map(str, retry))}: '
-             f'slurm/submit_groups.sh --retry {run_dir}')
+    for name, retry in retries.items():
+        _log(f'rerun {name[:-4]} tasks {",".join(map(str, retry))}')
+    if retries:
+        _log(f'slurm/submit_groups.sh --retry {run_dir}')
     if counts.get('changed'):
         _log('groups marked "changed" need a new plan (MAST gained or lost '
              'exposures since this one)')

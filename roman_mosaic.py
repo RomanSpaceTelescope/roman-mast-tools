@@ -39,6 +39,15 @@ TMPDIR, 18 bytes per output pixel: ~10 GB of disk for a full WFI field with
 3' dithers). Tiles and binned products are then written from the memmaps
 one tile or one strip at a time.
 
+Split runs
+----------
+``--split-stage ref|K|merge --split-chunk N`` makes one group in several
+jobs (roman-group-batch / slurm/submit_groups.sh ``--split N`` chain them):
+'ref' plans the grid and puts the first exposure on it, parts K = 1, 2, ...
+put N other exposures each on their own copy of the grid, registered
+against the first exposure, and 'merge' adds the parts' sums and writes the
+products. See `run_split_stage`.
+
 Re-rendering
 ------------
 ``--from-tiles DIR`` reads a finished folder back (`MosaicProducts`) and
@@ -75,6 +84,7 @@ resampling, one scalar inverse-variance weight. In addition:
 from __future__ import annotations
 
 import csv
+import functools
 import math
 import os
 import shutil
@@ -393,29 +403,37 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                      *, predicted=None, scas=None, weight='ivar',
                      register=True, max_shift_reg=50.0, max_post=0.5,
                      sky='match', max_workers=3, retry_waits=(60, 180),
-                     destripe=None):
+                     destripe=None, start=0, ref_exp=None, n_total=None):
     """Resample every SCA of `exposures` onto `grid` and add it to `acc`.
     SCAs that fail to stream (MAST has 401/5xx spells lasting minutes) are
     tried again after each wait in `retry_waits` (seconds). `destripe`:
     None, or `roman_destripe.row_offsets` keyword arguments.
-    Returns (members rows, input rows, units string, sky0) where sky0 is the
-    level to add back at write time (median of the subtracted sky levels)."""
+
+    A split run (`run_split_stage`) passes one chunk of the group:
+    `exposures` are members `start`, `start` + 1, ... of a group of
+    `n_total` whose first exposure is `ref_exp`; only member 0 is the
+    unregistered reference.
+
+    Returns (members rows, input rows, units string, skies) where skies are
+    the subtracted sky levels; their median (`_sky0`) is added back at
+    write time."""
     exposures = list(exposures)
-    ref_exp = exposures[0]
+    ref_exp = exposures[0] if ref_exp is None else ref_exp
+    n_total = len(exposures) if n_total is None else n_total
     margin = max_shift_reg + 2 * _COARSE_STEP
     members, rows, skies = [], [], []
     mjy = None
     t0 = time.perf_counter()
     n_done = 0
 
-    for i, exp in enumerate(exposures):
+    for i, exp in enumerate(exposures, start):
         off = pointing_offset(exp, ref_exp) or (np.nan,) * 4
         members.append(dict(
             index=i, visit_id=exp.visit_id, exposure=exp.exposure,
             filter=exp.optical_element, start=str(exp.exposure_start_time),
             exptime=exp.exposure_time, dx_arcsec=round(off[0], 3),
             dy_arcsec=round(off[1], 3), dpa_deg=round(off[3], 4)))
-        _log(f"[{i + 1}/{len(exposures)}] {exp.visit_id}/{exp.exposure:04d} "
+        _log(f"[{i + 1}/{n_total}] {exp.visit_id}/{exp.exposure:04d} "
              f"offset dx={off[0]:.2f}\" dy={off[1]:.2f}\" dPA={off[3]:.3f}°")
         boxes = (predicted or {}).get((exp.visit_id, exp.exposure), {})
 
@@ -491,12 +509,17 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
             _log(f"  WARNING: SCA(s) {missing} of this exposure never "
                  f"streamed; the mosaic has less coverage there")
         el = time.perf_counter() - t0
-        _log(f"  exposure {i + 1}/{len(exposures)} done; {n_done} input SCA(s) "
+        _log(f"  exposure {i + 1}/{n_total} done; {n_done} input SCA(s) "
              f"in {el / 60:.1f} min")
 
-    sky0 = float(np.median(skies)) if (skies and sky == 'match') else 0.0
-    units = 'MJy/sr' if mjy else 'DN/s'
-    return members, rows, units, sky0
+    units = None if mjy is None else ('MJy/sr' if mjy else 'DN/s')
+    return members, rows, units, skies
+
+
+def _sky0(skies, sky) -> float:
+    """Common sky level added back at write time: the median of the levels
+    subtracted from the input SCAs (0 unless --sky match)."""
+    return float(np.median(skies)) if (len(skies) and sky == 'match') else 0.0
 
 
 def _inputs_with_retry(exp, missions, expected, seen, *, weight, max_workers,
@@ -844,16 +867,11 @@ def mosaic_title(label, exps, grid, units, b) -> str:
 # One group, end to end
 # ---------------------------------------------------------------------------
 
-def make_mosaic(exps, missions, out_dir, label, *, scas=None,
+def plan_mosaic(exps, missions, out_dir, label, *, scas=None,
                 pixel_scale=DEFAULT_PIXEL_SCALE, north_up=False, near=None,
-                near_radius_arcmin=0.0, weight='ivar', register=True,
-                max_shift_reg=50.0, sky='match', tile=4096, bin_='auto',
-                max_side=8192, png=True, compress=False, workers=3,
-                max_mpix=1500.0, scratch_dir=None, display=None,
-                destripe=None):
-    """Plan, accumulate and write one mosaic. Returns a summary dict."""
-    t0 = time.perf_counter()
-    exps = list(exps)
+                near_radius_arcmin=0.0, workers=3, max_mpix=1500.0):
+    """The group's grid: (MosaicGrid, predicted input boxes). Writes
+    mosaic_footprint.csv to `out_dir`."""
     os.makedirs(out_dir, exist_ok=True)
     _log(f"{label}: {len(exps)} exposure(s) → {out_dir}")
     foot = reference_footprint(exps[0], missions, scas=scas,
@@ -873,6 +891,11 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
             f"{label}: grid of {mpix:.0f} Mpx is above --max-mpix "
             f"{max_mpix:g}. Split the group (--group-by), crop with --near, "
             f"or use a coarser --pixel-scale.")
+    return grid, predicted
+
+
+def _scratch_for(grid, label, scratch_dir=None) -> str:
+    """A fresh scratch folder with room for the grid's accumulators."""
     scratch = tempfile.mkdtemp(prefix='roman_mosaic_', dir=scratch_dir)
     free = shutil.disk_usage(scratch).free
     if grid.npix * _BYTES_PER_PX > 0.9 * free:
@@ -880,44 +903,46 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
         raise ValueError(f"{label}: scratch needs {grid.npix * _BYTES_PER_PX / 1e9:.1f} GB, "
                          f"only {free / 1e9:.1f} GB free in {os.path.dirname(scratch)} "
                          f"(set --scratch-dir or TMPDIR)")
-    try:
-        acc = _Accumulators(grid, scratch)
-        members, rows, units, sky0 = accumulate_group(
-            exps, missions, grid, acc, predicted=predicted, scas=scas,
-            weight=weight, register=register, max_shift_reg=max_shift_reg,
-            sky=sky, max_workers=workers, destripe=destripe)
-        if not rows:
-            raise RuntimeError(f"{label}: no input SCA landed on the grid")
-        used = [r for r in rows if r['used']]
-        extra = {
-            'BUNIT': units,
-            'MOSNX': (grid.nx, 'Mosaic grid width (px)'),
-            'MOSNY': (grid.ny, 'Mosaic grid height (px)'),
-            'NCOMBINE': (len(exps), 'Exposures in the mosaic'),
-            'NINPUTS': (len(used), 'Input SCAs used'),
-            'FILTER': ','.join(sorted({e.optical_element or '?' for e in exps})),
-            'PROGRAM': str(exps[0].program),
-            'MOSLABEL': label,
-            'MOSWGHT': (weight, 'Input weighting'),
-            'MOSREG': (bool(register), 'Inputs registered to the mosaic'),
-            'MOSSKY': (sky, "'match': per-SCA sky set to SKYLEVEL"),
-            'MOSDSTRP': ((destripe or {}).get('window', 0),
-                         'Row destripe window (rows); 0 = off'),
-            'SKYLEVEL': (round(sky0, 6), f'Common sky level [{units}]'),
-            'MOSREF': (f'{exps[0].visit_id}_{exps[0].exposure:04d}',
-                       'First exposure (registration reference)'),
-        }
-        cov = coverage_stats(acc)
-        _log(f"coverage: {cov}")
-        tiles = []
-        if tile:
-            tiles = write_tiles(acc, os.path.join(out_dir, 'tiles'), label,
-                                extra, tile=tile, sky0=sky0, compress=compress)
-        b = (max(1, math.ceil(max(grid.nx, grid.ny) / max_side))
-             if str(bin_).lower() == 'auto' else int(bin_))
-        sci_b, nexp_b = binned(acc, b, sky0=sky0)
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+    return scratch
+
+
+def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
+                   weight='ivar', register=True, sky='match', destripe=None,
+                   tile=4096, bin_='auto', max_side=8192, png=True,
+                   compress=False, display=None) -> dict:
+    """Tiles, binned FITS, PNGs and CSVs of a filled grid. Returns a
+    summary dict (no timing)."""
+    grid = acc.grid
+    if not rows:
+        raise RuntimeError(f"{label}: no input SCA landed on the grid")
+    used = [r for r in rows if r['used']]
+    extra = {
+        'BUNIT': units,
+        'MOSNX': (grid.nx, 'Mosaic grid width (px)'),
+        'MOSNY': (grid.ny, 'Mosaic grid height (px)'),
+        'NCOMBINE': (len(exps), 'Exposures in the mosaic'),
+        'NINPUTS': (len(used), 'Input SCAs used'),
+        'FILTER': ','.join(sorted({e.optical_element or '?' for e in exps})),
+        'PROGRAM': str(exps[0].program),
+        'MOSLABEL': label,
+        'MOSWGHT': (weight, 'Input weighting'),
+        'MOSREG': (bool(register), 'Inputs registered to the mosaic'),
+        'MOSSKY': (sky, "'match': per-SCA sky set to SKYLEVEL"),
+        'MOSDSTRP': ((destripe or {}).get('window', 0),
+                     'Row destripe window (rows); 0 = off'),
+        'SKYLEVEL': (round(sky0, 6), f'Common sky level [{units}]'),
+        'MOSREF': (f'{exps[0].visit_id}_{exps[0].exposure:04d}',
+                   'First exposure (registration reference)'),
+    }
+    cov = coverage_stats(acc)
+    _log(f"coverage: {cov}")
+    tiles = []
+    if tile:
+        tiles = write_tiles(acc, os.path.join(out_dir, 'tiles'), label,
+                            extra, tile=tile, sky0=sky0, compress=compress)
+    b = (max(1, math.ceil(max(grid.nx, grid.ny) / max_side))
+         if str(bin_).lower() == 'auto' else int(bin_))
+    sci_b, nexp_b = binned(acc, b, sky0=sky0)
 
     bw = _binned_wcs(grid.wcs, b)
     hdr = bw.to_header()
@@ -944,12 +969,290 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
     _write_csv(os.path.join(out_dir, 'mosaic_members.csv'), members)
     _write_csv(os.path.join(out_dir, 'mosaic_inputs.csv'), rows)
     n_out = sum(1 for r in rows if not r['used'])
-    el = time.perf_counter() - t0
-    _log(f"{label}: done in {el / 60:.1f} min, {len(rows)} input SCA(s)"
-         + (f", {n_out} left out (mosaic_inputs.csv)" if n_out else ''))
     return dict(label=label, grid=(grid.nx, grid.ny), bin=b, tiles=tiles,
                 pngs=pngs, coverage=cov, units=units, sky0=sky0,
-                n_inputs=len(rows), n_left_out=n_out, minutes=el / 60)
+                n_inputs=len(rows), n_left_out=n_out)
+
+
+def make_mosaic(exps, missions, out_dir, label, *, scas=None,
+                pixel_scale=DEFAULT_PIXEL_SCALE, north_up=False, near=None,
+                near_radius_arcmin=0.0, weight='ivar', register=True,
+                max_shift_reg=50.0, sky='match', tile=4096, bin_='auto',
+                max_side=8192, png=True, compress=False, workers=3,
+                max_mpix=1500.0, scratch_dir=None, display=None,
+                destripe=None):
+    """Plan, accumulate and write one mosaic. Returns a summary dict."""
+    t0 = time.perf_counter()
+    exps = list(exps)
+    grid, predicted = plan_mosaic(
+        exps, missions, out_dir, label, scas=scas, pixel_scale=pixel_scale,
+        north_up=north_up, near=near, near_radius_arcmin=near_radius_arcmin,
+        workers=workers, max_mpix=max_mpix)
+    scratch = _scratch_for(grid, label, scratch_dir)
+    try:
+        acc = _Accumulators(grid, scratch)
+        members, rows, units, skies = accumulate_group(
+            exps, missions, grid, acc, predicted=predicted, scas=scas,
+            weight=weight, register=register, max_shift_reg=max_shift_reg,
+            sky=sky, max_workers=workers, destripe=destripe)
+        summary = write_products(
+            acc, exps, out_dir, label, members, rows, units or 'DN/s',
+            _sky0(skies, sky), weight=weight, register=register, sky=sky,
+            destripe=destripe, tile=tile, bin_=bin_, max_side=max_side,
+            png=png, compress=compress, display=display)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    el = time.perf_counter() - t0
+    n_out = summary['n_left_out']
+    _log(f"{label}: done in {el / 60:.1f} min, {len(rows)} input SCA(s)"
+         + (f", {n_out} left out (mosaic_inputs.csv)" if n_out else ''))
+    return dict(summary, minutes=el / 60)
+
+
+# ---------------------------------------------------------------------------
+# Split runs: one group over several jobs (roman-group-batch --split)
+# ---------------------------------------------------------------------------
+#
+# Stage 'ref' plans the grid and puts the group's first exposure on it (the
+# registration reference); stages 1, 2, ... each put one chunk of the other
+# exposures on their own copy of the grid, registered against that
+# reference; 'merge' adds the parts up and writes the usual products. Parts
+# keep only the bounding box they touched (14 bytes per pixel) in
+# <out>/<label>/_split/ (or --split-dir/<label>/), which the merge removes.
+
+SPLIT_DIR = '_split'
+_SUMS = ('sum_wd', 'sum_w', 'sum_w2v', 'nexp')
+
+
+def split_parts(n_exp: int, chunk: int) -> list:
+    """Member ranges [a, b) of a split run: part 0 = the reference exposure,
+    then the others `chunk` at a time."""
+    if chunk < 1:
+        raise ValueError(f"--split-chunk must be >= 1, got {chunk}")
+    return [(0, 1)] + [(a, min(a + chunk, n_exp))
+                       for a in range(1, n_exp, chunk)]
+
+
+def _member_keys(exps) -> list:
+    return [[e.visit_id, int(e.exposure)] for e in exps]
+
+
+def _touched_box(nexp, step=1024):
+    """(y0, y1, x0, x1) bounding box of NEXP > 0, or None."""
+    rows, x0, x1 = [], None, None
+    for r in range(0, nexp.shape[0], step):
+        blk = np.asarray(nexp[r:r + step]) > 0
+        ys = np.flatnonzero(blk.any(axis=1))
+        if ys.size:
+            rows += [r + ys[0], r + ys[-1] + 1]
+            xs = np.flatnonzero(blk.any(axis=0))
+            x0 = xs[0] if x0 is None else min(x0, xs[0])
+            x1 = xs[-1] + 1 if x1 is None else max(x1, xs[-1] + 1)
+    if not rows:
+        return None
+    return int(min(rows)), int(max(rows)), int(x0), int(x1)
+
+
+def _copy_out(src, box, path, step=1024):
+    """src[box] to a .npy file, a strip at a time."""
+    y0, y1, x0, x1 = box
+    out = np.lib.format.open_memmap(path, mode='w+', dtype=src.dtype,
+                                    shape=(y1 - y0, x1 - x0))
+    for r in range(y0, y1, step):
+        r1 = min(r + step, y1)
+        out[r - y0:r1 - y0] = src[r:r1, x0:x1]
+    out.flush()
+    del out
+
+
+def _json_default(o):
+    return o.item() if hasattr(o, 'item') else str(o)
+
+
+def _write_json(path, obj):
+    import json
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(obj, f, default=_json_default)
+    os.replace(tmp, path)
+
+
+def _read_json(path):
+    import json
+    with open(path) as f:
+        return json.load(f)
+
+
+def _part_path(split_dir, k, what='json'):
+    return os.path.join(split_dir, f'part_{k:03d}' + (
+        '.json' if what == 'json' else f'_{what}.npy'))
+
+
+def _save_part(acc, split_dir, k, a, b, members, rows, units, skies,
+               ref=False):
+    """One part's touched box of the sums (and, for part 0, of the
+    registration reference); the JSON is written last and marks it done."""
+    box = _touched_box(acc.nexp)
+    if box is not None:
+        for name in _SUMS + (('ref',) if ref else ()):
+            _copy_out(getattr(acc, name), box, _part_path(split_dir, k, name))
+    _write_json(_part_path(split_dir, k), dict(
+        part=k, members_range=[a, b], box=box, units=units,
+        skies=[float(v) for v in skies], members=members, rows=rows))
+    mb = 0 if box is None else (box[1] - box[0]) * (box[3] - box[2]) / 1e6
+    _log(f"part {k} (members {a}-{b - 1}): {mb:.0f} Mpx box → {split_dir}")
+
+
+def _load_grid(split_dir, exps, label):
+    """(MosaicGrid, predicted, info) the ref stage saved; refuses if the
+    group's members differ from the ones it planned."""
+    from astropy.wcs import WCS
+    path = os.path.join(split_dir, 'grid.json')
+    if not os.path.exists(path):
+        raise RuntimeError(f"{label}: no {path}; run --split-stage ref first")
+    info = _read_json(path)
+    if info['members'] != _member_keys(exps):
+        raise RuntimeError(f"{label}: the group's exposures differ from the "
+                           f"ones the ref stage planned; run it again")
+    if not os.path.exists(_part_path(split_dir, 0)):
+        raise RuntimeError(f"{label}: the ref stage did not finish "
+                           f"(no {_part_path(split_dir, 0)}); run it again")
+    grid = MosaicGrid(WCS(fits.Header.fromstring(info['wcs'])),
+                      info['nx'], info['ny'])
+    predicted = {(v, int(e)): {int(s): tuple(bx) for s, bx in boxes.items()}
+                 for v, e, boxes in info['predicted']}
+    return grid, predicted, info
+
+
+def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
+                    split_dir=None, scas=None,
+                    pixel_scale=DEFAULT_PIXEL_SCALE, north_up=False,
+                    near=None, near_radius_arcmin=0.0, weight='ivar',
+                    register=True, max_shift_reg=50.0, sky='match',
+                    tile=4096, bin_='auto', max_side=8192, png=True,
+                    compress=False, workers=3, max_mpix=1500.0,
+                    scratch_dir=None, display=None, destripe=None):
+    """One stage of a split mosaic: 'ref', a part number (1, 2, ...) or
+    'merge'. Every stage must get the same group and options."""
+    t0 = time.perf_counter()
+    exps = list(exps)
+    # Always a folder of our own: the ref stage empties it, merge removes it.
+    split_dir = (os.path.join(split_dir, label) if split_dir
+                 else os.path.join(out_dir, SPLIT_DIR))
+    parts = split_parts(len(exps), chunk)
+    acc_kw = dict(scas=scas, weight=weight, register=register,
+                  max_shift_reg=max_shift_reg, sky=sky, max_workers=workers,
+                  destripe=destripe, n_total=len(exps), ref_exp=exps[0])
+
+    if stage == 'ref':
+        shutil.rmtree(split_dir, ignore_errors=True)
+        os.makedirs(split_dir)
+        grid, predicted = plan_mosaic(
+            exps, missions, out_dir, label, scas=scas,
+            pixel_scale=pixel_scale, north_up=north_up, near=near,
+            near_radius_arcmin=near_radius_arcmin, workers=workers,
+            max_mpix=max_mpix)
+        _write_json(os.path.join(split_dir, 'grid.json'), dict(
+            label=label, wcs=grid.wcs.to_header_string(), nx=grid.nx,
+            ny=grid.ny, chunk=chunk, n_parts=len(parts),
+            members=_member_keys(exps),
+            predicted=[[v, e, {str(s): list(bx) for s, bx in boxes.items()}]
+                       for (v, e), boxes in predicted.items()]))
+        k = 0
+    elif stage == 'merge':
+        grid, predicted, info = _load_grid(split_dir, exps, label)
+        if info['chunk'] != chunk:
+            raise RuntimeError(f"{label}: planned with --split-chunk "
+                               f"{info['chunk']}, merge got {chunk}")
+    else:
+        k = int(stage)
+        if not 1 <= k < len(parts):
+            raise ValueError(f"{label}: part {k} out of range; "
+                             f"{len(exps)} exposures in chunks of {chunk} "
+                             f"make parts 1-{len(parts) - 1}")
+        grid, predicted, info = _load_grid(split_dir, exps, label)
+        if info['chunk'] != chunk:
+            raise RuntimeError(f"{label}: planned with --split-chunk "
+                               f"{info['chunk']}, part got {chunk}")
+
+    scratch = _scratch_for(grid, label, scratch_dir)
+    try:
+        acc = _Accumulators(grid, scratch)
+        if stage == 'merge':
+            summary = _merge_parts(acc, split_dir, parts, exps, out_dir,
+                                   label, sky=sky, weight=weight,
+                                   register=register, destripe=destripe,
+                                   tile=tile, bin_=bin_, max_side=max_side,
+                                   png=png, compress=compress,
+                                   display=display)
+        else:
+            a, b = parts[k]
+            if k:
+                ref = _read_json(_part_path(split_dir, 0))
+                if ref['box'] is not None:
+                    y0, y1, x0, x1 = ref['box']
+                    src = np.load(_part_path(split_dir, 0, 'ref'),
+                                  mmap_mode='r')
+                    for r in range(y0, y1, 1024):
+                        r1 = min(r + 1024, y1)
+                        acc.ref[r:r1, x0:x1] = src[r - y0:r1 - y0]
+                    del src
+            members, rows, units, skies = accumulate_group(
+                exps[a:b], missions, grid, acc, predicted=predicted,
+                start=a, **acc_kw)
+            acc.flush()
+            _save_part(acc, split_dir, k, a, b, members, rows, units, skies,
+                       ref=(k == 0))
+            summary = dict(label=label, part=k, n_inputs=len(rows))
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    el = time.perf_counter() - t0
+    _log(f"{label}: split stage {stage} done in {el / 60:.1f} min")
+    if stage == 'merge':
+        shutil.rmtree(split_dir, ignore_errors=True)
+    return dict(summary, stage=str(stage), minutes=el / 60)
+
+
+def _merge_parts(acc, split_dir, parts, exps, out_dir, label, *, sky,
+                 **write_kw):
+    """Add every part's sums onto `acc`, then write the products."""
+    infos, missing = [], []
+    for k, (a, b) in enumerate(parts):
+        path = _part_path(split_dir, k)
+        if not os.path.exists(path):
+            missing.append(k)
+            continue
+        info = _read_json(path)
+        if info['members_range'] != [a, b]:
+            raise RuntimeError(f"{label}: part {k} covers members "
+                               f"{info['members_range']}, expected {[a, b]}")
+        infos.append(info)
+    if missing:
+        raise RuntimeError(f"{label}: part(s) {missing} of 0-{len(parts) - 1} "
+                           f"not finished; rerun them, then merge")
+    for info in infos:
+        if info['box'] is None:
+            continue
+        y0, y1, x0, x1 = info['box']
+        for name in _SUMS:
+            src = np.load(_part_path(split_dir, info['part'], name),
+                          mmap_mode='r')
+            dst = getattr(acc, name)
+            for r in range(y0, y1, 1024):
+                r1 = min(r + 1024, y1)
+                dst[r:r1, x0:x1] += src[r - y0:r1 - y0]
+            del src
+    acc.flush()
+    units = {i['units'] for i in infos} - {None}
+    if len(units) > 1:
+        raise RuntimeError(f"{label}: parts disagree on units {units}")
+    members = [m for i in infos for m in i['members']]
+    rows = [r for i in infos for r in i['rows']]
+    skies = [v for i in infos for v in i['skies']]
+    _log(f"{label}: merged {len(infos)} part(s), {len(rows)} input SCA(s)")
+    return write_products(acc, exps, out_dir, label, members, rows,
+                          units.pop() if units else 'DN/s',
+                          _sky0(skies, sky), sky=sky, **write_kw)
 
 
 # ---------------------------------------------------------------------------
@@ -1458,6 +1761,23 @@ Examples:
                       help='Black level in the mosaic units (MJy/sr).')
     disp.add_argument('--hi', type=float, default=None, metavar='V',
                       help='White level in the mosaic units (MJy/sr).')
+    split = p.add_argument_group(
+        'Split one mosaic over several jobs (roman-group-batch --split; '
+        'slurm/submit_groups.sh --split N)',
+        "Give every stage the same arguments, with --groups picking one "
+        "group. 'ref' plans the grid and puts the first exposure on it; "
+        "parts 1, 2, ... each put SPLIT_CHUNK of the other exposures on it "
+        "(registered against the first) and can run side by side; 'merge' "
+        "adds the parts and writes the usual products.")
+    split.add_argument('--split-stage', default=None, metavar='STAGE',
+                       help="'ref', a part number (1, 2, ...) or 'merge'.")
+    split.add_argument('--split-chunk', type=int, default=None, metavar='N',
+                       help='Exposures per part (same value for every stage).')
+    split.add_argument('--split-dir', default=None, metavar='DIR',
+                       help="Where the stages hand over their sums, in a "
+                            "<label> sub-folder (default <out-dir>/<label>/"
+                            "_split; every node must see it). The merge "
+                            "removes it.")
     p.add_argument('--max-rows', type=int, default=50,
                    help='Rows in the --list summary (default 50).')
     args = p.parse_args()
@@ -1487,6 +1807,16 @@ Examples:
         p.error('--clip-to-scas, --png and --fits apply with --from-tiles')
     if args.groups_json and not args.list:
         p.error('--groups-json goes with --list')
+    if args.split_stage is not None and not args.list:
+        st = args.split_stage.strip().lower()
+        if not (st in ('ref', 'merge') or (st.isdigit() and int(st) >= 1)):
+            p.error(f"--split-stage: 'ref', 'merge' or a part number >= 1, "
+                    f"got {args.split_stage!r}")
+        if not args.split_chunk or args.split_chunk < 1:
+            p.error('--split-stage needs --split-chunk N (N >= 1)')
+        args.split_stage = st
+    elif not args.list and (args.split_chunk or args.split_dir):
+        p.error('--split-chunk / --split-dir go with --split-stage')
     args.sca_only = True
     res = list_data_from_args(args)
     if res.n_exposures == 0:
@@ -1534,6 +1864,9 @@ Examples:
         return
 
     from roman_destripe import destripe_kwargs
+    if args.split_stage and len(groups) != 1:
+        p.error(f'--split-stage makes one group; {len(groups)} selected '
+                f'(pick one with --groups)')
     summaries, failed = [], []
     for _k, label, members in groups:
         _check_group_homogeneity(members, label,
@@ -1548,8 +1881,13 @@ Examples:
                        else first.visit_id[:5])
             out_dir = os.path.join(_phot_output_root(quiet=True), program,
                                    'mosaics', name)
+        run = make_mosaic
+        if args.split_stage:
+            run = functools.partial(run_split_stage, args.split_stage,
+                                    chunk=args.split_chunk,
+                                    split_dir=args.split_dir)
         try:
-            summaries.append(make_mosaic(
+            summaries.append(run(
                 members, res.missions, out_dir, name, scas=scas,
                 pixel_scale=args.pixel_scale, north_up=args.north_up,
                 near=args.near, near_radius_arcmin=args.radius,
@@ -1564,6 +1902,10 @@ Examples:
             _log(f"{name}: {e}")
             failed.append(name)
     for s in summaries:
+        if 'coverage' not in s:
+            print(f"{s['label']}: split stage {s['stage']}, "
+                  f"{s['n_inputs']} input SCAs, {s['minutes']:.1f} min")
+            continue
         cov = s['coverage']
         print(f"{s['label']}: {s['grid'][0]}x{s['grid'][1]} px, "
               f"{s['n_inputs']} input SCAs ({s['n_left_out']} left out), "
