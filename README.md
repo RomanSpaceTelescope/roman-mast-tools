@@ -362,6 +362,10 @@ roman-mosaic --from-tiles <out-dir>/<label> --clip-to-scas   # first exposure's 
   live in memmaps in TMPDIR (18 bytes per grid pixel, ~9 GB for a full field
   with 3' dithers; `--scratch-dir` to move them). Streaming dominates the run
   time: about 10 s per SCA file with 3 workers.
+- Many groups (a whole program)? `slurm/submit_groups.sh roman-mosaic <args>`
+  runs one SLURM array task per group; the same works for
+  `roman-fits --stack --group-by ...`. See
+  [slurm/README.md](slurm/README.md#stacks-and-mosaics-one-task-per-group).
 
 ---
 
