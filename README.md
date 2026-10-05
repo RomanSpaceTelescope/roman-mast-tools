@@ -1080,6 +1080,13 @@ roman-color --mosaic --program 1047 --pass 1 --from-cache --save-png \
     --green filter=F129,exposure=2 \
     --red   filter=F184,exposure=2
 
+# Set the stretch limits per channel by hand, in MJy/sr (LO = black,
+# HI = full colour; "auto" keeps the automatic value for that side).
+# Works in every RGB mode; with --mosaic one set covers all 18 SCAs.
+roman-color --sca 7 --program 1043 --execution-plan 3 --pass 1 --exposure 4 \
+    --filters F062,F129,F213 --from-cache --save-png --no-ds9 \
+    --blue-limits -0.05 0.6 --green-limits auto 0.7 --red-limits 1.25 2.5
+
 # --sky match: one offset per SCA and channel puts every SCA's sky
 # (sigma-clipped median) on the median of the SCA skies, as roman-mosaic
 # --sky match, so the mosaic has no SCA-shaped steps or colour tints.
@@ -1141,9 +1148,13 @@ roman-color --blue-mosaic  mosaics/prog01043_filter_F062_dither01_n12 \
    `limits = [median − 1σ, median + gain·σ]` where
    `gain = {blue: 30, green: 25, red: 20}` — F184 gets pushed harder to
    compensate for its lower throughput and keep the composite from
-   going blue-dominated. With no PATH the name is built from the three
-   channels (see "PNG file names" below), ending in `_rgb_sca{NN}.png`;
-   a relative PATH goes under `--out-dir`.
+   going blue-dominated. `--blue-limits`, `--green-limits` and
+   `--red-limits LO HI` replace them by hand, in MJy/sr; either value can
+   be `auto` to keep the automatic one. The log prints bkg, rms and the
+   automatic limits, so a first run tells you where to start. With no
+   PATH the name is built from the three channels (see "PNG file
+   names" below), ending in `_rgb_sca{NN}.png`; a relative PATH goes
+   under `--out-dir`.
 10. **Push to DS9 via pyds9** (skipped with `--no-ds9`). `frame new rgb`,
     then for each channel pipes the in-memory FITS bytes to
     `rgb channel <c>` + `fits` and sets the same asinh limits. If DS9 is
@@ -1171,7 +1182,7 @@ time.
 4. Computes **one** `(lo, hi)` stretch per channel by pooling
    sigma-clipped stats across all 18 SCAs — so every RGB frame in the
    mosaic gets the same asinh scale, and colors are consistent across
-   the focal plane.
+   the focal plane. `--{blue,green,red}-limits LO HI` override it.
 5. Builds **three multi-extension FITS** (one per RGB channel, each
    holding all 18 SCAs as extensions with SIP WCS headers) and writes
    them to `out_dir/mosaic_{red,green,blue}.fits`.

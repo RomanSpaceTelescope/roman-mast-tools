@@ -68,6 +68,17 @@ pitch/roll of the blue exposure (the alignment reference). The weight is
 the channel's stretch scale 1/(hi - lo), normalised so R + G + B = 1: the
 higher it is, the brighter a given MJy/sr shows up in that colour.
 
+Each channel's stretch runs from bkg - 1 rms to bkg + 30/25/20 rms
+(blue/green/red), from sigma-clipped stats of its pixels; the log prints
+bkg, rms and the limits. --blue-limits / --green-limits / --red-limits LO
+HI set them by hand in MJy/sr ("auto" keeps that side), in every RGB mode
+(one set for the whole focal plane with --mosaic). Rerun with --from-cache
+to try new limits without streaming again:
+
+    roman-color --sca 7 --from-cache --save-png --program 1043 \
+        --execution-plan 3 --pass 1 --exposure 4 --filters F062,F129,F213 \
+        --blue-limits -0.05 0.6 --green-limits auto 0.7 --red-limits 1.25 2.5
+
 Grayscale, one filter: --gray FILTER (or a full spec) writes one exposure
 as a grayscale PNG at full resolution (--png-bin 1 by default in both
 modes), titled like roman-phot's image mosaics: visit/exposure/filter/
@@ -527,22 +538,45 @@ def align_to_ref(raw: np.ndarray, ref_aligned: np.ndarray, *,
 # the green gain.
 GAIN_SIGMA = {'blue': 30.0, 'green': 25.0, 'red': 20.0, 'gray': 25.0}
 LOW_SIGMA = 1.0
+# Hand-set limits from --blue/--green/--red-limits: {channel: (lo, hi)} in
+# the image units (MJy/sr), None on a side keeps the automatic value. Set
+# by main(); RGB channels only (--gray has its own flags).
+CHANNEL_LIMITS: dict = {}
+
+
+def _channel_limits(channel: str, med, std, *,
+                    tag: str = '') -> tuple[float, float]:
+    """(lo, hi) for one channel from its sky stats: [med - LOW_SIGMA*std,
+    med + GAIN_SIGMA[channel]*std], with either side replaced by
+    CHANNEL_LIMITS[channel] when set. Logs the numbers so DS9 and PNG runs
+    are comparable and the automatic limits can be read off for a rerun."""
+    lo = float(med - LOW_SIGMA * std)
+    hi = float(med + GAIN_SIGMA[channel] * std)
+    msg = (f'[rgb] {tag}{channel}: bkg={med:.4g}  rms={std:.4g}  '
+           f'limits=[{lo:.4g}, {hi:.4g}]')
+    user_lo, user_hi = CHANNEL_LIMITS.get(channel, (None, None))
+    if user_lo is not None or user_hi is not None:
+        lo = lo if user_lo is None else float(user_lo)
+        hi = hi if user_hi is None else float(user_hi)
+        msg += f' -> [{lo:.4g}, {hi:.4g}] (--{channel}-limits)'
+    print(msg + '  asinh', file=sys.stderr)
+    if not hi > lo:  # one side set by hand, past the automatic other side
+        raise SystemExit(f'[roman_color] --{channel}-limits: low limit '
+                         f'{lo:.4g} is not below the high limit {hi:.4g}; '
+                         'give both (after a MAST run, --from-cache '
+                         'reuses the aligned FITS)')
+    return lo, hi
 
 
 def _sca_limits(arr, channel: str, *, tag: str = '') -> tuple[float, float]:
     """(lo, hi) asinh limits for one channel of one SCA from sigma-clipped
-    stats of its finite pixels. Logs the numbers so DS9 and PNG runs are
-    comparable."""
+    stats of its finite pixels (`_channel_limits`)."""
     finite = np.isfinite(arr)
     if finite.any():
         _, med, std = sigma_clipped_stats(arr[finite])
     else:
         med, std = 0.0, 1.0
-    lo = float(med - LOW_SIGMA * std)
-    hi = float(med + GAIN_SIGMA[channel] * std)
-    print(f'[rgb] {tag}{channel}: bkg={med:.4g}  rms={std:.4g}  '
-          f'limits=[{lo:.4g}, {hi:.4g}]  asinh', file=sys.stderr)
-    return lo, hi
+    return _channel_limits(channel, med, std, tag=tag)
 
 
 def _run_ds9(layers, blue):
@@ -665,7 +699,8 @@ def _stretch_per_channel(all_arrays_by_channel):
 
     all_arrays_by_channel : {channel: [aligned_ndarray, ...]}
         Concatenated across SCAs, so the mosaic gets a uniform stretch.
-        Uses the module-level GAIN_SIGMA / LOW_SIGMA.
+        Uses the module-level GAIN_SIGMA / LOW_SIGMA and CHANNEL_LIMITS
+        (`_channel_limits`).
     """
     limits = {}
     for channel, arrays in all_arrays_by_channel.items():
@@ -680,10 +715,7 @@ def _stretch_per_channel(all_arrays_by_channel):
             _, med, std = sigma_clipped_stats(pool)
         else:
             med, std = 0.0, 1.0
-        limits[channel] = (float(med - LOW_SIGMA * std),
-                           float(med + GAIN_SIGMA[channel] * std))
-        print(f'[rgb] mosaic {channel}: bkg={med:.4g}  rms={std:.4g}  '
-              f'limits={limits[channel]}', file=sys.stderr)
+        limits[channel] = _channel_limits(channel, med, std, tag='mosaic ')
     return limits
 
 
@@ -2484,6 +2516,20 @@ def _resolve_png_path(p, base, auto_name):
     return path
 
 
+def _limit_value(text):
+    """argparse type for one --*-limits value: a number, or 'auto' (None)."""
+    if text.strip().lower() == 'auto':
+        return None
+    try:
+        v = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f'{text!r} is not a number or "auto"') from None
+    if not np.isfinite(v):
+        raise argparse.ArgumentTypeError(f'{text!r} is not finite')
+    return v
+
+
 def _main_mosaic_dirs(ap, args, mosaic_dirs):
     """main() for --mosaic-dir (gray) and --blue/--green/--red-mosaic."""
     rgb = any(mosaic_dirs.values())
@@ -2615,6 +2661,19 @@ def main():
                          'observation=9,exposure=2  or  filter=F184,exposure=2')
     ap.add_argument('--green', default=None, help='Green-layer spec')
     ap.add_argument('--blue', default=None, help='Blue-layer spec')
+    for ch in ('blue', 'green', 'red'):
+        ap.add_argument(f'--{ch}-limits', nargs=2, type=_limit_value,
+                        default=None, metavar=('LO', 'HI'),
+                        help=f'Set the {ch} channel\'s stretch limits by '
+                             'hand, in the image units (MJy/sr): LO maps to '
+                             'black, HI to full colour. Either can be '
+                             '"auto" to keep the automatic value (bkg - 1 '
+                             'rms, bkg + {gain:g} rms; the log prints both '
+                             'and the bkg/rms). Applies to every RGB mode: '
+                             '--sca, --mosaic (one set for all 18 SCAs), '
+                             '--from-cache, --*-stack, --*-mosaic, and the '
+                             'DS9 frames. Changes the title\'s channel '
+                             'weights.'.format(gain=GAIN_SIGMA[ch]))
     ap.add_argument('--out-dir', default=None,
                     help='Output directory for aligned FITS and PNGs. '
                          'Default: output_root from config.ini (see '
@@ -2737,6 +2796,19 @@ def main():
                          'run warns and exits cleanly anyway.')
     args = ap.parse_args()
     sky_given = args.sky is not None
+
+    for ch in ('blue', 'green', 'red'):
+        lim = getattr(args, f'{ch}_limits')
+        if lim is None:
+            continue
+        if args.gray is not None or args.mosaic_dir:
+            ap.error(f'--{ch}-limits is for RGB; --gray uses '
+                     '--gray-lo-sigma / --gray-hi-mjysr / --gray-hi-pct')
+        lo, hi = lim
+        if lo is not None and hi is not None and not hi > lo:
+            ap.error(f'--{ch}-limits: LO ({lo:g}) must be below HI ({hi:g})')
+        if lo is not None or hi is not None:
+            CHANNEL_LIMITS[ch] = (lo, hi)
 
     mosaic_dirs = {'blue': args.blue_mosaic, 'green': args.green_mosaic,
                    'red': args.red_mosaic}
