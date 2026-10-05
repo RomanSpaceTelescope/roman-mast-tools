@@ -1025,6 +1025,17 @@ roman-color --mosaic --program 1047 --pass 1 --from-cache --save-png \
     --green filter=F129,exposure=2 \
     --red   filter=F184,exposure=2
 
+# --sky match: one offset per SCA and channel puts every SCA's sky
+# (sigma-clipped median) on the median of the SCA skies, as roman-mosaic
+# --sky match, so the mosaic has no SCA-shaped steps or colour tints.
+# Default for --gray focal planes; RGB defaults to --sky keep (as
+# calibrated). The aligned per-SCA FITS stay as calibrated.
+roman-color --mosaic --program 1047 --pass 1 --from-cache --save-png \
+    --sky match \
+    --blue  filter=F087,exposure=2 \
+    --green filter=F129,exposure=2 \
+    --red   filter=F184,exposure=2
+
 # From roman-mosaic folders (no MAST, PNG only). Grayscale with the --gray
 # stretch flags, or RGB with one mosaic per channel: green and red are
 # resampled onto the blue mosaic's grid (WCS, then a cross-correlation
