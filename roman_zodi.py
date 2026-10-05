@@ -43,9 +43,37 @@ ROMAN_BANDS = {
     'F158': (1.387, 1.784),
     'F184': (1.684, 2.005),
     'F213': (1.964, 2.312),
-    'PRISM': (0.75, 1.8),  # not a real filter, but for completeness
-    'GRISM': (1.0, 1.93),  # not a real filter, but for completeness
+    # Slitless: each pixel sees sky from the whole band, so the sky per pixel
+    # is the band integral, as through a filter. Half-maximum edges of the
+    # WFI01 effective area in the CRDS photom file (grism = first order).
+    'PRISM': (0.763, 1.816),
+    'GRISM': (1.008, 1.908),
 }
+
+# DN/s -> MJy/sr for a flat-F_nu sky through the grism and prism, per SCA:
+# (GRISM, PRISM). L2 files leave meta.photometry.conversion_megajanskys empty
+# for them, but the CRDS photom files (roman_wfi_photom_0073-0090, useafter
+# 2026-09-01) carry their effective areas. h * gain / (1e-17 * pixelareasr *
+# integral(A dln lambda)) reproduces every imaging filter's photmjsr in those
+# files; the same formula gives these. The grism 0th order adds ~0.4 %
+# (galsim Roman_effarea_20210614), left out.
+DISPERSED_PHOTMJSR = {
+    1: (0.4124, 0.2236), 2: (0.3504, 0.1992), 3: (0.3682, 0.2089),
+    4: (0.3569, 0.1884), 5: (0.3572, 0.1982), 6: (0.3329, 0.1860),
+    7: (0.3951, 0.2047), 8: (0.3539, 0.1886), 9: (0.3657, 0.1953),
+    10: (0.3907, 0.2012), 11: (0.3598, 0.2036), 12: (0.3363, 0.1947),
+    13: (0.3819, 0.1998), 14: (0.3547, 0.1967), 15: (0.3859, 0.2113),
+    16: (0.3721, 0.1916), 17: (0.3126, 0.1663), 18: (0.3100, 0.1685),
+}
+
+
+def dispersed_photmjsr(filter_name, sca):
+    """DN/s -> MJy/sr for GRISM/PRISM on SCA `sca` (1-18), else None."""
+    i = {'GRISM': 0, 'PRISM': 1}.get(str(filter_name).upper())
+    try:
+        return DISPERSED_PHOTMJSR[int(sca)][i] if i is not None else None
+    except (KeyError, TypeError, ValueError):
+        return None
 
 MODEL_NAME = 'dirbe'
 DIRBE_MIN_UM = 1.25       # shortest wavelength the DIRBE model is defined at
@@ -90,8 +118,8 @@ def zodi_mjysr(ra_deg, dec_deg, obstime, filter_name, *, obspos=OBSERVER):
 
     ra_deg/dec_deg: scalars or same-shape arrays (ICRS degrees). obstime: any
     astropy Time input (one time for all points). Returns (values, info) with
-    values shaped like ra_deg; NaN for filters with no band (PRISM, GRISM,
-    DARK). info records model, observer and extrap_frac for provenance.
+    values shaped like ra_deg; NaN for filters with no band (DARK). info
+    records model, observer and extrap_frac for provenance.
     """
     import astropy.units as u
     from astropy.coordinates import SkyCoord
