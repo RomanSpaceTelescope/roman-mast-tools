@@ -3,7 +3,9 @@
 Runs `roman-phot` on every exposure as a SLURM job array, on a schedule, and
 tells you where the time went. `roman-fits --stack` and `roman-mosaic` can
 also run one `--group-by` group per array task, see
-[Stacks and mosaics](#stacks-and-mosaics-one-task-per-group).
+[Stacks and mosaics](#stacks-and-mosaics-one-task-per-group), and programs
+with only L1 on MAST can be calibrated to L2 with romancal, one SCA file per
+task, see [L1 → L2 with romancal](#l1--l2-with-romancal-one-task-per-sca-file).
 
 ```
 submit.sh ─► roman-phot-batch plan  ─► manifest.jsonl (exposures not yet done)
@@ -17,7 +19,7 @@ submit.sh ─► roman-phot-batch plan  ─► manifest.jsonl (exposures not yet
 ## One-time setup
 
 1. `pip install -e .[profile]` into the cluster environment (installs `roman-phot-batch`
-   and `roman-group-batch`).
+   `roman-group-batch` and `roman-l1-batch`).
 2. `cp slurm/env.sh.example /shared/roman/env.sh`, then set the environment
    activation, `ROMAN_PHOT_OUTPUT_ROOT`, the shared cache paths (`CRDS_PATH`,
    `STPSF_PATH`, `ROMAN_APCORR_CACHE_DIR`) and the MAST token file.
@@ -300,6 +302,89 @@ N=$(roman-group-batch plan --manifest "$RUN/manifest.jsonl" roman-mosaic --progr
 for ((i = 0; i < N; i++)); do roman-group-batch run --manifest "$RUN/manifest.jsonl" --index $i; done
 roman-group-batch report --manifest "$RUN/manifest.jsonl"
 ```
+
+## L1 → L2 with romancal: one task per SCA file
+
+Some programs have no L2 on MAST, only the L1 `_uncal` ramps (1024: 46
+exposures of 16-resultant ramps, 828 SCA files of 0.5 GB). `submit_l1.sh`
+runs romancal's full exposure pipeline on each one:
+
+```
+submit_l1.sh ─► roman-l1-batch plan  ─► MAST product_type UNCAL → manifest.jsonl
+                                        (one line per SCA file without a MAST L2, not yet done)
+             ─► sbatch l1_array.sbatch  (--array=0-N%THROTTLE; CHUNK SCA files per task)
+                   └─ roman-l1-batch run --index $SLURM_ARRAY_TASK_ID
+                         downloads the ramp to TMPDIR, runs ExposurePipeline in a
+                         child process, moves _cal/_wcs/_cat/_segm into place
+             ─► sbatch l1_report.sbatch (afterany) ─► l1_summary.csv, retry.txt, cal_files.txt
+```
+
+```bash
+export ROMAN_PHOT_ENV=/shared/roman/env.sh
+slurm/submit_l1.sh --program 1024 --limit 1          # one SCA file first: check memory and time
+slurm/submit_l1.sh --program 1024                    # the rest (done files are skipped)
+slurm/submit_l1.sh --program 1024 --pass 27 --exposure-type WFI_IMAGE --filter F087,F158
+# submit_l1.sh: tasks 0-826 -> array 1234, report 1235, run dir .../_runs/l1-20261005T120000Z
+```
+
+- **What it calibrates:** every L1 SCA file that matches (`--program`,
+  `--pass`, `--observation`, `--visit-id`, `--exposures`, `--filter`,
+  `--exposure-type`, `--scas`, `--days`), except those MAST already has an
+  L2 for (`--include-mast-l2` keeps them, e.g. to compare). Plan prints one
+  line per exposure with its type and what it will do.
+- **Pipeline:** romancal's `ExposurePipeline` with its own steps for each
+  exposure type, as the archive runs it: dq_init, saturation, refpix,
+  dark_decay, wfi18_transient, linearity, rampfit, dark_current,
+  assign_wcs, photom, plus flat_field, source_catalog and tweakreg for
+  WFI_IMAGE / WFI_LOLO. `--skip tweakreg,source_catalog` (or any step)
+  drops steps in every task. Each SCA file runs in its own process, so its
+  memory goes back to the system when it is done.
+- **Where outputs go:** `$ROMAN_PHOT_OUTPUT_ROOT/<program>/l2/<exp_label>/`,
+  e.g. `01024/l2/0102405027001002001_0001_f087/`, with the files MAST would
+  have (`*_cal.asdf`, `*_wcs.asdf`, `*_cat.parquet`, `*_segm.asdf`) and a
+  `*_l1.json` per SCA (romancal version, CRDS context, steps run, time,
+  memory). The `_cal.asdf` is moved in last, so a killed task leaves
+  nothing that looks done, and submitting again only redoes what is
+  missing. `--force` redoes everything (a requeued task skips what it
+  already redid).
+- **Photometry on the result:** the report writes `cal_files.txt` in each
+  exposure folder and one per program. `roman-phot --uri-file
+  <exposure folder>/cal_files.txt` runs one exposure;
+  `slurm/submit.sh --uri-list $ROMAN_PHOT_OUTPUT_ROOT/01024/l2/cal_files.txt`
+  runs them all.
+- **After the run:** `l1_summary.csv` has one row per SCA file (`ok`,
+  `failed`, `missing`), with number of resultants, download seconds,
+  pipeline minutes, peak memory, romancal version and CRDS context.
+  Failed and missing tasks go to `retry.txt`;
+  `slurm/submit_l1.sh --retry <run dir>` reruns just those.
+- **Sizing:** each task asks for 2 CPUs, 32 GB and 2 h (`CPUS=`, `MEM=`,
+  `TIME=`). Not yet measured on a full 16-resultant ramp: a 6-resultant
+  ramp needed ~3.5 GB without refpix, and the 16-resultant one needs 1 GB
+  just for its float32 copy in dq_init. Run `--limit 1` first and size
+  from `peak_rss_gb` in `l1_summary.csv`. `THROTTLE` (default 18) caps the
+  tasks running at once; with 828 SCA files, keep `CHUNK` (default 1)
+  such that the task count stays under the cluster's `MaxArraySize`.
+- **CRDS:** the first run on a detector downloads ~2.1 GB of reference
+  files (linearity, inverse linearity, refpix, dark, …), ~38 GB for all 18,
+  into `CRDS_PATH` (set it in `env.sh` to shared storage). Tasks that fetch
+  the same file at once retry after 30 s instead of failing. The
+  `--limit 1` test run fills one detector; with the plan's order (one
+  exposure's 18 SCAs, then the next) the first wave fetches each detector
+  once.
+- **Scratch:** one ramp (~0.5 GB) at a time in TMPDIR, removed afterwards
+  (`ROMAN_SCRATCH` in `env.sh` moves it).
+
+Without SLURM, the same steps one after another:
+
+```bash
+RUN=$ROMAN_PHOT_OUTPUT_ROOT/_runs/l1-test; mkdir -p "$RUN"
+N=$(roman-l1-batch plan --manifest "$RUN/manifest.jsonl" --program 1024 --scas 1 --limit 2 | tail -n 1)
+for ((i = 0; i < N; i++)); do roman-l1-batch run --manifest "$RUN/manifest.jsonl" --index $i; done
+roman-l1-batch report --manifest "$RUN/manifest.jsonl"
+```
+
+`roman-l1-batch calibrate FILE_uncal.asdf --out-dir DIR [--skip refpix]`
+calibrates one ramp already on disk.
 
 ## Sizing
 
