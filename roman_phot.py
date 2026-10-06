@@ -565,7 +565,9 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
 
     # --bright-psf LIB (roman_bright_psf): fit the saturated stars with the
     # library's spike + halo model and add the pixels where their predicted
-    # light exceeds --bright-psf-nsigma x sky rms to the detection mask.
+    # light exceeds --bright-psf-nsigma x sky rms to the detection mask. The
+    # fits are kept for the bright stars' wing fluxes (_apply_wing_photometry).
+    bright = None
     if phot_kwargs.get('bright_psf'):
         with _stage(timer, 'bright_psf'):
             import roman_bright_psf
@@ -578,9 +580,12 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
                 bkgd['full_bad'] = bkgd['full_bad'] | _bmask
                 diag['n_bright_psf_stars'] = _binfo['n_stars']
                 diag['bright_psf_masked_frac'] = _binfo['masked_frac']
+                diag['n_bright_psf_geom'] = int(_np.sum(_bstars['geom'])) if len(_bstars) else 0
+                bright = dict(model=_model, stars=_bstars, rms=_binfo['rms'])
             except Exception as exc:
                 diag['bright_psf_error'] = f'{type(exc).__name__}: {exc}'
                 diag['n_bright_psf_stars'] = 0
+                diag['n_bright_psf_geom'] = 0
                 diag['bright_psf_masked_frac'] = float('nan')
 
     # roman_pointext_demo reads its tunables (detection thresholds, FWHM,
@@ -722,6 +727,12 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
             _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p,
                                   epsf_arr, epsf_info.get('oversampling'), zp_ab, diag,
                                   grid=epsf_grid)
+    if bright is not None:
+        with _stage(timer, 'phot_wing'):
+            try:
+                _apply_wing_photometry(pts_phot, bs_phot, bright, bkgd, err, dq, zp_ab, diag)
+            except Exception as exc:
+                diag['wing_phot_error'] = f'{type(exc).__name__}: {exc}'
 
     # Kron photometry on extended sources
     with _stage(timer, 'phot_extended'):
@@ -834,6 +845,96 @@ def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
         t['psf_fit_flag'] = np.where(~ok, 'failed', np.where(extrap, 'extrapolated', ''))
         diag['n_psf_extrapolated'] += int(extrap.sum())
         diag[f'n_psf_failed_{name}'] = int((~ok).sum())
+
+
+WING_MASKED_MIN = 0.5   # bright stars take the wing flux above this ePSF masked fraction
+
+
+def _apply_wing_photometry(pts_phot, bs_phot, bright, bkgd, err, dq, zp_ab, diag):
+    """Wing-fit fluxes of the saturated stars (--bright-psf), in place.
+
+    roman_bright_psf fits each saturated star on its unsaturated wings (and
+    locates it from its spikes when it is bright enough). Those fluxes are
+    put on this SCA's flux scale with roman_bright_psf.wing_flux_scale, from
+    the brightest clean unsaturated point sources. Every matched bright-star
+    row gets flux_wing / flux_wing_err / x_wing / y_wing / wing_geom; rows
+    whose ePSF fit failed, or had more than WING_MASKED_MIN of its model flux
+    masked, take the wing flux as flux_corrected / mag_ab (flux_method
+    'wing').
+    """
+    import roman_bright_psf as rbp
+    stars, model = bright['stars'], bright['model']
+    diag['wing_flux_scale'] = float('nan')
+    diag['n_wing_scale_stars'] = 0
+    diag['n_wing_flux'] = 0
+    if bs_phot is None or len(bs_phot) == 0 or len(stars) == 0:
+        return
+    data_sub = bkgd['data_sub']
+    bad = rbp.bad_pixels(data_sub, dq)
+    ny, nx = data_sub.shape
+    # Calibration stars: clean, bright, unsaturated, away from saturated stars and the edges.
+    ok = np.zeros(len(pts_phot), bool)
+    if len(pts_phot) and 'flux_corrected' in pts_phot.colnames:
+        x = np.asarray(pts_phot['x_psf'] if 'x_psf' in pts_phot.colnames else pts_phot['x'], float)
+        y = np.asarray(pts_phot['y_psf'] if 'y_psf' in pts_phot.colnames else pts_phot['y'], float)
+        snr = np.asarray(pts_phot['snr_psf'] if 'snr_psf' in pts_phot.colnames else pts_phot['snr'], float)
+        ok = (np.isfinite(x) & (snr >= rbp.WING_CAL_SNR)
+              & (x > rbp.WING_CAL_R[1] + 5) & (x < nx - rbp.WING_CAL_R[1] - 5)
+              & (y > rbp.WING_CAL_R[1] + 5) & (y < ny - rbp.WING_CAL_R[1] - 5))
+        if 'psf_masked_frac' in pts_phot.colnames:
+            ok &= np.asarray(pts_phot['psf_masked_frac'], float) < 0.01
+        sx, sy = np.asarray(stars['x'], float), np.asarray(stars['y'], float)
+        for i in np.flatnonzero(ok):
+            if np.min(np.hypot(sx - x[i], sy - y[i])) < rbp.WING_CAL_AVOID_PIX:
+                ok[i] = False
+    idx = np.flatnonzero(ok)
+    if len(idx):
+        idx = idx[np.argsort(-np.asarray(pts_phot['flux_corrected'], float)[idx])][:rbp.WING_CAL_MAX]
+        scale, n_cal, scatter = rbp.wing_flux_scale(
+            data_sub, err, bad, x[idx], y[idx], np.asarray(pts_phot['flux_corrected'], float)[idx],
+            model, rms=bright.get('rms'))
+    else:
+        scale, n_cal, scatter = float('nan'), 0, float('nan')
+    diag['wing_flux_scale'] = scale
+    diag['n_wing_scale_stars'] = n_cal
+    diag['wing_flux_scale_scatter'] = scatter
+    if not np.isfinite(scale):
+        return
+    bx = np.asarray(bs_phot['x'], float)
+    by = np.asarray(bs_phot['y'], float)
+    j = rbp.match_stars(bx, by, stars)
+    has = j >= 0
+    js = np.where(has, j, 0)
+    fw = np.where(has, scale * np.asarray(stars['flux'], float)[js], np.nan)
+    # Statistical error plus the calibration scatter (one star's ratio).
+    fe = np.where(has, scale * np.asarray(stars['flux_err'], float)[js], np.nan)
+    fe = np.hypot(fe, fw * scatter / np.sqrt(max(n_cal, 1)))
+    bs_phot['flux_wing'] = fw
+    bs_phot['flux_wing_err'] = fe
+    bs_phot['x_wing'] = np.where(has, np.asarray(stars['x'], float)[js], np.nan)
+    bs_phot['y_wing'] = np.where(has, np.asarray(stars['y'], float)[js], np.nan)
+    bs_phot['wing_geom'] = has & np.asarray(stars['geom'], bool)[js]
+    method = (np.asarray(bs_phot['flux_method']).astype(str) if 'flux_method' in bs_phot.colnames
+              else np.full(len(bs_phot), 'aper'))
+    masked = (np.asarray(bs_phot['psf_masked_frac'], float) if 'psf_masked_frac' in bs_phot.colnames
+              else np.full(len(bs_phot), np.nan))
+    use = has & (fw > 0) & ((method != 'psf') | ~(masked <= WING_MASKED_MIN))
+    if not use.any():
+        return
+    if 'flux_aper' not in bs_phot.colnames:
+        for src, dst in (('flux_corrected', 'flux_aper'), ('flux_corrected_err', 'flux_aper_err'),
+                         ('mag_ab', 'mag_aper'), ('mag_err', 'mag_aper_err')):
+            bs_phot[dst] = np.asarray(bs_phot[src], float)
+    flux = np.where(use, fw, np.asarray(bs_phot['flux_corrected'], float))
+    flux_err = np.where(use, fe, np.asarray(bs_phot['flux_corrected_err'], float))
+    with np.errstate(invalid='ignore', divide='ignore'):
+        safe = np.where(flux > 0, flux, np.nan)
+        bs_phot['flux_corrected'] = flux
+        bs_phot['flux_corrected_err'] = flux_err
+        bs_phot['mag_ab'] = np.where(use, -2.5 * np.log10(safe) + zp_ab, bs_phot['mag_ab'])
+        bs_phot['mag_err'] = np.where(use, 1.0857 * flux_err / safe, bs_phot['mag_err'])
+    bs_phot['flux_method'] = np.where(use, 'wing', method)
+    diag['n_wing_flux'] = int(use.sum())
 
 
 # Fix F outcomes, one summary column each (n_ext_screen_<reason>).
@@ -3371,7 +3472,12 @@ def build_summary(results, sca_maps_full_fit=None):
                                                diag.get('n_bright_stars', 0))),
                 # --bright-psf only (columns absent otherwise).
                 **({'n_bright_psf_stars': int(diag['n_bright_psf_stars']),
-                    'bright_psf_masked_frac': float(diag['bright_psf_masked_frac'])}
+                    'n_bright_psf_geom': int(diag.get('n_bright_psf_geom', 0)),
+                    'bright_psf_masked_frac': float(diag['bright_psf_masked_frac']),
+                    'wing_flux_scale': float(diag.get('wing_flux_scale', float('nan'))),
+                    'wing_flux_scale_scatter': float(diag.get('wing_flux_scale_scatter', float('nan'))),
+                    'n_wing_scale_stars': int(diag.get('n_wing_scale_stars', 0)),
+                    'n_wing_flux': int(diag.get('n_wing_flux', 0))}
                    if 'n_bright_psf_stars' in diag else {}),
                 'snr_min':     snr_min,
                 'snr_median':  snr_median,
@@ -4346,8 +4452,9 @@ def build_parser():
                     help='First pass: fit saturated stars with the roman-bright-psf model in LIB '
                          '(STPSF seed + real stars: diffraction spikes and halo) and mask '
                          'where their predicted light exceeds --bright-psf-nsigma x sky rms '
-                         'before detection. Uses the seed (computed with STPSF) for SCAs '
-                         'without a built model.')
+                         'before detection, and give bright stars whose ePSF fit is mostly '
+                         'masked their wing-fit flux (scaled per SCA on unsaturated stars). '
+                         'Uses the seed (computed with STPSF) for SCAs without a built model.')
     ap.add_argument('--bright-psf-nsigma', type=float, default=2.0, metavar='N',
                     help='--bright-psf mask threshold in sky rms (default 2)')
     ap.add_argument('--no-epsf', action='store_true',
