@@ -350,11 +350,14 @@ slurm/submit_l1.sh --program 1024 --pass 27 --exposure-type WFI_IMAGE --filter F
   nothing that looks done, and submitting again only redoes what is
   missing. `--force` redoes everything (a requeued task skips what it
   already redid).
-- **Photometry on the result:** the report writes `cal_files.txt` in each
-  exposure folder and one per program. `roman-phot --uri-file
-  <exposure folder>/cal_files.txt` runs one exposure;
-  `slurm/submit.sh --uri-list $ROMAN_PHOT_OUTPUT_ROOT/01024/l2/cal_files.txt`
-  runs them all.
+- **Photometry and images from the result:** `--l2-dir
+  $ROMAN_PHOT_OUTPUT_ROOT/01024/l2` makes roman-phot, roman-fits,
+  roman-mosaic and roman-color read these files instead of MAST, with the
+  usual filters (`--filter F158 --exposure 1`, ...);
+  `slurm/submit.sh --l2-dir $ROMAN_PHOT_OUTPUT_ROOT/01024/l2` runs
+  photometry on them all. The report also writes `cal_files.txt` in each
+  exposure folder and one per program, for `--l2-dir`, `roman-phot
+  --uri-file` or `slurm/submit.sh --uri-list`.
 - **After the run:** `l1_summary.csv` has one row per SCA file (`ok`,
   `failed`, `missing`), with number of resultants, download seconds,
   pipeline minutes, peak memory, romancal version and CRDS context.

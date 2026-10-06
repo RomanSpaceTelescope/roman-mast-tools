@@ -433,6 +433,28 @@ ROMAN_PHOT_ENV=/shared/roman/env.sh slurm/submit_l1.sh --program 1024           
 roman-l1-batch calibrate r..._uncal.asdf --out-dir out/                            # one local ramp
 ```
 
+### Using local L2 files (`--l2-dir`)
+
+`roman-phot`, `roman-fits`, `roman-mosaic`, `roman-color`, `roman-mast`,
+`roman-metadata` and `slurm/submit.sh` take `--l2-dir PATH` in place of MAST: a
+folder searched recursively for `*_cal.asdf` (e.g. `<root>/01024/l2`), a
+`cal_files.txt` list, or one file; repeatable. The usual filters
+(`--program`, `--pass`, `--filter`, `--exposure`, `--visit-id`,
+`--detector`, `--days`, ...) pick among the local files, exposures are
+grouped as MAST groups them, and their timing, V1 pointing and PI come from
+the files' metadata. Nothing is fetched from MAST and no token is needed.
+Outputs land where a MAST run would put them.
+
+```bash
+L2=$ROMAN_PHOT_OUTPUT_ROOT/01024/l2
+roman-mast   --l2-dir $L2                                   # list the local exposures
+roman-phot   --l2-dir $L2 --filter F158 --exposure 1        # photometry
+roman-fits   --l2-dir $L2 --pass 27 --observation 8 --to fits
+roman-mosaic --l2-dir $L2 --filter F158                     # one mosaic per dither group
+roman-color  --l2-dir $L2 --program 1024 --gray F158 --exposure 1 --sca 1
+slurm/submit.sh --l2-dir $L2                                # photometry of all, on SLURM
+```
+
 Details (sizing, CRDS, retries): [slurm/README.md](slurm/README.md#l1--l2-with-romancal-one-task-per-sca-file).
 
 ---
