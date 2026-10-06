@@ -1769,6 +1769,44 @@ Environment variables (`~`, `$HOME`, etc.) are expanded.
 Tokens can also be passed explicitly via `--api-token` on the CLI or the
 `api_token=` kwarg in the Python API.
 
+### S3 traffic costs (`roman-s3-check`)
+
+On AWS, what S3 traffic costs depends on the network path, not on the program
+that sends it. Mountpoint-S3 mounts (`/mnt/roman-science-*`), boto3, s3fs and
+the AWS CLI all talk to the same S3 endpoints. The subnet's route table decides
+whether those requests go through:
+
+| Path | What you pay per GB (us-east list price) |
+|---|---|
+| S3 gateway VPC endpoint, bucket in the same region | nothing |
+| Internet gateway (public subnet), bucket in the same region | nothing |
+| NAT gateway (private subnet, no gateway endpoint) | $0.045, both directions |
+| Bucket in another region | + $0.01 (us-east-1 ↔ us-east-2) to $0.02; gateway endpoints don't reach other regions |
+
+The tools move far more bytes **in** from MAST than they write **out**.
+Streaming reads ~132 MB per SCA (data + dq + err), about 2.4 GB per exposure,
+from MAST's bucket in us-east-1. A roman-phot exposure folder is 5–200 MB. Each
+tool that streams the same exposure (roman-phot, roman-fits --stack,
+roman-mosaic, roman-color, ...) downloads it again. Reading outputs back from a
+mount (roman-catalog, roman-trend, `--stack-dir`, `--from-tiles`) downloads
+them again too, unless the mount has a local `--cache`.
+
+`roman-s3-check` reports the path and the cost from inside the machine. It reads
+the EC2 instance metadata, the bucket behind each Mountpoint mount and that
+bucket's region, and the subnet's route table and S3 endpoints (with
+`ec2:Describe*` permission; otherwise it gives a range):
+
+```bash
+roman-s3-check /mnt/roman-science-east-2/mrizzo/outputs            # inputs + this bucket
+roman-s3-check /mnt/roman-science-east-2/mrizzo/outputs --sizes    # + bytes per folder/type
+roman-s3-check s3://smdc-rom-com-ops/rrn-ops --exposures 5000      # scale the estimate
+```
+
+The usual fix is an S3 **gateway endpoint** on the subnet's route table. It is
+free, needs no code change, and covers every client, MAST's pre-signed URLs
+included. That holds as long as compute, MAST's data (us-east-1) and the output
+bucket are in one region and the endpoint policy allows the buckets.
+
 ---
 
 ## Tips and Gotchas
