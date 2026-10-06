@@ -418,6 +418,25 @@ of tiles (~10000 files).
 
 ---
 
+## `roman-l1-batch` — L1 → L2 with romancal, on SLURM
+
+For programs MAST has only as L1 ramps (e.g. 1024). Lists the L1 SCA files
+(MAST `product_type` UNCAL) without an archive L2, downloads each, runs
+romancal's full `ExposurePipeline` on it, and writes the files MAST would
+have (`_cal`, `_wcs`, `_cat`, `_segm`) to
+`$ROMAN_PHOT_OUTPUT_ROOT/<program>/l2/<exp_label>/`, plus `cal_files.txt`
+lists that `roman-phot --uri-file` and `slurm/submit.sh --uri-list` read.
+
+```bash
+ROMAN_PHOT_ENV=/shared/roman/env.sh slurm/submit_l1.sh --program 1024 --limit 1   # one SCA file
+ROMAN_PHOT_ENV=/shared/roman/env.sh slurm/submit_l1.sh --program 1024             # the rest
+roman-l1-batch calibrate r..._uncal.asdf --out-dir out/                            # one local ramp
+```
+
+Details (sizing, CRDS, retries): [slurm/README.md](slurm/README.md#l1--l2-with-romancal-one-task-per-sca-file).
+
+---
+
 ## `roman-view-sca` — Stream and Visualize a Single SCA
 
 Thin wrapper around `roman_mast` + `roman_fits` for interactive single-SCA
