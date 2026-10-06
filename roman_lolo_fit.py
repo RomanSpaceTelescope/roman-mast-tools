@@ -72,7 +72,9 @@ Usage
     roman-lolo report lolo
 
     # SLURM: one array task per (set, SCA) unit; `list` prints the count
-    sbatch --array=0-125 slurm/run_tool.sbatch roman-lolo run DIR --out-dir lolo --slurm-array
+    roman-lolo list DIR --out-dir lolo                     # -> lolo/lolo_files.csv
+    sbatch --array=0-125 slurm/run_tool.sbatch roman-lolo run --inventory \
+        lolo/lolo_files.csv --out-dir lolo --slurm-array
     sbatch slurm/run_tool.sbatch roman-lolo report lolo
 
 The notebook notebooks/lolo_exploration.ipynb walks through one SCA and
@@ -206,6 +208,11 @@ def _as_bool(v):
     return bool(v) if v is not None else False
 
 
+def _led(v):
+    v = str(v if v is not None else '').strip()
+    return '' if v in ('None', 'N/A', '--') else v
+
+
 def _as_int(v):
     try:
         return int(v)
@@ -229,7 +236,7 @@ def read_local_info(path):
                           m[4] if m else '')).upper(),
             exp_type=str(_m(meta, 'exposure.type', '')),
             rcs_active=_as_bool(_m(meta, 'rcs.active', False)),
-            led=str(_m(meta, 'rcs.led', '') or ''),
+            led=_led(_m(meta, 'rcs.led', '')),
             counts=_as_int(_m(meta, 'rcs.counts')),
             exptime=float(_m(meta, 'exposure.exposure_time', np.nan)),
             start=str(_m(meta, 'exposure.start_time', '')))
@@ -302,7 +309,7 @@ def scan_mast(program, *, pass_=None, scas=None, filters=None):
                 filter=str(r['optical_element']).upper(),
                 exp_type=str(r['exposure_type']),
                 rcs_active=_as_bool(r['active']),
-                led=str(r['led']) if str(r['led']) not in ('None', '--') else '',
+                led=_led(r['led']),
                 counts=_as_int(r['counts']),
                 exptime=float(r['exposure_time']),
                 start=str(r['exposure_start_time']))
@@ -375,15 +382,39 @@ def units(sets, *, set_labels=None):
     return out
 
 
+def read_inventory(path):
+    """FileInfo list from a lolo_files.csv written by `list`/`run`."""
+    out = []
+    with open(path, newline='') as f:
+        for r in csv.DictReader(f):
+            out.append(FileInfo(
+                key=r['key'], source=r['source'], visit_id=r['visit_id'],
+                exposure=int(r['exposure']), sca=int(r['sca']), filter=r['filter'],
+                exp_type=r['exp_type'], rcs_active=_as_bool(r['rcs_active']),
+                led=r['led'], counts=_as_int(r['counts']),
+                exptime=float(r['exptime'] or 'nan'), start=r['start']))
+    return out
+
+
+def _replace_write(path, write):
+    tmp = f'{path}.tmp{os.getpid()}'
+    with open(tmp, 'w', newline='') as f:
+        write(f)
+    os.replace(tmp, path)
+
+
 def write_inventory(out_dir, infos, sets):
+    """lolo_files.csv + lolo_sets.csv (atomic: array tasks all write them)."""
     os.makedirs(out_dir, exist_ok=True)
-    with open(os.path.join(out_dir, 'lolo_files.csv'), 'w', newline='') as f:
+
+    def files(f):
         w = csv.writer(f)
-        cols = list(asdict(infos[0]).keys()) + ['lamp'] if infos else []
-        w.writerow(cols)
+        w.writerow([fl.name for fl in FileInfo.__dataclass_fields__.values()]
+                   + ['lamp'])
         for fi in sorted(infos, key=lambda x: (x.visit_id, x.exposure, x.sca)):
             w.writerow(list(asdict(fi).values()) + [fi.lamp or ''])
-    with open(os.path.join(out_dir, 'lolo_sets.csv'), 'w', newline='') as f:
+
+    def set_rows(f):
         w = csv.writer(f)
         w.writerow(['set', 'filter', 'off_visit', 'on_visits', 'led', 'counts',
                     'n_scas'])
@@ -394,6 +425,9 @@ def write_inventory(out_dir, infos, sets):
                         ' '.join(str(e.led) for e in lev if e),
                         ' '.join(str(e.counts) for e in lev if e),
                         len(s.scas())])
+
+    _replace_write(os.path.join(out_dir, 'lolo_files.csv'), files)
+    _replace_write(os.path.join(out_dir, 'lolo_sets.csv'), set_rows)
 
 
 # ---------------------------------------------------------------------------
@@ -500,7 +534,8 @@ def _poly_terms(x, y, deg):
                      for j in range(deg + 1 - i)], -1)
 
 
-def pedestal_map(delta, mask, *, kind='poly', deg=4, cell=32, box=128):
+def pedestal_map(delta, mask, *, kind='poly', deg=4, cell=32, box=128,
+                 channels=False):
     """Smooth map of Delta = on - off over unmasked (source-free) pixels.
 
     kind='poly': median of each cell x cell block (blocks at least a quarter
@@ -508,7 +543,9 @@ def pedestal_map(delta, mask, *, kind='poly', deg=4, cell=32, box=128):
     clipped twice). kind='box': photutils Background2D medians in box x box
     cells, 3x3 filtered and interpolated. Returns (map, rms of the cell
     medians about the map relative to its median: lamp structure the map
-    does not follow)."""
+    does not follow). channels=True adds one offset per 128-column readout
+    channel (median of Delta - map over the channel's unmasked pixels):
+    bias steps between exposures show up there as stripes."""
     ny, nx = delta.shape
     bad = mask | ~np.isfinite(delta)
     med, frac, yc, xc = _cell_medians(delta, bad, cell)
@@ -540,6 +577,12 @@ def pedestal_map(delta, mask, *, kind='poly', deg=4, cell=32, box=128):
             for j in range(deg + 1 - i):
                 P += (coef[t] * np.outer(vv ** j, uu ** i)).astype(np.float32)
                 t += 1
+    if channels:
+        for x0 in range(0, nx, 128):
+            sl = np.s_[:, x0:x0 + 128]
+            ok = ~bad[sl]
+            if ok.sum() > 1000:
+                P[sl] += np.float32(np.median((delta[sl] - P[sl])[ok]))
     Pc = P[np.clip(np.round(yc).astype(int), 0, ny - 1)][:, np.clip(
         np.round(xc).astype(int), 0, nx - 1)]
     ok = (frac >= 0.25) & np.isfinite(med)
@@ -614,7 +657,7 @@ def image_motion(off_img, on_img, P, sky, sy, sx, dy, dx, n=500):
     for k, v in (('shift_x', bx_ - ax_), ('shift_y', by_ - ay_),
                  ('width_change', br / ar - 1)):
         med, err = _robust(v)
-        out[k], out[k + '_err'] = med, err
+        out[k], out[k + '_err'] = float(med), float(err)
     return out
 
 
@@ -738,6 +781,7 @@ class Params:
     rate_min: float = 1.0
     pedestal: str = 'poly'
     deg: int = 4
+    channels: bool = False
     box: int = 128
     aperture: float = 3.0
     star_nsig: float = 10.0
@@ -761,7 +805,8 @@ def level_blocks(off, on, p, rng):
     delta = on.data - off.data
     bad = bad_mask(off.dq, on.dq) | ~np.isfinite(delta) | ~np.isfinite(off.data)
     src, sky = source_mask(off.data, off.err, bad)
-    P, p_rms = pedestal_map(delta, bad | src, kind=p.pedestal, deg=p.deg, box=p.box)
+    P, p_rms = pedestal_map(delta, bad | src, kind=p.pedestal, deg=p.deg, box=p.box,
+                            channels=p.channels)
     del delta
     split = off.first is not None and off.second is not None
     if split:
@@ -1140,10 +1185,17 @@ def _add_input_args(ap):
                     help='Filters, e.g. F106,F158 (default all).')
     ap.add_argument('--sets', type=lambda s: s.split(','),
                     help='Only these set labels (see `roman-lolo list`).')
+    ap.add_argument('--inventory', metavar='CSV',
+                    help='Reuse the lolo_files.csv of an earlier `list --out-dir` '
+                         '(no header reads; what SLURM array tasks should use).')
 
 
 def _inventory(args):
-    if args.program is not None:
+    if args.inventory:
+        infos = read_inventory(args.inventory)
+        if args.filter:
+            infos = [f for f in infos if f.filter in args.filter]
+    elif args.program is not None:
         if args.inputs:
             raise SystemExit('[lolo] give local inputs or --program, not both')
         infos = scan_mast(args.program, pass_=args.pass_, scas=args.scas,
@@ -1204,6 +1256,9 @@ def cmd_run(argv):
                     help='Polynomial degree of the pedestal map (default 4).')
     ap.add_argument('--box', type=int, default=128,
                     help='Cell size for --pedestal box, px (default 128).')
+    ap.add_argument('--channels', action='store_true',
+                    help='Add one offset per 128-column readout channel to the '
+                         'pedestal map (bias steps between exposures).')
     ap.add_argument('--aperture', type=float, default=3.0,
                     help='Star aperture radius, px (default 3).')
     ap.add_argument('--max-pixels', type=int, default=400_000,
@@ -1218,7 +1273,8 @@ def cmd_run(argv):
     args = ap.parse_args(argv)
     infos, sets = _inventory(args)
     todo = units(sets, set_labels=args.sets)
-    write_inventory(args.out_dir, infos, sets)
+    if not args.inventory:
+        write_inventory(args.out_dir, infos, sets)
     if args.slurm_array:
         args.task = int(os.environ['SLURM_ARRAY_TASK_ID'])
         args.ntasks = int(os.environ.get('SLURM_ARRAY_TASK_COUNT') or
@@ -1229,9 +1285,10 @@ def cmd_run(argv):
     _print_sets(sets, todo)
     p = Params(s_cal=args.s_cal, snr_min=args.snr_min, rate_min=args.rate_min,
                pedestal=args.pedestal, deg=args.deg, box=args.box,
+               channels=args.channels,
                aperture=args.aperture, max_pixels=args.max_pixels)
-    tasks = [(s, sca, p, args.out_dir, not args.no_plots, args.program is not None)
-             for s, sca in todo]
+    tasks = [(s, sca, p, args.out_dir, not args.no_plots,
+              any(f.source == 'mast' for f in s.files)) for s, sca in todo]
     failed = []
     if args.workers > 1 and len(tasks) > 1:
         import multiprocessing as mp
