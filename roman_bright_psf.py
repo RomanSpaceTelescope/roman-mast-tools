@@ -63,6 +63,8 @@ from pathlib import Path
 
 import numpy as np
 
+import roman_cmdlog
+
 MODEL_VERSION = 2
 
 STAMP_HALF = 256          # STPSF seed stamp (2*half+1)^2 native px
@@ -1992,6 +1994,7 @@ def cmd_mask(args):
               f'after subtracting the model -> {stem}*')
 
 
+@roman_cmdlog.logged('roman-bright-psf')
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog='roman-bright-psf',
