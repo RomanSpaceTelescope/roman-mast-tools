@@ -71,6 +71,11 @@ SCA_SIZE = 4088
 FIELD_RADIUS_ARCSEC = 1800.0
 _DO_NOT_USE = 1
 _COARSE_STEP = 32          # pixel spacing of the gwcs evaluation grid
+_BAND_ROWS = 512           # output rows resampled at a time
+# WFI chip gaps are ≥ 340 px (roman_phot._WFI_SCA_LAYOUT: 44.3 mm pitch,
+# 40.9 mm detectors). An unpadded output SCA can only be reached by the
+# same-numbered input SCA when the exposure moves less than this.
+_SAME_SCA_SHIFT_PX = 100.0
 
 
 # ---------------------------------------------------------------------------
@@ -455,30 +460,37 @@ def _resample(out: _Output, inp: _Input, shift=None, identity=False):
     c0, c1 = max(cols[0] - 1, 0), min(cols[-1] + 1, len(out.cx) - 1)
     y0, y1 = int(out.cy[r0]), int(out.cy[r1]) + 1
     x0, x1 = int(out.cx[c0]), int(out.cx[c1]) + 1
-    my = _lin_matrix(np.arange(y0, y1, dtype=float), out.cy[r0:r1 + 1])
     mx = _lin_matrix(np.arange(x0, x1, dtype=float), out.cx[c0:c1 + 1])
-    xin = _upsample(xi[r0:r1 + 1, c0:c1 + 1], my, mx)
-    yin = _upsample(yi[r0:r1 + 1, c0:c1 + 1], my, mx)
-    coords = np.array([yin, xin])
-    del xin, yin
-
-    def interp(arr):
-        return map_coordinates(arr, coords, output=np.float32, order=1,
-                               mode='constant', cval=0.0, prefilter=False)
-
-    B = interp(inp.mask)
+    gx = xi[r0:r1 + 1, c0:c1 + 1] @ mx.T
+    gy = yi[r0:r1 + 1, c0:c1 + 1] @ mx.T
+    shape = (y1 - y0, x1 - x0)
+    A, B, C, J = (np.empty(shape, np.float32) for _ in range(4))
+    dm, vm = inp.data * inp.mask, inp.var * inp.mask
+    # In row bands: full-SCA float64 coordinates alone would be 0.5 GB.
+    for a in range(0, shape[0], _BAND_ROWS):
+        rows = np.arange(y0 + a, min(y0 + a + _BAND_ROWS, y1), dtype=float)
+        my = _lin_matrix(rows, out.cy[r0:r1 + 1])
+        coords = np.array([my @ gy, my @ gx])
+        sl = slice(a, a + len(rows))
+        for dst, arr in ((B, inp.mask), (A, dm), (C, vm), (J, inp.jump)):
+            map_coordinates(arr, coords, output=dst[sl], order=1,
+                            mode='constant', cval=0.0, prefilter=False)
+    del dm, vm
     if not (B > 0).any():
         return None
-    A = interp(inp.data * inp.mask)
-    C = interp(inp.var * inp.mask)
-    f = np.where(interp(inp.jump) > 0, STACK_JUMP_WEIGHT, 1.0).astype(np.float32)
-    return slice(y0, y1), slice(x0, x1), A * f, B * f, C * f
+    f = np.where(J > 0, STACK_JUMP_WEIGHT, 1.0).astype(np.float32)
+    del J
+    A *= f
+    B *= f
+    C *= f
+    return slice(y0, y1), slice(x0, x1), A, B, C
 
 
-def _phase_shift(ref, img, m):
+def _phase_shift(ref, img, m, upsample=20):
     """Phase-correlation shift of `img` vs `ref` over the common mask `m`:
     `img` features sit at ref + (dx, dy). Images are clipped to [-5, 50] σ so
-    saturated cores and cosmic rays don't dominate. None if featureless."""
+    saturated cores and cosmic rays don't dominate. `upsample` sets the
+    resolution (1 / upsample px). None if featureless."""
     from astropy.stats import sigma_clipped_stats
     from skimage.registration import phase_cross_correlation
 
@@ -491,13 +503,13 @@ def _phase_shift(ref, img, m):
     r, i = norm(ref), norm(img)
     if r is None or i is None:
         return None
-    shift, _, _ = phase_cross_correlation(r, i, upsample_factor=20,
+    shift, _, _ = phase_cross_correlation(r, i, upsample_factor=upsample,
                                           normalization=None)
     # phase_cross_correlation returns the shift that moves `img` onto `ref`.
     return -float(shift[1]), -float(shift[0])
 
 
-def _measure_tiles(ref, img, *, tile=1024, min_side=256):
+def _measure_tiles(ref, img, *, tile=1024, min_side=256, upsample=20):
     """Phase-correlation shifts in tiles of the common area of two images on
     the same grid. Returns [(x, y, dx, dy)] with (x, y) the tile centres in
     array pixels; tiles under `min_side` px or < 50 % covered are skipped."""
@@ -514,7 +526,8 @@ def _measure_tiles(ref, img, *, tile=1024, min_side=256):
             m = both[y0:y1, x0:x1]
             if m.mean() < 0.5:
                 continue
-            d = _phase_shift(ref[y0:y1, x0:x1], img[y0:y1, x0:x1], m)
+            d = _phase_shift(ref[y0:y1, x0:x1], img[y0:y1, x0:x1], m,
+                             upsample)
             if d is not None:
                 pts.append(((x0 + x1 - 1) / 2.0, (y0 + y1 - 1) / 2.0) + d)
             if x1 == nx:
@@ -560,7 +573,7 @@ def _fit_shift(pts, *, min_span=1500.0, clip=0.3):
 
 
 def _measure_shift(ref: np.ndarray, img: np.ndarray, *, min_size=256,
-                   max_size=2048):
+                   max_size=2048, upsample=20):
     """Residual shift of `img` against `ref` (same grid, NaN = no data).
 
     Returns (dx, dy, n_side) — `img` features sit at ref + (dx, dy) — or
@@ -580,7 +593,7 @@ def _measure_shift(ref: np.ndarray, img: np.ndarray, *, min_size=256,
     m = both[ys, xs]
     if m.mean() < 0.5:
         return None
-    d = _phase_shift(ref[ys, xs], img[ys, xs], m)
+    d = _phase_shift(ref[ys, xs], img[ys, xs], m, upsample)
     return None if d is None else d + (side,)
 
 
@@ -603,7 +616,7 @@ def _value(res) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 def _register_pair(out, inp, res, exp, max_shift, max_post, fits_done,
-                   deferred):
+                   deferred, upsample=20):
     """Measure and correct one (input, output) pair against the reference.
 
     Returns (res to accumulate or None, alignment row or None). Pairs too
@@ -612,7 +625,7 @@ def _register_pair(out, inp, res, exp, max_shift, max_post, fits_done,
     """
     ys, xs = res[0], res[1]
     ref = np.asarray(out.ref[ys, xs])
-    pts = _measure_tiles(ref, _value(res))
+    pts = _measure_tiles(ref, _value(res), upsample=upsample)
     if not pts:
         row = _row(exp, inp, out, note='overlap too small to measure')
         deferred.append((out, _crop_input(out, inp, 64), row))
@@ -632,7 +645,8 @@ def _register_pair(out, inp, res, exp, max_shift, max_post, fits_done,
     if res2 is None:
         row.update(used=False, note='no overlap after correction; left out')
         return None, row
-    post = _measure_shift(np.asarray(out.ref[res2[0], res2[1]]), _value(res2))
+    post = _measure_shift(np.asarray(out.ref[res2[0], res2[1]]), _value(res2),
+                          upsample=upsample)
     if post is not None:
         row.update(dx_post=round(post[0], 3), dy_post=round(post[1], 3))
         if math.hypot(post[0], post[1]) > max_post:
@@ -692,6 +706,9 @@ def stack_exposures_reproject(
     sip_degree: int = 4,
     overwrite: bool = True,
     destripe: Optional[dict] = None,
+    oversample: int = 1,
+    pixfrac: float = 0.7,
+    box=None,
 ) -> dict:
     """Reproject + co-add `exposures` onto the first one's SCA grids.
 
@@ -715,7 +732,15 @@ def stack_exposures_reproject(
     subtracted before it is resampled (`stripe_rms` in
     stack_alignment.csv, DN/s).
 
-    Returns {'written': [paths], 'alignment': [rows], 'members': [rows]}.
+    `oversample` N > 1 also drizzles every input onto the output grid with
+    each native pixel split into N × N (`roman_drizzle`), shrinking input
+    pixels by `pixfrac`, and writes those to ``drizzle_xN/sca_NN.fits``
+    (+ drizzle_inputs.csv, phase plot) next to the native stack. `box` =
+    (x0, x1, y0, y1) in reference SCA pixels limits the drizzled grid.
+    Registration is then measured to 0.01 px instead of 0.05 px.
+
+    Returns {'written': [paths], 'alignment': [rows], 'members': [rows],
+    'drizzled': [paths]}.
     """
     import time
     from roman_fits import _write_hdulist
@@ -727,6 +752,12 @@ def stack_exposures_reproject(
     if weight not in ('ivar', 'uniform'):
         raise ValueError(f"weight must be 'ivar' or 'uniform', got {weight!r}")
     wanted = None if scas is None else {int(s) for s in scas}
+    oversample = int(oversample)
+    if oversample < 1:
+        raise ValueError(f"oversample must be >= 1, got {oversample}")
+    if not 0 < pixfrac <= 1:
+        raise ValueError(f"pixfrac must be in (0, 1], got {pixfrac}")
+    reg_up = 100 if oversample > 1 else 20
     os.makedirs(out_dir, exist_ok=True)
     ref_exp = exposures[0]
     _log(f"Reprojected stack: {len(exposures)} exposure(s) onto the SCA grids "
@@ -737,7 +768,12 @@ def stack_exposures_reproject(
 
     scratch = tempfile.mkdtemp(prefix='roman_stack_')
     outputs: dict = {}
+    drizzles: dict = {}
     members, alignment = [], []
+
+    def drizzle(out, inp, shift=None, identity=False):
+        if out.sca in drizzles:
+            drizzles[out.sca].add(inp, shift=shift, identity=identity)
     try:
         for i, exp in enumerate(exposures):
             is_ref = i == 0
@@ -762,6 +798,14 @@ def stack_exposures_reproject(
                     out = outputs[inp.sca] = _Output(inp, pad, scratch)
                     res = _resample(out, inp, identity=True)
                     _accumulate(out, res, inp.weight)
+                    if oversample > 1:
+                        from roman_drizzle import Drizzle
+                        b = None if box is None else (
+                            box[0] + pad, box[1] + pad,
+                            box[2] + pad, box[3] + pad)
+                        drizzles[inp.sca] = Drizzle(out, oversample, pixfrac,
+                                                    scratch, box=b)
+                        drizzle(out, inp, identity=True)
                     out.ref[res[0], res[1]] = _value(res)
                     alignment.append(_row(exp, inp, out, note='reference'))
                 if not outputs:
@@ -772,11 +816,19 @@ def stack_exposures_reproject(
             fits_done = []     # (out_sca, _Shift) measured in this exposure
             deferred = []      # (out, cropped input, row) too small to measure
 
+            want = None
+            if is_ref:
+                want = lambda s: s not in outputs  # noqa: E731
+            elif not pad:
+                ms = max_shift_px(exp, ref_exp)
+                if ms is not None and ms < _SAME_SCA_SHIFT_PX:
+                    # Small dither: skip opening the other SCAs' files.
+                    want = lambda s: s in outputs  # noqa: E731
             for inp in _iter_inputs(
                     exp, missions, scas=None, weight_mode=weight,
                     sip_degree=sip_degree, max_workers=max_workers,
                     destripe=destripe,
-                    want=(lambda s: s not in outputs) if is_ref else None,
+                    want=want,
                     keep=lambda dm: any(_may_overlap(o, _dm_center(dm))
                                         for o in outputs.values())):
                 for out in outputs.values():
@@ -785,6 +837,7 @@ def stack_exposures_reproject(
                     res = _resample(out, inp)
                     if res is None:
                         continue
+                    sh = None
                     if is_ref:
                         # Reference's neighbour SCAs filling the padding.
                         cur = np.asarray(out.ref[res[0], res[1]])
@@ -796,9 +849,12 @@ def stack_exposures_reproject(
                     else:
                         res, row = _register_pair(
                             out, inp, res, exp, max_shift_reg, max_post,
-                            fits_done, deferred)
+                            fits_done, deferred, upsample=reg_up)
+                        if row is not None and row['registered']:
+                            sh = fits_done[-1][1]
                     if res is not None:
                         _accumulate(out, res, inp.weight)
+                        drizzle(out, inp, shift=sh)
                     if row is not None:
                         alignment.append(row)
                         _log(_fmt_row(row, (res[0].stop - res[0].start,
@@ -829,6 +885,7 @@ def stack_exposures_reproject(
                                dy_fit=round(float(d[1]), 3))
                     row['note'] += f'; correction borrowed ({how})'
                 _accumulate(out, res, cin.weight)
+                drizzle(out, cin, shift=sh)
                 alignment.append(row)
                 _log(_fmt_row(row, res[2].shape))
             deferred.clear()
@@ -887,7 +944,12 @@ def stack_exposures_reproject(
                  f"{frac * 100:.1f}% covered, NEXP max {int(nexp.max())})")
             written.append(path)
             del sum_w, covered, sci, err, dq, nexp, hdul
+
+        drizzled = _write_drizzles(drizzles, outputs, out_dir, exposures,
+                                   ref_exp, weight, register, compress,
+                                   overwrite, ext)
     finally:
+        drizzles.clear()
         outputs.clear()
         shutil.rmtree(scratch, ignore_errors=True)
 
@@ -902,4 +964,37 @@ def stack_exposures_reproject(
     _log(f"Reprojected stack done in {time.perf_counter() - t_start:.0f} s: "
          f"{len(written)} SCA(s), {len(alignment)} input pair(s)"
          + (f", {n_out} left out (see stack_alignment.csv)" if n_out else ''))
-    return {'written': written, 'alignment': alignment, 'members': members}
+    return {'written': written, 'alignment': alignment, 'members': members,
+            'drizzled': drizzled}
+
+
+def _write_drizzles(drizzles, outputs, out_dir, exposures, ref_exp, weight,
+                    register, compress, overwrite, ext):
+    """Write the oversampled products into ``drizzle_xN/``."""
+    if not drizzles:
+        return []
+    from roman_drizzle import plot_phases, write_inputs_csv
+
+    scale = next(iter(drizzles.values())).s
+    ddir = os.path.join(out_dir, f'drizzle_x{scale}')
+    os.makedirs(ddir, exist_ok=True)
+    extra = [('NCOMBINE', len(exposures), 'Exposures in the stack'),
+             ('STKWGHT', weight, 'Stack weighting'),
+             ('STKREG', bool(register), 'Inputs registered to reference'),
+             ('STKREF', f'{ref_exp.visit_id}_{ref_exp.exposure:04d}',
+              'Reference exposure (grid + WCS)')]
+    extra += [(f'STK{j:03d}', f'{e.visit_id}_{e.exposure:04d}', '')
+              for j, e in enumerate(exposures[:999], start=1)]
+    written, rows = [], []
+    for sca in sorted(drizzles):
+        drz = drizzles[sca]
+        path = os.path.join(ddir, f'sca_{sca:02d}.{ext}')
+        info = drz.write(path, outputs[sca].header, compress=compress,
+                         overwrite=overwrite, extra=extra)
+        written.append(path)
+        rows += drz.rows
+        plot_phases(os.path.join(ddir, f'sca_{sca:02d}_phases.png'), drz.rows,
+                    scale, title=f'SCA {sca:02d}: {info["n_inputs"]} inputs, '
+                    f'{info["phase_cells"]}/{scale * scale} sub-pixel cells hit')
+    write_inputs_csv(os.path.join(ddir, 'drizzle_inputs.csv'), rows)
+    return written

@@ -2909,6 +2909,8 @@ def _stack_label(first, label, n, group_by) -> str:
 def _stack_reprojects(args, members) -> bool:
     """Whether --stack reprojects this group (see --stack-reproject)."""
     mode = getattr(args, 'stack_reproject', 'auto')
+    if getattr(args, 'stack_oversample', 1) > 1:
+        return True
     if mode == 'auto':
         from roman_stack import needs_reprojection
         return needs_reprojection(members)
@@ -3333,6 +3335,27 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
     p.add_argument('--stack-max-shift', type=float, default=50.0, metavar='PX',
                    help='Largest registration correction (px) accepted; '
                         'inputs needing more are left out. Default 50.')
+    p.add_argument('--stack-oversample', type=int, default=1, metavar='N',
+                   help='Also drizzle the stack onto a finer grid: every '
+                        'native 0.11" pixel split into N x N (2 = 0.055"/px). '
+                        'Needs exposures dithered by fractions of a pixel; '
+                        'the phase plot and drizzle_inputs.csv show which '
+                        'sub-pixel positions were sampled. Written to '
+                        'drizzle_xN/ next to the native stack (which is '
+                        'still made, so roman-phot --stack-dir works). '
+                        'Forces the reprojected stack. Default 1 (off).')
+    p.add_argument('--stack-pixfrac', type=float, default=0.7, metavar='F',
+                   help='--stack-oversample: drizzle drop size as a fraction '
+                        'of the input pixel (default 0.7). Smaller is '
+                        'sharper but noisier and leaves holes when the '
+                        'dithers miss sub-pixel positions.')
+    p.add_argument('--stack-box', type=int, nargs=4, default=None,
+                   metavar=('X0', 'X1', 'Y0', 'Y1'),
+                   help='--stack-oversample: drizzle only this box of the '
+                        'reference SCA (pixels, end-exclusive), e.g. '
+                        '1532 2556 1532 2556 for the central 1024 px. The '
+                        'whole SCA at N=2 is 8176 px square (a 1 GB FITS '
+                        'file and ~6 GB of scratch per SCA).')
     p.add_argument('--dither-radius', type=float, default=600.0,
                    metavar='ARCSEC',
                    help='--group-by dither: largest boresight offset from a '
@@ -3553,6 +3576,8 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
                     max_workers=min(args.workers, 3),
                     compress=args.compress, sip_degree=args.sip_degree,
                     destripe=destripe,
+                    oversample=args.stack_oversample,
+                    pixfrac=args.stack_pixfrac, box=args.stack_box,
                 )
                 continue
 
