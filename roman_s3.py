@@ -195,23 +195,43 @@ def mount_s3_processes(proc='/proc'):
     return found
 
 
+def _file_cache_id(mount_dir):
+    """AWS File Cache fs-id from the `.s3files-lost+found-fs-*` marker, or None."""
+    try:
+        for name in os.listdir(mount_dir):
+            m = re.match(r'\.s3files-lost\+found-(fs-[0-9a-f]+)$', name)
+            if m:
+                return m.group(1)
+    except OSError:
+        pass
+    return None
+
+
 def bucket_for_path(path, mounts, processes):
     """(bucket, key_prefix, mount dict or None) for a local path or s3:// URI."""
     if path.startswith('s3://'):
         bucket, _, key = path[5:].partition('/')
         return bucket, key, None
     m = find_mount(path, mounts)
-    if m is None or not (m[1].startswith('fuse') and 'mountpoint-s3' in m[2]):
+    if m is None:
         return None, None, None
-    mount = {'dir': m[0], 'fstype': m[1], 'source': m[2], 'options': {}}
-    for p in processes:
-        if os.path.realpath(p['directory']).rstrip('/') == m[0].rstrip('/'):
-            mount['options'] = p['options']
-            rel = os.path.relpath(os.path.realpath(path), m[0])
-            prefix = p['options'].get('--prefix') or ''
-            key = '' if rel == '.' else rel
-            return p['bucket'], prefix + key, mount
-    return None, None, mount
+    if m[1].startswith('fuse') and 'mountpoint-s3' in m[2]:
+        mount = {'dir': m[0], 'fstype': m[1], 'source': m[2], 'options': {}}
+        for p in processes:
+            if os.path.realpath(p['directory']).rstrip('/') == m[0].rstrip('/'):
+                mount['options'] = p['options']
+                rel = os.path.relpath(os.path.realpath(path), m[0])
+                prefix = p['options'].get('--prefix') or ''
+                key = '' if rel == '.' else rel
+                return p['bucket'], prefix + key, mount
+        return None, None, mount
+    if m[1].startswith('nfs') and m[2].startswith('127.0.0.1:'):
+        fs_id = _file_cache_id(m[0])
+        if fs_id:
+            mount = {'dir': m[0], 'fstype': m[1], 'source': m[2],
+                     'options': {}, 'file_cache_id': fs_id}
+            return None, None, mount
+    return None, None, None
 
 
 def bucket_region(bucket, timeout=10):
@@ -510,8 +530,11 @@ def main(argv=None):
     info = instance_info()
     print('== This machine')
     if info is None:
-        print('  not on EC2 (no instance metadata): S3 traffic goes over the internet')
-        net = {'error': 'not on EC2'}
+        print('  IMDS unreachable (169.254.169.254 blocked or disabled): '
+              'cannot auto-detect region, VPC, subnet, or route table')
+        print('  if this machine IS on EC2 (e.g. a ParallelCluster node with IMDS off), '
+              'the route and cost below are best-effort; pass --region/--bucket to pin them')
+        net = {'error': 'IMDS unreachable'}
     else:
         print(f'  EC2 {info["instance_type"]} in {info["az"]} (region {info["region"]})')
         print(f'  VPC {info["vpc_id"]}, subnet {info["subnet_id"]}, public IPv4: '
@@ -557,7 +580,19 @@ def main(argv=None):
         bucket, key, mount = bucket_for_path(path, mounts, procs)
         if args.bucket:
             bucket = args.bucket
-        if mount:
+        if mount and 'file_cache_id' in mount:
+            print(f'  {path}: AWS File Cache / S3-backed NFS gateway '
+                  f'{mount["file_cache_id"]} at {mount["dir"]} '
+                  f'(fstype {mount["fstype"]}, source {mount["source"]})')
+            print('    backing S3 bucket + region not visible from the mount; '
+                  'traffic cost depends on where that bucket lives '
+                  '(pass --bucket BUCKET to resolve, or check `aws fsx describe-file-caches`)')
+            if args.sizes:
+                _print_sizes(path)
+            if not args.bucket:
+                continue
+            endpoint = env_endpoint
+        elif mount:
             opts = mount['options']
             print(f'  {path}: Mountpoint-S3 mount {mount["dir"]}'
                   + (f', bucket {bucket}' if bucket else ', bucket unknown (use --bucket)'))
