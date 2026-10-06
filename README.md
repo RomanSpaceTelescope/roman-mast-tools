@@ -667,6 +667,9 @@ All outputs land in `{visit_id}_{exposure_num}/`:
 | `bkg_over_zodi_mosaic.png` | with `--bkg-mosaic`, unless `--no-zodi` | Measured background ÷ predicted zodi |
 | `rbt_mosaic.png` | with `--bkg-mosaic`, unless `--no-rbt` | Predicted total sky from the STScI Roman Background Tool (MJy/sr) |
 | `bkg_over_rbt_mosaic.png` | with `--bkg-mosaic`, unless `--no-rbt` | Measured background ÷ rbt predicted sky |
+| `bkg_mosaic_moransi.png`, `bkg_mosaic_full_moransi.png` | with `--bkg-mosaic`, unless `--no-moransi` | Moran's I sky background (DN/s): median of the sky pixels per superpixel, coarse and fine |
+| `bkg_moransi_over_zodi_mosaic.png`, `bkg_moransi_over_rbt_mosaic.png` | as above, when zodi / rbt ran | Moran's I sky ÷ predicted zodi / rbt |
+| `moransi_sky_mosaic.png` | with `--image-mosaic`, unless `--no-moransi` | The sky pixels the Moran's I estimate used, 4×4 binned (black = all source) |
 
 ### Predicted zodiacal light (`roman-zodi`)
 
@@ -737,6 +740,32 @@ roman-rbt --filter F158 --csv pointings.csv                            # columns
 `plot_wfi_background.py` adds a row of measured / rbt vs pitch and roll under
 the zodipy row; `plot_bkg_vs_zodi.py --model rbt` and `plot_filter_summary.py`
 show it too.
+
+### Moran's I sky background (`roman_moransi`)
+
+A second measured sky level, next to the Background2D fit, from a different
+source mask: H. Ferguson's sliding Global Moran's I
+([moransi_sourcemasking](https://github.com/hcferguson/moransi_sourcemasking),
+ported to numpy/scipy). In a 21×21 px patch of pure sky, neighbouring pixels
+are uncorrelated and Moran's I is ~0; a source makes them alike and I rises.
+The 35 % of each SCA's valid pixels with the highest I are called source
+(`--moransi-threshold PCT`, or `--moransi-i-threshold I` for a fixed I cut),
+holes are filled and small islands removed. The sky is then the plain median
+of the remaining pixels (dq ≠ 0 left out): no model, no detection threshold,
+and faint galaxy wings land in the mask.
+
+- `summary.csv` gains `bkg_moransi_mjysr`, `bkg_moransi_rms_mjysr` (MAD of the
+  sky pixels), `moransi_source_frac` (after hole filling), and the ratios
+  `bkg_moransi_over_fit` (÷ `bkg_fit_mjysr`), `bkg_moransi_over_zodi`,
+  `bkg_moransi_over_rbt` per SCA.
+- `metadata.csv` gains `bkg_moransi_exp_mjysr`, `bkg_moransi_over_zodi_exp`
+  and `bkg_moransi_over_rbt_exp` (medians over SCAs).
+- `mosaic_data.npz` stores the maps as `moransi_bkg_NN` / `moransi_full_NN`
+  (DN/s); `--remake-mosaics` redraws them.
+
+About 2 s per SCA and no extra peak memory; `--no-moransi` skips it. Moran's I
+sees structure, not brightness: smooth light larger than the patch (a
+cluster core, a big galaxy, scattered light) can pass as sky.
 
 ### Photometry parameters
 

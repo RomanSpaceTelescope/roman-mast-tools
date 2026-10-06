@@ -42,11 +42,15 @@ MEAN_COLS = ["bkg_level", "bkg_rms", "bkg_fit_median", "bkg_fit_mean",
              # total predicted sky and its parts, and measured / total.
              "rbt_mjysr", "rbt_zodi_mjysr", "rbt_ism_mjysr", "rbt_thermal_mjysr",
              "bkg_over_rbt",
+             # Moran's I sky (roman_phot._moransi_background) and its ratios.
+             "bkg_moransi_mjysr", "bkg_moransi_rms_mjysr", "moransi_source_frac",
+             "bkg_moransi_over_fit", "bkg_moransi_over_zodi", "bkg_moransi_over_rbt",
              # Exposure-level (same for every SCA in the exposure; mean is fine).
              "pitch_deg", "roll_deg", "ra_deg", "dec_deg",
              "ecl_lon_deg", "ecl_lat_deg", "gal_l_deg", "gal_b_deg",
              "zodi_exp_mjysr", "bkg_over_zodi_exp", "zodi_extrap_frac",
-             "rbt_exp_mjysr", "bkg_over_rbt_exp"]
+             "rbt_exp_mjysr", "bkg_over_rbt_exp",
+             "bkg_moransi_exp_mjysr", "bkg_moransi_over_zodi_exp", "bkg_moransi_over_rbt_exp"]
 MIN_COLS = ["snr_min"]
 MAX_COLS = ["snr_max"]
 

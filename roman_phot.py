@@ -24,6 +24,8 @@ Usage
     #   r0103900004001001007_0001/bkg_over_zodi_mosaic.png  (measured background / predicted zodi)
     #   r0103900004001001007_0001/rbt_mosaic.png       (rbt predicted sky, MJy/sr; --no-rbt skips)
     #   r0103900004001001007_0001/bkg_over_rbt_mosaic.png   (measured background / rbt prediction)
+    #   r0103900004001001007_0001/bkg_mosaic_moransi.png    (sky pixels of the Moran's I source
+    #                                                        mask, median per superpixel; --no-moransi skips)
     #   r0103900004001001007_0001/sca{NN}.csv          (with --per-sca)
 
     # Photometry tuning:
@@ -972,10 +974,11 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
     bkg_map_residual = None
     bkg_map_full_fit = None
     bkg_map_full_residual = None
+    moransi = None
     if bkg_kwargs is not None:
         superpixel_full = bkg_kwargs.get('superpixel_full')
         bkg_kwargs_filtered = {k: v for k, v in bkg_kwargs.items()
-                               if k not in ('superpixel_full', 'share_bkg')}
+                               if k not in ('superpixel_full', 'share_bkg', 'moransi')}
         # --share-bkg: reuse the photometry background (fitted on the MJy/sr
         # image; the estimator is linear, so dividing by the conversion gives
         # the DN/s model) instead of a second iterative Background2D fit.
@@ -1015,6 +1018,15 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                     )
                 except Exception as exc:
                     _record('bkg_map_fine', exc, 'full background map')
+        if bkg_kwargs.get('moransi') is not None:
+            with _stage(timer, 'bkg_moransi'):
+                try:
+                    moransi = _moransi_background(
+                        data_dn, dq, bkg_kwargs['moransi'],
+                        superpixels=(bkg_kwargs['superpixel'], superpixel_full),
+                        stamp=image_mosaic, quiet=quiet)
+                except Exception as exc:
+                    _record('bkg_moransi', exc, "Moran's I background")
         if (_bkg_only or phot_failed) and bkg_map_fit is not None:
             finite = bkg_map_fit[np.isfinite(bkg_map_fit)]
             diag['bkg_level'] = float(np.median(finite)) if len(finite) > 0 else float('nan')
@@ -1043,6 +1055,8 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
         'bkg_map_residual': bkg_map_residual,
         'bkg_map_full_fit': bkg_map_full_fit,
         'bkg_map_full_residual': bkg_map_full_residual,
+        # Moran's I background (_moransi_background), DN/s; None when off.
+        'moransi': moransi,
         'thumb': thumb,
         'stamp': stamp,
         'full_image': full_image,
@@ -1470,6 +1484,40 @@ def background_map_one_sca(data, dq, *, superpixel=512, mask_sigma=1.5,
     return binned_fit, binned_residual
 
 
+def _moransi_background(data, dq, params, *, superpixels, stamp=False, quiet=False):
+    """Sky background from the Moran's I source mask (roman_moransi) on one
+    SCA's DN/s image, dq != 0 left out as in background_map_one_sca.
+
+    Unlike the Background2D fit it is not a model: the median of the pixels
+    the mask calls sky, for the SCA ('level') and per superpixel ('map' at
+    the coarse size, 'map_full' at the fine one). 'stamp' is the sky-only
+    image binned 4x4 (NaN where the whole block is source) for the
+    focal-plane view of what was used.
+    """
+    import roman_moransi
+    sp, sp_full = superpixels
+    res = roman_moransi.sky_background(data, dq, superpixels=(sp, sp_full),
+                                       bin_fn=bin_to_superpixels, **params)
+    mask = res.pop('mask')
+    maps = res.pop('maps')
+    res['map'] = maps.get(sp)
+    res['map_full'] = maps.get(sp_full)
+    res['stamp'] = None
+    if stamp:
+        sky = np.where(mask | (dq != 0 if dq is not None else False), np.nan,
+                       data).astype(np.float32)
+        ny, nx = (s // 4 * 4 for s in sky.shape)
+        with warnings.catch_warnings(), np.errstate(all='ignore'):
+            warnings.simplefilter('ignore', RuntimeWarning)
+            res['stamp'] = np.nanmean(sky[:ny, :nx].reshape(ny // 4, 4, nx // 4, 4),
+                                      axis=(1, 3)).astype(np.float32)
+    if not quiet:
+        print(f"[roman_phot] Moran's I background: {res['level']:.4g} DN/s  "
+              f"rms={res['rms']:.3g}  source mask={100 * res['source_frac']:.1f}%",
+              file=sys.stderr)
+    return res
+
+
 def _superpixel_sky(results, superpixel):
     """RA/Dec (deg) of every background-map superpixel centre, per SCA with a
     WCS: (ras, decs, results-with-WCS), so predictions line up cell-for-cell
@@ -1603,12 +1651,49 @@ def _rbt_summary(results, info):
             'rbt_model': info['model'], 'rbt_day': info['day']}
 
 
+def _moransi_columns(r):
+    """Per-SCA Moran's I background columns (MJy/sr, ratios to the
+    Background2D fit and to the zodipy / rbt predictions); NaN when off."""
+    nan = float('nan')
+    m = r.get('moransi') or {}
+    conv = _sky_photmjsr(r) if m else None
+    level = m.get('level', nan) * conv if conv else nan
+    rms = m.get('rms', nan) * conv if conv else nan
+
+    def ratio(key):
+        v = r.get(key, nan)
+        return level / v if v and v == v else nan
+
+    return {'bkg_moransi_mjysr': level, 'bkg_moransi_rms_mjysr': rms,
+            'moransi_source_frac': m.get('source_frac', nan),
+            'bkg_moransi_over_fit': ratio('bkg_fit_mjysr'),
+            'bkg_moransi_over_zodi': ratio('zodi_mjysr'),
+            'bkg_moransi_over_rbt': ratio('rbt_mjysr')}
+
+
+def _moransi_summary(results):
+    """Exposure-level Moran's I columns for the metadata CSV (medians over SCAs)."""
+    for r in results:
+        if r.get('moransi'):
+            _set_bkg_fit_mjysr(r)   # for bkg_moransi_over_fit when zodi/rbt are off
+    cols = [_moransi_columns(r) for r in results]
+
+    def med(key):
+        v = np.array([c[key] for c in cols], float)
+        return float(np.nanmedian(v)) if np.isfinite(v).any() else None
+
+    return {'bkg_moransi_exp_mjysr': med('bkg_moransi_mjysr'),
+            'bkg_moransi_over_zodi_exp': med('bkg_moransi_over_zodi'),
+            'bkg_moransi_over_rbt_exp': med('bkg_moransi_over_rbt')}
+
+
 def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
                                  pitch=None, roll=None, exp_label=None, zodi=None,
-                                 rbt=None, quiet=False):
+                                 rbt=None, moransi=None, quiet=False):
     """Write a small per-exposure metadata CSV: RA/DEC, ecliptic, galactic, time,
-    pitch, roll and the focal-plane zodi and rbt predictions (`zodi`, `rbt`,
-    see _zodi_summary / _rbt_summary)."""
+    pitch, roll, the focal-plane zodi and rbt predictions (`zodi`, `rbt`,
+    see _zodi_summary / _rbt_summary) and the Moran's I sky (`moransi`,
+    _moransi_summary)."""
     import csv
     row = {'exp_label': exp_label,
            'exp_start': str(exp_start).split('.')[0] if exp_start is not None else '',
@@ -1621,9 +1706,12 @@ def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
            'zodi_model': None, 'zodi_extrap_frac': None,
            'rbt_exp_mjysr': None, 'rbt_zodi_exp_mjysr': None, 'rbt_ism_exp_mjysr': None,
            'rbt_thermal_exp_mjysr': None, 'bkg_over_rbt_exp': None, 'rbt_model': None,
-           'rbt_day': None}
+           'rbt_day': None,
+           'bkg_moransi_exp_mjysr': None, 'bkg_moransi_over_zodi_exp': None,
+           'bkg_moransi_over_rbt_exp': None}
     row.update(zodi or {})
     row.update(rbt or {})
+    row.update(moransi or {})
     if ra is not None and dec is not None:
         try:
             from astropy.coordinates import SkyCoord
@@ -3343,6 +3431,10 @@ def build_summary(results, sca_maps_full_fit=None):
                 'rbt_mjysr':   (_t := r.get('rbt_mjysr', float('nan'))),
                 **{f'rbt_{k}_mjysr': r.get(f'rbt_{k}_mjysr', float('nan')) for k in _RBT_PARTS},
                 'bkg_over_rbt': _m / _t if _t and _t == _t else float('nan'),
+                # Sky level from the Moran's I source mask (roman_moransi):
+                # median of the sky pixels, no model; ratios to the fit above
+                # and to the zodipy / rbt predictions.
+                **_moransi_columns(r),
                 'n_sources':   n_sources,
                 'n_point':     n_point,
                 'n_extended':  n_ext,
@@ -3421,10 +3513,16 @@ def build_summary(results, sca_maps_full_fit=None):
 # ---------------------------------------------------------------------------
 
 def save_mosaic_data(sca_maps_fit, sca_maps_residual, sca_maps_full_fit, sca_maps_full_residual,
-                     out_path, quiet=False, zodi_maps=None, rbt_maps=None):
-    """Save background maps (and predicted zodi / rbt maps, MJy/sr) to a compressed .npz file."""
+                     out_path, quiet=False, zodi_maps=None, rbt_maps=None,
+                     moransi_maps=None, moransi_full_maps=None):
+    """Save background maps (and predicted zodi / rbt maps, MJy/sr, and the
+    Moran's I sky maps, DN/s) to a compressed .npz file."""
     arrays = {f'zodi_{sca_num:02d}': arr for sca_num, arr in (zodi_maps or {}).items()}
     arrays.update({f'rbt_{sca_num:02d}': arr for sca_num, arr in (rbt_maps or {}).items()})
+    # 'moransi_' prefix: load_mosaic_data reads any other 'bkg_*' key as a fit map.
+    for prefix, maps in (('moransi_bkg', moransi_maps), ('moransi_full', moransi_full_maps)):
+        arrays.update({f'{prefix}_{sca_num:02d}': arr
+                       for sca_num, arr in (maps or {}).items() if arr is not None})
     for sca_num, arr in sca_maps_fit.items():
         if arr is not None:
             arrays[f'bkg_fit_{sca_num:02d}'] = arr
@@ -3481,6 +3579,18 @@ def load_mosaic_data(path):
 # ---------------------------------------------------------------------------
 # Histogram generation
 # ---------------------------------------------------------------------------
+
+def load_moransi_maps(path):
+    """Moran's I sky maps (DN/s) saved by save_mosaic_data: (coarse, fine),
+    each SCA number -> 2D array (empty dicts for files written before them)."""
+    data = np.load(path)
+    out = ({}, {})
+    for key in data.files:
+        for i, prefix in enumerate(('moransi_bkg_', 'moransi_full_')):
+            if key.startswith(prefix):
+                out[i][int(key[len(prefix):])] = data[key]
+    return out
+
 
 def reject_outliers(data, method='iqr', iqr_mult=1.5, clip_lo=True, clip_hi=True):
     """Reject outliers using IQR or sigma clipping."""
@@ -3826,6 +3936,14 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                   + (f'; measured background / rbt = {ratio:.3g}' if ratio is not None else ''),
                   file=sys.stderr)
 
+        moransi_meta = _moransi_summary(results)
+        if moransi_meta['bkg_moransi_exp_mjysr'] is not None and not args.quiet:
+            rz, rr = (moransi_meta[k] for k in ('bkg_moransi_over_zodi_exp',
+                                                'bkg_moransi_over_rbt_exp'))
+            print(f"[roman_phot] Moran's I sky: {moransi_meta['bkg_moransi_exp_mjysr']:.4g} MJy/sr"
+                  + (f'; / zodi = {rz:.3g}' if rz is not None else '')
+                  + (f'; / rbt = {rr:.3g}' if rr is not None else ''), file=sys.stderr)
+
         summary = build_summary(results)
         if len(summary) > 0:
             summary.write(p(f'{exp_label}_summary.csv'), format='ascii.csv', overwrite=True)
@@ -3836,7 +3954,8 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
         _write_exposure_metadata_csv(
             p(f'{exp_label}_metadata.csv'),
             ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll,
-            exp_label=exp_label, zodi=zodi_meta, rbt=rbt_meta, quiet=args.quiet,
+            exp_label=exp_label, zodi=zodi_meta, rbt=rbt_meta, moransi=moransi_meta,
+            quiet=args.quiet,
         )
 
     # Per-SCA source overlay PNGs (always written when image_mosaic is enabled)
@@ -3966,11 +4085,14 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
         sca_maps_residual = {r['sca']: r['bkg_map_residual']      for r in results}
         sca_maps_full_fit      = {r['sca']: r['bkg_map_full_fit']      for r in results}
         sca_maps_full_residual = {r['sca']: r['bkg_map_full_residual']  for r in results}
+        moransi_maps = {r['sca']: (r.get('moransi') or {}).get('map') for r in results}
+        moransi_full_maps = {r['sca']: (r.get('moransi') or {}).get('map_full') for r in results}
         with _stage(timer, 'save_npz'):
             save_mosaic_data(sca_maps_fit, sca_maps_residual,
                              sca_maps_full_fit, sca_maps_full_residual,
                              p(f'{exp_label}_mosaic_data.npz'), quiet=args.quiet,
-                             zodi_maps=zodi_maps, rbt_maps=rbt_maps)
+                             zodi_maps=zodi_maps, rbt_maps=rbt_maps,
+                             moransi_maps=moransi_maps, moransi_full_maps=moransi_full_maps)
         # A corner note quoting the prediction in both units, so the DN/s
         # background mosaics can be read against it directly.
         zodi_note = None
@@ -4007,6 +4129,15 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
             ('bkg_stamp_residual', sca_maps_residual, args.bkg_superpixel, None,
              'background residual', 75),
         ]
+        if any(v is not None for v in moransi_maps.values()):
+            # Moran's I sky (roman_moransi): median of the pixels its source
+            # mask calls sky, per superpixel; no model.
+            bkg_specs += [
+                ('bkg_mosaic_moransi', moransi_maps, args.bkg_superpixel, 'percentile',
+                 "Moran's I sky background", None),
+                ('bkg_mosaic_full_moransi', moransi_full_maps, args.bkg_superpixel_full,
+                 'percentile', "Moran's I sky background (fine)", None),
+            ]
         for suffix, maps, sp, stretch, what, dpi in bkg_specs:
             kw = dict(superpixel=sp, title=f'{exp_title} — {what}', unit='DN/s', **meta_kwargs)
             if stretch:
@@ -4063,6 +4194,25 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                                           cbar_label='Measured background / rbt predicted sky',
                                           note=zodi_note, **meta_kwargs)))
 
+        # Moran's I sky / predicted zodi and rbt, on the same superpixels.
+        for model, pred_maps, what in (('zodi', zodi_maps, 'predicted zodi'),
+                                       ('rbt', rbt_maps, 'rbt prediction')):
+            ratio_maps = {}
+            for r in results:
+                t, b, conv = pred_maps.get(r['sca']), moransi_maps.get(r['sca']), _sky_photmjsr(r)
+                if t is not None and b is not None and conv and np.isfinite(b).any():
+                    ratio_maps[r['sca']] = b * conv / t
+            if not ratio_maps:
+                continue
+            kind = f'bkg_moransi_over_{model}_mosaic'
+            zodi_views += (kind,)
+            render_tasks.append((kind, make_bkg_mosaic_png,
+                                 (ratio_maps, p(f'{exp_label}_{kind}.png')),
+                                 dict(superpixel=args.bkg_superpixel, stretch_mode='percentile',
+                                      title=f"{exp_title} — Moran's I sky / {what}",
+                                      cbar_label=f"Moran's I sky / {what}",
+                                      note=zodi_note, **meta_kwargs)))
+
         if tables:
             # Prefer the point catalog (has x/y cols) for the dot mosaic; fall
             # back to combined. Handed over in memory instead of re-reading CSV.
@@ -4080,6 +4230,14 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
         render_tasks.append(('stamp_mosaic', make_image_mosaic_png,
                              (sca_stamps, p(f'{exp_label}_stamp_mosaic.png')),
                              dict(title=exp_title, unit=unit, dpi=75, **meta_kwargs)))
+        # What the Moran's I background used: sky pixels only, 4x4 binned,
+        # black where the whole block is masked as source.
+        sky_stamps = {r['sca']: (r.get('moransi') or {}).get('stamp') for r in results}
+        if any(v is not None for v in sky_stamps.values()):
+            render_tasks.append(('moransi_sky_mosaic', make_image_mosaic_png,
+                                 (sky_stamps, p(f'{exp_label}_moransi_sky_mosaic.png')),
+                                 dict(title=f"{exp_title} — Moran's I sky pixels (4x4 binned)",
+                                      unit='DN/s', **meta_kwargs)))
 
     if not args.no_hist and tables:
         # Point catalog uses flux_corrected/snr columns; fall back gracefully
@@ -4146,7 +4304,8 @@ def _link_program_views(args, exp_label, program_dir, zodi_views=()):
         # background/postage-stamp/*/     -> ../../..       (3)
         # background/full_{fit,residual}/ -> ../..          (2)
         bkg_specs = [
-            (os.path.join('coarse'),                           'bkg_mosaic', ('fit', 'residual'),    2),
+            (os.path.join('coarse'),                           'bkg_mosaic',
+             ('fit', 'residual') + (('moransi',) if getattr(args, 'moransi', True) else ()), 2),
             (os.path.join('postage-stamp', 'stamp_fit'),       'bkg_stamp',  ('fit',),               3),
             (os.path.join('postage-stamp', 'stamp_residual'),  'bkg_stamp',  ('residual',),           3),
             (os.path.join('full_fit'),                         'bkg_mosaic', ('full_fit',),           2),
@@ -4380,6 +4539,19 @@ def build_parser():
                     help='Source detection threshold for masking, in σ (default: 1.5)')
     ap.add_argument('--bkg-dilate', type=int, default=20, metavar='N',
                     help='Source mask dilation radius in pixels (default: 20)')
+    ap.add_argument('--no-moransi', dest='moransi', action='store_false',
+                    help="Skip the Moran's I background (roman_moransi): sky level from "
+                         "the pixels a Moran's I source mask calls sky "
+                         '(bkg_mosaic_moransi*.png, bkg_moransi_* CSV columns, ~3 s per SCA)')
+    ap.add_argument('--moransi-threshold', type=float, default=35.0, metavar='PCT',
+                    help="Moran's I mask: percent of each SCA's valid pixels, highest I "
+                         'first, flagged as sources before hole filling and opening '
+                         '(default: 35)')
+    ap.add_argument('--moransi-i-threshold', type=float, default=None, metavar='I',
+                    help="Moran's I mask: flag pixels with I above this value instead of a "
+                         'fixed percentage (0.3-0.5 is the usual range)')
+    ap.add_argument('--moransi-patch', type=int, default=20, metavar='PX',
+                    help="Moran's I patch full width in pixels (default: 20)")
 
     # Gaia overlay
     ap.add_argument('--gaia', action='store_true',
@@ -4562,7 +4734,18 @@ def bkg_kwargs_from_args(args):
         bkg_poly_degree=args.bkg_poly,
         bkg_method=args.bkg_method,
         share_bkg=args.share_bkg,
+        moransi=_moransi_params(args),
     )
+
+
+def _moransi_params(args):
+    """roman_moransi.source_mask parameters from the CLI, None = off."""
+    if not getattr(args, 'moransi', True):
+        return None
+    i_cut = getattr(args, 'moransi_i_threshold', None)
+    return dict(patch_size=getattr(args, 'moransi_patch', 20),
+                threshold_type='percentage' if i_cut is None else 'I value',
+                threshold_value=getattr(args, 'moransi_threshold', 35.0) if i_cut is None else i_cut)
 
 
 def _host_info(n_workers):
@@ -4923,6 +5106,16 @@ def _remake_mosaics(args):
             superpixel=args.bkg_superpixel_full,
             title=f'WFI {exp_label} — background residual (fine)',
         )
+    for maps, suffix, sp, what in zip(load_moransi_maps(args.remake_mosaics),
+                                      ('moransi', 'full_moransi'),
+                                      (args.bkg_superpixel, args.bkg_superpixel_full),
+                                      ("Moran's I sky background",
+                                       "Moran's I sky background (fine)")):
+        if maps:
+            make_bkg_mosaic_png(
+                maps, os.path.join(out_dir, f'{exp_label}_bkg_mosaic_{suffix}.png'),
+                superpixel=sp, stretch_mode='percentile', title=f'WFI {exp_label} — {what}',
+            )
     sources_csv = os.path.join(out_dir, f'{exp_label}_sources.csv')
     if os.path.exists(sources_csv):
         make_source_dot_mosaic_png(
