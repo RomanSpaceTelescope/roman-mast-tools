@@ -12,11 +12,24 @@ Programs are told apart by color and marker together (8 colors x 9 markers =
 72 distinct symbols); marker area grows with the number of exposures in the
 field.
 
-Positions come from the exposure's source tables (`*_point_sources.csv`, else
-`*_sources.csv` / `*_extended_sources.csv`): field centre = median source
-position, range = min/max over the sources. Without a source table (or with
-`--positions v1`), the V1 pointing in `*_metadata.csv` is used instead; V1 is the
-telescope axis, about 0.6 deg from the WFI field centre, and gives no range.
+Positions come from the exposure's detected sources: field centre = median
+source position, range = min/max over the sources. roman-phot writes that
+footprint into `*_metadata.csv` (`src_*` columns), so normally only that one
+small file is read per exposure. Older outputs without those columns fall back
+to the source tables (`*_point_sources.csv`, else `*_sources.csv` /
+`*_extended_sources.csv`), which can be tens of MB per exposure in crowded
+fields; what they give is cached in the output folder
+(`{name}_positions_cache.csv`) so the next run reads only metadata again.
+Without sources (or with `--positions v1`), the V1 pointing in `*_metadata.csv`
+is used instead; V1 is the telescope axis, about 0.6 deg from the WFI field
+centre, and gives no range.
+
+Pitch and roll come from `*_metadata.csv` (`pitch_deg`, `roll_deg`, written by
+roman-phot when roman_opup_tools is installed). When they are missing but the
+V1 pointing, `pa_v3_deg` and the start time are there, they are computed here
+with the same definitions (pitch = Sun angle - 90 deg, roll = PA_V3 minus the
+PA that puts the Sun in the V1-V3 plane), using astropy's geocentric Sun, which
+is 0.1-0.3 deg from the Sun seen from Roman at L2 (JPL, Sep-Oct 2026).
 
 Outputs (default `{root}/analysis/sky/`):
 
@@ -27,7 +40,10 @@ Outputs (default `{root}/analysis/sky/`):
                             frame and projection, zoom, hover a field for its
                             details, click legend entries to hide programs,
                             overlay your own CSV of RA/Dec positions
-    sky_exposures.csv       one row per exposure: centre, RA/Dec range, filter
+    sky_pitch_roll.png      every exposure on a pitch/roll map, with Roman's
+                            limits (|pitch| <= 36 deg, |roll| <= 15 deg)
+    sky_exposures.csv       one row per exposure: centre, RA/Dec range, filter,
+                            pitch, roll
     sky_fields.csv          one row per binned field
     sky_programs.csv        one row per program
 
@@ -36,7 +52,8 @@ Usage
     roman-sky /data/phot                         # every program folder
     roman-sky /data/phot --programs 1043,1062    # a few programs
     roman-sky /data/phot --bin-deg 5 --out-dir sky
-    roman-sky /data/phot --positions v1          # skip the source tables (faster)
+    roman-sky /data/phot --positions v1          # V1 pointing only, no footprints
+    roman-sky /data/phot --workers 32            # more parallel reads (S3 mounts)
 """
 
 import argparse
@@ -46,6 +63,7 @@ import json
 import os
 import re
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -54,6 +72,10 @@ import roman_cmdlog
 FRAMES = ('equatorial', 'galactic', 'ecliptic')
 CVZ_ECL_LAT = 54.0         # deg; Roman continuous viewing zones are |beta| > 54
 GAL_BAND = 10.0            # deg; dotted lines at |b| = 10 around the plane
+# Roman attitude limits, as roman_opup_tools' RomanPointing (pitch_limits) and
+# its field-of-regard map: |pitch| <= 36 deg (Sun angle 54-126), |roll| <= 15 deg.
+PITCH_LIMIT = 36.0
+ROLL_LIMIT = 15.0
 
 # Filter order (blue to red), as in roman_catalog_plots.
 PIVOT_UM = {'f062': 0.620, 'f087': 0.869, 'f106': 1.060, 'f129': 1.293, 'f146': 1.464,
@@ -82,6 +104,14 @@ PLOTLY_JS = 'https://cdn.plot.ly/plotly-2.35.2.min.js'
 
 _LABEL_RE = re.compile(r'^(?P<visit_id>\d{19})_(?P<exposure>\d+)_(?P<filter>[a-z0-9]+)$', re.I)
 _SOURCE_TABLES = ('point_sources', 'sources', 'extended_sources')
+# Exposure-record key -> the `{label}_metadata.csv` column roman-phot writes it
+# to (see source_footprint), so this tool never has to open the source tables.
+FOOTPRINT_COLUMNS = {'ra': 'src_ra_deg', 'dec': 'src_dec_deg',
+                     'ra_min': 'src_ra_min_deg', 'ra_max': 'src_ra_max_deg',
+                     'dec_min': 'src_dec_min_deg', 'dec_max': 'src_dec_max_deg',
+                     'radius_deg': 'src_radius_deg', 'n_sources': 'src_n',
+                     'pos_from': 'src_table'}
+_FOOTPRINT_KEYS = tuple(FOOTPRINT_COLUMNS)
 
 
 def _log(msg):
@@ -192,7 +222,12 @@ def _prog_key(name):
 
 
 def find_programs(root, programs=None):
-    """Program folders under `root` (folders holding exposure output)."""
+    """Candidate program folders under `root`: [(program, path, label dirs)].
+
+    Only folder listings, no per-exposure file checks: whether a label folder
+    really holds an exposure is decided when it is read (see scan), so each
+    exposure costs one listing plus one small CSV.
+    """
     want = None
     if programs:
         want = {p.strip().lstrip('0') or '0' for p in programs.split(',') if p.strip()}
@@ -203,9 +238,25 @@ def find_programs(root, programs=None):
             continue
         if want is not None and (d.lstrip('0') or '0') not in want:
             continue
-        if find_exposure_dirs(path):
-            out.append((d, path))
+        labels = _label_dirs(path)
+        if labels:
+            out.append((d, path, labels))
     return out
+
+
+def _subdirs(parent):
+    try:
+        with os.scandir(parent) as it:
+            return sorted((e.name, e.path) for e in it
+                          if e.is_dir(follow_symlinks=False) and not e.name.startswith('.'))
+    except OSError:
+        return []
+
+
+def _label_dirs(program_dir):
+    """Folders that may hold one exposure: `exposures/{label}/`, else (older
+    layout) `{label}/` directly under the program."""
+    return _subdirs(os.path.join(program_dir, 'exposures')) or _subdirs(program_dir)
 
 
 def find_exposure_dirs(program_dir):
@@ -214,18 +265,23 @@ def find_exposure_dirs(program_dir):
     or a source table."""
     out = []
     for parent in (os.path.join(program_dir, 'exposures'), program_dir):
-        if not os.path.isdir(parent):
-            continue
-        for label in sorted(os.listdir(parent)):
-            d = os.path.join(parent, label)
-            if not os.path.isdir(d) or os.path.islink(d):
-                continue
-            if any(os.path.exists(os.path.join(d, f'{label}_{k}.csv'))
-                   for k in ('metadata',) + _SOURCE_TABLES):
+        for label, d in _subdirs(parent):
+            if _is_exposure(label, _listdir(d)):
                 out.append((label, d))
         if out:
             break
     return out
+
+
+def _listdir(d):
+    try:
+        return set(os.listdir(d))
+    except OSError:
+        return set()
+
+
+def _is_exposure(label, files):
+    return any(f'{label}_{k}.csv' in files for k in ('metadata',) + _SOURCE_TABLES)
 
 
 def _read_csv_row(path):
@@ -241,11 +297,39 @@ def _float(x):
     return v
 
 
-def _source_positions(exp_dir, label):
+def source_footprint(ra, dec, kind):
+    """Exposure footprint from its sources: median centre, RA/Dec min/max (safe
+    across RA 0), largest distance from the centre, count and table name."""
+    c = lonlat_extent(ra, dec)
+    return {'ra': c[0], 'dec': c[1], 'ra_min': c[2], 'ra_max': c[3], 'dec_min': c[4],
+            'dec_max': c[5], 'radius_deg': float(ang_sep(c[0], c[1], ra, dec).max()),
+            'n_sources': len(ra), 'pos_from': kind}
+
+
+def footprint_metadata(tables):
+    """`src_*` metadata-CSV columns from the first (kind, table) pair with finite
+    `ra`/`dec` (roman-phot passes its point, combined and extended catalogs in
+    the order this tool reads the CSVs). Empty values when none has any, so the
+    columns are always there and say "no sources" rather than "old output"."""
+    for kind, t in tables:
+        if t is None or len(t) == 0 or 'ra' not in t.colnames or 'dec' not in t.colnames:
+            continue
+        ra = np.ma.filled(np.ma.asarray(t['ra'], float), np.nan)
+        dec = np.ma.filled(np.ma.asarray(t['dec'], float), np.nan)
+        ok = np.isfinite(ra) & np.isfinite(dec)
+        if ok.any():
+            fp = source_footprint(ra[ok], dec[ok], kind)
+            return {col: fp[k] for k, col in FOOTPRINT_COLUMNS.items()}
+    return {col: None for col in FOOTPRINT_COLUMNS.values()}
+
+
+def _source_positions(exp_dir, label, files=None):
     """(ra, dec) arrays from the first source table that has them, plus its name."""
     from astropy.table import Table
     for kind in _SOURCE_TABLES:
         path = os.path.join(exp_dir, f'{label}_{kind}.csv')
+        if files is not None and os.path.basename(path) not in files:
+            continue
         if not os.path.exists(path) or os.path.getsize(path) == 0:
             continue
         with open(path, newline='') as f:
@@ -266,12 +350,48 @@ def _source_positions(exp_dir, label):
     return None, None, None
 
 
-def read_exposure(program, label, exp_dir, positions='sources'):
-    """One exposure's record: identity, time, centre and RA/Dec range."""
+def _tables_stamp(exp_dir, label, files):
+    """(size, mtime_ns) of every source table present: the cache key."""
+    out = []
+    for kind in _SOURCE_TABLES:
+        name = f'{label}_{kind}.csv'
+        if name in files:
+            try:
+                st = os.stat(os.path.join(exp_dir, name))
+            except OSError:
+                continue
+            out.append(f'{kind}:{st.st_size}:{st.st_mtime_ns}')
+    return ' '.join(out)
+
+
+def _footprint_from_tables(exp_dir, label, files, cache):
+    """Footprint from the source tables (outputs older than the `src_*` metadata
+    columns), through `cache` = {exp_dir: (stamp, footprint or None)}."""
+    stamp = _tables_stamp(exp_dir, label, files)
+    if not stamp:
+        return None
+    if cache is not None:
+        hit = cache.get(exp_dir)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+    ra, dec, kind = _source_positions(exp_dir, label, files)
+    fp = source_footprint(ra, dec, kind) if ra is not None else None
+    if cache is not None:
+        cache[exp_dir] = (stamp, fp)
+    return fp
+
+
+def read_exposure(program, label, exp_dir, positions='sources', files=None, cache=None):
+    """One exposure's record: identity, time, centre and RA/Dec range, pitch/roll.
+
+    `files` = the folder's file names (listed once by the caller); `cache` =
+    source-table footprints from earlier runs (see _footprint_from_tables).
+    """
+    if files is None:
+        files = _listdir(exp_dir)
     meta = {}
-    mpath = os.path.join(exp_dir, f'{label}_metadata.csv')
-    if os.path.exists(mpath):
-        meta = _read_csv_row(mpath)
+    if f'{label}_metadata.csv' in files:
+        meta = _read_csv_row(os.path.join(exp_dir, f'{label}_metadata.csv'))
     m = _LABEL_RE.match(label)
     rec = {'program': program, 'exp_label': label, 'visit_id': '', 'exposure': '',
            'pass': '', 'observation': '', 'filter': '',
@@ -283,16 +403,26 @@ def read_exposure(program, label, exp_dir, positions='sources'):
     else:
         rec['filter'] = label.rsplit('_', 1)[-1].upper()
     ra_v1, dec_v1 = _float(meta.get('ra_deg')), _float(meta.get('dec_deg'))
-    rec.update(ra_v1=ra_v1, dec_v1=dec_v1)
+    pitch, roll = _float(meta.get('pitch_deg')), _float(meta.get('roll_deg'))
+    rec.update(ra_v1=ra_v1, dec_v1=dec_v1, pa_v3=_float(meta.get('pa_v3_deg')),
+               pitch_deg=pitch, roll_deg=roll,
+               pitch_roll_from='metadata' if np.isfinite(pitch) and np.isfinite(roll) else '')
 
-    ra = dec = None
+    fp = None
+    rec['fp_source'] = ''
     if positions == 'sources':
-        ra, dec, kind = _source_positions(exp_dir, label)
-    if ra is not None:
-        c = lonlat_extent(ra, dec)
-        rec.update(ra=c[0], dec=c[1], ra_min=c[2], ra_max=c[3], dec_min=c[4], dec_max=c[5],
-                   radius_deg=float(ang_sep(c[0], c[1], ra, dec).max()),
-                   n_sources=len(ra), pos_from=kind)
+        if FOOTPRINT_COLUMNS['ra'] in meta:
+            rec['fp_source'] = 'metadata'
+            # roman-phot wrote the footprint (blank = no sources): trust it.
+            if meta.get(FOOTPRINT_COLUMNS['pos_from']):
+                fp = {k: _float(meta.get(col)) for k, col in FOOTPRINT_COLUMNS.items()}
+                fp['n_sources'] = int(fp['n_sources']) if np.isfinite(fp['n_sources']) else 0
+                fp['pos_from'] = meta[FOOTPRINT_COLUMNS['pos_from']]
+        else:
+            fp = _footprint_from_tables(exp_dir, label, files, cache)
+            rec['fp_source'] = 'tables' if fp is not None else ''
+    if fp is not None:
+        rec.update(fp)
     elif np.isfinite(ra_v1) and np.isfinite(dec_v1):
         rec.update(ra=ra_v1 % 360.0, dec=dec_v1, ra_min=np.nan, ra_max=np.nan,
                    dec_min=np.nan, dec_max=np.nan, radius_deg=np.nan, n_sources=0,
@@ -302,19 +432,60 @@ def read_exposure(program, label, exp_dir, positions='sources'):
     return rec
 
 
-def scan(root, programs=None, positions='sources'):
-    """Every exposure record under `root`, program by program."""
+def _probe(program, label, d, positions, cache):
+    """(record or None, is an exposure folder) for one candidate folder."""
+    files = _listdir(d)
+    if not _is_exposure(label, files):
+        return None, False
+    return read_exposure(program, label, d, positions, files=files, cache=cache), True
+
+
+def load_cache(path):
+    """{exp_dir: (stamp, footprint or None)} from a previous run's cache CSV."""
+    cache = {}
+    if not path or not os.path.exists(path):
+        return cache
+    with open(path, newline='') as f:
+        for row in csv.DictReader(f):
+            fp = None
+            if row.get('pos_from'):
+                fp = {k: _float(row.get(k)) for k in _FOOTPRINT_KEYS}
+                fp['n_sources'] = int(fp['n_sources'])
+                fp['pos_from'] = row['pos_from']
+            cache[row['exp_dir']] = (row['stamp'], fp)
+    return cache
+
+
+def save_cache(cache, path):
+    rows = [{'exp_dir': d, 'stamp': stamp, **(fp or {})}
+            for d, (stamp, fp) in sorted(cache.items())]
+    if rows:
+        write_csv(rows, path, ['exp_dir', 'stamp', *_FOOTPRINT_KEYS], quiet=True)
+
+
+def scan(root, programs=None, positions='sources', workers=8, cache=None):
+    """Every exposure record under `root`, program by program.
+
+    Exposure folders are read by `workers` threads: on a network or S3 mount
+    each one is a listing plus a small GET, and those wait on latency, not CPU.
+    """
     rows, skipped = [], 0
     progs = find_programs(root, programs)
-    for prog, pdir in progs:
-        n0 = len(rows)
-        for label, d in find_exposure_dirs(pdir):
-            rec = read_exposure(prog, label, d, positions)
-            if rec is None:
-                skipped += 1
-                continue
-            rows.append(rec)
-        _log(f'{prog}: {len(rows) - n0} exposures')
+    jobs = [(prog, label, d) for prog, _, labels in progs for label, d in labels]
+    with ThreadPoolExecutor(max(1, workers)) as ex:
+        results = list(ex.map(lambda j: _probe(*j, positions, cache), jobs))
+    counts = {}
+    for (prog, _, _), (rec, is_exp) in zip(jobs, results):
+        if not is_exp:
+            continue
+        counts[prog] = counts.get(prog, 0) + (rec is not None)
+        if rec is None:
+            skipped += 1
+            continue
+        rows.append(rec)
+    for prog, _, _ in progs:
+        if prog in counts:
+            _log(f'{prog}: {counts[prog]} exposures')
     if skipped:
         _log(f'{skipped} exposure folder(s) without a position (no sources, no V1) skipped')
     if rows:
@@ -322,7 +493,48 @@ def scan(root, programs=None, positions='sources'):
         for i, r in enumerate(rows):
             r['gal_l'], r['gal_b'] = fr['galactic'][0][i], fr['galactic'][1][i]
             r['ecl_lon'], r['ecl_lat'] = fr['ecliptic'][0][i], fr['ecliptic'][1][i]
+        fill_pitch_roll(rows)
     return rows
+
+
+def sun_pitch_roll(ra_v1, dec_v1, pa_v3, times):
+    """(pitch, roll) in deg from the V1 pointing, PA_V3 and UTC start times.
+
+    Same definitions as roman_mast.compute_pitch_roll (roman_opup_tools):
+    pitch = Sun angle - 90 (negative = towards the Sun), roll = -(PA_V3 - PA_nom)
+    wrapped to +-180, where PA_nom is the position angle of the Sun seen from V1
+    (V3 in the V1-Sun plane, on the Sun side). The Sun is astropy's geocentric
+    one, 0.1-0.3 deg from the Sun seen from Roman (JPL, Sep-Oct 2026).
+    """
+    from astropy.coordinates import SkyCoord, get_sun
+    from astropy.time import Time
+    import astropy.units as u
+    sun = get_sun(Time(list(times), scale='utc'))
+    # GCRS RA/Dec = the direction from Earth; `.icrs` would be seen from the
+    # barycentre, where the Sun is almost at the origin.
+    s = SkyCoord(ra=sun.ra, dec=sun.dec)
+    b = SkyCoord(ra=np.asarray(ra_v1, float) * u.deg, dec=np.asarray(dec_v1, float) * u.deg)
+    pitch = b.separation(s).deg - 90.0
+    roll = -wrap180(np.asarray(pa_v3, float) - b.position_angle(s).deg)
+    return pitch, roll
+
+
+def fill_pitch_roll(rows):
+    """Pitch/roll for records whose metadata lacks them but has V1, PA_V3 and a
+    start time (`pitch_roll_from` = 'astropy')."""
+    todo = [r for r in rows if not r['pitch_roll_from'] and r['exp_start']
+            and all(np.isfinite(r[k]) for k in ('ra_v1', 'dec_v1', 'pa_v3'))]
+    if not todo:
+        return
+    try:
+        pitch, roll = sun_pitch_roll([r['ra_v1'] for r in todo], [r['dec_v1'] for r in todo],
+                                     [r['pa_v3'] for r in todo],
+                                     [r['exp_start'].replace(' ', 'T') for r in todo])
+    except Exception as exc:                   # noqa: BLE001 - one bad time string
+        _log(f'could not compute pitch/roll: {exc}')
+        return
+    for r, p, q in zip(todo, pitch, roll):
+        r.update(pitch_deg=float(p), roll_deg=float(q), pitch_roll_from='astropy')
 
 
 # ---------------------------------------------------------------------------
@@ -426,7 +638,7 @@ def program_styles(programs):
     return {p: (_COLORS[i % nc], *_MARKERS[(i // nc) % nm]) for i, p in enumerate(programs)}
 
 
-def write_csv(rows, path, columns=None):
+def write_csv(rows, path, columns=None, quiet=False):
     if not rows:
         return
     columns = columns or list(rows[0])
@@ -437,7 +649,8 @@ def write_csv(rows, path, columns=None):
             w.writerow({k: ('' if isinstance(v, float) and not np.isfinite(v)
                             else round(v, 5) if isinstance(v, float) else v)
                         for k, v in r.items()})
-    _log(f'wrote {path}')
+    if not quiet:
+        _log(f'wrote {path}')
 
 
 # ---------------------------------------------------------------------------
@@ -585,6 +798,125 @@ def plot_frame(fields, styles, curves, frame, path, *, title, labels=True):
     _log(f'wrote {path}')
 
 
+# Pitch/roll plot axes: Roman's limits plus a margin. Exposures outside them
+# (e.g. MAST rows with a placeholder pointing, RA = Dec = PA_V3 = 1) are drawn
+# hollow on the frame edge.
+PITCH_AXIS = 45.0
+ROLL_AXIS = 25.0
+
+
+ATTITUDE_STEP = 0.5        # deg; exposures of a program on one 0.5 deg pitch/roll cell share a marker
+
+
+def attitude_groups(exposures, step=ATTITUDE_STEP):
+    """Exposures with pitch and roll, grouped per program on a `step`-degree
+    pitch/roll grid (repeats at one attitude share a marker). Each group: program,
+    median pitch/roll, the same clipped to the plot axes, `outside`, n, filters,
+    first/last start and label."""
+    cells = {}
+    for r in exposures:
+        p, q = r['pitch_deg'], r['roll_deg']
+        if np.isfinite(p) and np.isfinite(q):
+            cells.setdefault((r['program'], round(p / step), round(q / step)), []).append(r)
+    out = []
+    for (prog, _, _), rs in cells.items():
+        p = float(np.median([r['pitch_deg'] for r in rs]))
+        q = float(np.median([r['roll_deg'] for r in rs]))
+        starts = sorted(r['exp_start'] for r in rs if r['exp_start'])
+        out.append({'program': prog, 'pitch': p, 'roll': q, 'n': len(rs),
+                    'x': float(np.clip(p, -PITCH_AXIS, PITCH_AXIS)),
+                    'y': float(np.clip(q, -ROLL_AXIS, ROLL_AXIS)),
+                    'outside': abs(p) > PITCH_AXIS or abs(q) > ROLL_AXIS,
+                    'astropy': any(r['pitch_roll_from'] == 'astropy' for r in rs),
+                    'filters': ' '.join(sorted({r['filter'] for r in rs if r['filter']},
+                                               key=_filter_key)),
+                    'first_start': starts[0] if starts else '',
+                    'last_start': starts[-1] if starts else '',
+                    'label': rs[0]['exp_label']})
+    return sorted(out, key=lambda g: -g['n'])
+
+
+def plot_pitch_roll(exposures, styles, path, *, title):
+    """Every exposure at its pitch and off-nominal roll, one symbol per program
+    (as on the sky maps), inside Roman's |pitch| <= 36, |roll| <= 15 box."""
+    plt = _plt()
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Rectangle
+    groups = attitude_groups(exposures)
+    n_have = sum(g['n'] for g in groups)
+    nprog = len(styles)
+    ncol = max(1, int(np.ceil(nprog / 24)))
+    fig = plt.figure(figsize=(9.5 + 1.6 * ncol, 6.6), facecolor=_SURFACE)
+    ax = fig.add_axes([0.08, 0.11, 0.86 * 9.5 / (9.5 + 1.6 * ncol), 0.74], facecolor=_SURFACE)
+    ax.grid(True, color=_GRID, lw=0.5)
+    ax.set_axisbelow(True)
+    ax.tick_params(colors=_MUTED, labelsize=8)
+    for sp in ax.spines.values():
+        sp.set_color(_GRID)
+    ax.add_patch(Rectangle((-PITCH_LIMIT, -ROLL_LIMIT), 2 * PITCH_LIMIT, 2 * ROLL_LIMIT,
+                           facecolor=(0.525, 0.714, 0.937, 0.07), edgecolor=_CVZ, lw=1.2,
+                           ls='-.', zorder=1))
+    ax.axvline(0, color=_MUTED, lw=0.8, ls=':', zorder=1)
+    ax.axhline(0, color=_MUTED, lw=0.8, ls=':', zorder=1)
+    ax.set_xlim(-PITCH_AXIS, PITCH_AXIS)
+    ax.set_ylim(-ROLL_AXIS, ROLL_AXIS)
+    ax.text(-PITCH_LIMIT + 0.8, ROLL_LIMIT - 0.6,
+            f'Roman limits: |pitch| ≤ {PITCH_LIMIT:g}°, |roll| ≤ {ROLL_LIMIT:g}°',
+            color=_CVZ, fontsize=8, va='top', zorder=2)
+
+    # Big markers first (underneath), across programs, as on the sky maps.
+    for g in groups:
+        color, mk, _ = styles[g['program']]
+        if g['outside']:
+            ax.scatter(g['x'], g['y'], s=marker_area(g['n']), marker=mk, facecolors='none',
+                       edgecolors=color, linewidths=1.0, zorder=3, clip_on=False)
+        else:
+            ax.scatter(g['x'], g['y'], s=marker_area(g['n']), marker=mk, c=color,
+                       edgecolors=_SURFACE, linewidths=0.6, alpha=0.85, zorder=3)
+    ax.set_xlabel('pitch (°) = Sun angle − 90°     ← towards the Sun · away from the Sun →',
+                  color=_TEXT, fontsize=9)
+    ax.set_ylabel('off-nominal roll (°)', color=_TEXT, fontsize=9)
+
+    n_prog = {}
+    for g in groups:
+        n_prog[g['program']] = n_prog.get(g['program'], 0) + g['n']
+    handles = []
+    for prog, (color, mk, _) in styles.items():
+        if prog in n_prog:
+            handles.append(Line2D([], [], ls='', marker=mk, color=color, markersize=6,
+                                  markeredgecolor=_SURFACE,
+                                  label=f'{prog.lstrip("0") or "0"}  ({n_prog[prog]} exp)'))
+    sizes = [Line2D([], [], ls='', marker='o', color=_MUTED, markeredgecolor=_SURFACE,
+                    markersize=np.sqrt(marker_area(k)), label=f'{k} exp')
+             for k in (1, 10, 100)]
+    ax.legend(handles=sizes, loc='upper right', bbox_to_anchor=(1.0, -0.07), ncol=3,
+              frameon=False, labelcolor=_TEXT, fontsize=7.5, handletextpad=0.2)
+    if handles:
+        fig.legend(handles=handles, loc='center right', ncol=ncol, frameon=False,
+                   labelcolor=_TEXT, fontsize=7, title='program', title_fontsize=8,
+                   handletextpad=0.3, columnspacing=1.0, borderaxespad=0.6)
+        fig.legends[-1].get_title().set_color(_INK)
+    n_calc = sum(r['pitch_roll_from'] == 'astropy' for r in exposures)
+    n_out = sum(g['n'] for g in groups if g['outside'])
+    notes = []
+    if n_calc:
+        notes.append(f'{n_calc} computed from V1 + PA_V3 with astropy\'s Sun (±0.3°)')
+    if n_out:
+        notes.append(f'{n_out} off the axes (hollow, on the edge)')
+    if n_have < len(exposures):
+        notes.append(f'{len(exposures) - n_have} without pitch/roll or PA_V3 in their '
+                     f'metadata')
+    ax.set_title(f'{title} — pitch and roll', color=_INK, fontsize=11, pad=34)
+    sub = (f'{n_have} of {len(exposures)} exposures; one marker per program and '
+           f'{ATTITUDE_STEP:g}° attitude cell, area grows with exposures')
+    ax.text(0.5, 1.012, sub + ('\n' + '; '.join(notes) if notes else ''),
+            transform=ax.transAxes, ha='center', va='bottom', color=_TEXT, fontsize=8.5,
+            linespacing=1.5)
+    fig.savefig(path, dpi=130, facecolor=_SURFACE)
+    plt.close(fig)
+    _log(f'wrote {path}')
+
+
 # ---------------------------------------------------------------------------
 # Interactive map
 # ---------------------------------------------------------------------------
@@ -726,6 +1058,68 @@ def build_plotly(fields, styles, curves, *, title):
     return traces, updates, layout
 
 
+def _hover_attitude(g):
+    return (f'<b>program {html.escape(g["program"])}</b> · {g["n"]} exposure'
+            f'{"s" if g["n"] > 1 else ""}<br>'
+            f'pitch {g["pitch"]:+.2f}°  roll {g["roll"]:+.2f}°'
+            + (' (astropy Sun)' if g['astropy'] else '') + '<br>'
+            f'{html.escape(g["filters"])}<br>e.g. {html.escape(g["label"])}'
+            + (f'<br>{g["first_start"][:16]} → {g["last_start"][:16]}'
+               if g['first_start'] else ''))
+
+
+def build_plotly_pitch_roll(exposures, styles):
+    """(traces, layout) for the pitch/roll scatter; ([], None) without data."""
+    groups = attitude_groups(exposures)
+    if not groups:
+        return [], None
+    by_prog = {}
+    for g in groups:
+        by_prog.setdefault(g['program'], []).append(g)
+    rank = {p: i for i, p in enumerate(styles)}
+    traces = []
+    for prog in sorted(by_prog, key=lambda p: -sum(g['n'] for g in by_prog[p])):
+        color, _, mk = styles[prog]
+        gs = by_prog[prog]
+        n = np.array([g['n'] for g in gs])
+        traces.append({'type': 'scatter', 'mode': 'markers',
+                       'name': f'{prog.lstrip("0") or "0"} ({n.sum()} exp)',
+                       'legendrank': 1000 + rank[prog],
+                       'x': _js_list([g['pitch'] for g in gs], 3),
+                       'y': _js_list([g['roll'] for g in gs], 3),
+                       'text': [_hover_attitude(g) for g in gs], 'hoverinfo': 'text',
+                       'marker': {'symbol': mk, 'color': color, 'opacity': 0.85,
+                                  'size': _js_list(np.minimum(6 + 2.5 * np.sqrt(n), 34), 1),
+                                  'line': {'color': _SURFACE, 'width': 1}}})
+    n_out = sum(g['n'] for g in groups if g['outside'])
+    axis = {'gridcolor': _GRID, 'zerolinecolor': _MUTED, 'color': _TEXT}
+    layout = {
+        'title': {'text': f'Pitch and roll — one marker per program and {ATTITUDE_STEP:g}° '
+                          f'attitude cell, size grows with exposures'
+                          + (f' ({n_out} off the axes: zoom out)' if n_out else ''),
+                  'font': {'color': _INK, 'size': 16}},
+        'paper_bgcolor': _SURFACE, 'plot_bgcolor': _SURFACE, 'font': {'color': _TEXT},
+        'margin': {'l': 60, 'r': 10, 't': 60, 'b': 50},
+        'xaxis': {**axis, 'range': [-PITCH_AXIS, PITCH_AXIS],
+                  'title': 'pitch (°) = Sun angle − 90°   ← towards the Sun · away →'},
+        'yaxis': {**axis, 'range': [-ROLL_AXIS, ROLL_AXIS], 'title': 'off-nominal roll (°)'},
+        'legend': {'font': {'color': _TEXT, 'size': 11}, 'bgcolor': 'rgba(0,0,0,0)',
+                   'itemsizing': 'constant'},
+        'hoverlabel': {'bgcolor': '#2c2c2a', 'bordercolor': _GRID,
+                       'font': {'color': _INK, 'size': 12}},
+        'shapes': [{'type': 'rect', 'x0': -PITCH_LIMIT, 'x1': PITCH_LIMIT,
+                    'y0': -ROLL_LIMIT, 'y1': ROLL_LIMIT, 'layer': 'below',
+                    'line': {'color': _CVZ, 'width': 1.2, 'dash': 'dashdot'},
+                    'fillcolor': 'rgba(134,182,239,0.07)'}],
+        'annotations': [{'x': -PITCH_LIMIT + 0.8, 'y': ROLL_LIMIT - 0.6, 'xanchor': 'left',
+                         'yanchor': 'top', 'showarrow': False,
+                         'text': f'Roman limits: |pitch| ≤ {PITCH_LIMIT:g}°, '
+                                 f'|roll| ≤ {ROLL_LIMIT:g}°',
+                         'font': {'color': _CVZ, 'size': 11}}],
+    }
+    return traces, layout
+
+
 _HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -766,6 +1160,15 @@ _HTML = """<!DOCTYPE html>
 <details open><summary>Programs</summary>
 __TABLE__
 </details>
+<div id="pr" style="width: 100%; height: 70vh"></div>
+<script>
+const PR_TRACES = __PR_TRACES__;
+if (PR_TRACES.length) {
+  Plotly.newPlot('pr', PR_TRACES, __PR_LAYOUT__, {responsive: true, scrollZoom: true});
+} else {
+  document.getElementById('pr').style.display = 'none';
+}
+</script>
 <script>
 const TRACES = __TRACES__;
 const UPDATES = __UPDATES__;
@@ -874,19 +1277,23 @@ def _table_html(programs, styles):
     return f'<table>{head}{"".join(rows)}</table>'
 
 
-def write_html(fields, programs, styles, curves, path, *, title, bin_deg):
+def write_html(fields, programs, styles, curves, path, *, title, bin_deg, exposures=()):
     traces, updates, layout = build_plotly(fields, styles, curves, title=title)
+    pr_traces, pr_layout = build_plotly_pitch_roll(exposures, styles)
     n_exp = sum(p['n_exposures'] for p in programs)
     note = (f'{len(programs)} programs, {len(fields)} fields, {n_exp} exposures. '
             f'One marker per field (exposures of a program within {bin_deg:g}° of the '
             f'field\'s first exposure); marker size grows with the number of exposures. '
             f'Click a legend entry to hide a program, double-click to show only it. '
-            f'Drag to pan, scroll to zoom; on the globe, drag to rotate.')
+            f'Drag to pan, scroll to zoom; on the globe, drag to rotate. '
+            f'Pitch/roll of every exposure below the program table.')
     out = (_HTML.replace('__TITLE__', html.escape(title))
            .replace('__PLOTLY__', PLOTLY_JS)
            .replace('__NOTE__', html.escape(note))
            .replace('__TABLE__', _table_html(programs, styles))
            .replace('__BASE_TITLE__', json.dumps(html.escape(title)))
+           .replace('__PR_TRACES__', json.dumps(pr_traces, separators=(',', ':')))
+           .replace('__PR_LAYOUT__', json.dumps(pr_layout, separators=(',', ':')))
            .replace('__TRACES__', json.dumps(traces, separators=(',', ':')))
            .replace('__UPDATES__', json.dumps(updates, separators=(',', ':')))
            .replace('__LAYOUT__', json.dumps(layout, separators=(',', ':'))))
@@ -915,9 +1322,15 @@ def build_parser():
                     help='Exposures of one program within this many degrees of a field\'s '
                          'first exposure share one marker')
     ap.add_argument('--positions', choices=('sources', 'v1'), default='sources',
-                    help='sources: centre and range from each exposure\'s source table '
-                         '(falls back to V1 without one); v1: only the V1 pointing from '
-                         'the metadata CSV (faster, ~0.6 deg off the WFI centre, no range)')
+                    help='sources: centre and range of each exposure\'s sources, from the '
+                         'src_* columns of its metadata CSV (older outputs: its source '
+                         'table, cached) or V1 without sources; v1: only the V1 pointing '
+                         '(~0.6 deg off the WFI centre, no range)')
+    ap.add_argument('--workers', type=int, default=8,
+                    help='Threads reading exposure folders (helps on S3 / network mounts)')
+    ap.add_argument('--no-cache', action='store_true',
+                    help='Re-read source tables of outputs without src_* metadata columns '
+                         'instead of using {name}_positions_cache.csv from the last run')
     ap.add_argument('--frames', default=','.join(FRAMES),
                     help='PNG maps to draw, from ' + ','.join(FRAMES))
     ap.add_argument('--no-html', action='store_true', help='Skip the interactive HTML map')
@@ -946,7 +1359,10 @@ def main(argv=None):
         raise SystemExit(f'[roman_sky] unknown frame(s) {",".join(sorted(bad))}; '
                          f'choose from {",".join(FRAMES)}')
 
-    exposures = scan(root, args.programs, args.positions)
+    out_dir = args.out_dir or os.path.join(root, 'analysis', 'sky')
+    cache_path = os.path.join(out_dir, f'{args.name}_positions_cache.csv')
+    cache = {} if args.no_cache else load_cache(cache_path)
+    exposures = scan(root, args.programs, args.positions, workers=args.workers, cache=cache)
     if not exposures:
         _log(f'no program folders with exposure output under {root}')
         return 1
@@ -957,8 +1373,13 @@ def main(argv=None):
     _log(f'{len(programs)} programs, {len(exposures)} exposures, {len(fields)} fields'
          + (f' ({n_v1} exposures placed by V1 pointing)' if n_v1 else ''))
 
-    out_dir = args.out_dir or os.path.join(root, 'analysis', 'sky')
     os.makedirs(out_dir, exist_ok=True)
+    n_tab = sum(r['fp_source'] == 'tables' for r in exposures)
+    if n_tab:
+        save_cache(cache, cache_path)
+        _log(f'{n_tab} exposure(s) without src_* columns in their metadata (roman-phot '
+             f'before this version): footprint from their source tables, cached in '
+             f'{cache_path}')
     out = lambda s: os.path.join(out_dir, f'{args.name}_{s}')     # noqa: E731
     title = args.title or os.path.basename(root.rstrip('/')) or root
 
@@ -966,7 +1387,7 @@ def main(argv=None):
               ['program', 'exp_label', 'visit_id', 'exposure', 'pass', 'observation', 'filter',
                'exp_start', 'ra', 'dec', 'ra_min', 'ra_max', 'dec_min', 'dec_max',
                'radius_deg', 'gal_l', 'gal_b', 'ecl_lon', 'ecl_lat', 'ra_v1', 'dec_v1',
-               'n_sources', 'pos_from'])
+               'pa_v3', 'pitch_deg', 'roll_deg', 'pitch_roll_from', 'n_sources', 'pos_from'])
     write_csv(fields, out('fields.csv'),
               ['program', 'field', 'ra', 'dec', 'ra_min', 'ra_max', 'dec_min', 'dec_max',
                'gal_l', 'gal_b', 'ecl_lon', 'ecl_lat', 'in_cvz', 'n_exposures', 'n_visits',
@@ -977,9 +1398,14 @@ def main(argv=None):
     for fr in frames:
         plot_frame(fields, styles, curves, fr, out(f'{fr}.png'), title=title,
                    labels=not args.no_labels)
+    if any(np.isfinite(r['pitch_deg']) for r in exposures):
+        plot_pitch_roll(exposures, styles, out('pitch_roll.png'), title=title)
+    else:
+        _log('no exposure has pitch/roll (metadata from roman-phot with roman_opup_tools, '
+             'or pa_v3_deg): pitch/roll plot skipped')
     if not args.no_html:
         write_html(fields, programs, styles, curves, out('map.html'), title=title,
-                   bin_deg=args.bin_deg)
+                   bin_deg=args.bin_deg, exposures=exposures)
     return 0
 
 

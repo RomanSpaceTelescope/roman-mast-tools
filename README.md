@@ -899,31 +899,51 @@ few stars (`--min-stars`, 10). The trend is only as stable as the zeropoints
 Walks every program folder in a `roman-phot` output root and puts all of them on
 one all-sky map, in equatorial, galactic and ecliptic coordinates. The galactic
 plane (with |b| = 10° lines), the ecliptic and the edges of the Roman continuous
-viewing zones (|ecliptic latitude| = 54°) are always drawn. It reads only the
-CSVs `roman-phot` already wrote (no MAST) and takes seconds.
+viewing zones (|ecliptic latitude| = 54°) are always drawn. A second plot puts
+every exposure on a pitch/roll map. It reads only what `roman-phot` already
+wrote (no MAST): normally one small `*_metadata.csv` per exposure.
 
 ```bash
 roman-sky /data/phot                          # -> /data/phot/analysis/sky/
 roman-sky /data/phot --programs 1043,1062     # only some programs
 roman-sky /data/phot --bin-deg 5              # coarser fields
-roman-sky /data/phot --positions v1           # skip the source tables (faster, less exact)
+roman-sky /data/phot --positions v1           # V1 pointing only (no footprints)
+roman-sky /data/phot --workers 32             # more parallel reads on S3 / network mounts
 ```
 
 Each program's exposures are grouped into fields: an exposure joins the field
 whose first exposure is within `--bin-deg` (2°). Each field is one marker. A
 program is a color plus a marker shape (8 colors × 9 shapes), and marker area
-grows with the number of exposures. Positions come from each exposure's source
-table: field centre = median source position, RA/Dec range = min/max of the
-sources. Exposures without one fall back to the V1 pointing in
-`*_metadata.csv`, which is about 0.6° from the WFI centre.
+grows with the number of exposures. Positions come from each exposure's
+sources: field centre = median source position, RA/Dec range = min/max of the
+sources. `roman-phot` writes that footprint into `*_metadata.csv` (`src_ra_deg`,
+`src_dec_deg`, `src_ra_min_deg` … `src_radius_deg`, `src_n`, `src_table`), so
+`roman-sky` does not open the source tables. Older outputs without those columns
+fall back to the source tables, which can be tens of MB per exposure in crowded
+fields (a 1055 M13 SCA: 76 MB); what they give is cached in
+`sky_positions_cache.csv`, so only the first run pays for it. Exposures without
+sources fall back to the V1 pointing in `*_metadata.csv`, which is about 0.6°
+from the WFI centre.
+
+Pitch and roll come from `pitch_deg` / `roll_deg` in `*_metadata.csv` (filled by
+`roman-phot` when `roman_opup_tools` is installed). Where they are empty but
+`pa_v3_deg` is there (`roman-phot` writes it from now on), `roman-sky` computes
+them with the same definitions — pitch = Sun angle − 90° (negative = towards
+the Sun), roll = PA_V3 minus the PA that puts the Sun in the V1–V3 plane — using
+astropy's geocentric Sun. Against `roman_opup_tools` with the JPL Sun seen from
+Roman this is within 0.21° in pitch and 0.25° in roll (20 exposures, Sep–Oct
+2026). Repeats at one attitude share a marker (one per program and 0.5° cell);
+the box is Roman's |pitch| ≤ 36°, |roll| ≤ 15°.
 
 | File | What it shows |
 | --- | --- |
 | `sky_equatorial.png`, `sky_galactic.png`, `sky_ecliptic.png` | Mollweide maps, east to the left, programs labelled at their biggest field |
 | `sky_map.html` | Interactive map: switch frame and projection (Mollweide, Aitoff, globe), zoom, hover a field for its range, filters, passes and dates, click legend entries to hide programs, load a CSV of RA/Dec (e.g. a target list) as an overlay. Uses plotly.js from its CDN, so it needs internet access to open |
-| `sky_exposures.csv` | One row per exposure: centre, RA/Dec range, galactic and ecliptic coordinates, V1 pointing, filter, time |
+| `sky_pitch_roll.png` | Every exposure's pitch and off-nominal roll, program symbols as on the maps, inside Roman's limits; exposures off the ±45° / ±25° axes (e.g. MAST rows with a placeholder RA = Dec = PA_V3 = 1°) drawn hollow on the edge. Also a panel in `sky_map.html` (hover for filters, dates and an exposure label) |
+| `sky_exposures.csv` | One row per exposure: centre, RA/Dec range, galactic and ecliptic coordinates, V1 pointing, PA_V3, pitch, roll (`pitch_roll_from` = metadata or astropy), filter, time |
 | `sky_fields.csv` | One row per field: centre, range, in-CVZ flag, exposures, visits, filters, passes, first/last time |
 | `sky_programs.csv` | One row per program: fields, exposures, filters, dates, fraction in the CVZ, closest approach to the galactic plane |
+| `sky_positions_cache.csv` | Footprints read from source tables of outputs older than the `src_*` metadata columns, keyed by table size and time (`--no-cache` re-reads them) |
 
 ## `roman-ext-vet` — Flag Extended-Source Artifacts Across Exposures
 
