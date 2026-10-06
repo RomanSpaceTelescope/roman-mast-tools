@@ -45,6 +45,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+import roman_cmdlog
+
 AB_UJY_ZP = 23.9            # AB mag of 1 microjansky
 _ARCSEC = 1.0 / 3600.0
 
@@ -731,6 +733,7 @@ def build_parser():
     return ap
 
 
+@roman_cmdlog.logged('roman-catalog')
 def main(argv=None):
     from roman_mast import parse_int_spec
     args = build_parser().parse_args(argv)

@@ -49,6 +49,8 @@ import sys
 
 import numpy as np
 
+import roman_cmdlog
+
 FRAMES = ('equatorial', 'galactic', 'ecliptic')
 CVZ_ECL_LAT = 54.0         # deg; Roman continuous viewing zones are |beta| > 54
 GAL_BAND = 10.0            # deg; dotted lines at |b| = 10 around the plane
@@ -928,6 +930,7 @@ def build_parser():
     return ap
 
 
+@roman_cmdlog.logged('roman-sky')
 def main(argv=None):
     args = build_parser().parse_args(argv)
     root = args.root

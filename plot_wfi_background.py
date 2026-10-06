@@ -53,6 +53,7 @@ from matplotlib.ticker import ScalarFormatter
 from astropy.stats import biweight_location, biweight_scale
 
 from roman_zodi import dispersed_photmjsr
+import roman_cmdlog
 
 # ────────────────────────────────────────────────────────────────────────────
 # Constants
@@ -829,6 +830,7 @@ def build_figure(
 # Main
 # ────────────────────────────────────────────────────────────────────────────
 
+@roman_cmdlog.logged('plot_wfi_background.py')
 def main() -> None:
     """Main entry point."""
     parser = argparse.ArgumentParser(

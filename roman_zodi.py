@@ -32,6 +32,8 @@ import sys
 
 import numpy as np
 
+import roman_cmdlog
+
 # Half-maximum band edges in um, from the stpsf WFI01 filter throughputs.
 # Per-SCA shifts are ~0.01 um, negligible against the smooth zodi spectrum.
 ROMAN_BANDS = {
@@ -185,6 +187,7 @@ def build_parser():
     return ap
 
 
+@roman_cmdlog.logged('roman-zodi')
 def main(argv=None):
     args = build_parser().parse_args(argv)
     if not available():

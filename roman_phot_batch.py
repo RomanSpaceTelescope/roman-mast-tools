@@ -49,6 +49,7 @@ import time
 import numpy as np
 
 import roman_phot
+import roman_cmdlog
 
 
 # ---------------------------------------------------------------------------
@@ -756,6 +757,7 @@ COMMANDS = {'plan': cmd_plan, 'run': cmd_run, 'report': cmd_report,
             'warm-cache': cmd_warm_cache}
 
 
+@roman_cmdlog.logged('roman-phot-batch')
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if not argv or argv[0] not in COMMANDS:

@@ -39,6 +39,8 @@ import numpy as np
 import matplotlib.pyplot as plt
 from astropy.table import Table
 
+import roman_cmdlog
+
 
 def load_csv(path):
     """Load CSV file using astropy Table."""
@@ -240,6 +242,7 @@ def make_histograms(table, columns, bins=30, figsize=None, title=None,
     return fig
 
 
+@roman_cmdlog.logged('roman_hist.py')
 def main():
     ap = argparse.ArgumentParser(
         description='Make histograms from roman_phot.py CSV output.',

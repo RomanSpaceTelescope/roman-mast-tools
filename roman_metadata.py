@@ -33,6 +33,7 @@ from roman_mast import (
     Exposure, DataResults, _log, close_streams, parse_int_spec,
 )
 from roman_fits import stream_materialized
+import roman_cmdlog
 
 
 # ---------------------------------------------------------------------------
@@ -424,6 +425,7 @@ def _resolve_exposure_keys(res: DataResults, spec):
     return indices
 
 
+@roman_cmdlog.logged('roman-metadata')
 def _cli():
     import argparse
     from roman_mast import (

@@ -60,6 +60,7 @@ from astropy.io import fits
 import roman_datamodels as rdm
 
 from roman_mast import Exposure, _log, close_streams
+import roman_cmdlog
 
 
 # Side-channel storage for pre-computed SIP WCS headers. roman_datamodels
@@ -3031,6 +3032,7 @@ def _run_coadd(args, res, selection):
         del image
 
 
+@roman_cmdlog.logged('roman-fits')
 def _cli():
     import argparse
     import warnings

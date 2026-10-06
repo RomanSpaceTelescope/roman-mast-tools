@@ -45,6 +45,7 @@ import urllib.request
 import numpy as np
 
 from roman_zodi import ROMAN_BANDS
+import roman_cmdlog
 
 CACHE_URL = 'https://archive.stsci.edu/missions/roman/simulations/straylight/sl_cache/'
 CACHE_VERSION = '2025.5'
@@ -333,6 +334,7 @@ def build_parser():
     return ap
 
 
+@roman_cmdlog.logged('roman-rbt')
 def main(argv=None):
     from roman_zodi import _rows_from_csv
     args = build_parser().parse_args(argv)

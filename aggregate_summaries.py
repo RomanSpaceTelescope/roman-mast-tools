@@ -24,6 +24,8 @@ from pathlib import Path
 
 import pandas as pd
 
+import roman_cmdlog
+
 EXP_RE = re.compile(
     r"^(?P<exposure>(?P<obs>\d+)_(?P<counter>\d+)_(?P<filter>f\d+))_summary\.csv$"
 )
@@ -179,6 +181,7 @@ def rollup(df, by):
                   f"(missing/renamed column in raw files?)")
     return out
 
+@roman_cmdlog.logged('aggregate_summaries.py')
 def main():
     ap = argparse.ArgumentParser(description="Aggregate roman-phot *_summary.csv files.")
     ap.add_argument("root", type=Path,

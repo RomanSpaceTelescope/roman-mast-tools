@@ -14,6 +14,8 @@ import sys
 from pathlib import Path
 from datetime import datetime, timedelta
 
+import roman_cmdlog
+
 def is_strikethrough(cell):
     """Check if a cell has strikethrough formatting."""
     if cell.font and cell.font.strike:
@@ -207,6 +209,7 @@ def format_output_table(cars):
     
     return df
 
+@roman_cmdlog.logged('extract_car_info.py')
 def main():
     if len(sys.argv) < 2:
         print("Usage: python extract_car_info.py <spreadsheet_file> [output_csv] [--year YYYY]")

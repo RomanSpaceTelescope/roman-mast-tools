@@ -23,6 +23,8 @@ from astropy.coordinates import SkyCoord
 import astropy.units as u
 from astroquery.mast import Catalogs
 
+import roman_cmdlog
+
 _GAIA_COLS = [
     "source_id", "ra", "dec",
     "phot_g_mean_mag", "phot_bp_mean_mag", "phot_rp_mean_mag",
@@ -83,6 +85,7 @@ def find_parquets(catalog_path):
     return sorted(hits)
 
 
+@roman_cmdlog.logged('plot_sources_vs_gaia.py')
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("catalog", help="roman_phot point_sources CSV")
