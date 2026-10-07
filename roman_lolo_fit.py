@@ -21,9 +21,11 @@ so with a true pedestal phi added,
     S_on   = S_cal * ((s + phi) / S_cal)**alpha
     Delta  = S_on - S_off                   (= phi for every pixel at alpha = 1)
 
-alpha - 1 is the CRNL; (10**(alpha-1) - 1) * 100 is the % per decade of rate.
-S_cal (default 100 DN/s) is only the rate where measured = true: changing it
-rescales phi, not alpha.
+alpha - 1 is the CRNL; (10**(alpha-1) - 1) * 100 is the % per decade of rate,
+and (10**((alpha-1)*4.4) - 1) * 100 is the %/4.4dex normalization used
+internally (fractional response change over ~4.4 dex of WFI dynamic range,
+read-noise floor ~1 DN/s to saturation ~1e5 DN/s). S_cal (default 100 DN/s)
+is only the rate where measured = true: changing it rescales phi, not alpha.
 
 On real data the lamp is not uniform: phi = k * P(x, y), with P the smooth
 map of Delta over source-free pixels (median in --box px boxes) and k one
@@ -64,6 +66,9 @@ Outputs (--out-dir):
     <set>/sca_NN/pedestal_resid.png cell median / map − 1 heatmap per level (§2b)
     <set>/sca_NN/rl_plots.png      roman-lolo Plot 1 + Plot 2, per level (§3)
     <set>/sca_NN/stars.png         per-star ratio vs flux + spatial scatter (§4b)
+    <set>/sca_NN/delta_minus_pedestal_counts<N>.fits
+                                    Δ − k·P (DN/s), per lamp level: residual
+                                    structure vs rate is the CRNL signal
     lolo_summary.csv               (report) one row per set, SCA, level, method
     lolo_alpha.png                 (report) CRNL per filter and vs pedestal
     lolo_focal_plane.png           (report) 18-SCA at-a-glance focal-plane overview
@@ -144,6 +149,15 @@ def ratio_model(S_off, phi, alpha, s_cal=S_CAL_DEFAULT):
 
 def crnl_pct_per_dex(alpha):
     return (10.0 ** (np.asarray(alpha) - 1.0) - 1.0) * 100.0
+
+
+# Internal normalization: fractional response change over 4.4 dex of WFI
+# dynamic range (saturation ~1e5 DN/s to read-noise ~1e0.6 DN/s).
+_DEX_4P4 = 4.4
+
+
+def crnl_pct_per_4p4dex(alpha):
+    return (10.0 ** ((np.asarray(alpha) - 1.0) * _DEX_4P4) - 1.0) * 100.0
 
 
 def simulate_pair(s_true, P, alpha, *, k=1.0, s_cal=S_CAL_DEFAULT,
@@ -749,6 +763,10 @@ def fit_lolo(blocks, *, s_cal=S_CAL_DEFAULT, clip=5.0, n_iter=3,
     return {'alpha': float(x0[0]), 'alpha_err': float(perr[0]),
             'crnl_pct_dex': float(crnl_pct_per_dex(x0[0])),
             'crnl_pct_dex_err': float(np.log(10) * 10 ** (x0[0] - 1) * perr[0] * 100),
+            'crnl_pct_4p4dex': float(crnl_pct_per_4p4dex(x0[0])),
+            'crnl_pct_4p4dex_err': float(np.log(10) * _DEX_4P4
+                                         * 10 ** ((x0[0] - 1) * _DEX_4P4)
+                                         * perr[0] * 100),
             'k': [float(v) for v in x0[1:]], 'k_err': [float(v) for v in perr[1:]],
             'corr_alpha_k': corr, 'chi2r': chi2 / dof, 'n': n,
             'n_clip': n_all - n, 'success': bool(res.success), 'keep': keep}
@@ -795,6 +813,30 @@ class Params:
     seed: int = 0
 
 
+def write_delta_minus_pedestal_fits(path, delta, P, k, alpha, lv_info,
+                                     counts, led, visit_id, off_visit, filter_,
+                                     sca):
+    """FITS of Δ − k·P (pedestal-subtracted lamp-on minus lamp-off), DN/s.
+    Residual should be ~0 if the lamp map is right and the detector is
+    reciprocal; its structure vs rate is the CRNL signal."""
+    from astropy.io import fits
+    hdr = fits.Header()
+    hdr['BUNIT'] = 'DN/s'
+    hdr['FILTER'] = filter_
+    hdr['SCA'] = sca
+    hdr['OFFVISIT'] = off_visit
+    hdr['ONVISIT'] = visit_id
+    hdr['LED'] = str(led)
+    hdr['COUNTS'] = (counts if counts is not None else 0)
+    hdr['K'] = float(k)
+    hdr['ALPHA'] = float(alpha)
+    hdr['PHI_MED'] = float(lv_info.get('P_median', np.nan))
+    hdr['SKY_OFF'] = float(lv_info.get('sky_off', np.nan))
+    hdr['COMMENT'] = 'Image = (lamp_on - lamp_off) - k*P, DN/s'
+    img = (delta - k * P).astype(np.float32)
+    fits.PrimaryHDU(data=img, header=hdr).writeto(path, overwrite=True)
+
+
 def level_blocks(off, on, p, rng):
     """Pixel and star blocks (plus what the plots/bins need) for one level.
 
@@ -812,7 +854,8 @@ def level_blocks(off, on, p, rng):
     src, sky = source_mask(off.data, off.err, bad)
     P, p_rms = pedestal_map(delta, bad | src, kind=p.pedestal, deg=p.deg, box=p.box,
                             channels=p.channels)
-    del delta
+    delta_full = delta        # keep for FITS Δ − k·P written after the fit
+    P_full = P
     split = off.first is not None and off.second is not None
     if split:
         halves = [(off.first, off.second), (off.second, off.first)]
@@ -883,7 +926,7 @@ def level_blocks(off, on, p, rng):
         'pedestal_resid_pct': resid_pct.astype(np.float32),
     }
     return {**out, 'P_small': P[::8, ::8].copy(), 'info': info, 'n_ap': len(dy),
-            **snap}
+            'delta_full': delta_full, 'P_full': P_full, **snap}
 
 
 def _fit_summary(fit, j=0):
@@ -937,6 +980,21 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
         os.makedirs(d, exist_ok=True)
         bins = unit_bins(levels, fits_per_level, joint, p)
         write_bins(os.path.join(d, 'bins.csv'), bins)
+        for lv, fl in zip(levels, fits_per_level):
+            fit = fl.get('pixel')
+            if fit is None or 'delta_full' not in lv:
+                continue
+            cnt = lv.get('counts')
+            tag = f'counts{cnt}' if cnt is not None else f"v{lv['visit_id']}"
+            write_delta_minus_pedestal_fits(
+                os.path.join(d, f'delta_minus_pedestal_{tag}.fits'),
+                lv['delta_full'], lv['P_full'], fit['k'][0], fit['alpha'],
+                lv['info'], cnt, lv.get('led', ''), lv['visit_id'],
+                result['off_visit'], result['filter'], sca)
+        # Free the full-res arrays now that FITS is written.
+        for lv in levels:
+            lv.pop('delta_full', None)
+            lv.pop('P_full', None)
         write_stars(os.path.join(d, 'stars.csv'), levels, fits_per_level, p)
         with open(os.path.join(d, 'fit.json'), 'w') as f:
             json.dump(result, f, indent=1, default=float)
@@ -1031,8 +1089,10 @@ def plot_unit(path, result, levels, bins):
                 continue
             x = np.array([r['x_med'] for r in rows], float)
             lr = result['levels'][j][m] or {}
+            c44 = lr.get('crnl_pct_4p4dex', np.nan)
             lab = (f"counts {lv['counts']}: φ≈{lv['info']['P_median']:.3g} DN/s, "
-                   f"α={lr.get('alpha', np.nan):.4f}±{lr.get('alpha_err', np.nan):.4f}")
+                   f"α={lr.get('alpha', np.nan):.4f}±{lr.get('alpha_err', np.nan):.4f} "
+                   f"({c44:+.2f} %/4.4dex)")
             ax.errorbar(x, [r['g'] for r in rows], yerr=[r['g_err'] for r in rows],
                         fmt='o', ms=4, color=colors[j], label=lab, capsize=2)
             ax.plot(x, [r['g_model'] for r in rows], '-', color=colors[j], lw=1.2)
@@ -1046,8 +1106,9 @@ def plot_unit(path, result, levels, bins):
         jt = result['joint'].get(m)
         ttl = f'{m}: Δ = on − off, relative to the pedestal'
         if jt:
-            ttl += f"\njoint α = {jt['alpha']:.5f} ± {jt['alpha_err']:.5f} " \
-                   f"({jt['crnl_pct_dex']:+.2f} %/dex)"
+            ttl += (f"\njoint α = {jt['alpha']:.5f} ± {jt['alpha_err']:.5f} "
+                    f"({jt['crnl_pct_dex']:+.2f} %/dex, "
+                    f"{jt['crnl_pct_4p4dex']:+.2f} %/4.4dex)")
         ax.set_title(ttl, fontsize=10)
         ax.legend(fontsize=7, loc='best')
         ax.grid(alpha=0.3, which='both')
@@ -1200,18 +1261,31 @@ def plot_rl_plots(path, result, levels, fits_per_level, p):
         a1.plot(xs, (ratio_model(xs, phim, a, p.s_cal) - 1) * xs / phim, 'g--',
                 label=f'fit α = {a:.5f}')
         a1.axhline(1, color='gray', ls=':', label='α = 1')
-        a1.set(xscale='log', ylim=(0.8, 1.3), xlabel='S_off (DN/s)',
+        # Tighten y to the central 95% of Q, with a 10% pad.
+        qf = Q[np.isfinite(Q)]
+        if qf.size > 20:
+            qlo, qhi = np.percentile(qf, [2.5, 97.5])
+            pad = 0.1 * max(qhi - qlo, 1e-3)
+            a1.set_ylim(qlo - pad, qhi + pad)
+        c44 = fit.get('crnl_pct_4p4dex', np.nan)
+        a1.set(xscale='log', xlabel='S_off (DN/s)',
                ylabel='Q = (R−1)·S_off/φ',
-               title=f"counts {lv['counts']}  Plot 1")
+               title=f"counts {lv['counts']}  α={a:.5f}  Plot 1")
         a1.legend(fontsize=8)
         a1.grid(alpha=0.3, which='both')
         a2.scatter(S_off[sub], b['D'][sub], s=0.3, alpha=0.15, color='steelblue',
                    rasterized=True)
         a2.plot(xs, delta_model(xs, phim, a, p.s_cal), 'g--', label='fit')
         a2.axhline(phim, color='gray', ls=':', label=f'α = 1: Δ = φ = {phim:.2f}')
+        # Tighten y to the central 95% of Δ (positive values only for log).
+        df = b['D']
+        df = df[np.isfinite(df) & (df > 0)]
+        if df.size > 20:
+            dlo, dhi = np.percentile(df, [2.5, 97.5])
+            a2.set_ylim(dlo * 0.9, dhi * 1.1)
         a2.set(xscale='log', yscale='log', xlabel='S_off (DN/s)',
                ylabel='Δ = S_on − S_off (DN/s)',
-               title=f"counts {lv['counts']}  Plot 2")
+               title=f"counts {lv['counts']}  ({c44:+.2f} %/4.4dex)  Plot 2")
         a2.legend(fontsize=8)
         a2.grid(alpha=0.3, which='both')
     fig.suptitle(f"roman-lolo plots (pixel)  {result['set']}  "
@@ -1244,9 +1318,10 @@ def plot_stars_scatter(path, result, levels, fits_per_level, p):
         a1.scatter(s['x'][keep], ratio[keep], s=4, alpha=0.4)
         a1.scatter(s['x'][~keep], ratio[~keep], s=10, color='r', label='clipped')
         a1.axhline(1, color='k', ls=':')
+        c44 = fit.get('crnl_pct_4p4dex', np.nan)
         a1.set(xscale='log', ylim=(0.9, 1.1), xlabel='star flux (DN/s)',
                ylabel='Δ observed / model',
-               title=f"counts {lv['counts']}  α={fit['alpha']:.5f}")
+               title=f"counts {lv['counts']}  α={fit['alpha']:.5f}  ({c44:+.2f} %/4.4dex)")
         a1.legend(fontsize=8)
         a1.grid(alpha=0.3, which='both')
         sc = a2.scatter(s['sx'], s['sy'], c=(ratio - 1) * 100, s=5,
@@ -1267,7 +1342,9 @@ def plot_stars_scatter(path, result, levels, fits_per_level, p):
 
 _SUMMARY_COLS = ['set', 'filter', 'sca', 'level', 'on_visit', 'led', 'counts',
                  'exptime', 'pedestal', 'method', 'alpha', 'alpha_err',
-                 'crnl_pct_dex', 'crnl_pct_dex_err', 'k', 'k_err', 'chi2r', 'n',
+                 'crnl_pct_dex', 'crnl_pct_dex_err',
+                 'crnl_pct_4p4dex', 'crnl_pct_4p4dex_err',
+                 'k', 'k_err', 'chi2r', 'n',
                  'n_clip', 'P_cell_rms', 'shift_x', 'shift_y', 'width_change']
 
 
@@ -1349,6 +1426,15 @@ def report(out_dir):
     a1.set_ylabel('CRNL (% per decade of rate)')
     a1.set_title('CRNL per filter (joint fit over lamp levels; one point per SCA)',
                  fontsize=10)
+    # Secondary axis: same data in %/4.4dex (internal normalization over WFI dynamic range)
+    def _pct_dex_to_4p4(y):
+        a = np.log10(np.asarray(y, float) / 100.0 + 1.0) + 1.0
+        return crnl_pct_per_4p4dex(a)
+    def _4p4_to_pct_dex(y):
+        a = np.log10(np.asarray(y, float) / 100.0 + 1.0) / _DEX_4P4 + 1.0
+        return crnl_pct_per_dex(a)
+    a1b = a1.secondary_yaxis('right', functions=(_pct_dex_to_4p4, _4p4_to_pct_dex))
+    a1b.set_ylabel('CRNL (% / 4.4 dex)')
     a1.legend(fontsize=8)
     a1.grid(alpha=0.3)
     a2.set_xscale('log')
@@ -1356,6 +1442,8 @@ def report(out_dir):
     a2.set_xlabel('lamp pedestal (median of map, DN/s)')
     a2.set_ylabel('CRNL (% per decade of rate)')
     a2.set_title('per lamp level (sets with several levels)', fontsize=10)
+    a2b = a2.secondary_yaxis('right', functions=(_pct_dex_to_4p4, _4p4_to_pct_dex))
+    a2b.set_ylabel('CRNL (% / 4.4 dex)')
     a2.grid(alpha=0.3, which='both')
     if a2.lines:
         a2.legend(fontsize=7)
@@ -1414,12 +1502,15 @@ def plot_focal_plane(path, rows):
                 if r:
                     a = r.get('alpha', float('nan'))
                     ae = r.get('alpha_err', float('nan'))
-                    ax.text(cx, cy + 6, f'SCA {sca:02d}',
+                    c44 = r.get('crnl_pct_4p4dex', float('nan'))
+                    ax.text(cx, cy + 8, f'SCA {sca:02d}',
                             ha='center', va='center', fontsize=7, fontweight='bold')
-                    ax.text(cx, cy - 2, f'α={a:.4f}',
+                    ax.text(cx, cy + 1, f'α={a:.4f}',
                             ha='center', va='center', fontsize=7)
-                    ax.text(cx, cy - 10, f'±{ae:.4f}',
+                    ax.text(cx, cy - 6, f'±{ae:.4f}',
                             ha='center', va='center', fontsize=6, color='0.3')
+                    ax.text(cx, cy - 13, f'{c44:+.2f} %/4.4dex',
+                            ha='center', va='center', fontsize=6, color='0.1')
                 else:
                     ax.text(cx, cy, f'SCA {sca:02d}\nn/a', ha='center',
                             va='center', fontsize=7, color='0.5')
@@ -1583,7 +1674,8 @@ def cmd_run(argv):
             _log(f'FAILED {label} SCA {sca:02d}: {err}')
         elif j:
             _log(f'{label} SCA {sca:02d}: pixel alpha = {j["alpha"]:.5f} '
-                 f'± {j["alpha_err"]:.5f} ({j["crnl_pct_dex"]:+.3f} %/dex)')
+                 f'± {j["alpha_err"]:.5f} ({j["crnl_pct_dex"]:+.3f} %/dex, '
+                 f'{j["crnl_pct_4p4dex"]:+.3f} %/4.4dex)')
     if args.task is None:
         report(args.out_dir)
     return 1 if failed else 0
