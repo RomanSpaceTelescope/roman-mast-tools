@@ -1,43 +1,35 @@
 #!/usr/bin/env python
-"""Run aperture photometry across all SCAs of a Roman WFI exposure.
+"""Run photometry across all SCAs of one or more Roman WFI exposures.
 
-Reads a plain-text file of S3 URIs (one per line), streams each SCA in
-parallel, and writes a combined per-source CSV and a per-SCA summary CSV.
+Streams each SCA from MAST (or reads S3/local files from --uri-file), finds
+sources, splits them into point / extended / bright-star / artifact
+catalogs, fits the per-SCA ePSF, maps the background and predicted zodiacal
+light, and writes catalogs, mosaics and zoo pages.
 
 Usage
 -----
-    # Build a URI file (one S3 path per line, blank lines / # comments OK):
-    #   s3://stpubdata/roman/.../r0103900004001001007_0001_wfi01_f106_cal.asdf
-    #   s3://stpubdata/roman/.../r0103900004001001007_0001_wfi02_f106_cal.asdf
-    #   ...
+    # What would run, then one exposure (all 18 SCAs):
+    roman-phot --visit-id 0106201001001005001 --list
+    roman-phot --visit-id 0106201001001005001 --exposures 1
 
-    python roman_phot.py --uri-file my_exposure.txt
+    # A quick test on a small machine: two SCAs, two workers
+    roman-phot --visit-id 0106201001001005001 --exposures 1 --scas 1,10 --workers 2
 
-    # All outputs land in {visit_id}_{exposure_num}/ e.g.:
-    #   r0103900004001001007_0001/sources.csv
-    #   r0103900004001001007_0001/summary.csv
-    #   r0103900004001001007_0001/histograms.png
-    #   r0103900004001001007_0001/bkg_mosaic.png       (with --bkg-mosaic)
-    #   r0103900004001001007_0001/source_mosaic.png    (with --bkg-mosaic)
-    #   r0103900004001001007_0001/mosaic_data.npz      (with --bkg-mosaic)
-    #   r0103900004001001007_0001/zodi_mosaic.png      (predicted zodi, MJy/sr; --no-zodi skips)
-    #   r0103900004001001007_0001/bkg_over_zodi_mosaic.png  (measured background / predicted zodi)
-    #   r0103900004001001007_0001/rbt_mosaic.png       (rbt predicted sky, MJy/sr; --no-rbt skips)
-    #   r0103900004001001007_0001/bkg_over_rbt_mosaic.png   (measured background / rbt prediction)
-    #   r0103900004001001007_0001/sca{NN}.csv          (with --per-sca)
+    # S3 or local paths, one per line (# comments OK):
+    roman-phot --uri-file my_exposure.txt
 
-    # Photometry tuning:
-    python roman_phot.py --uri-file my_exposure.txt \\
-        --fwhm 1.5 --det-sigma 10 --snr-threshold 5
+    # Outputs: <output_root>/<PPPPP>/exposures/<exp_label>/ (exp_label =
+    # {visit_id}_{NNNN}_{filter}, e.g. 0106201001001005001_0001_f158), every
+    # file prefixed {exp_label}_: point_sources.csv, extended_sources.csv,
+    # bright_stars.csv, artifacts.csv, sources.csv, summary.csv,
+    # metadata.csv, timing.json, mosaic PNGs, overlays/, zoo/,
+    # zoo_stamps.fits. output_root comes from [paths] in --config,
+    # ~/config.ini or ./config.ini (else the current folder).
 
-    # Per-SCA CSVs as well:
-    python roman_phot.py --uri-file my_exposure.txt --per-sca
+    # Redraw the background mosaics from a previous run:
+    roman-phot --remake-mosaics <output_root>/01062/exposures/<exp_label>/<exp_label>_mosaic_data.npz
 
-    # Background + source-density mosaics:
-    python roman_phot.py --uri-file my_exposure.txt --bkg-mosaic
-
-    # Re-render mosaics from a previous run (no photometry re-run):
-    python roman_phot.py --remake-mosaics r0103900004001001007_0001/mosaic_data.npz
+    # Docs: docs/reference/roman-phot.md, docs/workflows/photometry.md
 
 Performance / profiling
 -----------------------

@@ -1,15 +1,33 @@
 # roman-mast-tools
 
-Tools for querying, streaming, and analyzing Roman Space Telescope WFI data
-from MAST — plus telemetry queries against the MAST Engineering Database.
+Tools for Roman Space Telescope WFI commissioning: find exposures on MAST,
+stream them straight into memory (no bulk download), look at them, run
+photometry on every SCA, merge and vet catalogs across a program, and trend
+engineering telemetry.
 
-Everything streams directly from S3/MAST into memory; nothing has to be
-downloaded first (though a local cache is supported for fast iteration).
+Everything below was checked against production MAST on 2026-10-01 with
+program **1062** (2026-09-29: six filters, two pointings per pass, two
+passes, good WCS). Each example says what it printed and how long it took.
 
 ---
 
-## Installation
+## The tools
 
+| Command | What it does | Docs |
+| --- | --- | --- |
+| `roman-mast` | List exposures on MAST (by program, visit ID, filter, date, ...) | [data access](docs/reference/data-access.md) |
+| `roman-fits` | Stream SCAs to FITS files or a DS9 mosaic; co-add repeats | [data access](docs/reference/data-access.md) |
+| `roman-metadata` | Every header keyword of every SCA, as a CSV | [data access](docs/reference/data-access.md) |
+| `roman-view-sca` | Look at one SCA in DS9 or matplotlib, with a quick photometry option | [data access](docs/reference/data-access.md) |
+| `roman-color` | RGB composite of three filters, or a full-resolution grayscale PNG, for one SCA or the focal plane | [roman-color](docs/reference/roman-color.md) |
+| `roman-phot` | Photometry of every SCA of an exposure: point / extended / bright-star / artifact catalogs, ePSF fluxes, background and zodi maps, zoo pages | [roman-phot](docs/reference/roman-phot.md) |
+| `roman-zodi` | Predicted zodiacal light for any pointing and time | [roman-phot](docs/reference/roman-phot.md#predicted-zodiacal-light-roman-zodi) |
+| `roman-phot-batch` | `roman-phot` over many exposures as a SLURM job array | [slurm/README.md](slurm/README.md) |
+| `roman-catalog` | Merge a program's catalogs into one source list with Roman IDs and Gaia names | [program tools](docs/reference/program-tools.md#roman-catalog-one-catalog-per-program) |
+| `roman-ext-vet` | Flag extended sources that are detector features, persistence or deblending artifacts, using the other exposures | [program tools](docs/reference/program-tools.md#roman-ext-vet-flag-extended-source-artifacts-across-exposures) |
+| `roman-zoo-force` | Cutouts and forced fluxes at chosen positions in every exposure that covers them | [program tools](docs/reference/program-tools.md#roman-zoo-force-forced-cutouts-wherever-a-source-is-covered) |
+| `roman-zoo-align` | The same objects in the same grid in every exposure, plus difference zoos | [program tools](docs/reference/program-tools.md#roman-zoo-align-the-same-objects-in-the-same-tiles-every-exposure) |
+| `roman-telem` | Telemetry from the MAST Engineering DB: query, save, plot, CAR bands, RCS ice monitor | [telemetry](docs/reference/telemetry.md) |
 Create and activate the conda environment:
 
 ```bash
@@ -1529,120 +1547,70 @@ produced by `roman-telem`.
 - `--select-groups "g1,g2"` — restrict to these groups
 - `--mnemonics "M1,M2"` — restrict to these mnemonics (no grouping)
 
-**Display**:
-- `--layout {vertical,horizontal,grid}` (default `vertical`)
-- `--suptitle "Title"` — figure-level title
-- `--output FILE` — save to PNG/PDF (default: show interactively)
-- `--dpi N` (default 120)
-- `--time-col NAME`, `--value-col NAME` — override auto-detected columns
+Plus `python -m roman_telem_plot` (re-plot saved telemetry) and a few
+analysis scripts and notebooks ([internals](docs/reference/internals.md)).
 
-### Python API
+## Workflows
 
-```python
-import pandas as pd
-from roman_telem_plot import plot_telemetry, plot_grouped, plot_mnemonics
+Step-by-step, with the real output of each step:
 
-df = pd.read_csv("data.csv")   # or read_parquet / read_hdf / read_pickle
-
-# Grouped subplots
-plot_telemetry(
-    df,
-    groups_config="tlm_groups.yaml",
-    selected_groups=["rcs_pd"],
-    layout="horizontal",
-    output="trending.png",
-    show=False,
-)
-
-# All mnemonics on a single Axes
-plot_mnemonics(df, output="all.png")
-```
-
-The input DataFrame is expected in **long format** (mnemonic column +
-time column + value column). Column names are auto-detected from common
-choices (`mnemonic`, `ObsTime` / `time` / `datetime`, `EUValue` / `value`
-/ `eng_value`, …) — override with `--time-col` / `--value-col` if needed.
+1. [Find an exposure and look at it](docs/workflows/look-at-an-exposure.md):
+   `roman-mast` → `roman-fits` / DS9 → `roman-color` → `roman-metadata`
+2. [Photometry of an exposure](docs/workflows/photometry.md): `roman-phot`,
+   what it writes, what to check
+3. [One catalog for a whole program](docs/workflows/program-catalog.md):
+   many exposures → `roman-catalog`
+4. [Are these extended sources real?](docs/workflows/zoo-artifacts.md):
+   `roman-ext-vet` → `roman-zoo-force` → `roman-zoo-align`
+5. [Telemetry trends and the RCS ice monitor](docs/workflows/telemetry.md)
 
 ---
 
-## CAR (Commissioning Activity Report) Overlays on Telemetry Plots
-
-Telemetry plots can be annotated with **CAR activity spans** — colored vertical shaded regions labeled with CAR numbers and activity names. This helps correlate operations (thruster burns, slews, deployments, etc.) with telemetry anomalies or trending changes.
-
-CAR data comes from the **Roman commissioning operations CAST (Commissioning Activity Spreadsheet Template)**, which is publicly archived at STScI.
-
-### Workflow: Download CAST and Extract CAR Summary
-
-#### Step 1: Download the CAST from STScI
-
-1. Visit the **[Roman Mission Operations Archive](https://www.stsci.edu/roman/mission-operations/)** (or search for "Roman CAST as-run")
-2. Download the **RST_Commissioning_CAST_AS_RUN.xlsx** file (or current version; filename may vary by revision)
-3. Save it locally, e.g. to your working directory
-
-#### Step 2: Extract CAR information using `extract_car_info.py`
-
-The `extract_car_info.py` script parses the CAST Excel file and extracts commissioning activities:
+## Install
 
 ```bash
-python extract_car_info.py RST_Commissioning_CAST_AS_RUN.xlsx
+git clone https://github.com/RomanSpaceTelescope/roman-mast-tools.git
+cd roman-mast-tools
+python -m venv .venv && source .venv/bin/activate
+pip install -e .
 ```
 
-**Output:**
-- A `RST_Commissioning_CAST_AS_RUN_CAR_Summary.csv` file with columns:
-  - `CAR_Number` (e.g., `CAR-173.5`)
-  - `CAR_Name` (e.g., `Count-rate Dependent Nonlinearity (Direct)`)
-  - `APT_Program` (e.g., `1025`)
-  - `MET` (Mission Elapsed Time, e.g., `L + 018:11:12:00`)
-  - `Start_Time` (wall-clock time, UTC)
-  - `Duration` (e.g., `03:10:00`)
+Two things are easy to get wrong:
 
-**Example:**
-```
-CAR_Number,CAR_Name,APT_Program,MET,Start_Time,Duration
-CAR-173.5,Count-rate Dependent Nonlinearity (Direct),1025,L + 018:11:12:00,19:56:00,03:10:00
-CAR-190.20,RCS Daily Monitor,1039,L + 016:21:18:00,09:18:00,00:32:00
-CAR-086.4,ST-FGS Alignment - Confirmation Image & WIM Closed-loop Checkout,1028,L + 017:19:56:00,03:06:00,02:10:00
-...
-```
+- `astroquery` **must** be the fork pinned in `pyproject.toml`; only that one
+  has the `read_product` call used for streaming.
+- `crds` is needed for calibrated zeropoints.
 
-**Features:**
-- Automatically skips CARs marked as "Crossed Out" (strikethrough formatting in the Excel file)
-- Extracts APT program IDs from both CAR headers and step descriptions
-- Handles malformed or missing time fields gracefully
+Details, conda, Windows and checks: [INSTALL.md](INSTALL.md).
 
-#### Step 3: Place `car_summary.csv` in the tools directory
+## MAST token
 
-Rename or symlink the extracted CSV to `car_summary.csv` in the `roman-mast-tools` directory:
+Every MAST search, and the Engineering DB, needs a token, including for
+public programs.
+
+1. Sign in at <https://auth.mast.stsci.edu/token> and create a token with
+   Roman access.
+2. Keep it out of the repo, e.g. in `~/.mast_token` (`chmod 600`).
+3. Give it to the tools through the environment:
 
 ```bash
-cp RST_Commissioning_CAST_AS_RUN_CAR_Summary.csv roman-mast-tools/car_summary.csv
+export MAST_API_TOKEN=$(cat ~/.mast_token)
 ```
 
-Once present, `roman-telem` will automatically detect and use it for plot annotations.
+A file `mast_api_token.txt` in the current folder also works.
 
-### Using CAR Overlays with `roman-telem`
-
-#### Basic usage: Plot telemetry with CAR activity bands
+## Five minutes on real data
 
 ```bash
-# Query temperature data for a subsystem during a CAR-heavy period
-roman-telem --plot-groups tlm_groups.yaml \
-    --select-groups "temp_fps" \
-    -s "2026-09-16" -e "2026-09-20" \
-    --show
-```
+# 1. What did pass 1 of program 1062 take?  (24 exposures, 9 s)
+roman-mast --visit-id '01062010010010*'
 
-**What you'll see:**
-1. **Three subplots** (one per temperature sensor group in `temp_fps`):
-   - Each subplot shows temperature trending over time
-   - Colored vertical shaded bands indicate CAR activity windows
-   - Color is consistent within a program (e.g., all Program 1025 activities are blue)
+# 2. Two SCAs of the first F158 exposure as FITS  (23 s, 67 MB each)
+roman-fits --visit-id 0106201001001005001 --exposures 1 --scas 1,10 --out-dir /data/wfi
 
-2. **Leader-line callouts** below the bottom axis:
-   - Vertical stubs drop from each CAR's midpoint
-   - Text labels (e.g., `CAR-173.5/1025: Count-rate Dependent Nonlinearity…`) tilt at 45° pointing upward into the stub
-   - Multiple tiers of labels automatically deconflict overlapping CARs
-   - Labels are truncated to 50 characters with an ellipsis
+# 3. A full-resolution picture of SCA 10  (23 s)
+roman-color --sca 10 --program 1062 --pass 1 --gray observation=5,visit=1,exposure=1 \
+    --no-ds9 --out-dir /data/color
 
 3. **Date/time labels** on the x-axis:
    - Format: `259|09-16 12` (day-of-year | month-day hour)
@@ -1798,73 +1766,32 @@ builds on `roman_telem`'s query and I/O logic.
 
 ### Streaming pipeline
 
-1. **Query** — MAST search returns a `DataResults` with grouped `Exposure`
-   objects (per `(visit_id, exposure)`).
-2. **Stream** — anonymous S3 access via s3fs, or authenticated MAST API
-   via astroquery's `MastMissions.read_product`.
-3. **Load** — `roman_datamodels` + ASDF parsing into memory.
-4. **WCS** — SIP approximation computed by `roman_fits` for FITS
-   compatibility (`gwcs → wcs.to_fits_sip(degree=sip_degree)`).
-5. **Dispatch** — FITS files, DS9 mosaic, Imviz, in-memory analysis, or
-   metadata CSV.
-
-### Focal-plane layout
-
-The 18 WFI SCAs are arranged in a 3×6 grid. Rotations (per
-`roman_view_sca._SCA_ROTATION`):
-
-- **No rotation:** SCAs 3, 6, 9, 12, 15, 18 (every third SCA — the `r=0` row)
-- **180° rotation:** all others
-
-Background mosaics, DS9 displays, and matplotlib plots respect this layout.
-
----
-
-## Dependencies
-
-**Core**
-- `numpy`, `astropy` — array math, WCS, FITS I/O, tables
-- `roman_datamodels`, `romancal`, `rad` — Roman-specific ASDF schemas and datamodels
-- `asdf` — ASDF file parsing
-- `gwcs` — generalized WCS (Roman ships gwcs per SCA; approximated to SIP)
-- `photutils` — source detection, aperture photometry, background estimation
-- `matplotlib` — visualization
-- `s3fs`, `fsspec` — anonymous S3 streaming
-- `astroquery` — MAST authenticated queries (`MastMissions`)
-- `pandas`, `pyarrow` — telemetry DataFrames, Parquet I/O
-- `pyyaml` — plot-group config parsing
-- `requests` — MAST Engineering DB REST client
-- `keyring`, `python-dotenv` — credential handling
-
-**Optional**
-- **DS9 + XPA** — required for `--display ds9` and `roman-fits --ds9`
-  (local installation, DS9 must be running before the tool is invoked)
-- `h5py` / `tables` — HDF5 output for `roman-telem`
-- `tqdm` — progress bars where available
-
-See [Installation](#installation) above.
+Step 4 found 339 point sources, 2330 extended sources and 83 bright stars on
+SCA 10, with a sky 1.7 × the predicted zodiacal light. Outputs are in
+`/data/phot/01062/exposures/0106201001001005001_0001_f158/`.
 
 ---
 
 ## Configuration
 
-### Output directory
-
-`roman-phot` (and any tool that writes per-exposure folders) reads an
-optional `config.ini` to set the output root:
+`roman-phot` and `roman-color` take their output root from a `config.ini`
+(`--config FILE`, else `~/config.ini`, else `./config.ini`, else the
+current folder):
 
 ```ini
-# ~/config.ini  or  ./config.ini
 [paths]
-output_root = ~/roman_output
+output_root = /data/phot
 ```
 
-Search order:
+| Environment variable | Used for |
+| --- | --- |
+| `MAST_API_TOKEN` | MAST and the Engineering DB |
+| `MAST_API_TOKEN_INT` | `roman-telem --server int` (internal test server) |
+| `ROMAN_TELEM_GROUPS` | Default groups file for `roman-telem GROUP ...` |
+| `CRDS_PATH`, `CRDS_SERVER_URL` | CRDS reference files for `roman-phot` zeropoints |
+| `STPSF_PATH` | STPSF data for aperture corrections |
 
-1. Path given via `--config` (if the tool supports it)
-2. `~/config.ini`
-3. `./config.ini`
-4. Fallback: current working directory
+## Notes
 
 Environment variables (`~`, `$HOME`, etc.) are expanded.
 

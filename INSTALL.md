@@ -1,172 +1,130 @@
 # Installation
 
-These instructions create a Python environment suitable for running the
-scripts in this repo and the `comm_streaming_example.ipynb` notebook.
+roman-mast-tools is a pip-installable package (`pyproject.toml`). Installing
+it puts the command-line tools (`roman-mast`, `roman-fits`, `roman-phot`,
+`roman-telem`, …) on your `PATH` and their modules on `sys.path`.
 
-The environment installs `romancal`, `roman_datamodels`, `rad`, `fsspec[s3]`,
-`matplotlib`, and a pre-release build of `astroquery` from a specific pull
-request that adds the Roman MAST search/streaming support the tools depend
-on.
+## Requirements
 
-## Prerequisites
+- Python 3.10 or newer (3.11 and 3.12 are in use).
+- `git` on your `PATH`: pip clones the astroquery fork (below).
+- A MAST API token with Roman access (see the [README](README.md#mast-token)).
 
-- Python 3.12 (any recent 3.10+ should also work; 3.12 is what we test with)
-- `git` on your `PATH` (pip needs it to clone the astroquery PR)
-- A C toolchain in case any dependency has to build from source (`gcc`,
-  `make`; already present on the shared cluster)
-
-## Quick start (conda / mamba) — recommended
-
-The simplest approach. An `environment.yml` is included with all dependencies:
+## venv + pip (recommended)
 
 ```bash
-mamba env create -f environment.yml
+git clone https://github.com/RomanSpaceTelescope/roman-mast-tools.git
+cd roman-mast-tools
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+pip install -e .                 # editable: code changes take effect at once
+
+# optional extras
+pip install -e .[dev]            # jupyter, pytest
+pip install -e .[profile]        # py-spy, snakeviz (roman-phot --profile)
+```
+
+## conda / mamba
+
+```bash
+mamba env create -f environment.yml      # creates "roman-mast-tools", installs the repo with -e
 mamba activate roman-mast-tools
-
-# Optional, for the notebook:
-pip install jupyterlab ipykernel
-python -m ipykernel install --user \
-  --name roman-mast-tools \
-  --display-name "Python (roman-mast-tools)"
+# later: mamba env update -f environment.yml --prune
 ```
 
-Then verify the install:
+## The astroquery fork (required)
+
+Streaming uses `MastMissions.read_product`, which exists only in Sam
+Bianco's astroquery fork:
+`git+https://github.com/snbianco/astroquery.git@mast-beta-release`. Both
+`pyproject.toml` and `environment.yml` pin it. Released astroquery from PyPI
+or conda-forge does **not** have it.
+
+Two ways to lose it:
+
+- `conda create --clone` or `conda env export`/`create` can drop
+  pip-from-git packages.
+- Another package can pull in a released astroquery over it.
+
+The symptom is that every SCA fails with
+`'MastMissionsClass' object has no attribute 'read_product'`. To fix it:
 
 ```bash
-python -c "
-import roman_datamodels, romancal, astroquery, fsspec, matplotlib
+pip install --force-reinstall --no-deps "git+https://github.com/snbianco/astroquery.git@mast-beta-release"
+```
+
+## Optional packages
+
+`pip install -e .` does not install these. Without them some features are
+skipped, usually with a warning.
+
+| Package | Install | Without it |
+| --- | --- | --- |
+| `crds` | `pip install crds`; set `CRDS_SERVER_URL=https://roman-crds.stsci.edu` and `CRDS_PATH=<cache dir>` | `roman-phot` uses `zp_ab` = 27.5 on every SCA: **fluxes and magnitudes are not calibrated** |
+| `stpsf` + data | `pip install stpsf`; set `STPSF_PATH` to the data files | No STPSF aperture correction (factor 1.0) |
+| `pyds9` + SAOImage DS9 | `pip install pyds9`, DS9 from its website | No DS9 display; use `--to fits`, `--no-ds9`, PNGs |
+| `pyarrow` | `pip install pyarrow` | No MAST L4 catalog overlay in `roman-fits --to ds9`; no Parquet output in `roman-telem` |
+| `tables` | `pip install tables` | No HDF5 output in `roman-telem` |
+| `openpyxl` | `pip install openpyxl` | `extract_car_info.py` can't read the CAST spreadsheet |
+| `roman_opup_tools` | from its repository | No sun pitch/roll (`roman-mast --pitch-roll`, mosaic titles) |
+
+## Windows
+
+`romancal` (listed in the dependencies, though the code doesn't import it)
+pulls in `galsim`, which has no Windows build. If `pip install -e .` fails
+in galsim's `setup.py`, install everything else and skip romancal:
+
+```bash
+pip install --no-deps -e .
+pip install numpy scipy pandas pyyaml "astropy>=5.0" "matplotlib>=3.3" tqdm keyring python-dotenv requests "roman_datamodels>=1.0.0" "rad>=1.0.0" "fsspec[s3]" s3fs photutils reproject scikit-image astroalign "zodipy>=1.1" "git+https://github.com/snbianco/astroquery.git@mast-beta-release"
+```
+
+## Check the install
+
+```bash
+python - <<'EOF'
+import roman_datamodels, astroquery, photutils, zodipy, pandas
 from astroquery.mast import MastMissions
+assert hasattr(MastMissions, 'read_product'), 'wrong astroquery: install the snbianco fork'
 print('roman_datamodels', roman_datamodels.__version__)
-print('romancal        ', romancal.__version__)
 print('astroquery      ', astroquery.__version__)
+try:
+    import crds; print('crds            ', crds.__version__)
+except ImportError:
+    print('crds             missing: roman-phot zeropoints fall back to 27.5')
 print('OK')
-"
+EOF
+
+export MAST_API_TOKEN=$(cat ~/.mast_token)
+roman-mast --visit-id 0106201001001005001     # 2 exposures, F158, ~5 s
 ```
 
-## Alternative: Step-by-step (venv + pip)
-
-This is the recommended path. It uses the standard-library `venv` module
-and pip; no conda required.
-
-1. Clone the repository (if you haven't already) and change into it:
-
-   ```bash
-   git clone <repo-url> roman-mast-tools
-   cd roman-mast-tools
-   ```
-
-2. Create the virtual environment. Pick any location you like; here we put
-   it next to the repo so it is easy to find but is not committed:
-
-   ```bash
-   python3 -m venv ~/roman-mast-tools-env
-   ```
-
-3. Activate the environment:
-
-   ```bash
-   source ~/roman-mast-tools-env/bin/activate
-   ```
-
-4. Upgrade the packaging tools inside the environment (avoids surprises
-   when building `astroquery` from the PR branch):
-
-   ```bash
-   pip install --upgrade pip setuptools wheel
-   ```
-
-5. Install the requirements:
-
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-   The `git+https://.../astroquery.git@refs/pull/3593/head` line will build
-   `astroquery` from that pull request. This can take a minute or two.
-
-6. (Optional, only if you want to run the notebook) Install JupyterLab and
-   register a kernel for this environment:
-
-   ```bash
-   pip install jupyterlab ipykernel
-   python -m ipykernel install --user \
-     --name roman-mast-tools \
-     --display-name "Python (roman-mast-tools)"
-   ```
-
-7. Verify the install:
-
-   ```bash
-   python -c "
-   import roman_datamodels, romancal, astroquery, fsspec, matplotlib
-   from astroquery.mast import MastMissions
-   print('roman_datamodels', roman_datamodels.__version__)
-   print('romancal        ', romancal.__version__)
-   print('astroquery      ', astroquery.__version__)
-   print('OK')
-   "
-   ```
-
-   The `astroquery` version will be a dev string like
-   `0.4.12.dev583+ga5214b2ba` — that confirms the PR branch was installed
-   rather than a release from PyPI.
-
-## Running the notebook
-
-With the environment activated:
+## Notebooks
 
 ```bash
-jupyter lab
+pip install -e .[dev]
+python -m ipykernel install --user --name roman-mast-tools --display-name "Python (roman-mast-tools)"
+jupyter lab notebooks/
 ```
 
-Open `comm_streaming_example.ipynb` and choose the
-**Python (roman-mast-tools)** kernel from the kernel picker.
+Start with `notebooks/comm_streaming_example.ipynb`; it reads the token from
+`MAST_API_TOKEN` (set it before starting Jupyter) or `mast_api_token.txt`.
+For the others see [docs/reference/internals.md](docs/reference/internals.md#notebooks-notebooks).
 
-The notebook needs a MAST auth token. Set one of:
+## After pulling changes
 
-- Environment variable (recommended, set *before* launching Jupyter):
-
-  ```bash
-  export MAST_API_TOKEN=<your-token>
-  ```
-
-- Or a file named `mast_api_token.txt` in the same directory as the
-  notebook containing just the token.
-
-## Running the scripts
-
-The scripts in this repo (e.g. `write_wfi_fits.py`, `peek_mast_data.py`,
-`display_mosaic_wfi.py`) can be run directly once the environment is
-active:
-
-```bash
-source ~/roman-mast-tools-env/bin/activate
-python write_wfi_fits.py --help
-```
-
-## Updating
-
-The astroquery PR is expected to be merged and released before launch and
-commissioning. Once that happens, the `git+…` line in `requirements.txt`
-can be replaced with a normal `astroquery>=<version>` pin.
-
-To reinstall from scratch:
-
-```bash
-deactivate                            # if the env is active
-rm -rf ~/roman-mast-tools-env
-python3 -m venv ~/roman-mast-tools-env
-source ~/roman-mast-tools-env/bin/activate
-pip install --upgrade pip setuptools wheel
-pip install -r requirements.txt
-```
+Editable installs pick up code changes at once. If a new top-level module or
+console script was added (`py-modules` / `[project.scripts]` in
+`pyproject.toml`), run `pip install -e .` again so it can be found.
 
 ## Troubleshooting
 
-- **`error: could not find git`** — install git and re-run step 5.
-- **`ModuleNotFoundError: astroquery.mast`** after install — you're on the
-  system Python, not the venv. Re-run `source
-  ~/roman-mast-tools-env/bin/activate` and check `which python`.
-- **Notebook kernel missing** — re-run step 6, then reload the JupyterLab
-  browser tab.
-- **`MAST token not found!`** — see the notebook section above.
+| Symptom | Cause |
+| --- | --- |
+| `MAST token not found` | `MAST_API_TOKEN` not set in this shell (or no `mast_api_token.txt` here) |
+| `'MastMissionsClass' object has no attribute 'read_product'` | Released astroquery; reinstall the fork (above) |
+| `ModuleNotFoundError: No module named 'pandas'` from `roman-telem` | Install from before 2026-10 that didn't list pandas; `pip install -e .` again |
+| A query hangs with no output | Pointing at `mastint` (`--server`); it is internal to STScI |
+| `401 Only authorized users can make search API calls` though the log says the token was accepted | A MAST-side outage (seen 2026-10-01, cleared within hours); retry later |
+| `command not found: roman-zoo-align` (or another new tool) | Run `pip install -e .` again |

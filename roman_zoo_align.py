@@ -6,8 +6,11 @@ crossmatches each reference source to the on-disk catalog by RA/Dec — the
 matched stamp goes into a fixed grid slot so tile (r,c) is the same object in
 every exposure's PNG. Blink or GIF the PNGs to hunt for variability.
 
-Output: `s3-nexus/{prog:05d}/analysis/zoos/{exp_label}_aligned_zoo.png`
-(and an aligned `_aligned_grid.fits` with the raw stamp cube for DS9).
+Output, under `--nexus-dir` (the roman-phot output_root):
+`{prog:05d}/analysis/zoos/fieldNN/png/{exp_label}_aligned_zoo.png`, plus
+`fieldNN/fits/{exp_label}_aligned_zoo.fits` with --save-fits (DS9 cube), and
+`analysis/zoos_forced/` with --forced. Pass --nexus-dir: the default is a
+path on one developer's machine.
 
 If roman-ext-vet has run (`analysis/ext_vet/*_ext_vet.csv`), tiles whose
 detection it flags get a corner letter: D detector-fixed, P persistence,
@@ -644,7 +647,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument('--program', type=int, required=True,
                    help='APT program ID (e.g. 1062).')
     p.add_argument('--nexus-dir', default=_DEFAULT_NEXUS,
-                   help='Base directory holding s3-nexus/{program} tree.')
+                   help='roman-phot output_root: the folder holding {program:05d}/. '
+                        'Always pass it; the default is one developer\'s path.')
     p.add_argument('--n-objects', type=int, default=400,
                    help='How many brightest reference sources to track (default 400).')
     p.add_argument('--ncols', type=int, default=None,
@@ -676,11 +680,11 @@ def _build_parser() -> argparse.ArgumentParser:
                    help='Use roman-zoo-force stamps (analysis/forced/): every '
                         'covered target has a tile, detected or not.')
     p.add_argument('--vet', default='auto',
-                   help='roman-ext-vet CSV used to mark flagged tiles (D/P/T). '
+                   help='roman-ext-vet CSV used to mark flagged tiles (D/P/S/T). '
                         '"auto" looks in analysis/ext_vet/; "none" turns it off.')
     p.add_argument('--drop-artifacts', action='store_true',
                    help='Leave anchors that roman-ext-vet flags (detector, '
-                        'persistence, transient) out of the reference set.')
+                        'persistence, screened, transient) out of the reference set.')
     p.add_argument('--save-fits', action='store_true',
                    help='Also write per-exposure aligned FITS (DS9 cube + '
                         'GRID image). Off by default; PNG is always written.')

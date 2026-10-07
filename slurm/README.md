@@ -33,7 +33,7 @@ submit.sh ─► roman-phot-batch plan  ─► manifest.jsonl (exposures not yet
 
 ```bash
 export ROMAN_PHOT_ENV=/shared/roman/env.sh
-slurm/submit.sh --program 1054 --pass 1           # a MAST query
+slurm/submit.sh --visit-id '01062*'               # a MAST query (any roman-mast filters)
 slurm/submit.sh --days 2                           # "everything recent"
 slurm/submit.sh --s3-prefix s3://bucket/roman/l2   # direct S3, no MAST
 slurm/submit.sh --days 2 -- --no-stpsf --share-bkg # roman-phot options after --
@@ -71,8 +71,9 @@ can see.
 
 ```
 $ROMAN_PHOT_OUTPUT_ROOT/
-  <program>/<exp_label>/     catalogs, summary/metadata CSVs, PNGs, mosaic_data.npz,
-                             <exp_label>_timing.json   (written last = done)
+  <program>/exposures/<exp_label>/   catalogs, summary/metadata CSVs, PNGs,
+                             mosaic_data.npz, <exp_label>_timing.json (written last = done)
+  <program>/image/, <program>/background/   links to the mosaic PNGs
   _runs/<UTC timestamp>/     one per cycle: manifest.jsonl, logs/, status/,
                              timing_report.txt, run_summary.csv, report.done
 ```
@@ -493,3 +494,16 @@ fits in `SLURM_MEM_PER_NODE`.
   `py-spy record --subprocesses`.
 - Job level: `sacct -j <array> --format=JobID,Elapsed,TotalCPU,MaxRSS,State`
   and `seff <jobid>`.
+
+## Known issues (2026-10-01)
+
+- `roman-phot-batch plan` always adds `--gaia` to the roman-phot options,
+  so every task makes Gaia queries and draws Gaia on the overlays.
+- `roman-phot-batch report` looks for `<output_root>/*/<exp_label>/`, one
+  level above where roman-phot writes (`<program>/exposures/<exp_label>/`).
+  So `timing_report.txt`, `timing_stages.csv`, `timing_exposures.csv` and
+  `run_summary.csv` come out empty. The per-exposure `{exp_label}_timing.json`
+  files are fine.
+- `plan --snr-threshold X` passes `--snr-threshold X` to roman-phot as a
+  single argument, which roman-phot rejects. Pass it after `--` instead:
+  `plan ... -- --snr-threshold 5`.

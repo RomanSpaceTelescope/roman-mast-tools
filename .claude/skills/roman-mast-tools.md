@@ -7,6 +7,37 @@ description: Orient before working on `/home/mrizzo/roman_it_shared/roman-mast-t
 
 This skill orients a fresh Claude instance on `/home/mrizzo/roman_it_shared/roman-mast-tools`. The user (Maxime Rizzo) develops tools to stream Roman WFI data from MAST for the Space Telescope's commissioning phase.
 
+## Status 2026-10-01: read before the rest
+
+This file was written before launch for one machine, and parts of it are out
+of date. The user docs in `docs/` (`docs/README.md`) were checked against
+production MAST on 2026-10-01 and win where the two disagree. In particular:
+
+- **Data.** Production MAST (`mast.stsci.edu`) is live and the default.
+  Programs 114, 120 and 340 (used as examples below) return nothing there.
+  Use **1062** (2026-09-29, six filters, good WCS), e.g.
+  `--visit-id 0106201001001005001`. `mastint` is internal to STScI and
+  times out from outside.
+- **MAST search limits.**
+  - At most **four** user filters per search; the tools add `product_type`,
+    and more than five criteria gives `InvalidQueryError`.
+  - `visit_id` together with `detector` is ignored by MAST, which then
+    returns every file of that detector.
+  - `pass`/`segment`/`visit` filters were briefly rejected on 2026-10-01.
+- **Moved or gone.**
+  - `roman-lolo` is no longer a dependency.
+  - `fit_background` and `run_aperture_photometry` now live in
+    `photometry.py`. `fit_background` uses a `Background2D` mesh, not a
+    polynomial, so `roman-view-sca --bkg` currently crashes on its old
+    `poly_degree` keyword.
+  - `_SCA_ROTATION` is all zeros.
+- **Other machines.** The conda path and SSL hook below are for this machine
+  only. Elsewhere use `pip install -e .`; see `INSTALL.md`.
+- **Not covered here.** `roman_telem*.py`, `roman_color.py`,
+  `roman_catalog.py`, `roman_ext_vet.py`, `roman_zoo_*.py`, `roman_zodi.py`,
+  `roman_epsf.py`, `roman_phot_batch.py`. See `docs/reference/` and the
+  `CLAUDE.md` file map.
+
 ## Big picture
 
 The user rewrote the stack **from scratch** on top of three clean modules plus one standalone viewer:
@@ -87,7 +118,7 @@ Only use `enumerate_products=True` when the user is auditing for **unknown** suf
 - **VVV** visit (3)
 
 `parse_visit_id()` is the public helper. All six are:
-1. First-class **filters** on `list_data()` and the CLI (`--program --execution-plan --pass --segment --observation --visit`). MAST accepts them as native query fields -- no client-side wildcard synthesis.
+1. First-class **filters** on `list_data()` and the CLI (`--program --execution-plan --pass --segment --observation --visit`). MAST accepts them as native query fields -- no client-side wildcard synthesis. Limit: at most four filters per search (see the status block).
 2. Auto-decoded **fields** on `Exposure` (via `__post_init__`).
 3. Chunk-colored **columns** in `print_summary`.
 
@@ -182,10 +213,10 @@ Dual-mode viewer: query MAST via `roman_mast` filters for authenticated L2 SCA v
 
 **Installation & dependencies:**
 
-`roman-mast-tools` is now pip-installable via `pyproject.toml`. The package declares `roman-lolo @ git+https://github.com/RomanSpaceTelescope/roman-lolo.git` as a dependency:
+`roman-mast-tools` is pip-installable via `pyproject.toml` (roman-lolo is no longer used; photometry comes from the local `photometry.py`):
 
 ```bash
-pip install -e .  # installs roman-mast-tools + roman-lolo from GitHub
+pip install -e .
 ```
 
 Or via conda+pip:
@@ -194,7 +225,6 @@ Or via conda+pip:
 conda env create -f environment.yml  # runs pip install -e . as part of env creation
 ```
 
-Photometry remains optional: if `roman-lolo` is not installed, the script works for display-only use.
 
 **Two input modes:**
 
@@ -214,7 +244,7 @@ Photometry remains optional: if `roman-lolo` is not installed, the script works 
 
 - `stream_sca(uri, filename=None, *, asdf_file=None, sip_degree=4)` -- opens an ASDF file from either an open AsdfFile (from MAST), S3 URI, or local path. Materializes `data` (float32) and `dq` (int32), computes SIP WCS while the ASDF tree is live. Returns `(data, detector, wcs_hdr, dq)`.
 - `make_channel_regions(data, detector, *, show_channels=False, show_gridlines=False)` -- builds a DS9 region string for the 32 H4RG readout channel dividers and 8-section major grid.
-- `fit_background(data, dq=None, poly_degree=3)` -- fits a 2D polynomial background. Bad pixels masked via `dq`. Downsamples 4× for speed. Returns `(bkg_fit, data_sub, mask, bkg_level, residual_rms)`. This is the canonical background-fitting primitive; both `run_aperture_photometry` and the standalone `--bkg` CLI path call it.
+- `fit_background(...)` -- **moved to `photometry.py` and now a `Background2D` mesh (`box_size`, `filter_size`); the text below describes the old polynomial version.** Was: fits a 2D polynomial background. Bad pixels masked via `dq`. Downsamples 4× for speed. Returns `(bkg_fit, data_sub, mask, bkg_level, residual_rms)`. This is the canonical background-fitting primitive; both `run_aperture_photometry` and the standalone `--bkg` CLI path call it.
 - `run_aperture_photometry(data, *, dq=None, fwhm_pix=1.5, detection_sigma=20.0, aperture_radius_fwhm=2.5, annulus_inner_fwhm=6.0, annulus_outer_fwhm=8.0, bkg_poly_degree=3, snr_threshold=5.0)` -- calls `fit_background`, then source detection via DAOStarFinder, aperture photometry, SNR filtering. Returns `(sources, phot_table, sp, stats)`. The `stats` dict contains: `bkg_level`, `bkg_rms`, `threshold`, `n_sources`, `bkg_fit` (the model surface), `data_sub` (residuals array), `poly_degree`.
 - `phot_to_region_str(sources, phot_table, sp)` -- generates a DS9 region string with SNR-colour-coded apertures (green ≥50, cyan ≥20, yellow ≥10, magenta ≥5, red <5) and dashed background annuli. No text labels—details are in the CSV output.
 - `display_in_ds9(..., data_sub=None)` -- sends science image to DS9 frame 1. When `data_sub` is provided (via `--bkg`), pushes the residuals to frame 2 (bb colourmap, zscale) for blinking.
@@ -320,7 +350,7 @@ DS9: sends FITS with SIP WCS header. DQ sent separately with `mask mark nonzero`
 
 Matplotlib: creates axes with WCS projection so ticks show RA/Dec. DQ overlaid as red at 50% alpha. Photometry apertures as circle patches (colour-coded by SNR, alpha=0.8) plus dashed background annuli.
 
-**H4RG focal-plane rotation:** `_SCA_ROTATION = {n: (0 if n % 3 == 0 else 180) for n in range(1, 19)}` -- SCAs 3, 6, 9, 12, 15, 18 are r=0; all others r=180. Detector string read from `dm.meta.instrument.detector` (always 'WFI01'..'WFI18').
+**H4RG focal-plane rotation:** `_SCA_ROTATION = {n: 0 for n in range(1, 19)}` -- MAST data are already correctly oriented, so nothing is rotated. Detector string read from `dm.meta.instrument.detector` (always 'WFI01'..'WFI18').
 
 **DQ handling:** Kept as full int32 throughout (not binarized). Hover readout shows the actual integer so users can inspect which flags are set.
 
@@ -363,10 +393,10 @@ Knobs that change results (opt-in): `--share-bkg` (reuse the photometry backgrou
 - The user prefers **structured filters over string parsing**. If you find yourself writing `'1-3,5'` parsing, the answer is `parse_int_spec()` in `roman_mast.py` -- already exists.
 - **New CLIs get a `--list` mode** that prints the summary without side effects. Encourages recon before commit.
 - Progress bars: **tqdm on streaming loops** (over SCAs). Not on metadata queries.
-- **Sanity-check every non-trivial addition end-to-end.** The user's data is real (program 114, pass 57 is the reference MRT-7b test set) -- running a query against it takes ~5 seconds and catches many mistakes. Suggested commands after a change:
+- **Sanity-check every non-trivial addition end-to-end** on real data (program 1062; 114/57 was the pre-launch reference and is gone from production). A query takes ~5-10 seconds and catches many mistakes:
   ```bash
-  conda run -n roman-mast-tools python roman_mast.py --program 114 --pass 57 --sca-only --max-rows 6
-  conda run -n roman-mast-tools python roman_fits.py --program 114 --pass 57 --sca-only --list
+  roman-mast --visit-id '01062010010010*' --max-rows 6
+  roman-fits --visit-id 0106201001001005001 --exposures 1 --scas 10 --list
   ```
 - Style: **short comments explaining WHY**, matching the density in `roman_mast.py`. Avoid boilerplate docstrings on trivial helpers. Do not add heavyweight docstring headers to short functions.
 
@@ -374,16 +404,18 @@ Knobs that change results (opt-in): `--share-bkg` (reuse the photometry backgrou
 
 ```
 roman-mast-tools/
-|-- pyproject.toml          <- pip-installable package metadata; declares roman-lolo dependency.
+|-- pyproject.toml          <- pip-installable package metadata (console scripts, py-modules).
 |-- environment.yml         <- conda env definition; runs pip install -e . for editable install.
 |-- roman_mast.py           <- foundation. Auth, filters, list_data, exposures, sequential streaming.
 |-- roman_fits.py           <- output layer. stream_materialized, to_fits_files, to_ds9, CLI.
 |-- roman_metadata.py       <- metadata layer. flatten_metadata, extract_row(s), write_csv.
-|-- roman_view_sca.py       <- single-SCA viewer. fit_background, run_aperture_photometry,
-|                              stream_sca, make_channel_regions, phot_to_region_str,
+|-- roman_view_sca.py       <- single-SCA viewer. stream_sca, make_channel_regions, phot_to_region_str,
 |                              display_in_ds9, display_in_mpl, display_residuals_mpl.
 |-- roman_phot.py           <- exposure-wide photometry. phot_one_sca, phot_exposure,
 |                              background_map_one_sca, make_bkg_mosaic_png, build_summary.
+|-- photometry.py           <- fit_background, run_aperture_photometry (roman-view-sca --phot, --legacy-phot)
+|-- (many more: see the CLAUDE.md file map and docs/reference/internals.md)
+|-- docs/                   <- user documentation (workflows + reference)
 |-- .claude/skills/roman-mast-tools.md   <- this file (also mirrored to ~/.claude/skills/)
 |
 |-- notebooks/
