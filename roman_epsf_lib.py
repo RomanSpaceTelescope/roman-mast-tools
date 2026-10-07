@@ -57,6 +57,7 @@ RESID_FLAG = 0.05          # 'resid_high' above this ...
 RESID_FLAG_VS_LIB = 2.0    # ... and above this x the library's own value
 CHI2_FLAG_VS_LIB = 2.0     # 'chi2_high': median chi2r above this x the library's
 FEW_STARS = 5              # 'few_stars': metrics from fewer stars than this
+FIT_CHUNK = 5000           # stars per fit_stamps pass (memory, not results)
 
 
 # ---------------------------------------------------------------------------
@@ -489,9 +490,21 @@ def quality_by(fitq, key):
     return out
 
 
-def fit_stamps(grid, stamps, weights, t):
+def fit_stamps(grid, stamps, weights, t, chunk=FIT_CHUNK):
     """Fit the library model to every library star (in its own stamp, the
-    7x7 box of roman-phot's fit) and keep chi2r and residual stamps."""
+    7x7 box of roman-phot's fit) and keep chi2r and residual stamps.
+    Each star is fitted on its own, so `chunk` stars at a time give the
+    same numbers with bounded memory (all at once: ~35 kB per star, 3 GB
+    for 80k stars)."""
+    n = len(stamps)
+    parts = [_fit_stamps_chunk(grid, stamps[i:i + chunk], weights[i:i + chunk], t[i:i + chunk])
+             for i in range(0, n, chunk)]
+    if len(parts) == 1:
+        return parts[0]
+    return {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
+
+
+def _fit_stamps_chunk(grid, stamps, weights, t):
     n, s, _ = stamps.shape
     # Stamps side by side in one strip image; the model is evaluated at each
     # star's detector position.
@@ -641,46 +654,103 @@ def _write_csv(rows, path, append=False):
     t.write(path, format='ascii.csv', overwrite=True)
 
 
-def build(lib, *, filters=None, scas=None, quiet=False, **kw):
-    """Rebuild every (filter, SCA) with star files in `lib` (or the subset
-    given) and write the report. Returns {filter: {sca: (cube, os, zones)}}."""
+def build_tasks(lib, *, filters=None, scas=None):
+    """The (filter, SCA) pairs of `lib` that have star files (or the subset
+    given), in build order. Each one builds on its own."""
     sdir = os.path.join(lib, 'stars')
     fl = sorted(os.listdir(sdir)) if os.path.isdir(sdir) else []
     if filters:
         fl = [f for f in fl if f in {x.upper() for x in filters}]
-    rdir = os.path.join(lib, 'report')
-    os.makedirs(rdir, exist_ok=True)
-    built_all, hist = {}, []
+    tasks = []
     for f in fl:
-        zone_rows, exp_rows, rej_rows, built = [], [], [], {}
         for d in sorted(glob.glob(os.path.join(sdir, f, 'sca*'))):
             sca = int(os.path.basename(d)[3:])
             if scas and sca not in scas:
                 continue
-            r = build_sca(lib, f, sca, quiet=quiet, **kw)
-            if r is None:
-                continue
-            zone_rows += r[0]
-            exp_rows += r[1]
-            rej_rows += r[3]
-            built[sca] = r[2]
-            hist.append(dict(built_utc=datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S'),
-                             filter=f, sca=sca, n_stars=int(sum(r[2][2]['n_stars'][r[2][2]['source'] == 'zone'])),
-                             n_exposures=len(r[1]),
-                             n_zone_fallback=int((r[2][2]['source'] == 'sca').sum()),
-                             options=' '.join(f'{k}={v}' for k, v in kw.items() if v)))
-        if not built:
-            continue
-        _write_csv(zone_rows, os.path.join(rdir, f'{f}_zones.csv'))
-        _write_csv(exp_rows, os.path.join(rdir, f'{f}_exposures.csv'))
-        _write_csv(rej_rows, os.path.join(rdir, f'{f}_rejected.csv'))
-        png = os.path.join(rdir, f'{f}_epsf_grid.png')
-        plot_library(built, png, title=f'ePSF library {f}')
-        built_all[f] = built
-        if not quiet:
-            nflag = sum(1 for r in exp_rows if r['flag'] == 'resid_high')
-            print(f'[epsf-lib] {f}: {len(built)} SCA(s); {nflag} exposure/SCA pair(s) '
-                  f'flagged resid_high -> {rdir}', file=sys.stderr)
+            tasks.append((f, sca))
+    return tasks
+
+
+def history_row(filter_name, sca, result, kw):
+    """history.csv row for one built (filter, SCA)."""
+    zones = result[2][2]
+    return dict(built_utc=datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S'),
+                filter=filter_name, sca=sca, n_stars=int(sum(zones['n_stars'][zones['source'] == 'zone'])),
+                n_exposures=len(result[1]),
+                n_zone_fallback=int((zones['source'] == 'sca').sum()),
+                options=' '.join(f'{k}={v}' for k, v in kw.items() if v))
+
+
+def write_report(lib, filter_name, results, *, quiet=False):
+    """LIB/report/{FILTER}_zones|exposures|rejected.csv + _epsf_grid.png
+    from build_sca results [(sca, result), ...]. Returns {sca: (cube, os, zones)}."""
+    rdir = os.path.join(lib, 'report')
+    os.makedirs(rdir, exist_ok=True)
+    f = filter_name
+    zone_rows, exp_rows, rej_rows, built = [], [], [], {}
+    for sca, r in results:
+        zone_rows += r[0]
+        exp_rows += r[1]
+        rej_rows += r[3]
+        built[sca] = r[2]
+    if not built:
+        return built
+    _write_csv(zone_rows, os.path.join(rdir, f'{f}_zones.csv'))
+    _write_csv(exp_rows, os.path.join(rdir, f'{f}_exposures.csv'))
+    _write_csv(rej_rows, os.path.join(rdir, f'{f}_rejected.csv'))
+    png = os.path.join(rdir, f'{f}_epsf_grid.png')
+    plot_library(built, png, title=f'ePSF library {f}')
+    if not quiet:
+        nflag = sum(1 for r in exp_rows if r['flag'] == 'resid_high')
+        print(f'[epsf-lib] {f}: {len(built)} SCA(s); {nflag} exposure/SCA pair(s) '
+              f'flagged resid_high -> {rdir}', file=sys.stderr)
+    return built
+
+
+def _build_task(args):
+    lib, f, sca, quiet, kw = args
+    return build_sca(lib, f, sca, quiet=quiet, **kw)
+
+
+def _iter_builds(lib, tasks, *, quiet, kw, workers=1):
+    """build_sca results for `tasks`, in task order; `workers` > 1 builds
+    that many (filter, SCA) pairs at once in spawn processes."""
+    if workers <= 1 or len(tasks) <= 1:
+        for f, sca in tasks:
+            yield build_sca(lib, f, sca, quiet=quiet, **kw)
+        return
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+    # One BLAS/OpenMP thread per worker (inherited at spawn).
+    for var in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS'):
+        os.environ.setdefault(var, '1')
+    pool = ProcessPoolExecutor(max_workers=min(workers, len(tasks)),
+                               mp_context=multiprocessing.get_context('spawn'))
+    try:
+        yield from pool.map(_build_task, [(lib, f, sca, quiet, kw) for f, sca in tasks])
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
+def build(lib, *, filters=None, scas=None, quiet=False, workers=1, **kw):
+    """Rebuild every (filter, SCA) with star files in `lib` (or the subset
+    given) and write the report. Returns {filter: {sca: (cube, os, zones)}}.
+    `workers` > 1 builds that many (filter, SCA) pairs in parallel (same
+    output); roman-epsf-lib-batch spreads them over a SLURM array."""
+    tasks = build_tasks(lib, filters=filters, scas=scas)
+    rdir = os.path.join(lib, 'report')
+    os.makedirs(rdir, exist_ok=True)
+    built_all, hist, done = {}, [], {}
+    for i, ((f, sca), r) in enumerate(zip(tasks, _iter_builds(lib, tasks, quiet=quiet, kw=kw,
+                                                             workers=workers))):
+        if r is not None:
+            done.setdefault(f, []).append((sca, r))
+            hist.append(history_row(f, sca, r, kw))
+        # Last SCA of a filter: write its report now (as soon as it's done).
+        if (i + 1 == len(tasks) or tasks[i + 1][0] != f) and f in done:
+            built = write_report(lib, f, done.pop(f), quiet=quiet)
+            if built:
+                built_all[f] = built
     _write_csv(hist, os.path.join(rdir, 'history.csv'), append=True)
     return built_all
 
@@ -710,15 +780,8 @@ def status(lib):
     return rows
 
 
-@roman_cmdlog.logged('roman-epsf-lib')
-def main(argv=None):
-    ap = argparse.ArgumentParser(
-        prog='roman-epsf-lib',
-        description='Build and inspect an ePSF library (9 ePSFs per filter and SCA) from star '
-                    'stamps that roman-phot --epsf-lib-add saved. roman-phot --epsf-lib LIB '
-                    'then detects and PSF-fits with it.')
-    sub = ap.add_subparsers(dest='cmd', required=True)
-    b = sub.add_parser('build', help='(Re)build the ePSFs from every star file collected so far')
+def add_build_args(b):
+    """The build selection/options (shared with roman-epsf-lib-batch plan)."""
     b.add_argument('lib', help='library directory')
     b.add_argument('--filters', nargs='+', help='only these filters (e.g. F158)')
     b.add_argument('--scas', nargs='+', type=int, help='only these SCAs')
@@ -736,6 +799,29 @@ def main(argv=None):
     b.add_argument('--oversampling', type=int, default=None,
                    help='ePSF oversampling (default: from the star count, 2-4)')
     b.add_argument('--quiet', action='store_true')
+
+
+def build_kwargs(args):
+    """build_sca keyword arguments from add_build_args' options."""
+    return dict(programs=args.programs, exclude=args.exclude, since=args.since,
+                until=args.until, max_stars=args.max_stars, min_stars=args.min_stars,
+                oversampling=args.oversampling)
+
+
+@roman_cmdlog.logged('roman-epsf-lib')
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog='roman-epsf-lib',
+        description='Build and inspect an ePSF library (9 ePSFs per filter and SCA) from star '
+                    'stamps that roman-phot --epsf-lib-add saved. roman-phot --epsf-lib LIB '
+                    'then detects and PSF-fits with it.')
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    b = sub.add_parser('build', help='(Re)build the ePSFs from every star file collected so far')
+    add_build_args(b)
+    b.add_argument('--workers', type=int, default=1,
+                   help='build this many (filter, SCA) pairs at once, one process each '
+                        '(default: %(default)s; each needs ~0.5-1 GB). For a SLURM array: '
+                        'slurm/submit_epsf_lib.sh')
     s = sub.add_parser('status', help='List the stars collected and the ePSFs built')
     s.add_argument('lib')
     args = ap.parse_args(argv)
@@ -743,9 +829,7 @@ def main(argv=None):
         status(args.lib)
         return 0
     built = build(args.lib, filters=args.filters, scas=args.scas, quiet=args.quiet,
-                  programs=args.programs, exclude=args.exclude, since=args.since,
-                  until=args.until, max_stars=args.max_stars, min_stars=args.min_stars,
-                  oversampling=args.oversampling)
+                  workers=args.workers, **build_kwargs(args))
     if not built:
         print(f'[epsf-lib] nothing built: no star files under {args.lib}/stars '
               f'(run roman-phot --epsf-lib-add {args.lib} first)', file=sys.stderr)

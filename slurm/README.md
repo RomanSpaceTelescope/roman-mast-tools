@@ -6,6 +6,8 @@ also run one `--group-by` group per array task, see
 [Stacks and mosaics](#stacks-and-mosaics-one-task-per-group), and programs
 with only L1 on MAST can be calibrated to L2 with romancal, one SCA file per
 task, see [L1 → L2 with romancal](#l1--l2-with-romancal-one-task-per-sca-file).
+An ePSF library can be built one filter and SCA per task, see
+[ePSF library](#epsf-library-one-task-per-filter-and-sca).
 
 ```
 submit.sh ─► roman-phot-batch plan  ─► manifest.jsonl (exposures not yet done)
@@ -18,8 +20,8 @@ submit.sh ─► roman-phot-batch plan  ─► manifest.jsonl (exposures not yet
 
 ## One-time setup
 
-1. `pip install -e .[profile]` into the cluster environment (installs `roman-phot-batch`
-   `roman-group-batch` and `roman-l1-batch`).
+1. `pip install -e .[profile]` into the cluster environment (installs `roman-phot-batch`,
+   `roman-group-batch`, `roman-l1-batch` and `roman-epsf-lib-batch`).
 2. `cp slurm/env.sh.example /shared/roman/env.sh`, then set the environment
    activation, `ROMAN_PHOT_OUTPUT_ROOT`, the shared cache paths (`CRDS_PATH`,
    `STPSF_PATH`, `ROMAN_APCORR_CACHE_DIR`) and the MAST token file.
@@ -391,6 +393,61 @@ roman-l1-batch report --manifest "$RUN/manifest.jsonl"
 
 `roman-l1-batch calibrate FILE_uncal.asdf --out-dir DIR [--skip refpix]`
 calibrates one ramp already on disk.
+
+## ePSF library: one task per filter and SCA
+
+`roman-epsf-lib build` makes each filter's 18 SCA ePSFs one after the
+other. Each (filter, SCA) takes about half a minute (more with many
+exposures to read), so a library of 8 filters takes over an hour. The
+pairs don't depend on each other. `submit_epsf_lib.sh` builds each one in
+its own array task and writes the library report once they're all done:
+
+```
+submit_epsf_lib.sh ─► roman-epsf-lib-batch plan  ─► manifest.jsonl (one line per filter + SCA with star files)
+                   ─► sbatch epsf_lib_array.sbatch  (--array=0-N%THROTTLE; CHUNK pairs per task)
+                         └─ roman-epsf-lib-batch run --index $SLURM_ARRAY_TASK_ID
+                               builds LIB/epsf/FILTER/scaNN.fits, keeps its report rows in the run folder
+                   ─► sbatch epsf_lib_report.sbatch (afterany) ─► LIB/report/, epsf_summary.csv, retry.txt
+```
+
+```bash
+export ROMAN_PHOT_ENV=/shared/roman/env.sh
+slurm/submit_epsf_lib.sh /shared/roman/epsf_lib                      # every filter and SCA collected
+slurm/submit_epsf_lib.sh /shared/roman/epsf_lib --filters F158 --programs 1043 1062
+# submit_epsf_lib.sh: tasks 0-143 -> array 1234, report 1235, run dir .../_runs/epsf-lib-20261006T120000Z
+```
+
+- **Options:** the same as `roman-epsf-lib build` (`--filters`, `--scas`,
+  `--programs`, `--exclude`, `--since`, `--until`, `--max-stars`,
+  `--min-stars`, `--oversampling`). The ePSFs and the report are the same
+  files a single `roman-epsf-lib build` writes.
+- **After the run:** `LIB/report/` has the zones / exposures / rejected
+  CSVs and the ePSF grid PNG of every filter, and `history.csv` one row
+  per pair built. `epsf_summary.csv` in the run folder has one row per
+  pair: `ok`, `empty` (too few stars), `failed` or `missing` (the task
+  never finished), with stars used, seconds and peak memory. Failed and
+  missing tasks go to `retry.txt`; `slurm/submit_epsf_lib.sh --retry
+  <run dir>` reruns them and writes the report again.
+- **Sizing:** each task asks for 1 CPU, 8 GB and 1 h (`CPUS=`, `MEM=`,
+  `TIME=`). A pair took 20–35 s here whatever the number of stars (the
+  ePSF build uses at most 200 stars per zone). Peak memory grows with
+  the stars collected on that SCA (all stamps are read at once, ~8 kB per
+  star): 0.25 GB for 1,650 stars, 0.9 GB for 83,000. `CHUNK=4` puts four
+  pairs in a task if the cluster dislikes short jobs. `THROTTLE` (default
+  64) caps the tasks running at once; there is no MAST traffic, only reads
+  of `LIB/stars/`.
+- **Don't run two builds of one library at once:** they would write the
+  same `LIB/epsf/` files.
+
+On one machine, `roman-epsf-lib build LIB --workers N` builds N pairs at
+once (one process each, same output). The batch steps also run by hand:
+
+```bash
+RUN=$ROMAN_PHOT_OUTPUT_ROOT/_runs/epsf-lib-test; mkdir -p "$RUN"
+N=$(roman-epsf-lib-batch plan --manifest "$RUN/manifest.jsonl" ~/epsf_lib --filters F158 | tail -n 1)
+for ((i = 0; i < N; i++)); do roman-epsf-lib-batch run --manifest "$RUN/manifest.jsonl" --index $i; done
+roman-epsf-lib-batch report --manifest "$RUN/manifest.jsonl"
+```
 
 ## Sizing
 

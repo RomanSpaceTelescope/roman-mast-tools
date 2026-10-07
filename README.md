@@ -690,6 +690,11 @@ stars fitted with the library; `resid_high` marks exposures whose PSF
 differs, e.g. after a focus change, to drop with `--exclude`),
 `FILTER_epsf_grid.png` and `history.csv`.
 
+Each filter and SCA builds on its own (~0.5 min each). `--workers N`
+builds N at once; on a cluster, `slurm/submit_epsf_lib.sh LIB [build
+options]` builds each one as its own SLURM array task and writes the
+same report at the end (see `slurm/README.md`).
+
 ### Outputs
 
 All outputs land in `{visit_id}_{exposure_num}/`:
