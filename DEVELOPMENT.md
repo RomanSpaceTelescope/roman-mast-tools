@@ -77,7 +77,10 @@ real data:
 
 ## Documentation
 
-- `README.md`: front page, tools table, quick start.
+- `README.md`: front page only: install, token, every workflow in short
+  (commands, key result, link) and the tools table. Per-tool detail goes in
+  `docs/reference/`, not here: when the README grows a tool manual again,
+  merges of long-running branches interleave it.
 - `docs/workflows/`: step-by-step walk-throughs on real data, with real
   output.
 - `docs/reference/`: every tool's options, outputs and behaviour.

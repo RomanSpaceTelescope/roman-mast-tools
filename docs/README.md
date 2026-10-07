@@ -1,9 +1,11 @@
 # roman-mast-tools documentation
 
-Start with the [README](../README.md) for installation, the token and a
-five-minute tour. The examples use program 1062 (2026-09-29) and were run
-against production MAST on 2026-10-01; each shows the real output and how
-long it took.
+Start with the [README](../README.md) for installation, the token and every
+workflow in short. The pages here have the full detail. The examples use
+real commissioning programs (1024, 1043, 1062, 1084, the 1039/1063 ice
+monitor) on production MAST, with the real output and how long it took.
+The first audit was on 2026-10-01; this one, on 2026-10-07, covers every
+tool on master.
 
 ## Workflows: step by step on real data
 
@@ -13,44 +15,67 @@ long it took.
 | [photometry.md](workflows/photometry.md) | run `roman-phot` on an exposure and judge the result |
 | [program-catalog.md](workflows/program-catalog.md) | merge many exposures into one source catalog with Gaia names |
 | [zoo-artifacts.md](workflows/zoo-artifacts.md) | decide which extended sources are real (ext-vet → zoo-force → zoo-align) |
+| [trending.md](workflows/trending.md) | measure repeatability and throughput trends in a revisited field (1043) |
+| [mosaics.md](workflows/mosaics.md) | put dithered exposures on one sky grid and pan around it in a browser (1084) |
+| [ramps-to-l2.md](workflows/ramps-to-l2.md) | make L2 from L1 ramps on SLURM, use local L2, fit non-linearity (1024) |
 | [telemetry.md](workflows/telemetry.md) | trend engineering telemetry, mark CARs, run the RCS ice monitor |
 
 ## Reference: every option and output
 
 | Page | Tools |
 | --- | --- |
-| [data-access.md](reference/data-access.md) | `roman-mast`, `roman-fits`, `roman-metadata`, `roman-view-sca`; selecting data; Python API; MAST quirks |
-| [roman-color.md](reference/roman-color.md) | `roman-color` (RGB and grayscale) |
-| [roman-phot.md](reference/roman-phot.md) | `roman-phot`, `roman-zodi` |
-| [program-tools.md](reference/program-tools.md) | `roman-catalog`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-phot-batch` |
+| [data-access.md](reference/data-access.md) | `roman-mast`, `roman-fits` (incl. L3 `--coadd`), `roman-metadata`, `roman-view-sca`, `--l2-dir`; selecting data; Python API; MAST quirks |
+| [stacks-and-mosaics.md](reference/stacks-and-mosaics.md) | `roman-fits --stack` (repeats, reprojected dithers, drizzle, destripe), `roman-mosaic`, `roman-zoom`, `roman-group-batch` |
+| [roman-color.md](reference/roman-color.md) | `roman-color` (RGB and grayscale; single SCA, focal plane, stacks, mosaic folders) |
+| [roman-phot.md](reference/roman-phot.md) | `roman-phot`, `roman-zodi`, `roman-rbt`, grism/prism sky |
+| [epsf-library.md](reference/epsf-library.md) | `roman-epsf-lib`, `roman-epsf-lib-batch`, `roman-phot --epsf-lib` |
+| [program-tools.md](reference/program-tools.md) | `roman-catalog`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-phot-batch` |
+| [calibration-and-ops.md](reference/calibration-and-ops.md) | `roman-l1-batch`, `roman-lolo`, `roman-cmdlog`, `roman-s3-check` |
 | [telemetry.md](reference/telemetry.md) | `roman-telem`, `roman_telem_plot`, CAR bands, `--ice-monitor` |
-| [internals.md](reference/internals.md) | modules, streaming, dependencies, other scripts, notebooks, tips |
+| [internals.md](reference/internals.md) | modules, streaming, settings and environment variables, dependencies, other scripts, notebooks, tips, FAQ |
 
 Also: [INSTALL.md](../INSTALL.md), [DEVELOPMENT.md](../DEVELOPMENT.md),
 [slurm/README.md](../slurm/README.md) (batch runs),
 [notebooks/phot_products/README.md](../notebooks/phot_products/README.md)
 (browsing outputs on the Roman Research Nexus).
 
-## Known problems found while writing these pages (2026-10-01)
+## Known problems (checked 2026-10-07)
 
-| Where | Problem |
-| --- | --- |
-| MAST | More than four search filters → `InvalidQueryError`; `--visit-id` with `--detector` → the visit ID is ignored |
-| `roman-phot` | On ≤ 8 GB machines the PNG render processes are killed for memory; catalogs are fine, PNGs missing (`render_errors` in `timing.json`) |
-| `roman-phot` | Without `crds` every `zp_ab` is 27.5 and nothing says so except a Python warning |
-| `roman-view-sca` | `--display mpl` can't save a PNG; `--bkg` crashes (`TypeError … 'poly_degree'`) |
-| `roman-fits` | `--to ds9 --no-catalog` crashes |
-| `roman-mast` | `--list` is silently read as `--list-kinds` |
-| `roman-color` | `visit_id=` in a layer spec is silently ignored |
-| `roman-telem` | `--mnemonics` is read as `--mnemonics-file` (use `-m`) |
-| `roman-zoo-align` | `--nexus-dir` defaults to one developer's home folder |
-| `roman-phot-batch` | `plan` forces `--gaia`; `report` tables come out empty; `plan --snr-threshold` breaks |
+Every problem from the 2026-10-01 list is still there; none was fixed in
+between. New ones are marked *new*. "Workaround" is what the pages above
+recommend.
+
+| Where | Problem | Workaround |
+| --- | --- | --- |
+| MAST | More than four search filters → `InvalidQueryError`; `--visit-id` with `--detector` → the visit ID is ignored | Use `--visit-id` (exact or wildcard) and `--scas` |
+| `roman-phot` | On ≤ 8 GB machines the PNG render processes are killed for memory; catalogs are fine, PNGs missing (`render_errors` in `timing.json`) | Fewer SCAs per call; `--remake-mosaics` |
+| `roman-phot` | Without `crds` every `zp_ab` is 27.5 and only a Python warning says so (nothing at all with `--quiet`); `crds` is not a dependency | Install `crds` |
+| `roman-phot` | *new* `--uri-file F --no-bkg-mosaic` only draws image mosaics and measures nothing | Add `--no-image-mosaic`, or use `--l2-dir` |
+| `roman-phot` | *new* `--no-pam` has no effect (the pixel-area map is never applied either way) | — |
+| `roman-view-sca` | `--display mpl` can't save a PNG; `--bkg` without `--phot` crashes (`TypeError … 'poly_degree'`); `--bkg-poly-degree` does nothing | `--bkg --phot` works |
+| `roman-fits` | `--to ds9 --no-catalog` crashes after streaming | Leave the catalog on |
+| `roman-mast` | `--list` is silently read as `--list-kinds`; *new* `--list-kinds` is ignored by the other tools | Listing is `roman-mast`'s default |
+| `--l2-dir` | *new* `--data-level 1` or `--kinds` ends in a traceback instead of a message | `_cal` files only |
+| `roman-color` | `visit_id=` in a layer spec, and misspelled spec keys (*new*), are silently dropped, so the search runs without them | Use `observation=`, `visit=`, `exposure=` |
+| `roman-color` | *new* `--gray` with `--exposure 1-2` co-adds, but the title and file name say exposure 1 (overwrites its PNG); RGB cache folders ignore visit, so `--from-cache` can pick the wrong visit | Separate `--out-dir` per selection |
+| `roman-color` | *new* `--gray-hi-mjysr` / `--gray-hi-pct` / `--gray-lo-sigma` do nothing without a roman-phot summary on disk | Run `roman-phot` on the exposure first |
+| `roman-catalog` | *new* `--max-sources` defaults to 10000, silently cutting big programs (10,000 of 116,912 sources on 1062 EP1 pass 1) | `--max-sources 0` |
+| `roman-zoo-align` | `--nexus-dir` defaults to one developer's home folder | Always pass `--nexus-dir` |
+| `roman-zoo-align` | *new* `--forced` finds no stamps since `roman-zoo-force` moved them into `analysis/forced/fieldNN/` | Symlink them up one level (see [zoo-artifacts.md](workflows/zoo-artifacts.md)) |
+| `roman-phot-batch` | `plan` forces `--gaia`; `report` given the output root writes empty tables; `plan --snr-threshold` breaks the roman-phot call | `report --output-root <root>/<PPPPP>` |
+| `roman-mosaic` | *new* `--from-tiles` on an unreadable folder exits 0; CSVs are written after the PNGs, so a PNG killed for memory loses them; `--bin 1` on a full field makes a PNG Pillow won't open | Crop with `--near`; use `roman-zoom` for full resolution |
+| `roman-telem` | `--mnemonics` is read as `--mnemonics-file`, and the error text still suggests `--mnemonics`; *new* `python -m roman_telem_plot` can't read Parquet/HDF5 | Use `-m`; save CSV |
+| `roman-telem --ice-monitor` | *new* 1039 passes 71–73 (from 2026-10-06) jump by up to 10 % with PD1 and PD2 disagreeing; not a known reset | `--ice-reset-after 11 57` |
+| `roman-cmdlog` | *new* `roman-l1-batch`, `roman-zoom`, `roman-s3-check`, `roman_telem_plot` and `plot_prism_bkg_vs_pitch.py` are not logged | — |
+| `roman-phot`, `roman-color` | *new* Every run prints `could not compute pitch/roll: roman_opup_tools is required for --pitch-roll` even without asking for it | Harmless; the title just has no pitch/roll |
+| `download_all_scas.sh` | *new* Uses macOS `stat -f%z`; on Linux the "already cached" check fails and everything is downloaded again | — |
 
 ## External references
 
 - [Roman User Documentation (RDox)](https://roman-docs.stsci.edu/)
 - [MAST](https://mast.stsci.edu/) and [MAST API tokens](https://auth.mast.stsci.edu/token)
 - [`roman_datamodels`](https://github.com/spacetelescope/roman_datamodels),
+  [`romancal`](https://github.com/spacetelescope/romancal),
   [`photutils`](https://photutils.readthedocs.io/), [`astropy`](https://docs.astropy.org/),
   [`zodipy`](https://github.com/Cosmoglobe/zodipy)
 - [SAOImage DS9](https://sites.google.com/cfa.harvard.edu/saoimageds9)

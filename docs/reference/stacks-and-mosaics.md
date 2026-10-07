@@ -1,0 +1,691 @@
+# Stacks, mosaics and browser zooms: `roman-fits --stack`, `roman-mosaic`, `roman-zoom`, `roman-group-batch`
+
+These tools combine several exposures into one image. All of them stream the
+L2 `cal` files from MAST one exposure at a time, so memory does not grow with
+the number of exposures. They also read local L2 files with `--l2-dir`
+(see [data-access.md](data-access.md)).
+
+| You want... | Use |
+| --- | --- |
+| Repeats at the same pointing added SCA by SCA | `roman-fits --stack` (same-SCA stack) |
+| A dithered group added on the first exposure's 18 SCA grids, for `roman-phot --stack-dir` | `roman-fits --stack` (reprojected stack, picked automatically) |
+| A finer grid from sub-pixel dithers (0.055"/px) | `roman-fits --stack --stack-oversample 2` (drizzle) |
+| The whole field on one sky grid, chip gaps filled | `roman-mosaic` |
+| A different look for a finished mosaic, without MAST | `roman-mosaic --from-tiles` |
+| To pan and zoom a huge mosaic or image in a web browser | `roman-zoom`, or `roman-mosaic --zoom` |
+| Many groups (a whole program) on a SLURM cluster | `slurm/submit_groups.sh` (`roman-group-batch`) |
+
+---
+
+## Groups: which exposures go together
+
+`roman-fits --stack` and `roman-mosaic` first pick exposures with the usual
+MAST flags (`--program`, `--pass`, `--filter`, `--exposures`, ...), then split
+them into groups with `--group-by`. Each group gives one stack or one mosaic.
+Check the groups with `--list` first; nothing is streamed.
+
+```bash
+# Which exposures group together, their offsets, same-SCA or reprojected
+roman-fits --program 1031 --execution-plan 3 --pass 3 --sca-only --stack \
+    --group-by observation,dither --list --max-rows 0
+
+# The same for a mosaic (default --group-by dither)
+roman-mosaic --program 1084 --filter F158 --list
+```
+
+| `--group-by` field | What it means |
+| --- | --- |
+| `program`, `execution_plan`, `pass`, `segment`, `observation`, `visit`, `visit_id`, `exposure`, `filter` (or `optical_element`), `detector` | One group per value of that field. Comma-separate several, e.g. `observation,dither` |
+| `dither` | Same program and filter, and a boresight within `--dither-radius` (default 600" = 10') and a roll within `--dither-max-roll` (default 1°) of the group's **first** exposure. Finds dither patterns by itself. Mosaic tiles step by ≥ 0.4°, so they stay apart |
+| `none` (roman-mosaic only) | One mosaic of everything selected |
+
+Defaults: `roman-fits --stack` makes **one** group of everything selected
+unless `--group-by` is given; `roman-mosaic` uses `--group-by dither`.
+
+- The roll limit ignores the PA change that comes only from moving in RA at
+  high Dec (0.17° for a 3' dither at Dec +73°). A negative
+  `--dither-max-roll` means no limit.
+- Groups anchor on their first exposure, not on neighbours. A slow drift can
+  therefore split into two groups. 1062's two passes (4.6° roll apart) stay
+  separate.
+- `--list` numbers the groups. `--groups 2-5` makes only those, with the same
+  numbers. `--groups-json PATH` (with `--list`) writes them as JSON; that is
+  what `roman-group-batch` plans from.
+- A group that mixes filters is an error unless `--allow-mixed-filter`.
+- `roman-fits --stack --list` prints each member's offset from the first
+  exposure (dx, dy, dPA), the worst-case shift in pixels anywhere in the
+  field, and whether the group will be same-SCA or reprojected.
+
+On 1031 EP3 pass 3 (F158), `--group-by observation,dither` turns the pass's
+33 exposures into 12 groups: four 5-point dithers (offsets 2.4'–4.8') and
+2-exposure repeats (tests for PR #42).
+
+---
+
+## `roman-fits --stack`: per-SCA stacks
+
+```bash
+# Two repeats of one visit, added SCA by SCA (same pointing)
+roman-fits --visit-id 0106201001001005001 --exposures 1-2 --stack --out-dir /data/wfi
+
+# The 5-point dither of 1031 observation 4, reprojected (SCA 1 only, 257 s, 1.8 GB)
+roman-fits --program 1031 --execution-plan 3 --pass 3 --observation 4 --sca-only \
+    --stack --group-by dither --scas 1 --out-dir stacks/
+
+# Check the registration, then run photometry on the stack
+column -s, -t < stacks/v0103103003001004001_*_stack05/stack_alignment.csv
+roman-phot --stack-dir stacks/v0103103003001004001_prog01031_filter_F158_dither01_stack05
+
+# Force a method: same-SCA for a repeat pair, reprojected for a small dither
+roman-fits --program 1031 --execution-plan 3 --pass 3 --observation 2 --scas 1 \
+    --stack --stack-reproject never --out-dir stacks/
+roman-fits --program 1031 --execution-plan 3 --pass 3 --observation 5 --scas 1 \
+    --stack --stack-reproject always --out-dir stacks/
+```
+
+### Two ways to stack
+
+`--stack-reproject auto` (default) picks one per group from the MAST
+pointings (boresight + PA_V3): if some member lands more than 0.5 px from
+the first exposure anywhere in the field, the group is reprojected;
+otherwise it is a same-SCA stack. A member with an unknown pointing counts
+as moved.
+
+| | Same-SCA stack | Reprojected stack |
+| --- | --- | --- |
+| When | Repeats at one pointing | Dithers (sub-pixel to gap-filling), small roll changes |
+| How | Pixel (x, y) of SCA N added across exposures | Every input SCA resampled onto every output SCA it overlaps, then added |
+| Grid | The first exposure's SCAs | The first exposure's SCAs, native 0.11" pixels, optionally padded (`--stack-pad`) |
+| Weight (`ivar`) | 1 / err² per pixel | One weight per input SCA: 1 / median err² over clean pixels |
+| Pixels no exposure could fill | Interpolated from neighbours (Gaussian kernel), unless `--no-stack-interpolate` | NaN, DQ = DO_NOT_USE |
+| FITS extensions | Image only | Image + `ERR`, `DQ`, `NEXP` |
+| Output | FITS or DS9 (one group) | FITS only |
+
+The reprojected stack maps pixels with each file's exact gwcs, not the FITS
+SIP header (which is off by up to 0.05 px inside an SCA). Resampling is
+normalized bilinear. A per-pixel 1/err² weight would include each star's own
+Poisson noise and pull interpolated peaks down, hence one weight per SCA.
+
+### DQ flags (both stacks)
+
+| Class | DQ bits | In the stack |
+| --- | --- | --- |
+| Bad | DO_NOT_USE, DEAD, HOT, WARM, DROPOUT, NON_SCIENCE, NONLINEAR, BAD_REF_PIXEL, NO_FLAT_FIELD, NO_GAIN_VALUE, NO_LIN_CORR, UNRELIABLE_SLOPE, UNRELIABLE_FLAT, REFERENCE_PIXEL, or a non-finite value | Weight 0; other exposures fill the pixel |
+| Jump | JUMP_DET | Used only where no unflagged exposure covers the spot (weight × 1e-10). Where every exposure has it, the flagged values are averaged |
+| Clean | everything else: GW_AFFECTED_DATA, PERSISTENCE, LOW_QE, OTHER_BAD_PIXEL, SATURATED without DO_NOT_USE, ... | Normal pixel |
+
+Why the jump class: nearly every bright star has its core flagged JUMP_DET
+in **every** exposure (22 of the 32 brightest peaks on 1031 SCA 1). Masking
+the flag would erase them. On 1031 obs 2 (two repeats, SCA 1) this rule cut
+the interpolated pixels from 3.29 % to 1.94 % of the SCA and brought the
+3-px flux of 146 jump-cored stars from a median 37 % to 99 % of exposure 1.
+On obs 5 (a 0.7" dither) NaN pixels dropped from 400,606 to 16,270: the
+guide-window band is now filled (PR #51).
+
+### Registration (reprojected stacks)
+
+The WCS of different exposures can disagree by more than a pixel. After
+resampling, each (input SCA, output SCA) pair is cross-correlated against
+the first exposure in 1024-px tiles, a shift or affine correction is fitted
+and applied, and the result is measured again.
+
+| Case | What happens |
+| --- | --- |
+| Still > 0.5 px off, or the correction is > `--stack-max-shift` (50 px) | The pair is **left out**: a misregistered input would double every star |
+| A sliver too small to measure (e.g. 65 px wide at an SCA edge) | Borrows the correction of its exposure's other pairs |
+| `--no-stack-register` | Trust the WCS |
+
+Every pair is a row in `stack_alignment.csv`. On 1031 obs 4, exposures 2–5
+were off by up to 16.5 px (1.8") from exposure 1; after registration all 11
+measured pairs were within 0.15 px (PR #42).
+
+### Options
+
+| Option | What it means |
+| --- | --- |
+| `--stack` | Co-add the selected exposures, one stack per group |
+| `--group-by FIELDS`, `--dither-radius ARCSEC`, `--dither-max-roll DEG`, `--groups SPEC`, `--groups-json PATH`, `--allow-mixed-filter` | Grouping, see [above](#groups-which-exposures-go-together) |
+| `--stack-reproject auto\|always\|never` | Method (default `auto`, see above) |
+| `--stack-weight ivar\|uniform` | Inverse-variance (default) or plain mean |
+| `--no-stack-interpolate` | Same-SCA: leave pixels bad in every exposure as NaN |
+| `--stack-pad PX` | Reprojected: grow each output SCA by PX on every side so gap-filling dithers fill the chip gaps (default 0). Neighbouring padded SCAs overlap, so sources near a gap appear twice |
+| `--no-stack-register`, `--stack-max-shift PX` | Registration off; largest correction accepted (default 50) |
+| `--stack-destripe`, `--stack-destripe-window ROWS` | Remove row stripes from each input first, see [Row destriping](#row-destriping---stack-destripe---destripe) |
+| `--stack-oversample N`, `--stack-pixfrac F`, `--stack-box X0 X1 Y0 Y1` | Drizzle onto a finer grid, see [below](#drizzle-onto-a-finer-grid---stack-oversample) |
+| `--scas SPEC` | Reprojected: which **output** SCAs to make; every input SCA that overlaps them is streamed |
+| `--to fits\|ds9`, `--compress`, `--sip-degree`, `--workers N` | As for plain `roman-fits` ([data-access.md](data-access.md)). Reprojected stacks stream at most 3 SCAs at once |
+
+### Outputs
+
+Without `--out-dir`, a stack goes where `roman-phot` puts exposures:
+`<output_root>/<PPPPP>/exposures/<stack folder>/`, with `output_root` from
+`config.ini` (see [roman-phot.md](roman-phot.md#where-the-outputs-go)).
+With `--out-dir DIR` it goes to `DIR/<stack folder>/`.
+
+The folder is `v{visit_id}_stack{NN}` (no `--group-by`) or
+`v{visit_id}_{group label}_stack{NN}`, where the visit ID is the first
+member's and **NN is the number of exposures**, not a group number. Example:
+`v0103103003001004001_prog01031_filter_F158_dither01_stack05`.
+
+| File | Contents |
+| --- | --- |
+| `sca_NN.fits` (`.fits.fz` with `--compress`) | DN/s, SIP header from the first exposure, `PHOTMJSR`/`PIXAR_SR`. Header: `NCOMBINE`, `STKMETH` (`same-sca` / `reproject`), `STKWGHT`, `STKDSTRP`, `STK001...` (members). Reprojected also: `ERR`, `DQ`, `NEXP` extensions and `STKPAD`, `STKREG`, `STKREF`, `NEXPMAX` |
+| `stack_members.csv` | Reprojected: one row per exposure, offsets from the first (dx, dy in arcsec, dPA in degrees) |
+| `stack_alignment.csv` | Reprojected: one row per (input SCA, output SCA) pair: weight, fitted shift, tiles used, residual after correction, `stripe_rms`, used or left out, note |
+| `drizzle_xN/` | With `--stack-oversample N`, see below |
+
+No metadata CSV is written for stacks. `roman-phot --stack-dir FOLDER`
+runs photometry on a stack and uses ERR/DQ when they are there.
+`roman-color --stack-dir` / `--blue-stack` ... make PNGs from stacks
+([roman-color.md](roman-color.md)).
+
+### Results (1031 EP3 pass 3, F158, output SCA 1; PR #42)
+
+- 5-exposure area: pixel noise 0.0745 → 0.0262 DN/s (2.8×; √5 would be
+  2.24×, the rest is bilinear smoothing). The ERR extension drops 2.24×.
+- NEXP of the 5-point dither: 37 % of the SCA has 5 exposures, 29 % 4,
+  28 % 3.
+- `roman-phot` on the stack vs exposure 1: 1726 vs 950 point sources, S/N 10
+  at mag 25.87 vs 24.75 (with the 27.5 fallback zero point in both; these
+  counts predate the PR #51 DQ rule).
+
+### Things to know
+
+- **Sub-pixel dithers add depth, not resolution**, on the native grid. Use
+  `--stack-oversample` for a finer grid.
+- **Bilinear resampling smooths the noise.** Pixel-to-pixel noise in a
+  reprojected stack drops faster than √N, so `roman-phot`'s background rms is
+  ~20 % low for a 5-exposure stack and its S/N about that much optimistic.
+  ERR ignores this correlation.
+- **No outlier rejection across exposures.** Only DQ flags are removed. An
+  unflagged cosmic ray, satellite trail or moving object stays at 1/N.
+- **The stack inherits the first exposure's WCS.** Registration is relative:
+  if the first exposure's absolute WCS is off, so is the stack's.
+- **Same-SCA stacks smear small offsets.** `auto` keeps a group same-SCA
+  below 0.5 px; 1031 obs 8 (MAST offset 0.04") really moved ~0.36 px.
+  Use `--stack-reproject always` to resample instead.
+- **The guide-window box** is DO_NOT_USE in every exposure of a
+  same-pointing stack. The same-SCA stack fills it by interpolation, with
+  values near 0, so it shows as a dark patch.
+- **PERSISTENCE is kept** (adds ~90 single-pixel spikes per SCA in a
+  2-exposure stack).
+- **`--stack-pad`** is not fully `roman-phot`-ready: catalogs work, but its
+  background maps assume the 4088-px grid and fail.
+- **Scratch disk.** Reprojected sums live in memmaps in `TMPDIR`: about
+  5 planes × 67 MB per output SCA (≈ 6 GB for all 18).
+- **Memory.** The same-SCA stack keeps float64 sums per SCA. On a shared
+  8 GB machine a 2-exposure, 1-SCA same-SCA stack was killed at ~1.7 GB
+  (PR #85 tests); the reprojected path of 5 exposures peaked at 1.8 GB.
+- When an exposure moves less than 100 px and there is no padding, only the
+  same-numbered SCA can overlap (chip gaps are ≥ 340 px), so the other 17
+  files are not opened (1055 SCA 2, 12 exposures: 207 s instead of 686 s).
+- `--to ds9` works only for same-SCA stacks of a single group.
+
+---
+
+## Drizzle onto a finer grid (`--stack-oversample`)
+
+Roman's 0.11" pixels undersample the PSF. When a group is dithered by
+fractions of a pixel, `--stack-oversample N` also drizzles it onto the
+reference SCA grid with every pixel split N × N (2 → 0.055"/px, 3 →
+0.037"/px). Each input pixel is shrunk by `--stack-pixfrac`, placed with the
+same WCS + registration as the reprojected stack (measured to 0.01 px here),
+and shared among the fine pixels it overlaps (square "turbo" kernel). The
+native stack is still written, so `roman-phot --stack-dir` keeps working.
+It turns on the reprojected stack.
+
+```bash
+# What would go in (nothing downloaded)
+roman-fits --program 1055 --filter F146 --observation 4 --exposure 1 --scas 2 --stack --list
+
+# 1055 SCA 2 (M13 core), 12 exposures, central 1024 px at 0.055"/px (~4 min)
+roman-fits --program 1055 --filter F146 --observation 4 --exposure 1 --scas 2 \
+    --stack --to fits --stack-oversample 2 --stack-box 1532 2556 1532 2556
+
+# Whole SCA 2 from one visit (6 exposures, ~2 min, a 1 GB file)
+roman-fits --program 1055 --filter F146 --observation 8 --visit 10 --scas 2 \
+    --stack --to fits --stack-oversample 2
+```
+
+| Option | What it means |
+| --- | --- |
+| `--stack-oversample N` | Fine pixels per native pixel on each axis (default 1 = off) |
+| `--stack-pixfrac F` | Drop size as a fraction of the input pixel (default 0.7). Smaller is sharper but noisier, and leaves holes when the dithers miss sub-pixel positions |
+| `--stack-box X0 X1 Y0 Y1` | Drizzle only this box of the reference SCA (native pixels, end-exclusive). Default: the whole SCA |
+
+Outputs in `<stack folder>/drizzle_xN/`:
+
+| File | Contents |
+| --- | --- |
+| `sca_NN.fits` | SCI in DN/s **per native pixel area** (same numbers as the native stack: sum an aperture and divide by N² for DN/s), `ERR`, `DQ` (DO_NOT_USE where nothing landed), `NEXP`, `WHT` (drizzle weight). SIP header rescaled exactly to the fine grid. Header: `OVERSAMP`, `PIXFRAC`, `DRZKERN`, `DRZBOX`, `PHASECEL` |
+| `sca_NN_phases.png` | Where each input's pixel centres fall inside a native pixel, with the N × N cells drawn. **Look at this first:** an empty cell means the fine grid only interpolates there |
+| `drizzle_inputs.csv` | One row per input: pixel phase, registered or not, pixels used |
+
+JUMP_DET pixels are used at **full weight** in the drizzle (unlike the
+native stack). In M13 the flag is on 44 % of pixels at 50–200 DN/s and 82 %
+at 200–1000 DN/s, and whether it fires depends on the pixel phase; with the
+tie-break, stars came out lumpy and aperture fluxes 16 % high.
+
+### Results (1055 SCA 2, M13 core, F146, observation 4; PR #87)
+
+563 isolated, unsaturated stars:
+
+| Image | FWHM median (p16–p84) | Flux vs single exposure |
+| --- | --- | --- |
+| single exposure (native) | 0.184" (0.175–0.199) | 1 |
+| native stack, 12 exp | 0.214" (0.192–0.230) | 1.020 |
+| drizzle 12 exp, N = 2, pixfrac 0.6 | 0.199" (0.194–0.208) | 1.003 |
+| drizzle 72 exp, N = 2, pixfrac 0.7 | 0.201" (0.197–0.211) | 1.004 |
+| drizzle 72 exp, N = 3, pixfrac 0.7 | 0.197" (0.193–0.206) | 1.006 |
+
+- One exposure per visit (12) fills 4/4 phase cells at N = 2; the 6
+  exposures of one visit fill only 3/4. All 72 fill 9/9 at N = 3.
+- Against STScI's L3 coadd of one visit (also 0.055"/px, 855 stars):
+  positions agree to 9 mas; L3 star fluxes are ~22 % lower (cause not
+  established).
+- The 72-exposure rows were made in batches of 8 with a test harness (the
+  single run was killed for memory on an 8 GB machine).
+
+### Things to know
+
+- **It needs real sub-pixel dithers.** Check the phase plot.
+- The drizzle sharpens the stack and makes the PSF more uniform, but cannot
+  beat a single exposure's PSF ⊗ pixel: it fixes the sampling, not the
+  pixel blur.
+- **Saturated cores** are DO_NOT_USE in every exposure, so only a few edge
+  pixels land there and they look speckled. NEXP and WHT show where.
+- No cosmic-ray or outlier rejection; jump-flagged pixels are kept.
+- ERR ignores the correlated noise between fine pixels.
+- The kernel is axis-aligned: fine within a dither group (≤ 1° roll by
+  default), not for mixing rolls.
+- **Disk.** 14 bytes per fine pixel per output SCA for the whole run
+  (~0.9 GB per SCA at N = 2, ~2.1 GB at N = 3), and writing needs about as
+  much again: ~6 GB of `TMPDIR` for one whole SCA at N = 2, ~20 GB for all
+  18. The whole SCA at N = 2 is 8176 px square, a 1 GB FITS. Use `--scas`
+  and `--stack-box`.
+- **Time.** The native stack is computed anyway (registration needs it);
+  the drizzle adds ~3 s per input per SCA at N = 2. Whole SCA, 6 exposures:
+  128 s, peak RSS 1.5 GB.
+
+---
+
+## `roman-mosaic`: gap-filled sky mosaics
+
+`roman-fits --stack` keeps products on detector footprints, so chip gaps
+stay empty. `roman-mosaic` resamples every exposure of a group onto **one**
+tangent-plane grid, so gap-filling dithers fill the gaps, and writes
+products for looking at the sky.
+
+```bash
+# Groups and members, nothing streamed
+roman-mosaic --program 1084 --pass 2 --filter F158 --list
+
+# One exposure per pointing: ~11 min, ~9 GB of scratch in TMPDIR
+roman-mosaic --program 1084 --pass 2 --filter F158 --exposures 1,4,7,10 --out-dir /tmp/mosaics
+
+# Every dither group of 1084 F158, with row destriping
+roman-mosaic --program 1084 --filter F158 --destripe
+
+# A north-up crop around one position (only the SCAs that reach it are streamed)
+roman-mosaic --program 1084 --pass 2 --filter F158 --exposures 1,4 \
+    --near 264.35 73.184 --radius 4 --north-up --out-dir /tmp/mosaics
+
+# The full-resolution tiles as one WCS mosaic in DS9
+ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
+```
+
+### How it is built
+
+- **Grid.** TAN projection at native 0.11"/px (`--pixel-scale`), turned to
+  match the first exposure's detectors, so each SCA covers a ~4100-px square.
+  `--north-up` gives north up, east left; a rolled SCA's box is then up to
+  1.4× wider and resampling needs up to 2× the memory. The PNG has an N/E
+  compass either way. The extent is the first exposure's 18 SCA outlines
+  (opened for the WCS only), shifted to every member's MAST pointing.
+- **Per input SCA:** the same steps as the reprojected stack (DQ rule,
+  exact gwcs maps, bilinear resampling, one inverse-variance weight), plus:
+  - units: DN/s × the SCA's own PHOTMJSR → **MJy/sr**, because different
+    detectors land on the same pixel;
+  - `--sky match` (default): subtract the SCA's sigma-clipped median and add
+    back the median over all inputs, so detector outlines don't show. The
+    PNG colorbar says so. `--sky keep` leaves the data as calibrated;
+  - registration against what is already on the grid (the first exposure,
+    then every registered input as it fills new sky), affine fit in 1024-px
+    tiles; inputs still > 0.5 px off are left out. An SCA on empty sky
+    borrows its exposure's median correction;
+  - SCAs that fail to stream (MAST 401 spells) are tried again after 1 and
+    3 minutes.
+- **Memory.** The sums live in memmaps (18 bytes per grid pixel) in `TMPDIR`
+  or `--scratch-dir`. Peak RAM, ~1.5–2.5 GB, does not grow with the number
+  of exposures.
+
+### Options
+
+| Option | What it means |
+| --- | --- |
+| MAST flags, `--exposures`, `--l2-dir` | Which exposures (as `roman-mast`) |
+| `--scas SPEC` | Use only these input SCAs (a quick test) |
+| `--group-by FIELDS`, `--dither-radius`, `--dither-max-roll`, `--groups`, `--allow-mixed-filter` | Grouping (default `dither`), see [above](#groups-which-exposures-go-together) |
+| `--list`, `--groups-json PATH`, `--max-rows N` | Show the groups and stop |
+| `--pixel-scale ARCSEC` | Output pixel (default 0.11). Coarser scales point-sample the inputs: fine for a look, not for photometry |
+| `--north-up` | North-up, east-left grid |
+| `--near RA DEC`, `--radius ARCMIN` | Crop to a box around a position (default half-width: half an SCA) |
+| `--weight ivar\|uniform` | One 1/median err² weight per input SCA (default), or plain mean |
+| `--sky match\|keep` | Common sky level (default) or as calibrated |
+| `--destripe`, `--destripe-window ROWS` | Row destriping, see [below](#row-destriping---stack-destripe---destripe) |
+| `--no-register`, `--max-shift PX` | Trust the WCS; largest correction accepted (default 50) |
+| `--tile-size PX` | Full-resolution FITS tiles (default 4096; 0 = no tiles, binned products only) |
+| `--bin N\|auto` | Block-average factor for the binned FITS and PNGs (`auto`: under 8192 px) |
+| `--no-png`, `--compress` | Skip the PNGs; RICE-compressed tiles |
+| `--out-dir DIR` | Root for the group folders (default `<output_root>/<PPPPP>/mosaics/`) |
+| `--scratch-dir DIR`, `--max-mpix N` | Where the memmaps go (default TMPDIR); refuse grids above N Mpx (default 1500 = 27 GB of scratch) |
+| `--workers N` | SCAs downloading at once (default 3, ~0.25 GB each) |
+| `--zoom [FMT]` | Also write a browser tile pyramid, see [roman-zoom](#roman-zoom-very-large-images-in-a-web-browser) |
+| `--stretch`, `--lo-sigma`, `--hi-pct`, `--hi-sigma`, `--lo`, `--hi` | PNG display, see [Display flags](#display-flags) |
+
+### Outputs
+
+One folder per group, `<out-dir>/<label>/`, where the label is the group
+label plus the number of exposures, e.g.
+`prog01084_filter_F158_dither01_n12`.
+
+| File | Contents |
+| --- | --- |
+| `tiles/<label>_xNNyNN.fits` | Full resolution, 4096-px tiles: SCI, ERR, NEXP (exposures per pixel), MJy/sr. Header: `MOSNX`/`MOSNY` (whole grid), `MOSSKY`, `SKYLEVEL`, `MOSDSTRP`, `MOSREF`, ... |
+| `<label>_binN.fits` | Whole mosaic, block-averaged: SCI + NEXP |
+| `<label>_binN.png` | Grayscale quick look: title, colorbar, N/E compass |
+| `<label>_nexp_binN.png` | Exposures per pixel, to see how well the gaps are filled |
+| `mosaic_members.csv` | Exposures, pointing offsets, `missing_scas` (never streamed) |
+| `mosaic_inputs.csv` | One row per input SCA: PHOTMJSR, sky subtracted, weight, registration shift, `stripe_rms`, used or left out, seconds |
+| `mosaic_footprint.csv` | The first exposure's SCA outlines on the grid (written first, so it survives a crash); used by `--clip-to-scas`, `roman-color --sca` and the zoom overlay |
+| `<label>_zoom/` | With `--zoom` |
+
+The exit code is 1 if any group failed, so batch jobs notice.
+`roman-color --mosaic-dir` (grayscale) and `--blue-mosaic/--green-mosaic/--red-mosaic`
+(RGB) read these folders ([roman-color.md](roman-color.md)). The tiles are
+**not** `roman-phot --stack-dir` inputs (no DQ, MJy/sr, not detector-shaped).
+
+### Results (1084 pass 2, F158; PR #58)
+
+- All 12 exposures (215 SCA files): a 28322 × 18070 px grid (512 Mpx,
+  9.2 GB scratch), 31.8 min. All 215 SCAs used. ≥ 3 exposures on 99.9 % of
+  the covered area (median 6, max 12).
+- Registration: median correction 0.025 px, largest 0.155 px, residual
+  ≤ 0.07 px.
+- Input skies 0.121–0.161 MJy/sr (median 0.144) before matching.
+- Memory peaked at 1.69 GB by exposure 4 and stayed there to exposure 12.
+  Processing is ~5 s per SCA; the rest is MAST download (~12 s per SCA file
+  serially, ~2.7 min per exposure with 3 workers).
+- `--near ... --radius 4 --north-up`, 2 exposures: 4366 × 4366 px, only 4
+  SCAs per exposure streamed, 1.6 min.
+
+### Things to know
+
+- **Time is MAST.** All 36 F158 exposures of 1084 would take ~1.6 h.
+- **Scratch:** ~9–11 GB for one WFI field with 3' dithers. `--max-mpix`
+  refuses a whole program of tiles 0.4° apart in one group: split it with
+  `--group-by` or crop with `--near`.
+- `ru_maxrss` can report ~3.5 GB; ~2 GB of that is memmap page cache the
+  kernel can drop.
+- `--sky match` replaces each SCA's absolute sky with the group median. Use
+  `--sky keep` for sky-brightness work.
+- No drizzle and no outlier rejection beyond the DQ flags; ERR ignores the
+  correlated noise from bilinear resampling.
+- **`--bin 1` is heavy.** The binned FITS is built in memory (≈ 8 bytes per
+  pixel, ~4 GB for 512 Mpx), and the PNG has no size cap: a full field at
+  `--bin 1` gives a ~500 Mpx PNG that Pillow (limit 179 Mpx) and browsers
+  won't open, and the exposures-per-pixel PNG is drawn by matplotlib from
+  the full binned map. Keep `--bin auto` (or ≥ 2) and use the tiles or
+  [`roman-zoom`](#roman-zoom-very-large-images-in-a-web-browser) for full
+  resolution.
+- **The CSVs are written last.** `mosaic_members.csv` and
+  `mosaic_inputs.csv` come after the PNGs; on small machines the
+  exposures-per-pixel PNG has been killed for memory, and then the CSVs are
+  missing too. `--no-png` avoids it (re-render later with `--from-tiles`).
+- `--destripe-window` does nothing without `--destripe`.
+
+---
+
+## Re-rendering a mosaic (`roman-mosaic --from-tiles`)
+
+Reads a finished mosaic folder back, one tile at a time, and writes a new PNG
+with other display settings. Nothing is streamed; MAST flags are ignored.
+
+```bash
+# New look, binned x8 (4 s from the binned FITS, 14 s from 32 tiles; < 0.7 GB)
+roman-mosaic --from-tiles <out-dir>/<label> --stretch sqrt --hi-pct 99.9 --bin 8
+
+# Full resolution around one position
+roman-mosaic --from-tiles <out-dir>/<label> --near 264.35 73.18 --radius 2
+
+# Only the first exposure's SCA outlines (chip gaps and dither edges blank)
+roman-mosaic --from-tiles <out-dir>/<label> --clip-to-scas
+
+# Also a FITS of the region at that bin, and a browser zoom
+roman-mosaic --from-tiles <out-dir>/<label> --near 264.35 73.18 --radius 2 --fits --zoom
+```
+
+| Option | What it means |
+| --- | --- |
+| `--from-tiles DIR [DIR ...]` | One or more mosaic folders |
+| `--bin N\|auto` | Any factor (`auto`: under 8192 px for the region) |
+| `--near RA DEC`, `--radius ARCMIN` | Only that box |
+| `--clip-to-scas` | Blank everything outside the first exposure's SCA outlines |
+| `--png PATH` | PNG path (one folder only) |
+| `--fits [PATH]` | Also write the loaded region at that bin as FITS (SCI only). Bare `--fits` names it like the PNG, next to the folder |
+| `--out-dir DIR` | Where the PNG/FITS go (default: the mosaic folder) |
+| `--zoom [FMT]` | Browser tile pyramid of the same region |
+| display flags | As below |
+
+The new PNG goes next to the old one, named after the settings, e.g.
+`<label>_bin8_sqrt_hi99.9p.png`, `<label>_bin1_near264.3500+73.1800.png`,
+`<label>_bin4_scas.png`.
+
+- With all-default settings and the same bin, the name equals the original
+  PNG's and overwrites it (with an essentially identical image).
+- Blocks are a plain mean of covered pixels, not the weighted mean of the
+  original binned FITS; they differ only where NEXP changes inside a block.
+  When the whole mosaic is asked for at the bin already written, that binned
+  FITS is used as is.
+- `--clip-to-scas` needs `mosaic_footprint.csv` (mosaics made before
+  PR #74 don't have it).
+- No exposures-per-pixel PNG is re-rendered.
+- A folder that can't be read is logged, but the exit code stays 0.
+
+### Display flags
+
+Shared by new mosaics, `--from-tiles`, `--zoom` and `roman-zoom`. Limits are
+measured with sigma-clipped statistics: black = sky + LO_SIGMA × rms, white =
+the HI_PCT percentile, capped at sky + HI_SIGMA × rms.
+
+| Option | What it means |
+| --- | --- |
+| `--stretch asinh\|sqrt\|log\|linear` | Brightness curve (default asinh) |
+| `--lo-sigma K` | Black level = sky + K × rms (default −1: the sky is dark gray) |
+| `--hi-pct P` | White level = P-th percentile (default 99.5) |
+| `--hi-sigma K` | Cap the white level at sky + K × rms (default 50; 0 = no cap) |
+| `--lo V`, `--hi V` | Fixed black / white levels in MJy/sr |
+
+---
+
+## `roman-zoom`: very large images in a web browser
+
+A full-field mosaic at native resolution is ~28000 × 18000 px, too big for
+one PNG. `roman-zoom` cuts it into a pyramid of 256-px tiles, like an online
+map (full resolution, then 2×, 4×, ... coarser, down to one tile), so a
+viewer only loads what is on screen. It reads a roman-mosaic folder, any 2-D
+FITS image (stacks, drizzles, `--fits` cut-outs, L2 SCAs as FITS) or an image
+already rendered (roman-color RGB PNGs, ...).
+
+```bash
+# A finished mosaic in the browser: open <label>/<label>_zoom/index.html
+roman-zoom <out-dir>/<label>
+
+# All three formats, sqrt stretch, around one position
+roman-zoom <out-dir>/<label> --format html,mbtiles,tiff --stretch sqrt \
+    --near 264.35 73.18 --radius 6
+
+# Only the first exposure's SCA outlines
+roman-zoom <out-dir>/<label> --clip-to-scas
+
+# A stack SCA (its WCS gives RA/Dec) or a big rendered PNG (used as is)
+roman-zoom stack/sca_04.fits
+roman-zoom rgb_full.png
+
+# The same from roman-mosaic, plus the PNG
+roman-mosaic --from-tiles <out-dir>/<label> --zoom
+```
+
+| `--format` | What you get | Opens in |
+| --- | --- | --- |
+| `html` (default) | `<name>_zoom/index.html` + `tiles/{z}/{x}/{y}.jpg` | Any web browser, straight from disk, or copy the folder to any web server |
+| `mbtiles` | `<name>.mbtiles`: the same tiles in one SQLite file | Tile servers (tileserver-gl, mbview), QGIS; one file to hand around. Not a browser |
+| `tiff` | `<name>_pyramid.tif`: tiled pyramidal BigTIFF, lossless 8-bit, picture WCS in the description | QGIS/GDAL, vips, QuPath, Fiji. Needs `tifffile` (`pip install -e .[zoom]`) |
+
+| Option | What it means |
+| --- | --- |
+| `PATH ...` | Mosaic folder(s), FITS file(s) or image file(s) |
+| `--format FMT[,FMT]` | See above (default `html`) |
+| `--out-dir DIR` | Where the products go (default: next to the input; inside the folder for a mosaic) |
+| `--name NAME` | Product name (one PATH only; default from the input, region and display settings) |
+| `--near RA DEC`, `--radius ARCMIN`, `--clip-to-scas` | Mosaics only: a box, or only the first exposure's SCA outlines |
+| `--hdu HDU` | FITS: which HDU (default: the first 2-D image) |
+| `--tile-format jpg\|png`, `--quality Q`, `--zoom-workers N` | JPEG (default, quality 90) or lossless PNG tiles (~2× bigger); encoding threads (default 4) |
+| display flags | Mosaics and FITS, as [above](#display-flags); limits measured on full-resolution pixels |
+
+The browser page pans and zooms down to single pixels, shows RA/Dec and the
+pixel under the cursor (TAN + SIP, as astropy), goes to a typed position
+(degrees or hh:mm:ss ±dd:mm:ss), draws the first exposure's SCA outlines
+(mosaics), and has the colorbar and N/E compass. The address bar keeps the
+view, so a link can point at one star.
+
+### Results (1084 pass 2 F158, 12 exposures, 28323 × 18070 px; PR #105)
+
+- 8 zoom levels, 10579 tiles: 18 s and 1.3 GB peak for all three formats
+  (0.95 GB for html alone).
+- 212 MB of JPEG tiles, a 196 MB MBTiles file, a 396 MB BigTIFF.
+- RA/Dec on the page matched astropy to 1e-10" for the mosaic and for a
+  1055 dither stack with 4th-order SIP.
+
+### Things to know
+
+- The page loads Leaflet (~40 kB) from unpkg.com, so it needs internet
+  access.
+- A full field is ~10,000 small files; MBTiles is the one-file option.
+- Tiles are 8-bit and display-stretched: for looking, not measuring. The
+  page shows positions, not pixel values.
+- Mosaic and FITS inputs are read 1024 rows at a time. Rendered PNG/JPEG
+  inputs are loaded whole (about 2× their 8-bit size; 1.5 GB for a 500 Mpx
+  RGB).
+- SCA outlines need `mosaic_footprint.csv`. `roman-mosaic --zoom` with
+  `--tile-size 0` is skipped (it needs the full-resolution tiles).
+
+---
+
+## Row destriping (`--stack-destripe`, `--destripe`)
+
+WFI L2 rate images carry faint horizontal stripes, one offset per detector
+row. About 80 % of the pattern is the same in every exposure, so stacking
+does not average it away. The destriper removes it from each input SCA on
+its own detector grid, before stacking or resampling. Off by default.
+
+```bash
+# Same-pointing stack of SCA 1 with destriping
+roman-fits --program 1084 --pass 2 --filter F158 --exposures 1-3 --scas 1 --stack \
+    --stack-reproject always --stack-destripe --to fits --out-dir out/destriped
+
+# Destriped mosaic; a shorter window keeps more large-scale structure
+roman-mosaic --program 1084 --pass 2 --filter F158 --destripe --destripe-window 129
+```
+
+How a row offset is measured:
+
+1. Mask sources with a local threshold (median + 3 × MAD in 64 × 128-px
+   blocks) and drop bad and jump-flagged pixels.
+2. Per row and readout channel (128 columns), a 3σ-clipped mean of the sky.
+3. High-pass each channel along y: minus a running median over the window
+   (default 513 rows). Sky gradients, cluster light and large galaxies stay.
+4. Row offset = median over the 32 channels, scaled by S² / (S² + σ²) with σ
+   the spread between channels. Where the scene, not the detector, varies
+   row to row (M13), the scale drops to ~0 and nothing is subtracted.
+
+| Option | What it means |
+| --- | --- |
+| `--stack-destripe` (roman-fits) / `--destripe` (roman-mosaic) | Turn it on |
+| `--stack-destripe-window` / `--destripe-window ROWS` | Running-median length along y (default 513); slower structure is kept |
+
+`stripe_rms` (DN/s, what was subtracted) goes to `stack_alignment.csv` /
+`mosaic_inputs.csv`; header `STKDSTRP` / `MOSDSTRP` = window (0 = off).
+
+Results (PR #89):
+
+- 1084 pass 2 F158, one 600 s exposure: stripes 0.0018 DN/s rms vs
+  0.018 DN/s pixel noise. Offsets correlate at +0.8 between exposures of a
+  visit and +0.79 to +0.95 between pointings 3.4'–4.8' apart: a fixed
+  detector row pattern.
+- Stack of 1084 exposures 1–3, SCA 1: stripes 0.00170 → 0.00032 DN/s
+  (noise 0.00035).
+- Mosaic of 1084 exposures 1, 4, 7, 10: 0.00091 → 0.00031 MJy/sr (noise
+  0.00030).
+- M13 (1055 SCA 2): gain 0.00, nothing subtracted, up to a 769-row window;
+  at 1025 rows it starts to leak cluster light, hence the 513 default.
+
+Things to know: ~1.5 s CPU per input SCA (vs ~12 s to stream it). In
+crowded fields the stripes stay. Per-channel level steps (a whole channel
+slightly brighter) are a different effect and are not touched. Correcting
+each channel separately added more noise than it removed, so only the
+full-row correction exists.
+
+---
+
+## Many groups on SLURM (`roman-group-batch`, `slurm/submit_groups.sh`)
+
+Both tools make their groups one after another in one process. On a SLURM
+cluster, `slurm/submit_groups.sh` runs **one array task per group**, then a
+report. Give it the tool and the arguments you would use anyway:
+
+```bash
+export ROMAN_PHOT_ENV=/shared/roman/env.sh                                       # as for roman-phot
+roman-mosaic --program 1084 --filter F158 --group-by pass,dither --list          # see the groups
+slurm/submit_groups.sh roman-mosaic --program 1084 --filter F158 --group-by pass,dither
+slurm/submit_groups.sh roman-fits --stack --group-by observation --program 1031 --pass 3 --sca-only
+cat $ROMAN_PHOT_OUTPUT_ROOT/_runs/groups-*/groups_summary.csv                    # afterwards
+slurm/submit_groups.sh --retry $ROMAN_PHOT_OUTPUT_ROOT/_runs/groups-<time>       # rerun failures
+```
+
+The steps, also usable by hand without SLURM:
+
+| Step | What it does |
+| --- | --- |
+| `roman-group-batch plan --manifest M TOOL ARGS...` | Runs the tool's `--list --groups-json`, writes one manifest line per group, prints the number of tasks last |
+| `roman-group-batch run --manifest M --index I` | Task I: lists the groups again, finds the one whose exposures match the plan, runs the same command with `--groups N` (and `--out-dir` from the output root). `--no-verify` skips the re-listing (one MAST query fewer) |
+| `roman-group-batch report --manifest M` | `groups_summary.csv` and `retry.txt` in the run folder |
+
+| State in `groups_summary.csv` | What it means |
+| --- | --- |
+| `ok` | Finished; minutes, peak memory, output folder |
+| `failed` | The tool stopped with an error (also out-of-memory kills, `exit -9`) |
+| `missing` | The task never finished (e.g. hit its time limit) |
+| `changed` | MAST now returns different exposures for this group, so it was not run; plan again |
+
+`failed` and `missing` go to `retry.txt` for `--retry`.
+
+- **Outputs** land where the tool puts them: without `--out-dir`, under
+  `plan --output-root` (default `$ROMAN_PHOT_OUTPUT_ROOT`) as
+  `<root>/<PPPPP>/mosaics/...` or `.../exposures/...`. If neither is set,
+  the tool's own default applies (`config.ini`, else the job's working
+  folder). The run folder `_runs/groups-<time>/` holds the manifest,
+  `logs/`, `status/` and the report.
+- **Not allowed** in the tool arguments: `--list`, `--groups-json`,
+  `--from-tiles`, `roman-fits` without `--stack`, `roman-fits --coadd`, or
+  `--to` other than `fits`.
+- **Knobs** (environment): `THROTTLE` groups at once (default 6; each keeps
+  3 MAST downloads going), `CPUS` / `MEM` / `TIME` per task (4 / 16G / 8 h),
+  `PARTITION`, `RUN_ROOT`. Set `ROMAN_SCRATCH` in `env.sh` to put each
+  task's memmap `TMPDIR` on a big disk.
+- A rerun group starts over and overwrites its folder.
+- Tested (PR #85) with a stand-in `sbatch` on real MAST data: a reprojected
+  stack (1031 obs 13) and a mosaic group (1084 pass 3) came out
+  bit-identical to running the tool by hand.
+
+Setup and sizing: [slurm/README.md](../../slurm/README.md#stacks-and-mosaics-one-task-per-group).

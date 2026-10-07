@@ -66,10 +66,12 @@ in `…_errors.json`.
   exposures/0106201001001005001_0001_f158/
     …_point_sources.csv   …_extended_sources.csv   …_bright_stars.csv   …_artifacts.csv
     …_sources.csv  …_summary.csv  …_metadata.csv  …_timing.json  …_mosaic_data.npz
-    …_sca01_epsf.fits  …_sca10_epsf.fits  …_zoo_stamps.fits
+    …_sca01_epsf.fits  …_sca10_epsf.fits  …_psf_fit.csv
+    …_zoo_stamps.fits                                 (only with --zoo-stamps-fits)
     …_image_mosaic.png  …_stamp_mosaic.png  …_epsf_mosaic.png  …_source_mosaic.png
     …_bkg_mosaic_{fit,residual,full_fit,full_residual}.png  …_bkg_stamp_{fit,residual}.png
-    …_zodi_mosaic.png  …_bkg_over_zodi_mosaic.png  …_histograms.png  …_magnitudes.png
+    …_zodi_mosaic.png  …_bkg_over_zodi_mosaic.png  …_rbt_mosaic.png  …_bkg_over_rbt_mosaic.png
+    …_histograms.png  …_magnitudes.png
     overlays/…_sca{NN}_overlay.png
     zoo/…_extended_zoo_p01.png …                      (400 sources per page)
   image/  image/postage-stamp/                         links to the mosaics above,
@@ -79,7 +81,7 @@ in `…_errors.json`.
 
 **Did the pictures get made?** The PNGs are drawn in a separate process pool
 after the catalogs are written. In the 2-SCA, 2-worker test above, every
-render task was killed for memory: the catalogs, `zoo_stamps.fits` and
+render task was killed for memory: the catalogs and
 `timing.json` were written, the PNGs were not, and the links in `image/` and
 `background/` pointed at nothing. The log shows
 `WARNING: render task failed: …`, and `timing.json` lists them under
@@ -93,6 +95,13 @@ redraw only the background mosaics, use `--remake-mosaics …_mosaic_data.npz`.
 |---|---|---|---|---|---|---|---|---|---|---|
 | 1 | 287 | 2355 | 1035 | 73 | 1.53 | 1.60 | 0.190 | 0.103 | 1.85 | 27.5 |
 | 10 | 339 | 2330 | 577 | 83 | 1.53 | 1.60 | 0.174 | 0.103 | 1.70 | 27.5 |
+
+Re-checked on 2026-10-07 with the current code (SCA 10 only,
+`--workers 1`, 1 min 25 s): 339 point, 2329 extended, 83 bright stars,
+background / zodi 1.7. The run now also predicts the total sky with the
+STScI background model (zodi + galactic light + thermal = 0.131 MJy/sr),
+and logs `measured background / rbt = 1.33`; see
+[roman-phot.md](../reference/roman-phot.md#predicted-total-sky-roman-rbt).
 
 How to read it:
 
