@@ -1666,7 +1666,7 @@ def _rgb_png_name(sources, *, sca=None, specs=None) -> str:
     return '_'.join(parts) + '.png'
 
 
-def _stream_sca_data(exps, missions, scas, workers):
+def _stream_sca_data(exps, missions, scas, workers, *, skip_phot=False):
     """({sca: float32 image}, unit) for one or more exposures.
 
     For a single exposure, one stream_materialized call per SCA on a
@@ -1676,7 +1676,8 @@ def _stream_sca_data(exps, missions, scas, workers):
     For N > 1 exposures the exposures are stacked same-SCA via
     `stack_exposures_same_sca` (sequential across exposures, parallel across
     SCAs within each). Scaled to MJy/sr when the file carries
-    photometry.conversion_megajanskys, else left in DN/s.
+    photometry.conversion_megajanskys (unless `skip_phot=True`), else left
+    in DN/s.
     """
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1684,6 +1685,8 @@ def _stream_sca_data(exps, missions, scas, workers):
         exps = [exps]
 
     def _apply_photcal(dm, arr):
+        if skip_phot:
+            return arr, 'DN/s'
         try:
             return arr * float(dm.meta.photometry.conversion_megajanskys), \
                 'MJy/sr'
@@ -1804,7 +1807,7 @@ def _lookup_phot_bkg(exp_label, program, config, unit, *, sca=None):
 
 def run_gray(spec, *, sca=None, workers=4, out_dir=None, config=None,
              save_png=None, png_bin=1, hi_pct=99.5, lo_sigma=1.0,
-             hi_mjysr=None, sky='match'):
+             hi_mjysr=None, lo_mjysr=None, sky='match', no_phot=False):
     """Stream one exposure (all 18 SCAs, or just `sca`) and write it as a
     grayscale PNG with a roman-phot style title. When a matching roman-phot
     `{exp_label}_summary.csv` already exists, the stretch is (bkg + 2*rms,
@@ -1812,15 +1815,19 @@ def run_gray(spec, *, sca=None, workers=4, out_dir=None, config=None,
     the source distribution set the top. Otherwise the pooled sigma-clipped
     stats of the streamed pixels with GAIN_SIGMA['gray']. `save_png` is a path (absolute or relative to the
     output dir) or None for {exp_label}_gray_mosaic.png / _gray_scaNN.png.
+    `lo_mjysr` and `hi_mjysr` set explicit stretch limits (in MJy/sr); they
+    override lo_sigma and hi_pct respectively (ignored if `no_phot=True`,
+    in which case limits should be in DN/s).
     `sky='match'` (focal plane only) moves every SCA's clipped-median sky
     to their median, which then stands in for the roman-phot background in
-    the stretch. 'keep' shows the SCAs as calibrated."""
+    the stretch. 'keep' shows the SCAs as calibrated.
+    `no_phot=True` keeps data in DN/s instead of converting to MJy/sr."""
     scas = [sca] if sca is not None else ALL_SCAS
     exps, missions, _ = _resolve_exposure(spec)
     exp = exps[0]
     _log_filenames(exp, scas, tag=f'gray exp={int(exp.exposure)} '
                                   f'filter={exp.optical_element}')
-    data, unit = _stream_sca_data(exps, missions, scas, workers)
+    data, unit = _stream_sca_data(exps, missions, scas, workers, skip_phot=no_phot)
     if not data:
         raise RuntimeError('--gray: no SCA data streamed')
     from roman_phot import _exposure_names
@@ -1853,7 +1860,12 @@ def run_gray(spec, *, sca=None, workers=4, out_dir=None, config=None,
         level, _ = _match_sca_skies(data, tag='gray sky match')
         if level is not None:
             unit = _sky_unit_label(unit, level)
-    if phot_bkg is not None:
+    unit_str = unit if unit != 'mixed units' else 'DN/s'
+    if lo_mjysr is not None and hi_mjysr is not None:
+        lo, hi = float(lo_mjysr), float(hi_mjysr)
+        print(f'[rgb] gray: explicit limits=[{lo:.4g}, {hi:.4g}] {unit_str}',
+              file=sys.stderr)
+    elif phot_bkg is not None:
         med, rms, _ = phot_bkg
         if level is not None:
             med = level  # the black level follows the sky the SCAs now share
@@ -1865,20 +1877,31 @@ def run_gray(spec, *, sca=None, workers=4, out_dir=None, config=None,
             arr[np.isfinite(arr)].ravel()[::8] for arr in data.values()])
         if hi_mjysr is not None:
             hi = float(hi_mjysr)
-            hi_desc = f'{hi_mjysr:g} MJy/sr (override)'
+            hi_desc = f'{hi_mjysr:g} {unit_str} (override)'
         else:
             hi = float(np.percentile(samples, hi_pct))
             hi_desc = f'{hi_pct:g}th percentile'
-        lo = float(med + lo_sigma * rms)
+        if lo_mjysr is not None:
+            lo = float(lo_mjysr)
+            lo_desc = f'{lo_mjysr:g} {unit_str} (explicit)'
+        else:
+            lo = float(med + lo_sigma * rms)
+            lo_desc = f'bkg + {lo_sigma:g}*sigma'
         if hi <= lo:  # unusually source-poor field: fall back to N-sigma
             hi = float(med + GAIN_SIGMA['gray'] * rms)
             hi_desc = f'{GAIN_SIGMA["gray"]:g}*sigma fallback'
         print(f'[rgb] gray: stretch from roman-phot bkg: '
-              f'limits=[{lo:.4g}, {hi:.4g}] '
-              f'(bkg + {lo_sigma:g}*sigma .. {hi_desc})',
+              f'limits=[{lo:.4g}, {hi:.4g}] {unit_str} '
+              f'({lo_desc} .. {hi_desc})',
               file=sys.stderr)
     else:
         lo, hi = _stretch_per_channel({'gray': list(data.values())})['gray']
+        if lo_mjysr is not None:
+            lo = float(lo_mjysr)
+            print(f'[rgb] gray: lo override to {lo:.4g} {unit_str}', file=sys.stderr)
+        if hi_mjysr is not None:
+            hi = float(hi_mjysr)
+            print(f'[rgb] gray: hi override to {hi:.4g} {unit_str}', file=sys.stderr)
     if sca is not None:
         _gray_sca_png(data[sca], lo, hi, png_path, png_bin=png_bin,
                       title=title, unit=unit)
@@ -2139,22 +2162,31 @@ def _stack_channel_desc(meta) -> str:
 
 def run_gray_stack(stack_dir, *, sca=None, out_dir=None, config=None,
                    save_png=None, png_bin=1, hi_pct=99.5, lo_sigma=1.0,
-                   hi_mjysr=None, sky='match'):
+                   hi_mjysr=None, lo_mjysr=None, sky='match', no_phot=False):
     """`--gray --stack-dir`: read a roman-fits --stack output directory and
     render it as grayscale PNG. Same stretch logic as run_gray; no roman-phot
     summary lookup (no exp_label mapping exists for a stacked exposure).
-    `sky` as in run_gray."""
+    `lo_mjysr` and `hi_mjysr` set explicit stretch limits (in MJy/sr, or DN/s
+    if `no_phot=True`).
+    `sky` as in run_gray. `no_phot=True` skips photcal conversion (always DN/s
+    for stacks unless they were already photometrically calibrated before
+    stacking)."""
     scas = [sca] if sca is not None else ALL_SCAS
     data_per_sca, meta = _load_stack_dir_mjy(stack_dir, scas=scas)
-    data = {s: d['data'] for s, d in data_per_sca.items()}
+    if no_phot:
+        data = {s: d['data'] / float(d['hdr'].get('PHOTMJSR', 1.0))
+                for s, d in data_per_sca.items()}
+        unit = 'DN/s'
+    else:
+        data = {s: d['data'] for s, d in data_per_sca.items()}
+        unit = 'MJy/sr'
     if not data:
         raise RuntimeError('--gray --stack-dir: no SCA data loaded')
 
     # No roman-phot summary exists for a stacked exposure, so measure each
     # SCA's sky with sigma-clipped stats and move every SCA's sky to the
     # median across SCAs: an offset, as the streaming path, so sources keep
-    # their MJy/sr above the sky.
-    unit = 'MJy/sr'
+    # their MJy/sr (or DN/s) above the sky.
     if sky == 'match' and sca is None:
         level, _ = _match_sca_skies(data, tag='gray --stack-dir sky match')
         if level is not None:
@@ -2172,19 +2204,30 @@ def run_gray_stack(stack_dir, *, sca=None, out_dir=None, config=None,
 
     samples = np.concatenate([
         arr[np.isfinite(arr)].ravel()[::8] for arr in data.values()])
-    if hi_mjysr is not None:
-        hi = float(hi_mjysr)
-        hi_desc = f'{hi_mjysr:g} MJy/sr (override)'
+    unit_str = unit if unit != 'mixed units' else 'DN/s'
+    if lo_mjysr is not None and hi_mjysr is not None:
+        lo, hi = float(lo_mjysr), float(hi_mjysr)
+        print(f'[rgb] gray --stack-dir: explicit limits=[{lo:.4g}, {hi:.4g}] {unit_str}',
+              file=sys.stderr)
     else:
-        hi = float(np.nanpercentile(samples, hi_pct))
-        hi_desc = f'{hi_pct:g}th percentile'
-    _, med, rms = sigma_clipped_stats(samples, sigma=3.0, maxiters=5)
-    lo = float(med + lo_sigma * rms)
-    if hi <= lo:
-        hi = float(med + GAIN_SIGMA['gray'] * rms)
-        hi_desc = f'{GAIN_SIGMA["gray"]:g}*sigma fallback'
-    print(f'[rgb] gray --stack-dir: stretch limits=[{lo:.4g}, {hi:.4g}] '
-          f'(bkg + {lo_sigma:g}*sigma .. {hi_desc})', file=sys.stderr)
+        if hi_mjysr is not None:
+            hi = float(hi_mjysr)
+            hi_desc = f'{hi_mjysr:g} {unit_str} (override)'
+        else:
+            hi = float(np.nanpercentile(samples, hi_pct))
+            hi_desc = f'{hi_pct:g}th percentile'
+        _, med, rms = sigma_clipped_stats(samples, sigma=3.0, maxiters=5)
+        if lo_mjysr is not None:
+            lo = float(lo_mjysr)
+            lo_desc = f'{lo_mjysr:g} {unit_str} (explicit)'
+        else:
+            lo = float(med + lo_sigma * rms)
+            lo_desc = f'bkg + {lo_sigma:g}*sigma'
+        if hi <= lo:
+            hi = float(med + GAIN_SIGMA['gray'] * rms)
+            hi_desc = f'{GAIN_SIGMA["gray"]:g}*sigma fallback'
+        print(f'[rgb] gray --stack-dir: stretch limits=[{lo:.4g}, {hi:.4g}] {unit_str} '
+              f'({lo_desc} .. {hi_desc})', file=sys.stderr)
 
     title = _stack_title(meta, sca=sca)
     if sca is not None:
@@ -2342,14 +2385,15 @@ def _run_rgb_from_stacks(stack_dirs, args, *, png_bin):
 
 def run_gray_mosaic_dir(mosaic_dir, *, sca=None, clip_to_scas=False,
                         out_dir=None, save_png=None, png_bin=None,
-                        hi_pct=99.5, lo_sigma=1.0, hi_mjysr=None,
-                        stretch='asinh'):
+                        hi_pct=99.5, lo_sigma=1.0, hi_mjysr=None, lo_mjysr=None,
+                        stretch='asinh', no_phot=False):
     """`--gray --mosaic-dir`: grayscale PNG of a roman-mosaic folder, with
     --gray's stretch flags. The whole mosaic (binned to stay under 8192 px
     unless --png-bin), or with `sca` the first exposure's SCA `sca` at full
     resolution, gap-filled from the other exposures and blank outside the
     SCA outline. `clip_to_scas` blanks everything outside the first
-    exposure's SCA outlines."""
+    exposure's SCA outlines. `lo_mjysr` and `hi_mjysr` set explicit stretch
+    limits (in MJy/sr, or DN/s if `no_phot=True`)."""
     from roman_mosaic import MosaicProducts, render_tiles
     mp = MosaicProducts(mosaic_dir)
     auto = (f'{mp.label}_gray_sca{sca:02d}.png' if sca is not None else
@@ -2358,7 +2402,7 @@ def run_gray_mosaic_dir(mosaic_dir, *, sca=None, clip_to_scas=False,
                             os.path.abspath(out_dir) if out_dir else mp.root,
                             auto)
     display = dict(stretch=stretch, lo_sigma=lo_sigma, hi_pct=hi_pct,
-                   hi_sigma=None, hi=hi_mjysr)
+                   hi_sigma=None, hi=hi_mjysr, lo=lo_mjysr, no_phot=no_phot)
     render_tiles(mp, bin_=png_bin or 'auto', sca=sca,
                  clip_to_scas=clip_to_scas, display=display, png=png,
                  tool='roman-color')
@@ -2576,8 +2620,10 @@ def _main_mosaic_dirs(ap, args, mosaic_dirs):
                                 png_bin=args.png_bin,
                                 hi_pct=args.gray_hi_pct,
                                 lo_sigma=args.gray_lo_sigma,
-                                hi_mjysr=args.gray_hi_mjysr,
-                                stretch=args.gray_stretch)
+                                hi_mjysr=args.gray_hi or args.gray_hi_mjysr,
+                                lo_mjysr=args.gray_lo,
+                                stretch=args.gray_stretch,
+                                no_phot=args.gray_no_phot)
     except (ValueError, FileNotFoundError) as e:
         raise SystemExit(f'[roman_color] {e}')
 
@@ -2655,20 +2701,34 @@ def main():
                          'percentile of the streamed pixels (default 99.5). '
                          'Only used when a roman-phot summary CSV is found '
                          'and --gray-hi-mjysr is not given.')
+    ap.add_argument('--gray-lo', type=float, default=None,
+                    metavar='V',
+                    help='Explicit low stretch limit for --gray in MJy/sr. '
+                         'Overrides --gray-lo-sigma.')
     ap.add_argument('--gray-hi-mjysr', type=float, default=None,
                     metavar='V',
                     help='Override the --gray upper stretch limit with V '
                          'MJy/sr instead of using --gray-hi-pct.')
+    ap.add_argument('--gray-hi', type=float, default=None,
+                    metavar='V',
+                    help='Explicit high stretch limit for --gray in MJy/sr. '
+                         'Overrides --gray-hi-pct.')
     ap.add_argument('--gray-lo-sigma', type=float, default=1.0,
                     metavar='K',
                     help='Low stretch limit for --gray as bkg + K * bkg_rms '
                          '(default 1). Only used when a roman-phot summary '
-                         'CSV is found.')
+                         'CSV is found and --gray-lo is not given.')
     ap.add_argument('--gray-stretch', default='asinh',
                     choices=('asinh', 'sqrt', 'log', 'linear'),
                     help='Intensity stretch for --gray (default asinh). '
                          'sqrt (gamma=0.5) and log lift the low end more, '
                          'exacerbating faint-source contrast.')
+    ap.add_argument('--gray-no-phot', action='store_true',
+                    help='Keep --gray data in native DN/s instead of converting '
+                         'to MJy/sr. The stretch limits (--gray-lo/hi/hi-pct/'
+                         'lo-sigma) must then be in DN/s. --gray-hi-mjysr is '
+                         'ignored. Useful for debugging or comparing with '
+                         'non-photometrically-calibrated reference images.')
     ap.add_argument('--red', default=None,
                     help='Red-layer spec, e.g. '
                          'observation=9,exposure=2  or  filter=F184,exposure=2')
@@ -2864,8 +2924,10 @@ def main():
                 png_bin=args.png_bin or 1,
                 hi_pct=args.gray_hi_pct,
                 lo_sigma=args.gray_lo_sigma,
-                hi_mjysr=args.gray_hi_mjysr,
+                hi_mjysr=args.gray_hi or args.gray_hi_mjysr,
+                lo_mjysr=args.gray_lo,
                 sky=args.sky,
+                no_phot=args.gray_no_phot,
             )
             return
         gray = args.gray.strip()
@@ -2892,8 +2954,10 @@ def main():
                  png_bin=args.png_bin or 1,
                  hi_pct=args.gray_hi_pct,
                  lo_sigma=args.gray_lo_sigma,
-                 hi_mjysr=args.gray_hi_mjysr,
-                 sky=args.sky)
+                 hi_mjysr=args.gray_hi or args.gray_hi_mjysr,
+                 lo_mjysr=args.gray_lo,
+                 sky=args.sky,
+                 no_phot=args.gray_no_phot)
         return
 
     stack_dirs = {'blue': args.blue_stack, 'green': args.green_stack,
