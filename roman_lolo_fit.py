@@ -56,12 +56,17 @@ Outputs (--out-dir):
 
     lolo_files.csv                 every input file and its lamp state
     lolo_sets.csv                  one row per set: lamp-off + lamp-on observations
-    <set>/sca_NN_fit.json          fits (per level, joint), per method
-    <set>/sca_NN_bins.csv          binned Delta / pedestal vs rate, model, null test
-    <set>/sca_NN_stars.csv         per star: position, flux, Delta sum, model
-    <set>/sca_NN_lolo.png          response vs rate (pixel, star) + pedestal map
+    <set>/sca_NN/fit.json          fits (per level, joint), per method
+    <set>/sca_NN/bins.csv          binned Delta / pedestal vs rate, model, null test
+    <set>/sca_NN/stars.csv         per star: position, flux, Delta sum, model
+    <set>/sca_NN/lolo.png          response vs rate (pixel, star) + pedestal map
+    <set>/sca_NN/images.png        off / on / Δ / P, one row per level (notebook §2)
+    <set>/sca_NN/pedestal_resid.png cell median / map − 1 heatmap per level (§2b)
+    <set>/sca_NN/rl_plots.png      roman-lolo Plot 1 + Plot 2, per level (§3)
+    <set>/sca_NN/stars.png         per-star ratio vs flux + spatial scatter (§4b)
     lolo_summary.csv               (report) one row per set, SCA, level, method
     lolo_alpha.png                 (report) CRNL per filter and vs pedestal
+    lolo_focal_plane.png           (report) 18-SCA at-a-glance focal-plane overview
 
 Usage
 -----
@@ -862,7 +867,23 @@ def level_blocks(off, on, p, rng):
             'P_cell_rms': p_rms, 'split': split, 'null': null_img is not None,
             'n_pix_candidates': int(n_cand), 'n_stars': int(len(out['star']['D'])),
             **image_motion(off.data, on.data, P, sky, sy, sx, dy, dx)}
-    return {**out, 'P_small': P[::8, ::8].copy(), 'info': info, 'n_ap': len(dy)}
+    # 4x-subsampled snapshots for the per-level diagnostic plots (16 MB -> 1 MB
+    # per array). Cell-median residual of the pedestal map (full res, saved in
+    # 32-px cells, ~16k cells) for the pedestal residual heatmap.
+    med32, frac32, yc32, xc32 = _cell_medians(on.data - off.data, bad | src, 32)
+    with np.errstate(invalid='ignore'):
+        Pc = P[np.clip(np.round(yc32).astype(int), 0, P.shape[0] - 1)][
+            :, np.clip(np.round(xc32).astype(int), 0, P.shape[1] - 1)]
+        resid_pct = np.where(frac32 >= 0.25, med32 / Pc - 1, np.nan) * 100
+    snap = {
+        'off_small': off.data[::4, ::4].copy(),
+        'on_small': on.data[::4, ::4].copy(),
+        'delta_small': (on.data - off.data)[::4, ::4].copy(),
+        'P_full_small': P[::4, ::4].copy(),
+        'pedestal_resid_pct': resid_pct.astype(np.float32),
+    }
+    return {**out, 'P_small': P[::8, ::8].copy(), 'info': info, 'n_ap': len(dy),
+            **snap}
 
 
 def _fit_summary(fit, j=0):
@@ -912,16 +933,22 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
                                   if k != 'keep'}
     result['seconds'] = round(time.time() - t0, 1)
     if out_dir:
-        d = os.path.join(out_dir, lset.label)
+        d = os.path.join(out_dir, lset.label, f'sca_{sca:02d}')
         os.makedirs(d, exist_ok=True)
-        stem = os.path.join(d, f'sca_{sca:02d}')
         bins = unit_bins(levels, fits_per_level, joint, p)
-        write_bins(stem + '_bins.csv', bins)
-        write_stars(stem + '_stars.csv', levels, fits_per_level, p)
-        with open(stem + '_fit.json', 'w') as f:
+        write_bins(os.path.join(d, 'bins.csv'), bins)
+        write_stars(os.path.join(d, 'stars.csv'), levels, fits_per_level, p)
+        with open(os.path.join(d, 'fit.json'), 'w') as f:
             json.dump(result, f, indent=1, default=float)
         if plot:
-            plot_unit(stem + '_lolo.png', result, levels, bins)
+            plot_unit(os.path.join(d, 'lolo.png'), result, levels, bins)
+            plot_images(os.path.join(d, 'images.png'), result, levels)
+            plot_pedestal_resid(os.path.join(d, 'pedestal_resid.png'),
+                                result, levels)
+            plot_rl_plots(os.path.join(d, 'rl_plots.png'), result, levels,
+                          fits_per_level, p)
+            plot_stars_scatter(os.path.join(d, 'stars.png'), result, levels,
+                               fits_per_level, p)
     return result
 
 
@@ -1055,6 +1082,185 @@ def plot_unit(path, result, levels, bins):
     plt.close(fig)
 
 
+def _ptile(a, q):
+    a = a[np.isfinite(a)]
+    if a.size == 0:
+        return 0.0, 1.0
+    return float(np.percentile(a, q[0])), float(np.percentile(a, q[1]))
+
+
+def plot_images(path, result, levels):
+    """One row per lamp level: lamp-off, lamp-on, Δ, pedestal map P
+    (notebook section 2). Arrays are 4x subsampled snapshots stashed on
+    each level dict."""
+    import matplotlib.pyplot as plt
+    if not levels:
+        return
+    nl = len(levels)
+    fig, axes = plt.subplots(nl, 4, figsize=(18, 4.3 * nl), squeeze=False)
+    for r, lv in enumerate(levels):
+        off_s = lv.get('off_small')
+        on_s = lv.get('on_small')
+        d_s = lv.get('delta_small')
+        P_s = lv.get('P_full_small')
+        if off_s is None:
+            continue
+        H, W = off_s.shape
+        ext = (0, W * 4, 0, H * 4)
+        panels = [
+            (axes[r, 0], off_s, f'lamp off ({result["off_visit"]})',
+             _ptile(off_s, (5, 99.5))),
+            (axes[r, 1], on_s, f'lamp on ({lv["visit_id"]}, counts {lv["counts"]})',
+             _ptile(on_s, (5, 99.5))),
+            (axes[r, 2], d_s, 'Δ = on − off', _ptile(d_s, (2, 98))),
+            (axes[r, 3], P_s, 'pedestal map P', _ptile(P_s, (0.5, 99.5))),
+        ]
+        for ax, img, t, (lo, hi) in panels:
+            im = ax.imshow(img, origin='lower', cmap='magma', vmin=lo, vmax=hi,
+                           extent=ext)
+            ax.set_title(t, fontsize=10)
+            fig.colorbar(im, ax=ax, shrink=0.8, label='DN/s')
+    fig.suptitle(f"LOLO images  {result['set']}  SCA {result['sca']:02d}  "
+                 f"({result['filter']})", fontsize=12)
+    fig.tight_layout()
+    fig.savefig(path, dpi=90)
+    plt.close(fig)
+
+
+def plot_pedestal_resid(path, result, levels):
+    """Cell-median / map − 1 heatmap per level (notebook section 2b).
+    Shows lamp structure the polynomial map does not follow."""
+    import matplotlib.pyplot as plt
+    if not levels:
+        return
+    nl = len(levels)
+    cols = min(nl, 4)
+    rows = (nl + cols - 1) // cols
+    fig, axes = plt.subplots(rows, cols, figsize=(5 * cols, 4.5 * rows),
+                             squeeze=False)
+    for i, lv in enumerate(levels):
+        ax = axes[i // cols, i % cols]
+        r = lv.get('pedestal_resid_pct')
+        if r is None:
+            ax.axis('off')
+            continue
+        H, W = r.shape
+        im = ax.imshow(r, origin='lower', cmap='RdBu_r', vmin=-1, vmax=1,
+                       extent=(0, W * 32, 0, H * 32))
+        fig.colorbar(im, ax=ax, label='cell median / map − 1 (%)')
+        ax.set_title(f"counts {lv['counts']}  (φ≈{lv['info']['P_median']:.3g} DN/s)",
+                     fontsize=10)
+    for j in range(nl, rows * cols):
+        axes[j // cols, j % cols].axis('off')
+    fig.suptitle(f"pedestal residual, 32-px cells  {result['set']}  "
+                 f"SCA {result['sca']:02d}  ({result['filter']})", fontsize=12)
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+def plot_rl_plots(path, result, levels, fits_per_level, p):
+    """roman-lolo's canonical plots (notebook section 3), per level, pixel
+    method: Plot 1 (Q = (R−1)·S_off/φ vs S_off) + Plot 2 (Δ vs S_off,
+    log-log)."""
+    import matplotlib.pyplot as plt
+    if not levels:
+        return
+    rng = np.random.default_rng(0)
+    nl = len(levels)
+    fig, axes = plt.subplots(nl, 2, figsize=(14, 4.5 * nl), squeeze=False)
+    for r, (lv, fl) in enumerate(zip(levels, fits_per_level)):
+        b = lv['pixel']
+        fit = fl['pixel']
+        if fit is None or len(b['D']) < 10:
+            for c in (0, 1):
+                axes[r, c].axis('off')
+            continue
+        a, k = fit['alpha'], fit['k'][0]
+        phi = true_pedestal(b['P'], b.get('sky', 0.0), a, k, p.s_cal)
+        S_off = b['S']
+        S_on = S_off + b['D']
+        with np.errstate(invalid='ignore', divide='ignore'):
+            R = S_on / S_off
+            Q = (R - 1) * S_off / phi
+        lo = max(np.nanpercentile(S_off, 0.5), p.rate_min)
+        hi = np.nanpercentile(S_off, 99.9)
+        edges = np.geomspace(lo, hi, 25)
+        br = binned(S_off, Q, edges=edges)
+        xs = np.geomspace(edges[0], edges[-1], 200)
+        phim = float(np.median(phi))
+        sub = rng.choice(len(S_off), min(len(S_off), 30000), replace=False)
+        a1, a2 = axes[r, 0], axes[r, 1]
+        a1.scatter(S_off[sub], Q[sub], s=0.3, alpha=0.15, color='steelblue',
+                   rasterized=True)
+        xm = np.array([x[2] for x in br], float)
+        qm = np.array([x[4] for x in br], float)
+        qe = np.array([x[5] for x in br], float)
+        a1.errorbar(xm, qm, qe, fmt='ko', ms=4, capsize=2, label='binned medians')
+        a1.plot(xs, (ratio_model(xs, phim, a, p.s_cal) - 1) * xs / phim, 'g--',
+                label=f'fit α = {a:.5f}')
+        a1.axhline(1, color='gray', ls=':', label='α = 1')
+        a1.set(xscale='log', ylim=(0.8, 1.3), xlabel='S_off (DN/s)',
+               ylabel='Q = (R−1)·S_off/φ',
+               title=f"counts {lv['counts']}  Plot 1")
+        a1.legend(fontsize=8)
+        a1.grid(alpha=0.3, which='both')
+        a2.scatter(S_off[sub], b['D'][sub], s=0.3, alpha=0.15, color='steelblue',
+                   rasterized=True)
+        a2.plot(xs, delta_model(xs, phim, a, p.s_cal), 'g--', label='fit')
+        a2.axhline(phim, color='gray', ls=':', label=f'α = 1: Δ = φ = {phim:.2f}')
+        a2.set(xscale='log', yscale='log', xlabel='S_off (DN/s)',
+               ylabel='Δ = S_on − S_off (DN/s)',
+               title=f"counts {lv['counts']}  Plot 2")
+        a2.legend(fontsize=8)
+        a2.grid(alpha=0.3, which='both')
+    fig.suptitle(f"roman-lolo plots (pixel)  {result['set']}  "
+                 f"SCA {result['sca']:02d}  ({result['filter']})", fontsize=12)
+    fig.tight_layout()
+    fig.savefig(path, dpi=100)
+    plt.close(fig)
+
+
+def plot_stars_scatter(path, result, levels, fits_per_level, p):
+    """Per-star observed/model ratio vs flux, and spatial scatter of
+    (obs/model − 1), one row per level (notebook section 4b)."""
+    import matplotlib.pyplot as plt
+    if not levels:
+        return
+    nl = len(levels)
+    fig, axes = plt.subplots(nl, 2, figsize=(14, 4.5 * nl), squeeze=False)
+    for r, (lv, fl) in enumerate(zip(levels, fits_per_level)):
+        s = lv['star']
+        fit = fl['star']
+        if fit is None or len(s['D']) < 5:
+            for c in (0, 1):
+                axes[r, c].axis('off')
+            continue
+        model = _block_model(s, fit['alpha'], fit['k'][0], p.s_cal)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            ratio = s['D'] / model
+        keep = fit['keep'][0]
+        a1, a2 = axes[r, 0], axes[r, 1]
+        a1.scatter(s['x'][keep], ratio[keep], s=4, alpha=0.4)
+        a1.scatter(s['x'][~keep], ratio[~keep], s=10, color='r', label='clipped')
+        a1.axhline(1, color='k', ls=':')
+        a1.set(xscale='log', ylim=(0.9, 1.1), xlabel='star flux (DN/s)',
+               ylabel='Δ observed / model',
+               title=f"counts {lv['counts']}  α={fit['alpha']:.5f}")
+        a1.legend(fontsize=8)
+        a1.grid(alpha=0.3, which='both')
+        sc = a2.scatter(s['sx'], s['sy'], c=(ratio - 1) * 100, s=5,
+                        cmap='RdBu_r', vmin=-3, vmax=3)
+        fig.colorbar(sc, ax=a2, label='observed / model − 1 (%)')
+        a2.set(aspect='equal', xlabel='x (px)', ylabel='y (px)',
+               title=f"counts {lv['counts']}  per star")
+    fig.suptitle(f"stars  {result['set']}  SCA {result['sca']:02d}  "
+                 f"({result['filter']})", fontsize=12)
+    fig.tight_layout()
+    fig.savefig(path, dpi=100)
+    plt.close(fig)
+
+
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
@@ -1099,7 +1305,9 @@ def report(out_dir):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
-    paths = sorted(glob.glob(os.path.join(out_dir, '*', 'sca_*_fit.json')))
+    paths = sorted(glob.glob(os.path.join(out_dir, '*', 'sca_*', 'fit.json')))
+    # Fallback for folders written by an older version of the tool.
+    paths += sorted(glob.glob(os.path.join(out_dir, '*', 'sca_*_fit.json')))
     results = [json.load(open(p)) for p in paths]
     rows = summary_rows(results)
     out = os.path.join(out_dir, 'lolo_summary.csv')
@@ -1154,7 +1362,79 @@ def report(out_dir):
     fig.tight_layout()
     fig.savefig(os.path.join(out_dir, 'lolo_alpha.png'), dpi=110)
     plt.close(fig)
+    plot_focal_plane(os.path.join(out_dir, 'lolo_focal_plane.png'), rows)
     return out
+
+
+def plot_focal_plane(path, rows):
+    """At-a-glance 18-SCA focal-plane overview: one tile per SCA at its real
+    WFI focal-plane position, colored by joint-fit CRNL (%/dex), with per-SCA
+    α, null-test spread and n_stars annotated. One panel per method (pixel,
+    star); one figure per filter × set so filters are not mixed on one
+    colorbar."""
+    import matplotlib.pyplot as plt
+    import matplotlib.patches as mpatches
+    from matplotlib.colors import Normalize
+    try:
+        from roman_phot import _WFI_SCA_LAYOUT
+    except Exception as e:
+        _log(f'focal-plane overview skipped: {e}')
+        return
+    joint = [r for r in rows if r.get('level') == 'joint']
+    if not joint:
+        _log('focal-plane overview skipped: no joint fits')
+        return
+    sets = sorted({(r['set'], r['filter']) for r in joint})
+    n = len(sets)
+    fig, axes = plt.subplots(n, 2, figsize=(13, 5.8 * n), squeeze=False)
+    xs = [cx for cx, _, _ in _WFI_SCA_LAYOUT.values()]
+    ys = [cy for _, cy, _ in _WFI_SCA_LAYOUT.values()]
+    xmin, xmax = min(xs), max(xs)
+    ymin, ymax = min(ys), max(ys)
+    for ri, (lset, filt) in enumerate(sets):
+        for ci, method in enumerate(('pixel', 'star')):
+            ax = axes[ri, ci]
+            sel = [r for r in joint if r['set'] == lset and r['filter'] == filt
+                   and r['method'] == method]
+            by_sca = {r['sca']: r for r in sel}
+            vals = [r['crnl_pct_dex'] for r in sel
+                    if r.get('crnl_pct_dex') is not None]
+            if vals:
+                vmax = max(0.5, max(abs(v) for v in vals))
+            else:
+                vmax = 0.5
+            norm = Normalize(vmin=-vmax, vmax=vmax)
+            cmap = plt.cm.RdBu_r
+            for sca, (cx, cy, _) in _WFI_SCA_LAYOUT.items():
+                r = by_sca.get(sca)
+                color = cmap(norm(r['crnl_pct_dex'])) if r else '0.9'
+                ax.add_patch(mpatches.Rectangle(
+                    (cx - 20, cy - 20), 40, 40, facecolor=color,
+                    edgecolor='k', lw=0.6))
+                if r:
+                    a = r.get('alpha', float('nan'))
+                    ae = r.get('alpha_err', float('nan'))
+                    ax.text(cx, cy + 6, f'SCA {sca:02d}',
+                            ha='center', va='center', fontsize=7, fontweight='bold')
+                    ax.text(cx, cy - 2, f'α={a:.4f}',
+                            ha='center', va='center', fontsize=7)
+                    ax.text(cx, cy - 10, f'±{ae:.4f}',
+                            ha='center', va='center', fontsize=6, color='0.3')
+                else:
+                    ax.text(cx, cy, f'SCA {sca:02d}\nn/a', ha='center',
+                            va='center', fontsize=7, color='0.5')
+            ax.set_xlim(xmin - 40, xmax + 40)
+            ax.set_ylim(ymin - 40, ymax + 40)
+            ax.set_aspect('equal')
+            ax.set_title(f'{method}  —  {lset}  ({filt})', fontsize=10)
+            ax.set_xticks([])
+            ax.set_yticks([])
+            sm = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
+            fig.colorbar(sm, ax=ax, label='CRNL (%/dex)', shrink=0.75)
+    fig.suptitle('LOLO CRNL across the WFI focal plane (joint fit)', fontsize=12)
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
 
 
 # ---------------------------------------------------------------------------
