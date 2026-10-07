@@ -64,6 +64,13 @@ roman-catalog /data/phot/01062
 
 This took 9 s, nearly all of it Gaia.
 
+**Keep every source with `--max-sources 0`.** Since 2026-10-01 the default
+keeps only the 10,000 brightest sources (and their detections). The 7055
+sources here fit under that cap. A full program does not: re-run on
+2026-10-07, the default kept 10,000 of 116,912 sources from 12 exposures
+of 1062 EP1 pass 1. Number counts, depth and faint-star trends need
+`--max-sources 0`.
+
 The Gaia archive is flaky. In this run one of the three cells failed
 (`InvalidQueryError: Catalog 'dbo.gaia_source' is not recognized…`). In an
 earlier run all three failed (`DALQueryError`), and the catalog was written

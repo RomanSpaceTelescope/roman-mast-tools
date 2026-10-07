@@ -1,75 +1,105 @@
-# `roman-phot`: photometry of every SCA in an exposure (and `roman-zodi`)
+# `roman-phot`: photometry of every SCA in an exposure (and `roman-zodi`, `roman-rbt`)
 
-`roman-phot` streams the SCAs of one or more exposures from MAST, finds
-sources, splits them into point sources, extended sources, bright
-(saturated) stars and artifacts, measures fluxes, maps the background, and
-writes catalogs, focal-plane mosaics and zoo pages. It is the first step of
-every program-level tool (`roman-catalog`, `roman-ext-vet`,
-`roman-zoo-force`, `roman-zoo-align`).
+`roman-phot` reads the SCAs of one or more exposures (from MAST, local L2
+files, a URI list or a stack), finds sources, splits them into point
+sources, extended sources, bright (saturated) stars and artifacts, measures
+fluxes, maps the background, compares it with two sky models, and writes
+catalogs, focal-plane mosaics and zoo pages. It is the first step of every
+program-level tool (`roman-catalog`, `roman-catalog-plots`, `roman-trend`,
+`roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`; see
+[program-tools.md](program-tools.md)).
 
 Walk-through on real data: [workflows/photometry.md](../workflows/photometry.md).
-Many exposures on a cluster: [`slurm/README.md`](../../slurm/README.md)
-(`roman-phot-batch`).
+ePSF library (`--epsf-lib`, `roman-epsf-lib`): [epsf-library.md](epsf-library.md).
+Many exposures on a cluster: [`roman-phot-batch`](program-tools.md#roman-phot-batch-many-exposures-on-slurm)
+and [`slurm/README.md`](../../slurm/README.md).
 
 ---
 
-## Selecting exposures
+## Choosing the input
 
-Same search flags as `roman-mast` (see [data-access.md](data-access.md)),
-then `--exposures` (file-name number inside the visit) and `--scas`:
+There are four ways to say what to measure. Give one of them.
+
+| Input | What it means |
+| --- | --- |
+| MAST search flags | Same flags as `roman-mast` (`--program`, `--visit-id`, `--filter`, ...; see [data-access.md](data-access.md)), then `--exposures` and `--scas`. Each SCA is streamed from MAST inside its worker. `--list` prints what would run. |
+| `--l2-dir PATH` | Local L2 `*_cal.asdf` files instead of MAST: a folder (searched recursively), a `cal_files.txt` list, or one file; repeatable. The search flags above still pick among them, and no MAST login is needed. Made for `roman-l1-batch` output (`<root>/<program>/l2`). |
+| `--uri-file PATH` | A text file with one S3 or local path per line (`#` comments OK). The files must keep the MAST names (`r<visit_id>_<NNNN>_wfiNN_<filter>_cal.asdf`). All lines are treated as one exposure, and there is no pointing metadata. For local files prefer `--l2-dir`. |
+| `--stack-dir PATH` | A folder of `sca_NN.fits` written by `roman-fits --stack` ([stacks-and-mosaics.md](stacks-and-mosaics.md)). Measured as if it were one exposure. Reprojected stacks carry ERR and DQ, which are used; same-SCA stacks have neither, so the error is made up from the image and no pixel is flagged. |
 
 ```bash
 roman-phot --visit-id '01062010010010*' --list                 # what would run
 roman-phot --visit-id 0106201001001005001 --exposures 1        # one exposure, 18 SCAs
-roman-phot --visit-id 0106201001001005001 --exposures 1,2 --scas 1,10   # quick test
+roman-phot --visit-id 0106201001001005001 --exposures 1,2 --scas 1,10 --workers 2   # quick test
 roman-phot --program 1062 --observation 5 --filter F158        # all 8 F158 exposures
+roman-phot --l2-dir $ROMAN_PHOT_OUTPUT_ROOT/01024/l2 --filter F158 --exposure 1   # local L2, no MAST
 roman-phot --uri-file my_files.txt                             # S3 or local paths, one per line
+roman-phot --stack-dir stacks/0106201001001005001_f158         # a roman-fits --stack folder
+roman-phot --remake-mosaics <exp_folder>/<exp_label>_mosaic_data.npz   # redraw background mosaics only
 ```
 
-Exposures run one after another; SCAs inside an exposure run in parallel.
+`--exposures` is the 4-digit file-name number inside the visit (`1`, `1-4`,
+`1,3`, `all`); it is ignored with `--uri-file`. `--scas` works in every
+mode. Exposures run one after another; the SCAs of an exposure run in
+parallel.
+
+On 1043 (2026-10-06), reading two SCAs of one exposure from local L2 files
+gave catalogs identical to the MAST run (3589 sources) in 85 s instead of
+115 s.
 
 ## Where the outputs go
 
 The output root is `[paths] output_root` from `--config FILE`, else
 `~/config.ini`, else `./config.ini`, else the current folder
-(see `config.ini.example`). Each exposure gets its own folder:
+(see `config.ini.example`). `roman-phot` itself does not read
+`$ROMAN_PHOT_OUTPUT_ROOT` (`roman-phot-batch` does). Each exposure gets its
+own folder:
 
 ```
 <output_root>/<PPPPP>/exposures/<exp_label>/        exp_label = {visit_id}_{NNNN}_{filter}
                                                      e.g. 0106201001001005001_0001_f158
 ```
 
-Every file in it starts with `{exp_label}_`:
+With `--stack-dir`, `exp_label` is the stack folder name plus the filter,
+and `<PPPPP>` comes from the visit ID in the stack header.
+
+Every file in the folder starts with `{exp_label}_`:
 
 | File | When | What it holds |
 | --- | --- | --- |
 | `point_sources.csv` | always | Point sources: ePSF and aperture fluxes, `mag_ab`, shape, `ra`/`dec` |
 | `extended_sources.csv` | always | Extended sources: Kron flux and `mag_ab`, shape, `ext_flag` |
 | `bright_stars.csv` | always | Saturated stars, measured on their wings (ePSF) |
-| `artifacts.csv` | always | Rows screened out as not real: bright-star rings/spikes, star fans, streaks, too-sharp hits (`psf_flag` says why) |
-| `sources.csv` | always | Point + extended, columns they share |
-| `summary.csv` | always | One row per SCA: counts, background, zodi, `zp_ab`, PSF FWHM, ePSF stats, screen counts |
-| `metadata.csv` | always | Exposure metadata (pointing, times, zodi medians) |
-| `timing.json` | unless `--no-timing` | Wall/CPU/memory per stage. Written last: it marks the exposure as done |
-| `errors.json` | if an SCA failed | Which SCA, which stage, traceback |
+| `artifacts.csv` | always | Rows screened out as not real (`psf_flag` / `bs_flag` say why) |
+| `sources.csv` | always | Point + extended, the columns they share |
+| `summary.csv` | always | One row per SCA: counts, background, sky models, `zp_ab`, PSF width, ePSF stats, screen counts |
+| `metadata.csv` | always | Exposure: V1 pointing, ecliptic and galactic coordinates, start time, pitch/roll (needs `roman_opup_tools`), focal-plane sky-model medians |
+| `psf_fit.csv` | when the PSF fit ran | How well the ePSF fits this exposure's stars, per SCA zone ([epsf-library.md](epsf-library.md#fit-quality-in-every-run)) |
+| `timing.json` | unless `--no-timing` | Wall time, CPU and peak memory per stage, per SCA and for the exposure; `render_errors`. Written last: it marks the exposure as done |
+| `errors.json` | if an SCA or stage failed | Which SCA, which stage, the error |
 | `sca{NN}_epsf.fits`, `epsf_mosaic.png` | unless `--no-epsf` | Effective PSF per SCA |
-| `overlays/…_sca{NN}_overlay.png` | image mosaic on | Each SCA with its sources drawn |
-| `zoo/…_extended_zoo_pNN.png`, `zoo_stamps.fits` | image mosaic on, unless `--no-zoo` | A stamp of every extended source, brightest first (400 per page); the stamps as FITS for `roman-zoo-align` |
-| `mosaic_data.npz` | background mosaic on | The arrays behind the mosaics (`--remake-mosaics`) |
-| `sca{NN}_gaia_dr3.ecsv` | `--gaia` | Gaia stars drawn on the overlays |
-| `histograms.png`, `magnitudes.png` | unless `--no-hist` | Flux/SNR and magnitude histograms |
+| `overlays/…_sca{NN}_overlay.png` | image mosaic on | Each SCA at full resolution with its sources drawn |
+| `zoo/…_extended_zoo_pNN.png` | image mosaic on, unless `--no-zoo` | A stamp of every extended source, brightest first, 400 per page |
+| `zoo_stamps.fits` | `--zoo-stamps-fits` | The zoo stamps as FITS (~300 MB per exposure), for `roman-zoo-align` without re-streaming |
+| `mosaic_data.npz` | background mosaic on | The arrays behind the mosaics: `bkg_fit_NN`, `bkg_res_NN`, `bkg_full_fit_NN`, `bkg_full_res_NN`, `zodi_NN`, `rbt_NN` |
+| `sca{NN}_gaia_dr3.ecsv` | `--gaia` | Gaia stars drawn on the overlays (in `--gaia-cache-dir` if given) |
+| `histograms.png`, `magnitudes.png` | unless `--no-hist` | Point-source flux/SNR histograms; `mag_ab` of all stars with bright stars highlighted |
 | `sca{NN}_{point,ext,artifact,bright_star}.csv` | `--per-sca` | Catalogs split by SCA |
 
-With image and background mosaics on (the default) the exposure folder also
-gets `image_mosaic.png`, `stamp_mosaic.png`, `source_mosaic.png`,
+With image and background mosaics on (the default) the folder also gets
+`image_mosaic.png`, `stamp_mosaic.png`, `source_mosaic.png`,
 `bkg_mosaic_{fit,residual,full_fit,full_residual}.png`,
-`bkg_stamp_{fit,residual}.png` and, unless `--no-zodi`,
-`zodi_mosaic.png` and `bkg_over_zodi_mosaic.png`.
+`bkg_stamp_{fit,residual}.png`, and the sky-model maps
+`zodi_mosaic.png`, `bkg_over_zodi_mosaic.png` (unless `--no-zodi`) and
+`rbt_mosaic.png`, `bkg_over_rbt_mosaic.png` (unless `--no-rbt`). The
+background mosaics are in DN/s; a corner note quotes both sky models in
+MJy/sr and DN/s.
 
-These PNGs are drawn in a process pool after the catalogs are written. If
-those processes are killed for memory, the run still finishes and writes
-`timing.json`, but the PNGs are missing. The log then says
-`render task failed`, and `timing.json` lists them under `render_errors`.
+These PNGs are drawn by the same worker processes after the catalogs are
+written, while the next exposure's SCAs start. If a drawing process is
+killed for memory, the run still finishes and writes `timing.json`, but the
+PNGs are missing. The log then says `render task failed`, and `timing.json`
+lists them under `render_errors`.
 
 Program-level folders hold **links** to these PNGs, so a whole program can be
 flipped through in one place (a dangling link means that render failed):
@@ -80,47 +110,117 @@ flipped through in one place (a dangling link means that render failed):
 <output_root>/<PPPPP>/background/coarse/{exp_label}_bkg_mosaic_{fit,residual}.png
 <output_root>/<PPPPP>/background/full_fit/…, full_residual/…
 <output_root>/<PPPPP>/background/postage-stamp/stamp_{fit,residual}/…
-<output_root>/<PPPPP>/background/zodi/{exp_label}_{zodi,bkg_over_zodi}_mosaic.png
+<output_root>/<PPPPP>/background/zodi/{exp_label}_{zodi,bkg_over_zodi,rbt,bkg_over_rbt}_mosaic.png
 ```
 
 `<PPPPP>` is the 5-digit program (`01062`). The program-level tools write
 next to these, in `<PPPPP>/catalog/` and `<PPPPP>/analysis/`.
+
+`--remake-mosaics FILE.npz` redraws the background and source-density
+mosaics from a saved `mosaic_data.npz` without redoing the photometry. It
+does not redraw the zodi or rbt maps.
 
 ## What it does to each SCA
 
 1. **Units and masks.** Data are converted to MJy/sr (`--DN` keeps DN/s).
    Only selected DQ bits are masked; saturated pixels are grown by
    `--sat-dilate` (8 px). Single hot pixels are masked (Fix A).
-2. **Background.** An iterative, source-masked `Background2D` mesh.
+2. **Background.** An iterative, source-masked `Background2D` mesh. In
+   crowded fields a finer local background is added (Fix H, below).
 3. **Detection.** Two segmentation passes, for point-like and for extended
-   sources (`--det-sigma`, `--det-sigma-extended`), with deblending.
+   sources (`--det-sigma`, `--det-sigma-extended`), with deblending. With
+   `--epsf-lib` the point pass is smoothed with the library ePSF instead of
+   the `--fwhm` Gaussian.
 4. **Classification.** The PSF width is measured from the data (Fix D); the
    stars are found as the most concentrated population (Fix E, the "stellar
    locus"; on star-dominated fields this often doesn't form, and it falls
    back to Fix D). Fragments around bright stars become artifacts (Fix B).
    The extended class is then screened for things that are not galaxies:
-   star pairs, star fans, streaks, coreless halo patches (Fix F).
-5. **Point-source fluxes.** Aperture photometry (2.5 × FWHM, local sky in
-   a 10–15 × FWHM annulus), corrected to total with STPSF aperture
-   corrections when `stpsf` is installed. Then the per-SCA effective PSF
-   (`roman_epsf`) is fitted to every point source and bright star. One
-   factor per SCA (`psf_flux_scale`) keeps the aperture-corrected flux
-   scale. Saturated cores are left out of the fit, so bright stars are
-   measured on their wings.
+   star pairs, star fans, streaks, coreless halo patches (Fix F), and
+   pieces on a bright star's diffraction spike or of a galaxy that already
+   has its own row (Fix G).
+5. **Point-source and bright-star fluxes.** Aperture photometry first, then
+   the ePSF fit (below).
 6. **Extended fluxes.** Kron flux.
-7. **Zeropoint.** `zp_ab` from the CRDS pixel-area map and photometry
-   reference files. This needs the `crds` package, which `pip install -e .`
-   does **not** install. Without it (or without a reachable CRDS server)
-   every SCA gets `zp_ab` = 27.5, with only a Python warning.
-   `roman-catalog` then warns that the fluxes are not calibrated. Check
-   `zp_ab` in `summary.csv`.
+7. **Zeropoint.** `zp_ab` from the CRDS photometry reference file. This
+   needs the `crds` package, which `pip install -e .` does **not** install
+   (see [INSTALL.md](../../INSTALL.md)). Without it, or without a reachable
+   CRDS server, every SCA gets `zp_ab` = 27.5. Only a Python warning says
+   so, and `--quiet` hides even that. `roman-catalog` then warns that the
+   fluxes are not calibrated. Check `zp_ab` in `summary.csv`.
+8. **Background maps and sky models** (unless `--no-bkg-mosaic`): a fine
+   source-masked background map per SCA, compared with zodipy and rbt
+   predictions on the same grid (sections below).
+
+**Grism and prism exposures** get no photometry: only the background maps
+and the sky-model comparison run.
+
+### Point-source and bright-star fluxes
+
+Point sources are first measured with an aperture of 2.5 × FWHM and a local
+sky in a 10–15 × FWHM annulus, corrected to total with STPSF aperture
+corrections when `stpsf` is installed (`--no-stpsf`: no correction).
+
+Then point sources and bright stars are measured the same way: the per-SCA
+effective PSF (`roman_epsf`, built from that exposure's stellar-locus stars,
+or the [ePSF library](epsf-library.md)) is fitted to each star, flux and
+position, in a 7x7 px box. Only DQ-saturated pixels (grown by 1 px) and bad
+pixels are left out of the fit. When a star's core is saturated, the fit
+moves to the 25x25 px ePSF stamp with a free local sky, so the unsaturated
+wings measure the flux. One factor per SCA (`psf_flux_scale` in the summary:
+median aperture-corrected / ePSF flux over clean stars with SNR ≥ 50) keeps
+the aperture-corrected flux scale and zeropoint. With fewer than 10 such
+stars the aperture fluxes are kept.
+
+Why: aperture photometry can't measure bright stars. The 8 px saturation
+mask covers the whole 3.75 px aperture, and the sky annulus sits in the
+star's own halo, so bright-star magnitudes were NaN or too faint, and the
+magnitude histogram broke where the bright-star table took over.
+
+Without an ePSF (`--no-epsf`, or too few stars) or with `--no-psf-phot`,
+the aperture fluxes are kept.
+
+### Crowded fields (Fix H)
+
+On a globular cluster the normal background (smooth over hundreds of pixels)
+can't follow the cluster's light, so the whole core became one undeblended
+"artifact". And because the PSF width was measured on the brightest stars
+only, ordinary stars looked narrower than the PSF and were thrown out as
+`too_sharp`. Fix H, on by default, does three things:
+
+| Part | What it means |
+| --- | --- |
+| Crowded islands | Patches at least ~500×500 px that are both brighter than the sky and dense in stars get a local 32 px background as well (faded in at the edge). `crowd_frac` in the summary = share of the SCA inside an island. |
+| Width vs brightness | With more than 500 PSF candidates, the PSF width is measured as a function of SNR and each source is compared with stars of its own brightness. `n_psf_trend_bins` = number of SNR bins (0 = one width). |
+| Local bright-star zones | Inside islands, the "bright star" and halo thresholds use the local crowding level. |
+
+Sparse fields (fewer than 500 PSF stars, no island) give the same catalogs
+either way. `--no-crowded` turns Fix H off.
+
+Results (2026-10-03):
+
+- **M13** (1055, visit 0105501001001004005 exposure 5, F146, WFI02): point
+  sources 38 214 → 103 354, `too_sharp` artifacts 35 079 → 2611. Gaia stars
+  (G 17–19) recovered 300–700 px from the centre: 0 % → 81 %. One island
+  covered 44 % of the detector. The SCA took 230 s instead of 143 s, peak
+  2.15 GB with one worker.
+- **1043 EP3 WFI10** (F158, star-rich, no island): `too_sharp` 926 → 90.
+  95–100 % of the rescued rows were found again at the same sky position in
+  the next exposure, so they are real stars fainter than Gaia.
+- **LMC** (1028 WFI04): `too_sharp` 8899 → 1743.
+- **Sparse fields** (1020 and 1031 WFI04): catalogs byte-identical.
+
+Star *finding* is what Fix H fixes; crowded-field *photometry* is not.
+Point-source `mag_ab` at SNR 50–500 scatters 0.3–0.5 mag around `mag_aper`
+on M13 and the LMC, and "extended" rows inside a cluster are mostly blends
+of stars.
 
 ### Columns worth knowing
 
 - **Point sources and bright stars.** `flux_corrected`,
   `flux_corrected_err`, `mag_ab`, `mag_err` hold the ePSF flux on the
   aperture-corrected scale. The other flux columns:
-  - `flux_aper*` and `mag_aper*`: the aperture values.
+  - `flux_aper*`, `mag_aper*`: the aperture values.
   - `flux_psf*`, `snr_psf`, `x_psf`, `y_psf`: the raw ePSF fit.
   - `psf_chi2r`: reduced χ² of the fit.
   - `psf_masked_frac`: share of the model flux on masked pixels.
@@ -137,23 +237,47 @@ next to these, in `<PPPPP>/catalog/` and `<PPPPP>/analysis/`.
   | `multi` | Two or more peaks, the brightest off-centre (likely a blend) |
   | `star_blend` | Blended with a star |
   | `masked` | Much of it under masked pixels |
+  | `on_spike` | A galaxy (or knot) that a bright star's diffraction spike crosses |
+  | `fragment` | A piece of a galaxy that also has its own whole-segment row |
 
-  The zoo hides `edge` and `multi` unless `--zoo-all` is given.
+  The zoo hides `edge`, `multi`, `fragment` and `on_spike` unless
+  `--zoo-all` is given.
 - **Artifacts.** `psf_flag` gives the reason: `too_sharp` (narrower than
   the PSF: hot pixel or cosmic ray), `star_fan`, `streak`,
-  `masked_border`, `no_core`, or a bright-star fragment (`bs_flag`).
-- **Summary.** Background and zodi:
+  `masked_border`, `no_core`, `spike_ray` (on a diffraction spike); or
+  `bs_flag` for bright-star fragments (`bs_halo`, `bs_spike`).
+- **Summary.** Background and sky models:
   - `bkg_level_mjysr`, `bkg_rms`: initial sky level and rms (MJy/sr).
   - `bkg_fit_median`, `bkg_fit_mean`: the fine background map (DN/s).
   - `bkg_fit_mjysr`: the same in MJy/sr.
-  - `zodi_mjysr`, `bkg_over_zodi`: see below.
+  - `zodi_mjysr`, `bkg_over_zodi`; `rbt_mjysr`, `rbt_{zodi,ism,thermal}_mjysr`,
+    `bkg_over_rbt`: see the sky-model sections below.
 
   Counts, PSF and calibration:
-  - `n_point`, `n_extended`, `n_artifact`, `n_bright_stars`.
-  - `fwhm_psf`, `n_psf_stars`.
-  - `epsf_fwhm`, `epsf_ee50`, `epsf_ee80`.
-  - `psf_flux_scale`, `zp_ab`.
-  - `n_ext_screen_*`: how many rows each Fix F screen removed.
+  - `n_sources`, `n_point`, `n_extended`, `n_artifact`, `n_bright_stars`,
+    `snr_min/median/max`.
+  - `fwhm_psf`, `n_psf_stars`, `locus_conc`, `n_locus_stars`.
+  - `epsf_fwhm`, `epsf_ee50`, `epsf_ee80`, `epsf_ellip`, `epsf_n_stars`,
+    `epsf_reason`, `epsf_source` (`exposure` or `library`).
+  - `psf_flux_scale`, `n_psf_scale_stars`, `n_psf_extrapolated`, `zp_ab`.
+  - `psf_fit_chi2r`, `psf_fit_resid`, `psf_fit_n_flagged`: whole-SCA fit
+    quality ([epsf-library.md](epsf-library.md#fit-quality-in-every-run)).
+  - `crowd_frac`, `n_psf_trend_bins`: Fix H.
+  - `n_ext_screen_*`: how many rows each Fix F/G screen changed.
+
+## ePSF library
+
+By default each SCA's ePSF is rebuilt from that exposure's own stars. An ePSF
+library is built once from exposures you choose (9 ePSFs per filter and SCA,
+a 3x3 grid of zones) and then used for every run:
+
+```bash
+roman-phot --program 1043 --execution-plan 3 --pass 1 --observation 4 --epsf-lib-add ~/epsf_lib   # collect stars
+roman-epsf-lib build ~/epsf_lib --workers 4                      # build or rebuild
+roman-phot --visit-id 0106201001001005001 --epsf-lib ~/epsf_lib  # detect and PSF-fit with it
+```
+
+Options, outputs, results and the SLURM build: [epsf-library.md](epsf-library.md).
 
 ## Options
 
@@ -161,97 +285,243 @@ next to these, in `<PPPPP>/catalog/` and `<PPPPP>/analysis/`.
 
 | Option | Default | What it means |
 | --- | --- | --- |
-| `--fwhm` | 1.5 px | Starting PSF FWHM (the real one is measured) |
-| `--det-sigma` | 5 | Point-source detection threshold (σ) |
-| `--det-sigma-extended` | 5 | Extended-source detection threshold (σ) |
-| `--aper` | 2.5 | Aperture radius, × FWHM |
-| `--annulus-inner`, `--annulus-outer` | 10, 15 | Sky annulus, × FWHM |
-| `--snr-threshold` | 5 | Drop point sources below this SNR (0 = keep all) |
-| `--max-ellipticity` | 0.3 | Point sources must be rounder than this |
-| `--sat-dilate` | 8 px | Growth around saturated pixels |
+| `--fwhm N` | 1.5 px | Starting PSF FWHM and detection kernel (the real width is measured) |
+| `--det-sigma N` | 5 | Point-source detection threshold (σ) |
+| `--det-sigma-extended N` | 5 | Extended-source detection threshold (σ) |
+| `--aper N` | 2.5 | Aperture radius, × FWHM |
+| `--annulus-inner N`, `--annulus-outer N` | 10, 15 | Sky annulus, × FWHM |
+| `--snr-threshold N` | 5 | Drop point sources below this SNR (0 = keep all) |
+| `--max-ellipticity N` | 0.3 | Point sources must be rounder than this |
+| `--sat-dilate PX` | 8 | Growth around saturated pixels before masking |
 | `--no-psf-phot` | | Aperture fluxes instead of the ePSF fit (bright stars then unreliable) |
 | `--no-epsf` | | Skip the ePSF (≈3–5 s per SCA); implies aperture fluxes |
-| `--no-stpsf`, `--no-pam` | | Skip STPSF aperture corrections / CRDS pixel-area map |
-| `--DN` | | Keep DN/s |
+| `--no-stpsf` | | No STPSF aperture correction (factor 1.0) |
+| `--no-pam` | | Has no effect at present: `roman-phot` never applies the pixel-area map, it only reads the zeropoint from CRDS |
+| `--DN` | | Keep DN/s instead of converting to MJy/sr |
 | `--synth-err` | | Ignore the L2 `err` array and use √(data + rms²) |
+| `--deblend-nlevels N` | 32 | Deblending levels in the point pass; fewer is faster and changes the catalog |
+| `--deblend-max-area PX` | 100000 | Point-pass segments larger than this are not deblended (0 = all: can take hours on crowded fields) |
+| `--legacy-phot` | | The original DAOStarFinder + polynomial-sky pipeline (`photometry.py`): one catalog, no point/extended split, no STPSF |
 
 ### Classification switches
 
-Each fix can be turned off to compare with older catalogs: `--no-hotpix-mask`
-(A), `--no-bright-stars` (B), `--no-measure-fwhm` (D), `--no-stellar-locus`
-(E), `--no-ext-screen` (F), or all of A–E with `--legacy-classify`.
-`--conc-ext-nsigma` (3) and `--psf-ext-nsigma` (2) set how far from the
-stellar locus counts as extended. `--legacy-phot` runs the original
-DAOStarFinder + polynomial-sky pipeline (`photometry.py`): one catalog, no
-point/extended split.
+Each fix can be turned off to compare with older catalogs:
+
+| Option | What it turns off |
+| --- | --- |
+| `--no-hotpix-mask` | A: masks every pixel above 100× sky rms (also bright-star cores) instead of single hot pixels |
+| `--no-bright-stars` | B: ring/spike fragments around bright stars stay in the catalogs |
+| `--no-measure-fwhm` | D: detect with `--fwhm` and classify on the stellar locus instead of the measured PSF width |
+| `--no-stellar-locus` | E: PSF stars from the Fix D point class, classify by width only. Also turns off F and G |
+| `--no-ext-screen` | F: keep every row D/E call extended. Also turns off G |
+| `--no-ext-context` | G: keep extended rows on diffraction spikes; no `on_spike`/`fragment` flags |
+| `--no-crowded` | H: no local background in crowded islands, one PSF width for all SNRs |
+| `--legacy-classify` | All of the above (A–H): the pre-2026-09 catalogs, no artifact table |
+| `--conc-ext-nsigma N` (3) | E: extended if this many σ below the stellar-locus concentration |
+| `--psf-ext-nsigma N` (2) | D/E: extended if this many σ wider than the PSF |
+
+### ePSF library
+
+| Option | What it means |
+| --- | --- |
+| `--epsf-lib DIR` | Use the library in DIR for the PSF fit and as the point-source detection kernel |
+| `--no-epsf-lib-detect` | With `--epsf-lib`: keep the `--fwhm` Gaussian for detection |
+| `--epsf-lib-add DIR` | Save this exposure's clean ePSF stars to the library (catalogs unchanged) |
+
+Details: [epsf-library.md](epsf-library.md).
 
 ### Images and background
 
 | Option | Default | What it means |
 | --- | --- | --- |
-| `--no-image-mosaic` | on | Image mosaic, stamp mosaic, overlays, zoo. **Also turns off `zoo_stamps.fits`**, which `roman-zoo-align` needs. |
-| `--no-zoo`, `--zoo-max N`, `--zoo-all` | on, 10000 | Extended-source zoo pages |
-| `--no-bkg-mosaic` | on | Background and source-density mosaics and `mosaic_data.npz` |
-| `--bkg-method mesh\|poly`, `--bkg-poly N` | mesh, 3 | Background model for the mosaics |
-| `--bkg-superpixel`, `--bkg-superpixel-full` | 512, 32 px | Mosaic binning |
-| `--bkg-mask-sigma`, `--bkg-dilate` | 1.5 σ, 20 px | Source mask for the background maps |
-| `--share-bkg` | | Reuse the photometry background for the maps (faster, not bit-identical) |
+| `--no-image-mosaic` | on | Image mosaic, stamp mosaic, overlays and zoo |
+| `--no-zoo` | on | Extended-source zoo pages |
+| `--zoo-max N` | 1000 | Zoo pages show the N brightest extended sources (0 = all). The catalog keeps every one |
+| `--zoo-all` | | Also show `edge`, `multi`, `fragment` and `on_spike` rows in the zoo |
+| `--zoo-stamps-fits` | off | Also write `zoo_stamps.fits` (~300 MB) for `roman-zoo-align` without re-streaming |
+| `--no-bkg-mosaic` | on | Background and source-density mosaics, sky-model maps and `mosaic_data.npz` |
 | `--bkg-only` | | Background maps only, no photometry |
-| `--remake-mosaics FILE.npz` | | Redraw the mosaics from a saved `mosaic_data.npz` (zodi mosaics are not redrawn) |
-| `--gaia`, `--gaia-g-limit`, `--gaia-cache-dir` | off, 21 | Gaia DR3 on the overlays. The cache folder must already exist. |
-| `--no-zodi` | on | Zodiacal-light prediction |
-| `--no-hist`, `--no-plot-all-sources` | | Skip histograms; limit overlays to the brightest sources |
+| `--bkg-method mesh\|poly`, `--bkg-poly N` | mesh, 3 | Background model for the maps (`poly` = one 2D polynomial per SCA) |
+| `--bkg-superpixel N`, `--bkg-superpixel-full N` | 512, 32 px | Binning of the coarse and fine background maps (the sky models use the coarse grid) |
+| `--bkg-mask-sigma N`, `--bkg-dilate N` | 1.5 σ, 20 px | Source mask for the background maps |
+| `--share-bkg` | | Reuse the photometry background for the maps (faster, not bit-identical) |
+| `--remake-mosaics FILE.npz` | | Redraw the background mosaics from a saved `mosaic_data.npz` |
+| `--gaia`, `--gaia-g-limit MAG`, `--gaia-cache-dir DIR` | off, 21 | Gaia DR3 on the overlays (queries the Gaia archive; needs the image mosaic) |
+| `--no-zodi` | on | zodipy zodiacal-light prediction |
+| `--no-rbt` | on | STScI Roman Background Tool prediction (downloads, see below) |
+| `--no-hist` | | Skip the histograms |
+| `--no-plot-all-sources` | | Overlays show only the 2000 brightest point and 1000 brightest extended sources |
 
 ### Running
 
 | Option | Default | What it means |
 | --- | --- | --- |
-| `--workers N` | CPUs, max 18 | SCA worker processes. Under SLURM also capped by `--mem-per-worker` (3 GB). |
-| `--prefetch`, `--stream-threads` | | Stream everything first, then process (old flow) |
-| `--deblend-nlevels`, `--deblend-max-area` | 32, 100000 | Deblending cost vs. quality |
-| `--profile DIR` | | cProfile per SCA and main process |
+| `--workers N` | CPUs, max 18 | SCA worker processes (`SLURM_CPUS_PER_TASK` under SLURM) |
+| `--mem-per-worker GB` | 3 | Under SLURM, when `--workers` isn't given, cap workers so they fit the job's memory |
+| `--prefetch`, `--stream-threads N` | off, 8 | Stream every SCA into the main process first, then process (old flow) |
 | `--per-sca` | | Per-SCA CSVs as well |
 | `--config FILE` | | Output root (see above) |
+| `--profile DIR` | `$ROMAN_PHOT_PROFILE` | cProfile the main process and every SCA worker: `{exp_label}_main.prof`, `{exp_label}_scaNN.prof` (view with `snakeviz`) |
+| `--no-timing` | | Don't write `timing.json` |
+| `--quiet` | | Less output. Worker messages and Python warnings are hidden too |
 
-**Time and memory.** On 1062 F158 one SCA took about 65 s in a worker (15 s
-of it streaming), with a peak of 1.7 GB; plan for 2–3 GB per worker, plus the
-render pool that draws the PNGs afterwards. On a 7–8 GB machine use `--workers 2`. A worker killed for memory
-breaks the pool: `roman-phot` rebuilds it (up to 3 times per run) and runs
-that exposure once more. The failed attempt stays in `errors.json` even when
-the retry worked, so check that the catalogs have every SCA
-(`summary.csv`). Render tasks that die leave PNGs missing but catalogs
-intact.
+## Things to know
+
+- **Time and memory.** On 1062 F158 (2026-10-01) one SCA took about 65 s
+  in a worker (15 s of it streaming), with a peak of 1.7 GB; plan for
+  2–3 GB per worker, more on crowded fields. On a 7–8 GB machine use
+  `--workers 2`, or `--workers 1` if PNGs go missing.
+- **PNG renders on small machines.** On ≤ 8 GB machines the drawing
+  processes are often killed for memory (seen 2026-10-01 to 2026-10-06 even
+  with 2–3 SCAs). Catalogs are fine; PNGs are missing and listed under
+  `render_errors` in `timing.json`. Redraw the background mosaics with
+  `--remake-mosaics`.
+- **A killed worker.** It breaks the pool: `roman-phot` rebuilds it (up to
+  3 times per run) and runs that exposure once more. The failed attempt
+  stays in `errors.json` even when the retry worked, so check that
+  `summary.csv` has every SCA.
+- **Zeropoint fallback.** Without `crds`, `zp_ab` is 27.5 on every SCA
+  (step 7 above).
+- **`--uri-file` with `--no-bkg-mosaic`** only draws the image and stamp
+  mosaics and measures nothing (a bug as of 2026-10-07). Add
+  `--no-image-mosaic` too, or use `--l2-dir` for local files.
+- **Sky positions.** `ra`/`dec` come from each SCA's WCS in the L2 file;
+  check it (e.g. against Gaia in `roman-catalog`) before merging exposures.
 
 ---
 
 ## Predicted zodiacal light (`roman-zodi`)
 
 `roman-phot` predicts the zodiacal light each exposure should see with
-[zodipy](https://github.com/Cosmoglobe/zodipy) (the DIRBE model of Kelsall
-et al. 1998, observer at Sun–Earth L2). It does this at the centre of
-every background superpixel, from each SCA's WCS and the start time, and
-averages over the filter band.
+[zodipy](https://github.com/Cosmoglobe/zodipy) (the COBE/DIRBE model of
+Kelsall et al. 1998, observer at Sun–Earth L2). It does this at the centre
+of every coarse background superpixel, from each SCA's WCS and the exposure
+start time, and averages over the filter band.
 
-- `summary.csv`: `zodi_mjysr`, `bkg_fit_mjysr` (measured) and
-  `bkg_over_zodi` per SCA.
+- `summary.csv`: `zodi_mjysr` (predicted), `bkg_fit_mjysr` (measured, from
+  the source-masked background map) and `bkg_over_zodi` per SCA.
 - `metadata.csv`: focal-plane medians `zodi_exp_mjysr`, `bkg_over_zodi_exp`,
   plus `zodi_filter`, `zodi_model`, `zodi_extrap_frac`.
-- `background/zodi/` mosaics, and `zodi_NN` maps in `mosaic_data.npz`.
+- `zodi_mosaic.png`, `bkg_over_zodi_mosaic.png` (linked under
+  `background/zodi/`), and `zodi_NN` maps in `mosaic_data.npz`.
 
 `bkg_over_zodi ≈ 1` means the zodiacal light explains the sky. Above 1 means
-extra light: stray light, or telescope thermal emission in F184/F213, which
-zodipy does not model. On 1062 F158 (2026-09-29) the prediction was
-0.103 MJy/sr and the ratio 1.7–1.9.
+extra light: stray light, or telescope thermal emission (large in F184 and
+F213), which zodipy does not model. On 1062 F158 (2026-09-29) the prediction
+was 0.103 MJy/sr and the ratio 1.7–1.9.
 
 The DIRBE model starts at 1.25 µm. For F062, F087, F106 and the blue parts of
-F129/F146 the 1.25 µm value is scaled by the solar colour;
-`zodi_extrap_frac` is the fraction of the band this covers. Treat those
-filters as less certain.
+F129/F146 the 1.25 µm value is scaled by the solar colour (zodiacal light
+there is scattered sunlight); `zodi_extrap_frac` is the fraction of the band
+this covers. Treat those filters as less certain than F158–F213.
+
+Stand-alone, for any pointing and time (prints CSV: position, ecliptic
+coordinates, filter, `zodi_mjysr`, `extrap_frac`):
+
+| Option | What it means |
+| --- | --- |
+| `--ra`, `--dec`, `--time` | One pointing (ICRS degrees, UTC) |
+| `--csv PATH` | Many pointings: a CSV with columns `ra`, `dec`, `time` |
+| `--filter F` | One of F062–F213, `PRISM`, `GRISM`, or `all` (default) |
+| `--observer NAME` | zodipy observer (default `semb-l2`; `earth` for comparison) |
 
 ```bash
 roman-zodi --ra 58.62 --dec -49.36 --time 2026-09-29T04:13:10      # every filter
 roman-zodi --filter F158 --csv pointings.csv                        # columns ra, dec, time
 ```
+
+## Predicted total sky (`roman-rbt`)
+
+`roman-phot` also predicts the whole sky background with the STScI Roman
+Background Tool
+([rbt.py](https://github.com/spacetelescope/roman_notebooks/blob/main/notebooks/background_visualization_tool/rbt.py)),
+on the same superpixel grid. rbt reads a precomputed cache hosted at STScI
+(one file per 0.46° sky pixel, every day of the year) and adds three parts:
+
+| Part | What it means |
+| --- | --- |
+| zodi | zodiacal light on that calendar day (Jan 1 = day 0; no interpolation between days) |
+| ism | in-field galactic light (starlight scattered by dust) |
+| thermal | Roman's own thermal emission (fixed spectrum); dominates F213 |
+
+As in rbt, a NIRCam-based correction scales the model down below 1.67 µm
+(0.66× at 0.7 µm). `roman_rbt.py` re-implements rbt's data path (no healpy
+needed; spectra agree with rbt to 3e-16) and adds band averaging (same bands
+and weights as `roman-zodi`) and linear interpolation between sky-pixel
+centres, so the maps have no steps.
+
+- `summary.csv`: `rbt_mjysr` (total), `rbt_zodi_mjysr`, `rbt_ism_mjysr`,
+  `rbt_thermal_mjysr` and `bkg_over_rbt` per SCA.
+- `metadata.csv`: `rbt_exp_mjysr`, `rbt_{zodi,ism,thermal}_exp_mjysr`,
+  `bkg_over_rbt_exp`, `rbt_model`, `rbt_day`.
+- `rbt_mosaic.png`, `bkg_over_rbt_mosaic.png` (linked under
+  `background/zodi/`), and `rbt_NN` maps in `mosaic_data.npz`.
+
+Measured / predicted, median over SCAs, exposure 1 of 1043 EP3 pass 1 and
+1062 EP1 pass 1 visit 1 (2026-10-02):
+
+| | F062 | F087 | F106 | F129 | F146 | F158 | F184 | F213 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1043 / zodipy | 1.46 | 1.35 | 1.55 | 1.70 | 1.83 | 1.85 | 2.48 | 19.9 |
+| 1043 / rbt | 2.04 | 1.73 | 1.66 | 1.43 | 1.35 | 1.28 | 1.06 | 0.66 |
+| 1062 / zodipy | 1.13 | 1.15 | | | | 1.67 | 2.19 | |
+| 1062 / rbt | 1.76 | 1.64 | | | | 1.31 | 1.08 | |
+
+- rbt explains F184 almost exactly; zodipy misses it by 2.2–2.5× because it
+  has no thermal term.
+- In F213, rbt's thermal term alone (1.86 MJy/sr) is larger than the whole
+  measured sky (1.29 MJy/sr).
+- In the blue, the NIRCam correction makes rbt fit worse: without it,
+  measured / rbt is a flat 1.1–1.3 from F062 to F158 in both programs.
+- Galactic light is 1–11 % of the total outside F213.
+
+The first use of a sky pixel downloads ~0.6 MB from archive.stsci.edu (one
+exposure touches ~15–25 sky pixels), plus two small reference files from
+GitHub. Files are kept in `$ROMAN_RBT_CACHE` (default
+`~/.cache/roman-mast-tools/rbt`); on a cluster point it at a shared folder.
+Without network the prediction is skipped with a warning. `--no-rbt` skips
+it.
+
+Stand-alone (prints CSV: position, `day`, filter, `rbt_mjysr` and the three
+parts):
+
+| Option | What it means |
+| --- | --- |
+| `--ra`, `--dec`, `--time` | One pointing (ICRS degrees, UTC) |
+| `--csv PATH` | Many pointings: a CSV with columns `ra`, `dec`, `time` |
+| `--filter F` | One of F062–F213, `PRISM`, `GRISM`, or `all` (default) |
+
+```bash
+roman-rbt --ra 293.84 --dec 45.96 --time 2026-09-28T05:56:04       # every filter
+roman-rbt --filter F158 --csv pointings.csv                        # columns ra, dec, time
+```
+
+`plot_wfi_background.py` (measured / zodipy and measured / rbt vs pitch and
+roll), `plot_bkg_vs_zodi.py --model rbt` and `plot_filter_summary.py` plot
+these columns across many exposures ([internals.md](internals.md#other-scripts-in-the-repo)).
+
+## Grism and prism exposures
+
+`roman-phot` runs only the background maps on grism and prism exposures
+(`--bkg-only` is not needed). Their L2 files carry no DN/s → MJy/sr factor,
+so for the sky comparison only the factor is derived from the grism/prism
+effective-area curves in the CRDS photom files (the same formula reproduces
+every imaging-filter factor in those files exactly). Grism ≈ 0.31–0.41 and
+prism ≈ 0.17–0.22 MJy/sr per DN/s, depending on the SCA. With it,
+`bkg_fit_mjysr`, `bkg_over_zodi`, `bkg_over_rbt` and the ratio mosaics are
+filled for grism and prism as for filters; the images and DN/s maps are
+unchanged. The sky models average over the band between the half-maximum
+edges of the throughput (prism 0.763–1.816 µm, grism 1.008–1.908 µm, first
+order only).
+
+On program 1022 (2026-10-05), at one field within 75 minutes, measured /
+zodipy and measured / rbt were: grism 2.84 / 2.40, F146 3.99 / 3.31, prism
+4.63 / 4.61, F087 3.28 / 4.46.
+
+The factors are a fixed table from the in-flight photom files (useafter
+2026-09-01). Data calibrated on an older CRDS context (1022 used
+`roman_0067`) have imaging factors up to 14 % different, so compare grism
+with imaging filters there only at the ~15 % level.
 
 ---
 

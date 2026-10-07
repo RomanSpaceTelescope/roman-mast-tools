@@ -9,7 +9,7 @@ lets you look at the same objects in every exposure side by side.
 ```
 roman-phot (every exposure)
     └─ roman-ext-vet      catalogs only, seconds      → analysis/ext_vet/
-         ├─ roman-zoo-force   re-streams covering SCAs  → analysis/forced/
+         ├─ roman-zoo-force   re-streams covering SCAs  → analysis/forced/fieldNN/
          └─ roman-zoo-align   aligned + difference zoos → analysis/zoos/, zoos_forced/
 ```
 
@@ -20,9 +20,11 @@ and 2, ≈55" and 4.6° of roll apart), SCAs 1 and 10. Reference:
 
 ## 0. What you need from `roman-phot`
 
-- Every exposure of the program processed **with image mosaics on** (the
-  default). `zoo_stamps.fits` is only written then; `--no-image-mosaic` or
-  `--no-zoo` leaves it out.
+- Every exposure of the program processed by `roman-phot`. Only
+  `roman-zoo-align` (step 3) needs more: the per-exposure
+  `zoo_stamps.fits`, which `roman-phot` writes only with
+  `--zoo-stamps-fits` (about 300 MB per exposure; off by default since
+  2026-10-02). `roman-ext-vet` and `roman-zoo-force` read the CSVs only.
 - At least two exposures. To separate sky from detector you need two
   **pointings**. Repeats at one pointing land on the same pixels to
   ~0.2 px, in any filter.
@@ -83,6 +85,11 @@ roman-zoo-force /data/phot/01062 --n-objects 20 --workers 4
 [roman_zoo_force] wrote .../analysis/forced/01062_forced_zoo_p01.png
 ```
 
+(Output from 2026-10-01. Since then the stamps and zoo pages go to one
+sub-folder per pointing, `analysis/forced/fieldNN/`, with same-filter
+difference zoos in `fieldNN/diff/`; the two CSVs stay in
+`analysis/forced/`.)
+
 By default the targets are the brightest clean extended sources. In
 `01062_forced.csv`:
 
@@ -93,7 +100,7 @@ By default the targets are the brightest clean extended sources. In
   cutouts), persistence (6) and HOT/WARM pixels (12/6) touch the 0.5"
   aperture.
 
-`01062_forced_zoo_p01.png` has one row per target and one column per
+The zoo page (`fieldNN/01062_fieldNN_forced_zoo_p01.png` now) has one row per target and one column per
 exposure, grouped by filter. Tile letters: `f` not in that exposure's
 catalog, `J` cosmic-ray jump, `P` persistence flag; the number is the forced
 SNR. Galaxies look the same in all four columns. Empty diagonal tiles are
@@ -150,11 +157,17 @@ The same grids from the **forced** stamps, so that every covered target has a
 tile even where it wasn't detected:
 
 ```bash
+# roman-zoo-force now writes its stamps into fieldNN/, where --forced doesn't
+# look (known problem, 2026-10-07); link them up one level first
+cd /data/phot/01062/analysis/forced && ln -s field*/*_forced_stamps.fits . && cd -
 roman-zoo-align --program 1062 --nexus-dir /data/phot --forced
 ```
 
-This matched 20/20/16/16 (pass 2 doesn't cover 4 of the targets) and wrote
-to `analysis/zoos_forced/field01/`.
+On 2026-10-01 (before the stamps moved) this matched 20/20/16/16 (pass 2
+doesn't cover 4 of the targets) and wrote to
+`analysis/zoos_forced/field01/`. `roman-zoo-force` now also writes its
+own difference zoos in `analysis/forced/fieldNN/diff/`, so for a quick
+look you may not need this step.
 
 ## Things to know
 

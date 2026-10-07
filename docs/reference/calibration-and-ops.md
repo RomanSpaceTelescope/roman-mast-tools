@@ -1,0 +1,462 @@
+# Calibration and operations: `roman-l1-batch`, `roman-lolo`, `roman-cmdlog`, `roman-s3-check`
+
+Four tools that sit around the main data tools rather than on top of them:
+
+| You want to... | Tool |
+| --- | --- |
+| make L2 files yourself for a program MAST has only as L1 ramps (e.g. 1024) | [`roman-l1-batch`](#roman-l1-batch-l1--l2-with-romancal-on-slurm) |
+| measure count-rate non-linearity from lamp-on / lamp-off pairs (1024 pass 27) | [`roman-lolo`](#roman-lolo-count-rate-non-linearity-from-lamp-on--lamp-off) |
+| find out which command made a file, and re-run it | [`roman-cmdlog`](#roman-cmdlog-what-was-run-and-what-it-wrote) |
+| understand what S3 traffic costs on AWS, and why | [`roman-s3-check`](#roman-s3-check-s3-traffic-costs) |
+
+Batch runs on SLURM in general: [slurm/README.md](../../slurm/README.md).
+
+---
+
+## `roman-l1-batch`: L1 → L2 with romancal, on SLURM
+
+Some programs have no L2 on MAST, only the L1 `_uncal` ramps. Program 1024
+is the example: when this tool was written (2026-10-05), MAST had 828 L1
+SCA files in 46 exposures, all 16-resultant ramps of 0.5 GB, and no L2 at
+all. `roman-l1-batch`
+downloads each ramp, runs romancal's full `ExposurePipeline` on it, and
+writes the files MAST would have served. The other tools then read them with
+`--l2-dir`.
+
+The pipeline picks its own steps per exposure type, as the archive does:
+dq_init, saturation, refpix, dark_decay, wfi18_transient, linearity,
+rampfit, dark_current, assign_wcs, photom, plus flat_field, source_catalog
+and tweakreg for WFI_IMAGE / WFI_LOLO.
+
+```bash
+export ROMAN_PHOT_ENV=/shared/roman/env.sh          # sets ROMAN_PHOT_OUTPUT_ROOT, CRDS_PATH, token
+
+# One SCA file first, to size memory and time (read l1_summary.csv in the run folder)
+slurm/submit_l1.sh --program 1024 --limit 1
+
+# The rest of the program (files already done are skipped)
+slurm/submit_l1.sh --program 1024
+
+# Only some of it
+slurm/submit_l1.sh --program 1024 --pass 27 --exposure-type WFI_IMAGE --filter F087,F158
+
+# Rerun the failed or killed tasks of a finished run
+slurm/submit_l1.sh --retry $ROMAN_PHOT_OUTPUT_ROOT/_runs/l1-20261005T120000Z
+
+# One ramp already on disk, no MAST, no SLURM
+roman-l1-batch calibrate r..._uncal.asdf --out-dir out/ --skip refpix
+```
+
+`submit_l1.sh` runs `roman-l1-batch plan` on the login node, submits one
+array task per SCA file (`roman-l1-batch run`), and a `report` job after
+them. The three steps can also be run by hand, one after another, without
+SLURM ([slurm/README.md](../../slurm/README.md#l1--l2-with-romancal-one-task-per-sca-file)).
+
+### Options
+
+`plan` (and `submit_l1.sh`, which passes its arguments on):
+
+| Option | What it means |
+| --- | --- |
+| `--program`, `--pass`, `--segment`, `--observation`, `--visit`, `--visit-id`, `--exposures`, `--scas` | Which L1 SCA files (MAST `product_type` UNCAL) |
+| `--filter F087,F158` | Only these optical elements (`DARK` for darks) |
+| `--exposure-type WFI_IMAGE,WFI_LOLO` | Only these exposure types (default: all, darks included) |
+| `--days N`, `--start-date DATE` | Only recent exposures |
+| `--include-mast-l2` | Also calibrate files MAST already has an L2 for (e.g. to compare) |
+| `--skip tweakreg,source_catalog` | Skip pipeline steps in every task (default: none) |
+| `--manifest FILE` | Where the plan goes (`submit_l1.sh` sets it) |
+| `--output-root DIR` | Root for the outputs (default `$ROMAN_PHOT_OUTPUT_ROOT`) |
+| `--chunk N` | SCA files per array task (default 1); raise it if there are more tasks than SLURM's `MaxArraySize` |
+| `--limit N` | Only the first N files, for a test |
+| `--force` | Redo files that are already calibrated |
+
+`run`: `--index` (default `$SLURM_ARRAY_TASK_ID`), `--scratch` (where the
+ramp is downloaded, default `$TMPDIR`), `--keep-uncal`.
+`calibrate`: `--out-dir`, `--skip`, `--no-prefetch` (let romancal fetch CRDS
+files itself), `--info-json`.
+
+`submit_l1.sh` settings, as environment variables: `THROTTLE` (tasks at
+once, default 18), `CHUNK` (1), `CPUS` / `MEM` / `TIME` per task (2 / 32G /
+2 h), `PARTITION`, `RUN_ROOT` (default `$ROMAN_PHOT_OUTPUT_ROOT/_runs`).
+
+### Outputs
+
+- `$ROMAN_PHOT_OUTPUT_ROOT/<program>/l2/<exp_label>/`, e.g.
+  `01024/l2/0102405027001002001_0001_f087/`: `*_cal.asdf`, `*_wcs.asdf`,
+  `*_cat.parquet` and `*_segm.asdf`, with MAST's file names.
+- A `*_l1.json` per SCA: romancal version, CRDS context, steps run, number
+  of resultants, time and peak memory.
+- `cal_files.txt` in each exposure folder and one per program.
+- In the run folder: `manifest.jsonl`, `l1_summary.csv` (one row per SCA
+  file: `ok` / `failed` / `missing`, resultants, download seconds, pipeline
+  minutes, `peak_rss_gb`, romancal version, CRDS context), `retry.txt` and
+  `logs/`.
+
+The `_cal.asdf` is moved into place last, so a killed task leaves nothing
+that looks done, and submitting again only redoes what is missing.
+
+### Using the result
+
+`--l2-dir PATH` makes `roman-mast`, `roman-fits`, `roman-mosaic`,
+`roman-phot`, `roman-metadata`, `roman-phot-batch` (and so
+`slurm/submit.sh`) and `roman-color` read local `*_cal.asdf` files instead
+of MAST. PATH is a folder searched recursively, a `cal_files.txt`, or one
+file; repeatable. The usual filters (`--program`, `--pass`, `--filter`,
+`--exposure`, `--visit-id`, `--detector`, `--days`, ...) pick among the
+local files, exposures are grouped as MAST groups them, and timing, V1
+pointing and PI come from the files. No MAST query and no token. Outputs
+land where a MAST run would put them. Only `_cal` files (no `--kinds`, no
+`--coadd`).
+
+```bash
+L2=$ROMAN_PHOT_OUTPUT_ROOT/01024/l2
+roman-mast   --l2-dir $L2                                   # list the local exposures
+roman-phot   --l2-dir $L2 --filter F158 --exposure 1        # photometry
+roman-fits   --l2-dir $L2 --pass 27 --observation 8 --to fits
+roman-mosaic --l2-dir $L2 --filter F158                     # one mosaic per dither group
+roman-color  --l2-dir $L2 --program 1024 --gray F158 --exposure 1 --sca 1
+slurm/submit.sh --l2-dir $L2                                # photometry of all, on SLURM
+roman-lolo   list $L2                                       # lamp-on/off sets (below)
+```
+
+### Things to know
+
+- **The full pipeline has not been run on a 1024 ramp yet.** On the 7 GB
+  development machine romancal 1.1.0 accepted a 1024 ramp, resolved every
+  reference file, and then ran out of memory in dq_init (1 GB for the
+  16 × 4096 × 4096 float32 copy alone). Whether it gets through refpix,
+  linearity and ramp fitting is untested.
+- **Memory and time per task are guesses** (32 GB, 2 h). A 6-resultant ramp
+  needed ~3.5 GB without refpix. Run `--limit 1` first and size from
+  `peak_rss_gb` in `l1_summary.csv`; then set `MEM=` and `TIME=`.
+- **1024's headers say `nresultants: 17`, the data has 16.** This may be why
+  the archive pipeline skipped them.
+- **Download** is 23–28 s per SCA file; astroquery holds up to ~1.25 GB
+  during it.
+- **CRDS.** The full pipeline needs every reference type: ~2.1 GB per
+  detector, ~38 GB for all 18, in `CRDS_PATH` (put it on shared storage).
+  Tasks fetch their references first and retry after 30 s when another task
+  is fetching the same file. Defaults when unset: `CRDS_SERVER_URL` =
+  `https://roman-crds.stsci.edu`, `CRDS_PATH` = `~/crds_cache`.
+- **tweakreg needs the internet** (it aligns to Gaia). Without it on the
+  compute nodes, `--skip tweakreg,source_catalog`.
+- **Scratch:** one ramp (~0.5 GB) at a time in `TMPDIR`, removed afterwards;
+  `ROMAN_SCRATCH` in `env.sh` moves it.
+- The romancal version is whatever is installed; MAST's own 1024 L1 files
+  say 1.0.2.
+- `roman-l1-batch` is not recorded by [`roman-cmdlog`](#roman-cmdlog-what-was-run-and-what-it-wrote).
+
+---
+
+## `roman-lolo`: count-rate non-linearity from lamp-on / lamp-off
+
+Program 1024 (pass 27) tests detector reciprocity. Each filter observes a
+star field twice at the same pointing: with the RCS lamp off (WFI_IMAGE),
+then with an LED adding a near-uniform pedestal (WFI_LOLO). If the detector
+is reciprocal, the lamp adds the same rate to faint and bright pixels. If
+not, the added rate depends on how bright the pixel already was.
+
+`roman-lolo` fits the model of
+[RomanSpaceTelescope/roman-lolo](https://github.com/RomanSpaceTelescope/roman-lolo),
+a power-law count-rate non-linearity (CRNL):
+
+    S = S_cal (s / S_cal)^α        measured rate S, true rate s
+    Δ = S_on − S_off               = the pedestal φ for every pixel when α = 1
+
+α − 1 is the CRNL; it is also reported as % per decade of rate. `S_cal`
+(100 DN/s) is a convention: changing it rescales φ, not α.
+
+How it works:
+
+1. **Sets.** The lamp state comes from each file's metadata (lamp on/off,
+   LED band and counts) and exposure type. A set is one lamp-off observation
+   plus the lamp-on observations after it in the same pass and filter.
+   On 1024 pass 27 that is 7 sets, one per filter; F106 has four lamp levels
+   (LED counts 60, 300, 600, 1200) on one lamp-off observation.
+2. **Pedestal map.** The lamp is not flat, so φ = k·P(x, y): P is a
+   degree-4 polynomial through 32-px cell medians of Δ over source-free
+   pixels, and k is fitted per lamp level.
+3. **Two estimators,** each fitted per lamp level and jointly (one α for all
+   levels):
+
+   | Estimator | What it uses | Strength / weakness |
+   | --- | --- | --- |
+   | `pixel` | every pixel with lamp-off S/err > 10 and rate > 1 DN/s (400 000 sampled per level) | roman-lolo's per-pixel fit. Reads *any* change of the image between the two observations (pointing, PSF width) as non-linearity |
+   | `star` | Δ summed over a 3-px aperture around isolated stars, vs. the summed per-pixel model | Flux moving inside the aperture doesn't matter. Fewer points |
+
+4. **Unbiased selection.** With two lamp-off exposures, pixels are selected
+   on one and Δ uses the other, both ways round (selecting on the same
+   frame pushed α up by 0.0015 in an injection test).
+5. **Checks.** A null test (lamp-on exposure 2 − exposure 1, binned the same
+   way), and the star centroid shift and width change from lamp-off to
+   lamp-on.
+
+Inputs: local romancal L2 (a folder searched for `*_cal.asdf`, files, or a
+`cal_files.txt`, e.g. what `roman-l1-batch` wrote), or MAST L2 with
+`--program`.
+
+```bash
+# Which sets are in the L2 that roman-l1-batch wrote
+roman-lolo list /data/phot/01024/l2
+
+# One filter, one SCA (about 40 s); plots and tables in lolo/<set>/
+roman-lolo run /data/phot/01024/l2 --out-dir lolo --scas 1 --filter F106
+
+# Everything, 4 units at a time, then the summary
+roman-lolo run /data/phot/01024/l2 --out-dir lolo --workers 4
+roman-lolo report lolo
+
+# SLURM: one array task per (set, SCA); `list --out-dir` writes the inventory
+# and prints the number of units
+roman-lolo list /data/phot/01024/l2 --out-dir lolo
+sbatch --array=0-125 slurm/run_tool.sbatch roman-lolo run \
+    --inventory lolo/lolo_files.csv --out-dir lolo --slurm-array
+sbatch slurm/run_tool.sbatch roman-lolo report lolo
+```
+
+### Options
+
+`list` and `run`:
+
+| Option | What it means |
+| --- | --- |
+| `inputs ...` | Folders, `*_cal.asdf` files or `.txt` lists |
+| `--program N`, `--pass P` | MAST L2 instead of local files |
+| `--scas 1-6`, `--filter F106,F158`, `--sets LABEL,...` | Subsets. A set label is the lamp-off visit ID and the filter, as `list` prints it |
+| `--inventory lolo_files.csv` | Reuse the file list of an earlier `list --out-dir` instead of reading every header (what array tasks should do) |
+| `--out-dir DIR` | Output folder (required for `run`) |
+
+`run` only:
+
+| Option | Default | What it means |
+| --- | --- | --- |
+| `--s-cal` | 100 | Pivot rate where measured = true (DN/s) |
+| `--snr-min` | 10 | Pixels and stars used: lamp-off S/err above this |
+| `--rate-min` | 1 | Pixels used: lamp-off rate above this (DN/s) |
+| `--pedestal poly\|box` | poly | Pedestal map: polynomial over 32-px cell medians, or photutils box medians |
+| `--deg` | 4 | Polynomial degree of the pedestal map |
+| `--box` | 128 | Cell size for `--pedestal box` (px) |
+| `--channels` | off | Add one offset per 128-column readout channel to the pedestal (bias steps between exposures) |
+| `--aperture` | 3 | Star aperture radius (px) |
+| `--max-pixels` | 4e5 | Random subsample of fitted pixels per level |
+| `--workers N` | 1 | (set, SCA) units in parallel, one process each |
+| `--task I --ntasks N`, `--slurm-array` | | Run one unit of N (round robin); `--slurm-array` takes them from SLURM |
+| `--no-plots` | | Skip the PNGs |
+
+`report OUT_DIR` combines the per-unit fits.
+
+### Outputs (in `--out-dir`)
+
+| File | What it is |
+| --- | --- |
+| `lolo_files.csv` | Every input file and its lamp state |
+| `lolo_sets.csv` | One row per set: the lamp-off and lamp-on observations |
+| `<set>/sca_NN_fit.json` | Fits per level and joint, per estimator |
+| `<set>/sca_NN_bins.csv` | Binned Δ / pedestal vs rate, model, null test |
+| `<set>/sca_NN_stars.csv` | Per star: position, flux, Δ sum, model |
+| `<set>/sca_NN_lolo.png` | Response vs rate (pixel, star) with model and null test, and the pedestal map |
+| `lolo_summary.csv` | (`report`) one row per set, SCA, level and estimator |
+| `lolo_alpha.png` | (`report`) CRNL per filter and vs pedestal |
+
+[`notebooks/lolo_exploration.ipynb`](../../notebooks/lolo_exploration.ipynb)
+walks through one set on one SCA with the same functions: images of
+lamp-off, lamp-on, Δ and the pedestal map, roman-lolo's two diagnostic
+plots, pixel vs star response, all lamp levels, and an injection test.
+
+### Does it work?
+
+Tested on 1024 pass 27, SCA 1, F106 and F158 (2026-10-06, when the tool
+was written). There was no
+romancal L2 of 1024 (see `roman-l1-batch` above), so the files came from a
+simplified stand-in calibration without reference-pixel correction or jump
+detection. **These numbers test the tool, not the detector.**
+
+- Injection test on the real F106 scene: α = 1.000 / 1.005 / 1.020 in gives
+  1.00015 / 1.00516 / 1.02017 (pixel) and 0.99989 / 1.00491 / 1.01990
+  (star), errors 0.00015 and 0.00026.
+- LED counts 60 / 300 / 600 / 1200 gave 6.4 / 30.7 / 60.9 / 121.6 DN/s on
+  SCA 1; the sky is 0.24–0.29 DN/s. The lamp has a 3.5 % gradient in x and
+  1 % in y.
+- The pixel estimator is dominated by the image changing between
+  observations: stars were 0.5 % narrower with the lamp on at level 60, and
+  moved by (−0.006, −0.004) px at level 1200. The star estimator stays
+  within 0.1–0.8 %.
+- At the lowest lamp level the star response falls 0.7 % from faint to
+  1000 DN/s stars, and one power law does not fit all four levels
+  (χ²/dof 1.5–2). Whether that survives a real romancal calibration is the
+  first thing to check.
+
+### Things to know
+
+- About 35–40 s and 1.8 GB peak per (set, SCA) for the 5-level F106 set
+  from local files. Pass 27 is 126 units, about 80 min one at a time. Budget
+  ~1.8 GB per `--workers` process.
+- With only one lamp-off exposure it falls back to the biased selection and
+  records `"split": false` in the fit JSON.
+- Joint fits treat the lamp levels as independent although they share the
+  lamp-off frame, so joint α errors are somewhat optimistic.
+- Rates stay in DN/s as in L2; no gain is applied (α does not depend on it).
+- All 1024 observations are at one pointing. Persistence or drift that
+  differs between lamp-off and lamp-on would look like CRNL; the null test
+  only covers two exposures within one observation.
+- The model is re-implemented here (the module is `roman_lolo_fit.py` so it
+  can't shadow the `roman_lolo` package).
+- The DQ mask keeps JUMP_DET (it marks bright star cores) and drops
+  DO_NOT_USE, SATURATED, GW_AFFECTED_DATA, OUTLIER, DEAD, HOT, NONLINEAR,
+  NO_FLAT_FIELD, NO_GAIN_VALUE, NO_LIN_CORR, NO_SAT_CHECK and
+  REFERENCE_PIXEL.
+
+---
+
+## `roman-cmdlog`: what was run, and what it wrote
+
+The `roman-*` commands and the `plot_*.py` scripts log themselves, with no
+flags needed:
+
+- **Central log** `~/.roman-mast-tools/commands.jsonl` (folder:
+  `$ROMAN_CMDLOG_DIR`): one line when a command starts (full command line,
+  working folder, time, user, host, code version = git commit/branch and how
+  many files had uncommitted changes, SLURM job/task) and one when it ends
+  (ok / error / interrupted, run time, error message, and the files written:
+  each file when there are at most 20, otherwise the folders with file
+  counts). A run killed by SLURM or the OOM killer has no end line and shows
+  as `unfinished`, with the files it got to.
+- **`roman_commands.log` in each output folder**: a readable entry per
+  command that wrote there, starting with a `cd ... && roman-...` line you
+  can paste to re-run it.
+
+Written files are found by watching the Python process (and its spawn
+workers and roman-* subprocesses) open files for writing, rename and
+symlink, so no tool has to report its outputs. Left out: files deleted
+before the end (scratch, memmaps in `TMPDIR`), tempfile-named files in
+`TMPDIR`, and caches (`~/.cache`, `~/.astropy`, `$CRDS_PATH`,
+`$ROMAN_APCORR_CACHE_DIR`, `$ROMAN_RBT_CACHE`, ...).
+
+```bash
+roman-cmdlog                                   # last 20 commands
+roman-cmdlog --tool roman-phot -n 50           # last 50 roman-phot runs
+roman-cmdlog --find out/01043/exposures/EXP    # which commands wrote this file or folder?
+roman-cmdlog --failed --since 2026-10-01       # errors and unfinished runs
+roman-cmdlog --shell --grep 1043               # just the re-runnable command lines
+roman-cmdlog --full                            # every output, code version, host, SLURM ids
+```
+
+| Option | What it means |
+| --- | --- |
+| `-n N` | Last N matching runs (default 20; 0 = all) |
+| `--tool NAME` | Only this tool (`roman-phot`, or just `phot`) |
+| `--grep TEXT` | Only commands or working folders containing this text |
+| `--since DATE` | Only runs started on or after this date |
+| `--failed` | Only runs that did not end ok (error, interrupted, unfinished) |
+| `--find PATH` | Only runs that wrote this file, or into this folder |
+| `--full` | All outputs, code version, host, SLURM ids |
+| `--shell` | Only re-runnable `cd DIR && COMMAND` lines |
+| `--json` | The merged start/end records, one JSON per line |
+| `--log FILE` | Read another log file |
+
+| Variable | What it means |
+| --- | --- |
+| `ROMAN_CMDLOG=0` | Turn logging off |
+| `ROMAN_CMDLOG_DIR` | Where `commands.jsonl` lives (default `~/.roman-mast-tools`) |
+| `ROMAN_CMDLOG_FOLDER_LOGS=0` | No `roman_commands.log` in output folders |
+| `ROMAN_CMDLOG_MAX_FILES` | List each file up to this many (default 20), else folders only |
+| `ROMAN_CMDLOG_IGNORE` | Extra folders whose files never count as outputs (`:`-separated) |
+
+### Things to know
+
+- **Not logged** (no logging hook in this version): `roman-l1-batch`,
+  `roman-zoom`, `roman-s3-check`, `python -m roman_telem_plot` and
+  `plot_prism_bkg_vs_pitch.py`.
+- Calling tool functions directly from Python or a notebook is not logged;
+  calling a tool's `main([...])` is.
+- Files written by non-Python programs are not seen.
+- Logging never stops a command: if the log can't be written, it prints one
+  warning and the command carries on.
+- Overhead: 3000 small file writes took 60 ms instead of 58 ms; each run
+  starts with three quick `git` calls. A record is 1–3 KB, so a 1000-task
+  SLURM array adds a few MB.
+- Many SLURM tasks append to one file, each record in one locked write. On
+  Lustre without `flock`, lines could rarely interleave; the reader skips
+  broken lines.
+- After pulling a version that adds a module, re-run `pip install -e .` in
+  every environment, or every tool fails with
+  `No module named 'roman_cmdlog'` (or the new module).
+
+---
+
+## `roman-s3-check`: S3 traffic costs
+
+On AWS, what S3 traffic costs depends on the network path, not on the
+program that sends it. Mountpoint-S3 mounts (`/mnt/roman-science-*`),
+boto3, s3fs and the AWS CLI all talk to the same S3 endpoints. The subnet's
+route table decides the path:
+
+| Path | What you pay per GB (us-east list price) |
+| --- | --- |
+| S3 gateway VPC endpoint, bucket in the same region | nothing |
+| Internet gateway (public subnet), bucket in the same region | nothing |
+| NAT gateway (private subnet, no gateway endpoint) | $0.045, both directions |
+| Bucket in another region | + $0.01 (us-east-1 ↔ us-east-2) to $0.02; gateway endpoints don't reach other regions |
+
+The tools move far more bytes **in** from MAST than they write **out**:
+
+- Streaming reads ~132 MB per SCA (data + dq + err of a 210 MB cal file),
+  about 2.4 GB per exposure, from MAST's bucket
+  `roman-hlpp-arch-stor-l2-ops` in us-east-1 (measured 2026-10-06 on
+  program 1043).
+- A roman-phot exposure folder is 5–200 MB (5 MB for 1043, 42 MB for 1062,
+  184 MB for 1055/M13).
+- Each tool that streams the same exposure (roman-phot, roman-fits
+  --stack, roman-mosaic, roman-color, ...) downloads it again. Reading
+  outputs back from a mount (roman-catalog, roman-trend, `--stack-dir`,
+  `--from-tiles`) downloads them again too, unless the mount has a local
+  `--cache`.
+- Through a NAT gateway, the inputs alone cost about $107 per 1000
+  exposures for roman-phot, and the same again for each other tool that
+  streams them.
+
+`roman-s3-check` reports the path and the cost from inside the machine: EC2
+instance metadata (region, VPC, subnet, public IP), the bucket behind each
+Mountpoint mount and that bucket's region, and the subnet's route table and
+S3 endpoints.
+
+```bash
+roman-s3-check /mnt/roman-science-east-2/mrizzo/outputs            # inputs + this bucket
+roman-s3-check /mnt/roman-science-east-2/mrizzo/outputs --sizes    # + bytes per folder/type
+roman-s3-check s3://smdc-rom-com-ops/rrn-ops --exposures 5000      # scale the estimate
+roman-s3-check --mast-file r0104303001001001001_0001_wfi01_f062_cal.asdf   # re-probe MAST's bucket
+```
+
+| Option | What it means |
+| --- | --- |
+| `PATH ...` | Output folders on Mountpoint-S3 mounts, or `s3://bucket/prefix` |
+| `--bucket NAME` | The bucket behind PATH, when it can't be found from the `mount-s3` process (one PATH only) |
+| `--exposures N` | Scale the per-exposure estimate to N exposures (default 1000) |
+| `--out-gb-per-exposure GB` | Output written per exposure (default: measured by `--sizes`, else 0.1) |
+| `--sizes` | Walk each PATH and report bytes by folder and file type, and per roman-phot exposure folder (LIST requests only, no downloads) |
+| `--mast-file NAME` | Re-measure MAST's data bucket and region from this file's pre-signed URL (needs `MAST_API_TOKEN`) |
+
+The usual fix is an S3 **gateway endpoint** on the subnet's route table. It
+is free, needs no code change, and covers every client, MAST's pre-signed
+URLs included. That holds as long as compute, MAST's data (us-east-1) and
+the output bucket are in one region and the endpoint policy allows the
+buckets.
+
+### Things to know
+
+- Not yet run on a real EC2 node, Mountpoint mount or route table; the
+  logic was tested against a fake instance-metadata server and made-up
+  route tables (12 cases).
+- The route lookup needs `botocore` (installed with s3fs) and
+  `ec2:Describe*` permission; without either it says so and gives a price
+  range.
+- Finding the bucket behind a mount reads the `mount-s3` command line from
+  `/proc`; if that is hidden, pass `--bucket`.
+- `--sizes` walks the tree through the mount: LIST requests only, but slow
+  on a large tree.
+- Prices are hard-coded us-east list prices, for orientation. The AWS bill
+  line items (`NatGateway-Bytes`, `DataTransfer-Regional-Bytes`, ...) are
+  the reference.
+- `AWS_EC2_METADATA_SERVICE_ENDPOINT` overrides the metadata address.
+  `AWS_ENDPOINT_URL_S3` (or `AWS_ENDPOINT_URL`) tells it that clients use
+  an S3 interface-endpoint URL.

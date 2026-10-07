@@ -1,26 +1,41 @@
-# Program-level tools: `roman-catalog`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-phot-batch`
+# Program-level tools: `roman-catalog`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-phot-batch`
 
-`roman-phot` works one exposure at a time. These tools read the outputs of
-many exposures of one program and combine them: a merged source catalog,
-artifact vetting across exposures, forced cutouts, and aligned/difference
-zoos.
+`roman-phot` works one exposure at a time. These tools run it over many
+exposures, or read what it wrote for many exposures and combine them:
 
-They all take the **program folder** that `roman-phot` wrote,
-`<output_root>/<PPPPP>` (e.g. `/data/phot/01062`). Only `roman-zoo-force`
-(MAST) and the Gaia step of `roman-catalog` need the network.
+| Tool | What it does |
+| --- | --- |
+| [`roman-catalog`](#roman-catalog-one-catalog-per-program) | One source catalog per program: cross-matched on the sky, Roman source IDs, Gaia DR3 names, fluxes per exposure and per filter |
+| [`roman-catalog-plots`](#roman-catalog-plots-diagnostic-plots-for-a-program-catalog) | Standard plots and a per-filter summary of that catalog: Hess and color-color diagrams, counts, depth, repeatability, a Gaia zeropoint check |
+| [`roman-trend`](#roman-trend-photometry-trends-over-epochs) | For fields that are revisited (the 1043 ice monitor): how well back-to-back exposures repeat, and how each filter's flux changes from epoch to epoch |
+| [`roman-sky`](#roman-sky-where-every-program-points-on-the-sky) | All programs in an output folder on one all-sky map |
+| [`roman-ext-vet`](#roman-ext-vet-flag-extended-source-artifacts-across-exposures) | Flags extended sources that are detector features, persistence, transients or deblending artifacts, using the other exposures |
+| [`roman-zoo-force`](#roman-zoo-force-forced-cutouts-wherever-a-source-is-covered) | Cutouts and forced fluxes at chosen positions in every exposure that covers them |
+| [`roman-zoo-align`](#roman-zoo-align-the-same-objects-in-the-same-tiles-every-exposure) | The same objects in the same grid slot in every exposure, plus difference zoos |
+| [`roman-phot-batch`](#roman-phot-batch-many-exposures-on-slurm) | `roman-phot` over many exposures as a SLURM job array |
+
+Most of them take the **program folder** that `roman-phot` wrote,
+`<output_root>/<PPPPP>` (e.g. `/data/phot/01062`); `roman-sky` takes the
+output root itself. Only `roman-zoo-force` and `roman-phot-batch` (MAST) and
+the Gaia step of `roman-catalog` need the network.
 
 Walk-throughs on real data:
 [workflows/program-catalog.md](../workflows/program-catalog.md) and
 [workflows/zoo-artifacts.md](../workflows/zoo-artifacts.md).
 
 ```
-<output_root>/<PPPPP>/
-    exposures/<exp_label>/...        roman-phot (one folder per exposure)
-    catalog/                         roman-catalog
-    analysis/ext_vet/                roman-ext-vet
-    analysis/forced/                 roman-zoo-force
-    analysis/zoos/fieldNN/           roman-zoo-align
-    analysis/zoos_forced/fieldNN/    roman-zoo-align --forced
+<output_root>/
+    analysis/sky/                    roman-sky (all programs)
+    _runs/                           roman-phot-batch run folders (slurm/submit.sh)
+    <PPPPP>/
+        exposures/<exp_label>/...    roman-phot (one folder per exposure)
+        catalog/                     roman-catalog
+        analysis/catalog_plots/      roman-catalog-plots
+        analysis/trend/              roman-trend
+        analysis/ext_vet/            roman-ext-vet
+        analysis/forced/             roman-zoo-force (fieldNN/ per pointing)
+        analysis/zoos/fieldNN/       roman-zoo-align
+        analysis/zoos_forced/fieldNN/  roman-zoo-align --forced
 ```
 
 ---
@@ -34,55 +49,323 @@ DR3 name when there is one, and its flux and error in every exposure and
 filter.
 
 ```bash
-roman-catalog /data/phot/01062 --list                 # which exposures would be merged
-roman-catalog /data/phot/01062                        # -> /data/phot/01062/catalog/
-roman-catalog /data/phot/01062 --pass 1-2 --filter F106,F158
-roman-catalog /data/phot/01062 --format parquet --no-gaia
+roman-catalog /data/phot/01062 --list                 # which exposures would be merged (no output)
+roman-catalog /data/phot/01062 --max-sources 0        # everything, all sources -> /data/phot/01062/catalog/
+roman-catalog /data/phot/01062 --execution-plan 1 --pass 1-2 --filter F106,F158   # a subset
+roman-catalog /data/phot/01043 --execution-plan 3 --after 2026-09-28   # only exposures from that date on
+roman-catalog /data/phot/01062 --format parquet --no-gaia             # parquet, no Gaia query
 ```
 
-The selection flags (`--execution-plan`, `--pass`, `--segment`,
-`--observation`, `--visit`, `--filter`; `N`, `N-M`, `N,M`) filter the
-exposure folders on disk by their visit ID. They don't query MAST.
+**By default only the 10,000 brightest sources are kept** (`--max-sources`,
+added 2026-10-01 to cap memory). The detections table is cut to match. On
+1062 EP1 pass 1 (12 exposures, F106/F129/F158/F184; re-run 2026-10-07) the
+default kept 10,000 of 116,912 sources and 55,381 of 531,290 detections.
+`--max-sources 0` kept everything in 8 s. Use `--max-sources 0` whenever
+number counts, depth or faint stars matter (`roman-catalog-plots`,
+`roman-trend`).
 
 **Only merge exposures with a good WCS.** A WCS error larger than the match
 radius splits each source into several. Check `gaia_recovered_frac` in the
-exposures table (about 0.85 for a good WCS); the tool warns when it is low.
-1062 EP1 (2026-09-29) is good. 1031 EP3 pass 3 recovered 1–2 % of Gaia
-stars, with no coherent offset.
+exposures table (about 0.8–0.9 for a good WCS); the tool warns when it is
+below 0.5. On 2026-10-01, 1062 F158 (4 exposures) recovered 79–82 % of Gaia
+stars with offsets under 8 mas. 1031 EP3 pass 3 recovered 1–2 %, with no
+coherent offset.
+
+To look at the result, run [`roman-catalog-plots`](#roman-catalog-plots-diagnostic-plots-for-a-program-catalog).
+
+### Options
+
+| Option | Default | What it means |
+| --- | --- | --- |
+| `PATH ...` | | Program folder(s), their `exposures/` folder, or single exposure folders |
+| `--list` | | Print the exposures that would be merged, then stop |
+| `--filter` | all | Filters to keep, e.g. `F158,F106` |
+| `--execution-plan`, `--pass`, `--segment`, `--observation`, `--visit` | all | Visit-ID fields (`N`, `N-M`, `N,M`). They pick exposure folders on disk by their visit ID; nothing is asked of MAST |
+| `--after ISO_DATE` | | Only exposures that started at or after this time (e.g. `2026-09-27`) |
+| `--match-radius` | 0.25" | Detections closer than this are one source (a WFI pixel is 0.11") |
+| `--max-sources N` | 10000 | Keep only the N brightest sources (by their brightest per-filter flux). `0` = keep all |
+| `--no-gaia` | | Skip the Gaia DR3 query and names |
+| `--gaia-radius` | 0.3" | Gaia match radius |
+| `--gaia-radius-bright` | 1.0" | Gaia match radius for sources with a saturated (bright-star) detection |
+| `--gaia-g-limit` | 21 | Faintest Gaia G queried |
+| `--gaia-cache-dir` | `OUT_DIR/gaia_cache` | Where the Gaia queries are cached |
+| `--out-dir` | `PATH/catalog` | Output folder (`.` when PATH isn't a program folder) |
+| `--name` | 5-digit program | File prefix |
+| `--format` | csv | `csv`, `fits` or `parquet` |
+| `--id-prefix` | `ROMAN` | Prefix of `roman_source_id` |
+| `--no-detections` | | Don't write the per-detection table |
 
 ### How it works
 
 1. **Collect.** The point-source, bright-star and extended catalogs of every
    finished exposure; artifacts are left out. A folder without
    `{exp_label}_summary.csv` is an unfinished run and is skipped.
-2. **Calibrate.** Every flux is converted to µJy with that SCA's `zp_ab`. If
-   `roman-phot` fell back to 27.5 (no CRDS), the tool warns that those fluxes
-   are not calibrated.
+2. **Calibrate.** Every flux is converted to µJy with the zeropoint
+   `roman-phot` used for that SCA (`zp_ab` in the summary), so exposures and
+   filters compare directly. If `roman-phot` fell back to 27.5 (no CRDS), the
+   tool warns that those fluxes are not calibrated.
 3. **Match.** Exposure by exposure, deepest first, against the running mean
-   positions. Detections closer than `--match-radius` (0.25") are one source,
-   with at most one detection per source per exposure.
-4. **Classify.** `class` is the majority vote: `star` (point or bright
-   star), `galaxy` (extended), or `ambiguous` (a tie).
-5. **Name with Gaia DR3.** Gaia is queried in ~0.3° cells (cached in
-   `catalog/gaia_cache/`) and moved to the program's median epoch. Matches
-   are within `--gaia-radius` (0.3"), or `--gaia-radius-bright` (1") for
-   saturated stars. A failed Gaia query is a warning, not an error: the
-   catalog is written without names.
-6. **Combine per filter.** Inverse-variance mean flux, error, AB mag, number
-   of detections, and reduced χ² (a variability flag). Bright stars count
-   only with an ePSF flux.
+   positions. Detections closer than `--match-radius` are one source, with at
+   most one detection per source per exposure.
+4. **Classify.** `class` is the majority vote of the detections: `star`
+   (point or bright star), `galaxy` (extended), or `ambiguous` (a tie).
+5. **Name with Gaia DR3.** Gaia is queried in ~0.3° cells over the footprint
+   (cached), moved to the program's median epoch with proper motions, and
+   matched within `--gaia-radius`, or `--gaia-radius-bright` for saturated
+   stars. A failed Gaia query is a warning, not an error: the catalog is
+   written without names.
+6. **Combine per filter.** Inverse-variance mean flux, its error, AB mag,
+   number of detections, and reduced χ² (a variability / outlier flag). Bright
+   stars count only with an ePSF flux; their aperture flux is lost under the
+   saturation mask.
 
 ### Outputs (`catalog/`, prefix = 5-digit program or `--name`)
 
 | File | One row per | Contents |
 | --- | --- | --- |
-| `{prefix}_catalog.{csv,fits,parquet}` | source | `roman_source_id` (e.g. `ROMAN J035453.43-495300.1`), `ra`, `dec`, `pos_rms_arcsec`, `class`, `n_det`, `n_point`/`n_bright_star`/`n_extended`, Gaia `source_id`/name/separation/G. Per filter: `{F}_flux`, `_flux_err`, `_mag`, `_mag_err`, `_nobs`, `_chi2nu`. Per exposure: `{F}_{visit}_{exp}_flux`, `_flux_err` |
-| `{prefix}_detections.*` | detection | Source ID, exposure, SCA, kind, catalog id, x/y, ra/dec, offset from the mean, flux (µJy), mag, flux method (`--no-detections` skips it) |
-| `{prefix}_exposures.csv` | exposure | Detection counts, median offset vs merged positions and vs Gaia (mas), `gaia_recovered_frac` |
+| `{prefix}_catalog.{csv,fits,parquet}` | source | `roman_source_id` (e.g. `ROMAN J035453.43-495300.1`), `ra`, `dec`, `pos_rms_arcsec`, `class`, `star_frac`, `n_det`, `n_filters`, `n_point` / `n_bright_star` / `n_extended`, `gaia_source_id`, `gaia_name`, `gaia_sep_arcsec`, `gaia_g_mag`, `gaia_rp_mag`. Per filter (lower case, e.g. `f158_`): `_flux`, `_flux_err`, `_mag`, `_mag_err`, `_nobs`, `_chi2nu`. Per exposure: `{filter}_{visit_id}_{exp}_flux` and `_flux_err` |
+| `{prefix}_detections.*` | detection | `roman_source_id`, `exp_label`, `filter`, `sca`, `kind`, `catalog_id`, `x`/`y`, `ra`/`dec`, `sep_arcsec` from the mean, `flux` (µJy), `mag_ab`, `flux_method`, `in_mean` |
+| `{prefix}_exposures.csv` | exposure | Detection counts by kind, median offset vs merged positions and vs Gaia (mas), `n_gaia_covered`, `gaia_recovered_frac` (share of Gaia stars 14 < G < 20 in its coverage that it detected) |
 
-Fluxes are µJy. NaN means either not detected or not covered. `--format fits`
-allows at most 999 columns (about 450 exposures); use CSV or parquet beyond
-that.
+### Things to know
+
+- Fluxes are µJy. NaN means either not detected **or** not covered by that
+  exposure.
+- `--format fits` allows at most 999 columns (about 450 exposures); use CSV
+  or parquet beyond that.
+- `roman-phot` rows flagged `fragment` (pieces of a galaxy that also has its
+  own row) are still read, so they become separate sources.
+- With `--max-sources`, Gaia stars whose Roman source was cut count as
+  missed in `gaia_recovered_frac`. In a field with more than 10,000 sources
+  brighter than about G = 20 that lowers it; use `--max-sources 0` there.
+
+---
+
+## `roman-catalog-plots`: diagnostic plots for a program catalog
+
+Summarizes a `roman-catalog` catalog in a few standard plots and one table.
+It reads only the catalog files (no MAST, no Gaia query) and takes seconds.
+
+```bash
+roman-catalog-plots /data/phot/01062                 # all plots -> 01062/analysis/catalog_plots/
+roman-catalog-plots /data/phot/01062 --filter F087,F106,F158          # only these filters
+roman-catalog-plots /data/phot/01062 --cmd F087-F158 --ccd F087-F106:F106-F158   # chosen colors
+roman-catalog-plots /data/phot/01062/catalog/01062_catalog.csv --out-dir plots --only cmd,ccd
+```
+
+| Option | Default | What it means |
+| --- | --- | --- |
+| `PATH` | | The program folder, its `catalog/` folder, or a `*_catalog.csv/.parquet/.fits` file |
+| `--filter` | all in the catalog | Filters to use |
+| `--cmd B-R,...` | adjacent filters | Color-magnitude pairs; the magnitude of the second filter is on the y axis |
+| `--ccd A-B:C-D,...` | consecutive triplets | Color-color panels, x color : y color |
+| `--max-mag-err` | 0.2 (SNR 5) | Mag error cut for every filter in a color |
+| `--only` | all | Plots to make, from `cmd,ccd,counts,depth,repeat,gaia,sky` |
+| `--out-dir` | `PROGRAM/analysis/catalog_plots` | Output folder (the catalog's folder when given a file outside a program) |
+| `--name`, `--title` | catalog prefix | File prefix, plot title prefix |
+
+### Outputs
+
+| File | What it shows |
+| --- | --- |
+| `{prefix}_cmd.png` | Hess diagrams (log density of color vs magnitude), one column per filter pair, stars on top, galaxies below |
+| `{prefix}_ccd.png` | Color-color diagrams, stars over galaxies |
+| `{prefix}_counts.png` | Number counts per filter (N / deg² / mag) for all sources, stars, galaxies; the peak bin marks where detection becomes incomplete |
+| `{prefix}_depth.png` | Mag error vs magnitude with the star and galaxy medians and the SNR 5 / 10 magnitudes (`*` = extrapolated past the faintest bin with the background-limited slope, error ∝ 10^(0.4 m)) |
+| `{prefix}_repeat.png` | Each star detection minus the star's mean, with the observed scatter and the scatter its errors predict (needs `{prefix}_detections.csv` and ≥ 2 exposures of the same stars in a filter) |
+| `{prefix}_gaia.png` | Roman minus Gaia RP vs Gaia G−RP for matched stars, with a running median; the value at G−RP = 0.8 is a zeropoint check |
+| `{prefix}_sky.png` | Source density and number of filters across the footprint |
+| `{prefix}_summary.csv` | Per filter: sources, stars, galaxies, area, count peak, 5σ / 10σ magnitudes (also with errors rescaled to the observed repeat scatter), repeat floor (mmag, one detection about the mean), faint-star error scale, Gaia RP offset and scatter |
+| `{prefix}_repeat_exposures.csv` | Per exposure: median offset and scatter of its bright stars from their means (an exposure-to-exposure zeropoint check) |
+
+### Real example
+
+1062 EP1 pass 1, exposure 1 of every visit in F106, F129, F158 and F184
+(12 exposures, 116,912 sources). The catalog was built with zeropoints set
+by hand to 25.28 because the test environment had no CRDS (PR #39,
+2026-10-01). Re-run on current code 2026-10-07: all plots in 4 s.
+
+- 5σ depth for stars: F106 26.74, F129 26.62, F158 26.64, F184 26.28 AB,
+  all extrapolated. The counts peak at 24.1 (F184 23.6), so the 5σ number
+  describes the noise, not completeness.
+- Repeat floor 10.9 (F106) and 10.6 (F158) mmag per detection; faint stars
+  scatter 1.40× more than their errors say. F129 and F184 have one exposure
+  per pointing, so no repeat numbers.
+- Roman − RP at G−RP = 0.8: +0.04, −0.07, −0.16, −0.08 mag, scatter
+  0.15–0.17 mag. With the 27.5 fallback zeropoint it was +2.1 to +2.3 mag:
+  the plot catches a wrong zeropoint at once.
+
+### Things to know
+
+- Magnitudes are only as good as the `zp_ab` that `roman-phot` used.
+- Depth uses the error of the catalog *mean*, so filters with more
+  exposures look deeper.
+- Area is counted from 20" cells that hold sources, so it is approximate at
+  the footprint edges.
+- A catalog cut by `roman-catalog --max-sources` (default 10,000) has no
+  faint sources: counts and depth then describe the cut, not the data.
+
+---
+
+## `roman-trend`: photometry trends over epochs
+
+For programs that revisit one field (the 1043 ice monitor: every pass has one
+visit per filter, four exposures back to back, same pointing and roll). It
+reads the `roman-catalog` detections table (no MAST) and answers two
+questions: how well do back-to-back exposures repeat, and how does each
+filter's flux change from epoch to epoch, for the whole field, per SCA and per
+detector region.
+
+```bash
+roman-catalog /data/phot/01043 --execution-plan 3 --max-sources 0   # input: {prefix}_detections.csv
+roman-trend /data/phot/01043                                   # -> 01043/analysis/trend/
+roman-trend /data/phot/01043 --max-zp-offset 20 --cell 512     # outlier exposures out; per-cell trends and maps
+roman-trend /data/phot/01043 --region 10:1024:2048:1024:2048   # one box on SCA 10
+roman-trend /data/phot/01043 --ref-epoch "EP3 P2"              # change vs another epoch
+roman-trend /data/phot/01043 --filter F158,F213 --kinds point,bright_star   # add saturated stars
+```
+
+| Option | Default | What it means |
+| --- | --- | --- |
+| `PATH` | | The program folder, its `catalog/` folder, or a `*_detections.csv/.parquet/.fits` file |
+| `--filter`, `--scas` | all | Filters and SCAs to use |
+| `--kinds` | `point` | Detection kinds: `point`, `bright_star` (saturated cores, ePSF flux), `extended` |
+| `--epoch-by` | `pass` | One epoch = a pass of the execution plan, one `visit`, or one UTC `day` |
+| `--ref-epoch` | `first` | Reference epoch: `first`, `mean` (each star's mean over all epochs) or a label such as `"EP3 P2"` |
+| `--max-mag-err` | 0.02 | Stars in the trend need an epoch-mean mag error below this |
+| `--floor-err` | 0.01 | The repeatability floor uses stars with a visit-mean mag error below this |
+| `--max-zp-offset MMAG` | off | Per visit, drop the exposure furthest from the others while it is more than MMAG off (repeat). Trend only |
+| `--drop-exposures N,...` | | Leave these exposure numbers (within each visit) out of the trend |
+| `--cell N` | off | Also trend per N×N-pixel cell on the 4096-pixel detector grid (128 = one readout channel), and map the last epoch |
+| `--region SCA:X0:X1:Y0:Y1` | | Trend only this box (`roman-phot` x/y pixels) |
+| `--min-stars` | 10 | Fewest stars per filter, epoch and region for a trend point |
+| `--out-dir` | `PROGRAM/analysis/trend` | Output folder |
+| `--name`, `--title` | catalog prefix | File prefix, plot title prefix |
+
+### Outputs
+
+| File | What it shows |
+| --- | --- |
+| `{prefix}_repeat.png` | Each star detection minus the star's mean in that visit (scaled to one detection), observed and expected ±1σ vs magnitude, per filter |
+| `{prefix}_repeat_filters.csv` | Per filter: floor (scatter of one detection, bright unsaturated stars) and its expected value, faint-star pull scatter (1 = errors right), scatter of the exposure zeropoints about their visit |
+| `{prefix}_repeat_mag.csv` | The same scatter per filter and 0.5 mag bin |
+| `{prefix}_repeat_visits.csv` | The same statistics per filter and visit (does repeatability change over time?) |
+| `{prefix}_repeat_exposures.csv`, `.png` | Each exposure's zeropoint vs its visit (median of its stars with error < 20 mmag), by exposure number, with `roman-phot`'s PSF width (`epsf_ee50`, `epsf_ee80`), PSF flux scale and background for that exposure |
+| `{prefix}_trend.csv`, `.png` | Median flux change of stars vs the reference epoch, per filter and epoch: whole field (`sca` 0), per SCA, per cell (`cell_x`, `cell_y` with `--cell`) |
+| `{prefix}_trend_cells_{filter}.png` | Focal-plane map of each cell's change at the last epoch minus the whole field's (needs `--cell`) |
+
+Changes are in % of flux, positive = brighter, so ice shows up as a growing
+negative %. Trend errors combine the stars' scatter with the epoch's
+zeropoint error from its exposure-to-exposure scatter; that part does not
+average down with more stars.
+
+### Real example
+
+1043 EP3 passes 1–4 (2026-09-28 to 10-03), SCAs 1 and 10, F062, F158, F184,
+F213: 52 exposures (PR #86; re-run on current code 2026-10-07 with
+`--max-zp-offset 20 --cell 512`, 4 s, same numbers). The catalog was built
+with the default 10,000-source cap.
+
+- Back-to-back repeat floor: F158 13.0, F184 12.7, F213 11.5 mmag per
+  detection; exposure zeropoints scatter < 1 mmag about their visit.
+- F062: exposure 1 of the first visit after the slew sits 54–86 mmag below
+  its visit in 3 of 4 passes, with a broader PSF (EE80 2.0–2.25 px vs
+  ~1.8). `--max-zp-offset 20` drops those three; the F062 floor falls from
+  36.4 to 18.5 mmag.
+- Trend vs P1 at P3 (+1.5 d): F158 −0.05 ± 0.06 %, F184 −0.33 ± 0.03 %,
+  F213 −0.37 ± 0.06 %. F062 reads +0.88 % but depends on magnitude,
+  which points at PSF width rather than throughput.
+
+### Things to know
+
+- An exposure far off the rest of its visit moves its epoch's mean. Only the
+  trend drops exposures (`--max-zp-offset`, `--drop-exposures`); the
+  repeatability tables always use every exposure.
+- Fluxes are `roman-phot`'s PSF fluxes scaled to a fixed aperture, so a
+  change in PSF width shows up as a flux change. Check `epsf_ee80` in the
+  exposures table before reading a trend as throughput.
+- The trend is only as stable as the zeropoints: don't mix CRDS and the 27.5
+  fallback between epochs. The tool warns when `zp_ab` changes between
+  exposures of one filter and SCA.
+- Small cells hold few stars: 128-px cells on 1043 have 1–2 stars per epoch
+  at the default error cut; 512 px is the practical minimum there.
+- Build the catalog with `--max-sources 0` for a full field; the default cap
+  keeps only the 10,000 brightest sources of the whole program.
+
+### Notebooks
+
+- `notebooks/photometry_trending.ipynb` runs the same functions
+  interactively, with sliders for filter, SCA and box (needs `ipywidgets`).
+  Set `PROGRAM_DIR` in its Settings cell.
+- `notebooks/sca_trending.ipynb` is a separate, simpler look: per SCA and
+  filter, the mean offset of each exposure from each source's median over
+  all detections, and a per-SCA slope in mmag/day. Set `CATALOG_DIR` and
+  `PROGRAM` in its first code cell.
+
+---
+
+## `roman-sky`: where every program points on the sky
+
+Walks every program folder in a `roman-phot` output root and puts them all on
+one all-sky map, in equatorial, galactic and ecliptic coordinates. The
+galactic plane (with |b| = 10° lines), the ecliptic and the edges of the
+Roman continuous viewing zones (|ecliptic latitude| = 54°) are always drawn.
+It reads only the CSVs `roman-phot` already wrote (no MAST) and takes
+seconds.
+
+```bash
+roman-sky /data/phot                          # -> /data/phot/analysis/sky/
+roman-sky /data/phot --programs 1043,1062     # only some programs
+roman-sky /data/phot --bin-deg 5              # coarser fields
+roman-sky /data/phot --positions v1           # skip the source tables (faster, less exact)
+```
+
+| Option | Default | What it means |
+| --- | --- | --- |
+| `ROOT` | `output_root` from `config.ini` | The `roman-phot` output root, holding one folder per program |
+| `--programs` | all | Programs to include, e.g. `1043,1062` |
+| `--bin-deg` | 2.0 | An exposure joins a field when it is within this many degrees of the field's first exposure |
+| `--positions` | `sources` | `sources`: centre and range from each exposure's source table (V1 without one). `v1`: the V1 pointing only |
+| `--frames` | all three | PNG maps to draw, from `equatorial,galactic,ecliptic` |
+| `--no-html` | | Skip the interactive map |
+| `--no-labels` | | No program numbers on the PNGs |
+| `--out-dir` | `ROOT/analysis/sky` | Output folder |
+| `--name` | `sky` | File prefix |
+| `--title` | ROOT folder name | Plot title |
+
+Each program's exposures are grouped into fields, greedily in time order.
+Each field is one marker. A program is a color plus a marker shape (8
+colors × 9 shapes), and marker area grows with the number of exposures.
+Positions come from each exposure's source table (`*_point_sources.csv`,
+else `*_sources.csv` / `*_extended_sources.csv`): field centre = median
+source position, RA/Dec range = min/max of the sources. Exposures without one
+fall back to the V1 pointing in `*_metadata.csv`, which is 0.46–0.66° from
+the WFI centre on real data and gives no range.
+
+### Outputs
+
+| File | What it shows |
+| --- | --- |
+| `sky_equatorial.png`, `sky_galactic.png`, `sky_ecliptic.png` | Mollweide maps, east to the left, programs labelled at their biggest field (programs sharing a spot share one label) |
+| `sky_map.html` | Interactive map: switch frame and projection (Mollweide, Aitoff, globe), zoom, hover a field for its range, filters, passes and dates, click legend entries to hide programs, load a CSV with `ra`, `dec` (and optional `name`) columns as an overlay |
+| `sky_exposures.csv` | One row per exposure: centre, RA/Dec range, radius, galactic and ecliptic coordinates, V1 pointing, filter, time, `pos_from` (which table, or `v1`) |
+| `sky_fields.csv` | One row per field: centre, range, in-CVZ flag, exposures, visits, filters, passes, first/last time |
+| `sky_programs.csv` | One row per program: fields, exposures, filters, dates, fraction in the CVZ, closest approach to the galactic plane |
+
+On 2026-10-07: 6 programs (1022, 1031, 1043, 1054, 1055, 1062), 27
+exposures, 3 s; 9 exposures had no source table and were placed by V1.
+In PR #73, 4060 MAST exposures from 20 programs mapped in 1.8 s.
+
+### Things to know
+
+- The HTML loads plotly.js from its CDN, so opening it needs internet
+  access.
+- Symbols are given in program-number order, so adding a program can change
+  other programs' symbols. Above 72 programs they repeat (with a warning).
+- A survey strip comes out as a chain of fields (1022 shows as 16 markers).
+- Every exposure folder is included, whatever its filter.
+- Ecliptic coordinates are astropy's barycentric true ecliptic, the same
+  frame as `roman-phot`'s `ecl_lat_deg`.
 
 ---
 
@@ -91,12 +374,12 @@ that.
 `roman-phot` finds extended sources one exposure at a time, so detector
 features, persistence and cosmic-ray debris can pass as galaxies.
 `roman-ext-vet` checks every extended detection against the program's
-other exposures, using only the CSVs on disk.
+other exposures, using only the CSVs on disk (no MAST streaming).
 
 ```bash
-roman-ext-vet /data/phot/01062 --list
-roman-ext-vet /data/phot/01062                 # -> 01062/analysis/ext_vet/
-roman-ext-vet /data/phot/01062 --filter F106,F158
+roman-ext-vet /data/phot/01062 --list           # which exposures it would use
+roman-ext-vet /data/phot/01062                  # -> 01062/analysis/ext_vet/
+roman-ext-vet /data/phot/01062 --filter F106,F158   # only these filters
 ```
 
 It needs at least two exposures. Per exposure it reads
@@ -105,9 +388,9 @@ It needs at least two exposures. Per exposure it reads
 
 | Verdict | What it means |
 | --- | --- |
-| `detector` | The same SCA pixel (≤ 0.3 px) has an extended source in ≥ 3 exposures at ≥ 2 sky positions, equally bright (≤ 0.5 mag) in one filter: it follows the detector |
-| `persistence` | A star brighter than mag 19 sat on this pixel (≤ 2 px, +1 px per mag brighter than 17) in one of the previous 3 exposures (≤ 2 h), at a different sky position |
-| `screened` | Nothing real nearby elsewhere, but `roman-phot` put it in the artifact table (within 1") in another exposure: it escaped the screen here |
+| `detector` | The same SCA pixel (≤ 0.3 px) has an extended source in ≥ 3 exposures at ≥ 2 sky positions, equally bright (≤ 0.5 mag) wherever one filter saw it twice: it follows the detector |
+| `persistence` | A star brighter than mag 19 sat on this pixel (≤ 2 px, +1 px per mag brighter than 17, up to 6 px) in one of the previous 3 exposures (≤ 2 h), at a different sky position |
+| `screened` | Nothing real nearby elsewhere, but `roman-phot` put it in the artifact table (bright-star spike/halo piece, or sharper than the PSF; within 1") in another exposure: it escaped the screen here |
 | `transient` | A same-filter exposure covers the position and has nothing within 1", and the source is brighter than the magnitude where same-filter repeats recover ≥ 99 % of sources |
 | `unseen_faint` | As `transient`, but fainter than that limit (a near-threshold miss) |
 | `blend_split` | Nothing within 1" elsewhere, but inside the bounding box of a larger extended detection there: the deblender split this blend in one exposure only (it does so even between identical repeats) |
@@ -118,31 +401,51 @@ It needs at least two exposures. Per exposure it reads
 Coverage comes from a cubic sky→pixel map fitted per exposure and SCA to its
 point sources, so chip gaps, edges and failed SCAs count as not covered. The
 log also says how many hotspots and persistence hits to expect by chance (the
-same search with each pointing group shifted by 20–80 px).
+same search with each pointing group's pixels shifted by 20–80 px).
 
-**Only a dither separates sky from detector.** Repeats at one pointing (in
-any filter) land on the same pixels to ~0.2 px, so what they share ends up
-`same_pixel`.
+### Options
 
-Outputs (`analysis/ext_vet/`):
+| Option | Default | What it means |
+| --- | --- | --- |
+| `--filter` | all | Filters to use |
+| `--match-radius` | 0.3" | Sky match radius (grows to half the semimajor axis for big sources) |
+| `--min-shift` | 3 px | A revisit counts as different pixels beyond this shift |
+| `--edge-margin` | 16 px | Positions this close to an SCA edge count as not covered |
+| `--miss-radius` | 1" | A miss needs nothing detected within this radius |
+| `--recovery` | 0.99 | Transients only brighter than the magnitude where same-filter repeats recover this fraction |
+| `--det-radius` | 0.3 px | Pixel radius of a detector hotspot |
+| `--min-exp`, `--min-sky` | 3, 2 | Exposures and separate sky positions a hotspot must span |
+| `--max-dmag` | 0.5 | Same-filter magnitudes at different sky positions must agree this well |
+| `--persist-radius` | 2 px | Persistence match radius (grows for bright stars) |
+| `--persist-star-mag` | 19 | Only stars brighter than this leave persistence |
+| `--persist-window`, `--persist-max-prev` | 120 min, 3 | How far back, and how many earlier exposures, to look |
+| `--out-dir`, `--name` | `PATH/analysis/ext_vet`, program | Output folder and prefix |
+| `--no-plot` | | Skip the detector PNG |
+
+### Outputs (`analysis/ext_vet/`)
 
 - `{prog}_ext_vet.csv`: one row per extended detection, with its verdict and
   the revisit counts behind it.
-- `_ext_vet_hotspots.csv`
-- `_ext_vet_exposures.csv`: verdict counts, transient magnitude limit, map
-  quality.
-- `_ext_vet_detector.png`: the flagged detections on the 18 SCAs.
+- `{prog}_ext_vet_hotspots.csv`: detector-fixed pixel clusters.
+- `{prog}_ext_vet_exposures.csv`: verdict counts, transient magnitude limit,
+  map quality.
+- `{prog}_ext_vet_detector.png`: the flagged detections on the 18 SCAs.
 
-With a non-default `--out-dir`, pass `--vet PATH` to `roman-zoo-force` and
-`roman-zoo-align`; they look in `analysis/ext_vet/` by default.
+`roman-zoo-force` and `roman-zoo-align` look in `analysis/ext_vet/` by
+default; with a non-default `--out-dir`, pass `--vet PATH` to them.
 
-Options:
+On 1062 F158, 4 exposures over 2 pointings (2026-10-01): 18,301 extended
+detections vetted in 2 s, 80 % `confirmed` on the other pointing. The 6
+`transient`s, checked with `roman-zoo-force`, were all faint halo pieces next
+to bright neighbours, present in the other exposure too
+([workflows/zoo-artifacts.md](../workflows/zoo-artifacts.md)).
 
-- Revisits: `--match-radius` (0.3"), `--min-shift` (3 px), `--edge-margin`
-  (16 px), `--miss-radius` (1"), `--recovery` (0.99).
-- Hotspots: `--det-radius`, `--min-exp`, `--min-sky`, `--max-dmag`.
-- Persistence: `--persist-star-mag`, `--persist-window` (120 min),
-  `--persist-max-prev` (3).
+### Things to know
+
+- **Only a dither separates sky from detector.** Repeats at one pointing (in
+  any filter) land on the same pixels to ~0.2 px, so what they share ends up
+  `same_pixel`. The tool warns when no exposure sees a position on different
+  pixels, and when there are no same-filter repeats (no transient check).
 
 ---
 
@@ -154,129 +457,234 @@ the `roman-ext-vet` CSV:
 
 1. It picks targets: by default the brightest 100 whose detections are all
    `confirmed`, `same_pixel`, `blend_split`, `single` or `unseen_faint`.
+   Detections flagged `edge`, `multi`, `fragment` or `on_spike` by
+   `roman-phot` are ignored. Detections within 0.5" of a brighter target
+   join it (no chaining).
 2. It finds every exposure and SCA that covers each target.
 3. It re-streams **only those SCA files** from MAST.
 4. At each target position, detected or not, it cuts a stamp and measures a
-   forced 0.5" aperture flux. This is a core flux for "is anything there",
-   not a total.
+   forced 0.5" aperture flux with a 1.5–2.5" background annulus. This is a
+   core flux for "is anything there", not a total.
 5. It reports the fraction of the aperture that the pipeline DQ flags as
    `JUMP_DET` (cosmic ray), `PERSISTENCE`, `HOT`, `WARM`, saturated or
    unusable.
+6. Exposures are split into fields by pointing (as `roman-zoo-align` does),
+   and each field gets its own stamp files, zoo pages and difference zoos.
 
 ```bash
 roman-zoo-force /data/phot/01062 --plan                     # targets and the SCA files it would stream
 roman-zoo-force /data/phot/01062 --n-objects 100            # -> 01062/analysis/forced/
 roman-zoo-force /data/phot/01062 --verdicts transient       # look at what ext-vet flagged
-roman-zoo-force /data/phot/01062 --target-filter F062 --filter F062,F158
+roman-zoo-force /data/phot/01062 --target-filter F062 --filter F062,F158   # F062 targets, F062+F158 cutouts
 ```
 
-Outputs (`analysis/forced/`):
+| Option | Default | What it means |
+| --- | --- | --- |
+| `--vet` | `auto` | The `roman-ext-vet` CSV (`auto` = `PROGRAM_DIR/analysis/ext_vet/`) |
+| `--verdicts` | `confirmed,same_pixel,blend_split,single,unseen_faint` | Keep targets whose detections all have one of these verdicts |
+| `--n-objects` | 100 | Brightest N targets |
+| `--exclude-flags` | `edge,multi,fragment,on_spike` | Ignore detections with these `roman-phot` `ext_flag` values |
+| `--target-filter` | all | Pick targets from detections in these filters only |
+| `--filter` | all | Only cut from exposures in these filters |
+| `--plan` | | Print targets and the SCA files that would be streamed, then stop |
+| `--stamp-hw` | 32 px | Stamp half-width |
+| `--aper` | 0.5" | Forced aperture radius |
+| `--annulus IN OUT` | 1.5 2.5" | Background annulus |
+| `--detect-radius` | 0.5" | A catalog entry this close counts as "detected" |
+| `--workers` | 8 | Parallel SCA downloads (threads sharing one MAST login, ~0.2 GB each) |
+| `--server` | | MAST server, as `roman-phot` |
+| `--out-dir` | `PROGRAM_DIR/analysis/forced` | Output folder |
+| `--rows-per-page` | 25 | Targets per zoo page |
+| `--no-plot`, `--no-diff` | | Skip the zoo pages / the difference zoos |
+| `--field-split-deg` | 0.35° | Exposures whose pointings differ by more than this are separate fields |
+| `--diff-tile` | 64 px | Difference-zoo tile size |
+| `--register` | `sca` | Difference zoos: remove the leftover offset per SCA pair, per tile, or not at all (`none`); as `roman-zoo-align` |
 
-- `{prog}_forced.csv`: one row per target × exposure. It holds:
-  - `status`: `ok`, `edge`, `masked` (more than half of the aperture bad),
-    `off` (outside the SCA) or `stream_failed`.
-  - The forced flux, SNR and mag.
-  - `detected`: whether a catalog entry lies within `--detect-radius`.
-  - The DQ fractions.
-- `_forced_targets.csv`
-- `_forced_zoo_pNN.png`: rows are targets, columns are exposures grouped by
-  filter. Each row has one stretch, so a non-detection looks as empty as it
-  is.
-- `{exp_label}_forced_stamps.fits`, one per exposure, in the layout
-  `roman-zoo-align --forced` reads.
+### Outputs (`analysis/forced/`)
 
-**Cost** follows the number of distinct SCA files, not targets. Each file
-takes about 5 s to get a MAST signed URL plus the download, and the work is
-network-bound. `--workers` (default 8) download threads share one MAST login
-and hold one SCA each (~0.2 GB). A file that fails is retried with backoff,
-then marked `stream_failed`. On 2026-09-30, 110 files took 334 s with 8
-threads.
+```
+{prog}_forced.csv                                   one row per target × covering exposure
+{prog}_forced_targets.csv                           one row per target
+fieldNN/{prog}_fieldNN_forced_zoo_pNN.png           rows = targets, columns = exposures by filter
+fieldNN/{exp_label}_forced_stamps.fits              per exposure, in the roman-phot zoo-stamps layout
+fieldNN/diff/{filter}_{later}_minus_{earliest}.png  same-filter difference zoos
+```
+
+- `{prog}_forced.csv` holds `status` (`ok`, `edge`, `masked` = more than
+  half the aperture bad, `off` = outside the SCA, or `stream_failed`), the
+  forced flux, SNR and mag, `detected` (a catalog entry within
+  `--detect-radius`), and the DQ fractions.
+- `{prog}_forced_targets.csv` adds per target: exposures covering it,
+  detected in, and forced SNR ≥ 5 where not detected.
+- In the zoo pages each row has one stretch, so a non-detection looks as
+  empty as it is. Corner marks: `f` forced (not in the catalogs), `J`
+  cosmic-ray jump pixels in the aperture, `P` persistence flag.
+
+### Things to know
+
+- **Cost** follows the number of distinct SCA files, not targets: the
+  brightest targets are spread over the focal plane. Each file takes about
+  5 s to get a MAST signed URL plus the download, and the work is
+  network-bound. A file that fails is retried with backoff, then marked
+  `stream_failed`. On 2026-09-30, 110 files took 334 s with 8 threads; on
+  2026-10-01, 20 targets needed 8 files and took 49 s.
+- **`roman-zoo-align --forced` does not find these stamps** since they moved
+  into `fieldNN/` (2026-10-01): it looks only in `analysis/forced/`. To use
+  it, link them up one level first:
+  `ln -s fieldNN/*_forced_stamps.fits /data/phot/01062/analysis/forced/`
+  (from inside `analysis/forced/`). The forced difference zoos above don't
+  need it.
 
 ---
 
 ## `roman-zoo-align`: the same objects in the same tiles, every exposure
 
-`roman-zoo-align` reads the `zoo_stamps.fits` of every exposure of a
-program (or the forced stamps), picks a reference exposure, and
-cross-matches its brightest sources in every other exposure by RA/Dec. Each
-source gets a fixed grid slot, so tile (r, c) is the same object in every
-PNG: blink them, or make a GIF, to hunt for variability. Same-filter repeats
-also get **difference** zoos (later minus earliest). Each later stamp is
-reprojected onto the earlier stamp's pixels through its WCS, which removes a
-roll change between passes. The small offset left over is then measured by
+`roman-zoo-align` reads the zoo-stamp files of every exposure of a program
+(or the forced stamps), picks a reference exposure, and cross-matches its
+brightest sources in every other exposure by RA/Dec. Each source gets a fixed
+grid slot, so tile (r, c) is the same object in every PNG: blink them, or
+make a GIF, to hunt for variability. Same-filter repeats also get
+**difference** zoos (later minus earliest). Each later stamp is reprojected
+onto the earlier stamp's pixels through its WCS, which removes a roll change
+between passes. The small offset left over is then measured by
 cross-correlation and removed.
 
 ```bash
 # --nexus-dir is the roman-phot output_root (the folder that holds 01062/)
-roman-zoo-align --program 1062 --nexus-dir /data/phot --list
-roman-zoo-align --program 1062 --nexus-dir /data/phot
-roman-zoo-align --program 1062 --nexus-dir /data/phot --forced          # from roman-zoo-force
+roman-zoo-align --program 1062 --nexus-dir /data/phot --list         # exposures and fields
+roman-zoo-align --program 1062 --nexus-dir /data/phot                # aligned + difference zoos
+roman-zoo-align --program 1062 --nexus-dir /data/phot --forced       # from roman-zoo-force (see its caveat)
 roman-zoo-align --program 1062 --nexus-dir /data/phot --drop-artifacts --n-objects 200
 ```
 
 **Always pass `--nexus-dir`.** Its default is a path on one developer's
-machine.
+machine (`/home/mrizzo/roman-mast-tools/s3-nexus`).
+
+**The input stamps are off by default.** `roman-phot` writes
+`{exp_label}_zoo_stamps.fits` (~300 MB per exposure) only with
+`--zoo-stamps-fits`, and only when the zoo and image mosaics are on (no
+`--no-zoo`, no `--no-image-mosaic`). Without them, use `roman-zoo-force`,
+which cuts its own stamps from MAST.
 
 - Exposures are grouped into **fields** by pointing (`--field-split-deg`,
-  0.35°). Each field has its own reference (`--reference`, 1-based by start
-  time) and grid.
+  0.35°, from the V1 pointing in each `metadata.csv`). Each field has its
+  own reference (`--reference`, 1-based by start time, default 1) and grid.
 - If `roman-ext-vet` has run, flagged tiles get a corner letter: **D**
   detector, **P** persistence, **S** screened, **T** transient.
   `--drop-artifacts` leaves all four out of the reference anchors.
   `--vet none` turns the marks off.
 - Inputs: `exposures/*/*_zoo_stamps.fits`, or with `--forced`
   `analysis/forced/*_forced_stamps.fits`, plus each exposure's
-  `metadata.csv` for the pointing. `roman-phot` writes zoo stamps only when
-  image mosaics are on (no `--no-image-mosaic`, no `--no-zoo`).
+  `metadata.csv` for the pointing.
 
 Outputs (`analysis/zoos/` or `analysis/zoos_forced/`):
 
 ```
 fieldNN/png/{exp_label}_aligned_zoo.png
 fieldNN/diff/{filter}_{later}_minus_{earliest}.png       same-filter repeats
-fieldNN/fits/{exp_label}_aligned_zoo.fits                with --save-fits
+fieldNN/fits/{exp_label}_aligned_zoo.fits                with --save-fits (DS9 cube + GRID image)
 ```
 
 | Option | Default | What it means |
 | --- | --- | --- |
+| `--program` | required | APT program, e.g. 1062 |
+| `--nexus-dir` | one developer's path | The `roman-phot` output root |
 | `--n-objects` | 400 | Brightest reference sources to track |
 | `--tile` | 64 | Output tile size, px |
 | `--match-arcsec` | 0.3 | Cross-match radius |
 | `--ncols`, `--aspect` | 16:9 | Grid shape |
-| `--field`, `--only` | all | Which fields / exposures to render |
+| `--reference` | 1 | Reference exposure within each field, by start time |
+| `--field-split-deg` | 0.35 | Pointing gap that starts a new field |
+| `--field`, `--only` | all | Which fields / exposures (1-based) to render |
+| `--list` | | Print exposures with their fields, then stop |
+| `--forced` | | Use `roman-zoo-force` stamps |
+| `--vet` | `auto` | `roman-ext-vet` CSV for the D/P/S/T marks; `none` = off |
+| `--drop-artifacts` | | Keep flagged sources out of the anchors |
+| `--save-fits` | | Also write aligned FITS |
 | `--register sca\|tile\|none` | sca | Difference zoos: remove the residual offset per SCA pair, per tile, or not at all (`--no-register`) |
+
+On 1062 (2026-10-01) the difference zoo between the two passes reprojected
+a +4.57° roll with a residual offset of (−0.02, +0.03) px.
+
+Each tile is scaled to its 99.7th percentile above the border sky. This is
+the older zoo stretch; `roman-phot`'s own zoo PNGs now scale to the
+source's core, so a cosmic ray in the stamp can dim a tile here but not
+there.
 
 ---
 
 ## `roman-phot-batch`: many exposures on SLURM
 
 `roman-phot-batch` runs `roman-phot` over a list of exposures as a SLURM job
-array, in four steps:
+array. `slurm/submit.sh` runs one plan → array → report cycle and is what
+you normally call. See [`slurm/README.md`](../../slurm/README.md) for setup
+(`env.sh`), sizing, continuous mode, reprocessing and monitoring.
 
-- `plan`: find exposures and drop the ones already done.
-- `run`: one array task.
-- `report`: timing statistics.
-- `warm-cache`: build the STPSF cache once.
-
-Everything after `--` in `plan` is passed to `roman-phot`. See
-[`slurm/README.md`](../../slurm/README.md) for setup, sizing and the
-`submit.sh` wrapper.
+| Step | What it does |
+| --- | --- |
+| `plan` | Find exposures (MAST search flags, `--l2-dir`, `--uri-list` or `--s3-prefix`), drop the ones already done or claimed by an unfinished run, write `manifest.jsonl`. Everything after `--` is passed to `roman-phot` |
+| `run` | One array task: exposures `[index × chunk, (index+1) × chunk)` of the manifest |
+| `report` | Gather every `{exp_label}_timing.json` into stage statistics and a run index; marks the run finished (`report.done`) |
+| `warm-cache` | Compute the STPSF aperture-correction grids once, so array tasks never do |
 
 ```bash
 export ROMAN_PHOT_ENV=/shared/roman/env.sh            # see slurm/env.sh.example
 slurm/submit.sh --visit-id '01062*'                   # plan + array + report, one cycle
 slurm/submit.sh --days 2 -- --no-stpsf                # recent data; roman-phot options after --
+slurm/submit.sh --l2-dir $ROMAN_PHOT_OUTPUT_ROOT/01024/l2   # local L2 files, no MAST
+CHUNK=4 THROTTLE=10 slurm/submit.sh --program 1043 --execution-plan 3   # fewer exposures per task, fewer tasks at once
 
 # The steps by hand:
 roman-phot-batch plan --manifest runs/1062/manifest.jsonl --chunk 2 --visit-id '01062*'
 roman-phot-batch run --manifest runs/1062/manifest.jsonl --index 0
-roman-phot-batch report --manifest runs/1062/manifest.jsonl
+roman-phot-batch report --output-root $ROMAN_PHOT_OUTPUT_ROOT/01062 --out-dir runs/1062
 ```
 
-Known issues (2026-10-01):
+### `plan` options (besides the `roman-mast` search flags)
 
-- `plan` always adds `--gaia`.
-- `report` looks for outputs one folder too high, so its tables come out
-  empty.
-- `plan` passes `--snr-threshold 5.0` to `roman-phot` as one argument, which
-  `roman-phot` rejects.
+| Option | Default | What it means |
+| --- | --- | --- |
+| `--manifest` | required | Manifest to write (`.jsonl`) |
+| `--output-root` | from `config.ini` | Where `roman-phot` writes |
+| `--chunk` | 1 (`submit.sh`: 8) | Exposures per array task; aim for 10–60 min tasks |
+| `--days N`, `--start-date DATE` | | Only exposures from the last N days / on or after DATE |
+| `--exposures SPEC` | | Exposure numbers to keep (MAST mode), e.g. `1-4` |
+| `--l2-dir PATH` | | Local L2 `*_cal.asdf` files instead of MAST (see [data-access.md](data-access.md)) |
+| `--uri-list FILE`, `--s3-prefix S3URI` | | A list of S3/local paths, or every `*_cal.asdf` under an anonymous S3 prefix |
+| `--reprocess [BEFORE]` | | Redo exposures already done, in place. Bare: all selected; with a UTC time: only those finished before it (re-use the time to resume) |
+| `--partial-after HOURS` | 24 | MAST mode: wait until every needed SCA has a file on MAST, but run with what there is once the exposure ended this long ago; `never` waits for ever |
+| `--no-enumerate-products` | | MAST mode: don't ask MAST which files it can serve (~1 s per new exposure) |
+| `--runs-root`, `--stale-hours` | manifest's parent, 24 | Where to look for unfinished runs' claims, and when a claim expires |
+| `--limit N` | | Plan at most N exposures (oldest first) |
+| `--gaia`, `--snr-threshold` | | Meant to forward these to `roman-phot`; see the problems below |
+
+An exposure is **done** when its `{exp_label}_timing.json` exists (written
+last, so a killed task leaves the exposure to be planned again). With
+`roman-phot --no-timing`, `{exp_label}_summary.csv` is used instead.
+
+### Outputs
+
+- Per exposure: the usual `roman-phot` folder
+  ([roman-phot.md](roman-phot.md#where-the-outputs-go)) plus
+  `{exp_label}_timing.json` (per-SCA stages with wall time, CPU time and
+  peak memory).
+- Per run (the manifest's folder): `manifest.jsonl`, `status/task_NNNNN.json`
+  per array task, and from `report`: `timing_report.txt`,
+  `timing_stages.csv`, `timing_exposures.csv`, `run_summary.csv` (each
+  exposure's summary and metadata rows), `report.done`.
+
+### Known problems (checked 2026-10-07)
+
+- **`plan` always adds `--gaia`** to the `roman-phot` options, so every task
+  queries Gaia and draws it on the overlays. The `--gaia` flag of `plan`
+  changes nothing; there is no way to turn it off.
+- **`report --manifest` tables come out empty.** It looks for
+  `<output_root>/*/<exp_label>/`, one level above where `roman-phot` writes
+  (`<program>/exposures/<exp_label>/`). It still writes `report.done`, so
+  the run's claims are released. `report --output-root` has the same
+  problem when given the root; give it one program folder instead
+  (`--output-root $ROMAN_PHOT_OUTPUT_ROOT/01062`), which finds that
+  program's timing files.
+- **`plan --snr-threshold X` breaks the plan**: it is passed to `roman-phot`
+  as one argument, `"--snr-threshold X"`, which `roman-phot` rejects. Pass
+  it after `--` instead: `plan ... -- --snr-threshold 5`.

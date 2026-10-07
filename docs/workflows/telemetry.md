@@ -1,7 +1,8 @@
 # Workflow: telemetry trends and the RCS ice monitor
 
 Pull engineering telemetry, plot it, mark commissioning activities on it, and
-run the RCS photodiode trend. Real queries from 2026-10-01. Reference:
+run the RCS photodiode trend. Real queries from 2026-10-01; the ice monitor
+was re-run on 2026-10-07. Reference:
 [telemetry.md](../reference/telemetry.md).
 
 ```bash
@@ -81,38 +82,59 @@ hand.)
 
 ## 5. RCS photodiode stability over the ice monitor
 
+The trend covers programs 1039 and 1063 by default (1063 cycled the LEDs
+every 24 min from 2026-09-24 to 09-27, between 1039 passes 37 and 38).
+
 ```bash
 roman-telem --ice-monitor --ice-cache-dir ~/ice_cache -o ice.csv --plot-output ice.png
 ```
 
-```
-[roman_telem_ice] 94 EDB queries, 0 from cache
-RCS resets after pass(es): 11
-Warm-up pass(es), not used as reference: 1
-Missing passes: 12
+Re-run on 2026-10-07 (cache from an earlier run, so only the newest pass was
+queried; 50 s):
 
+```
+[roman_telem_ice] 59 pass(es), 412 exposure(s) in window          (program 1039)
+[roman_telem_ice] 126 pass(es), 1890 exposure(s) in window        (program 1063)
+[roman_telem_ice] 2 EDB queries, 368 from cache
+RCS resets after program 1039 pass 11
+Warm-up program 1039 pass 1, not used as reference
+Repeated-state exposures left out: 1008
+Missing program 1039 passes 12 and 58–70
 Latest pass vs. reference, per step:
           mnemonic  step   ref_pass  ref_signal    pass_id   signal  change_pct
-WFI_MCE_SRCS_PD1_V band1 0103902013     0.27593 0103903048  0.27546    -0.16763
-WFI_MCE_SRCS_PD1_V band4 0103902013     0.28776 0103903047  0.29249      1.6422
-WFI_MCE_SRCS_PD1_V band5 0103902013     0.28043 0103903047  0.28288     0.87581
-WFI_MCE_SRCS_PD1_V  dark 0103902013     0.11208 0103903048  0.11205   -0.021804
+WFI_MCE_SRCS_PD1_V band1 0103902013     0.27593 0103903073  0.24747     -10.313
+WFI_MCE_SRCS_PD1_V band4 0103902013     0.28776 0103903073  0.29066       1.006
+WFI_MCE_SRCS_PD2_V band1 0103902013     0.24325 0103903073  0.23156     -4.8067
+WFI_MCE_SRCS_PD2_V band4 0103902013     0.24109 0103903073  0.24583      1.9683
 ...
-Saved 646 step rows to ice.csv and 646 exposure rows to ice_exposures.csv
+Saved 2588 step rows to ice.csv and 4604 exposure rows to ice_exposures.csv
 ```
 
-This took 37 s and covered 47 passes (2026-09-12 to 10-01). A second run
-reads the cached passes.
+`ice.png` has one panel per state (the dark and LED bands 1–6), PD1 and
+PD2 overlaid:
 
-`ice.png` has one panel per state:
+- **Up to 2026-10-01:** dark and bands 1–3 (624–1039 nm) flat within
+  ±0.2 %. Band 4 (1270 nm) rose slowly to ≈ +0.5 % by 09-23, stepped up
+  during 1063's cycling and relaxed to ≈ +1.6 %; bands 5 and 6 did the same
+  at about half and a quarter of that size. PD1 and PD2 agree, so the LEDs
+  changed, not the photodiodes.
+- **From 2026-10-06 (1039 passes 71–73, after a gap of passes 58–70):**
+  every state jumps by several per cent, and **PD1 and PD2 now disagree**
+  (dark +0.9 % vs −1.7 %, band 1 −10.3 % vs −4.8 %, band 6 −6.0 % vs
+  +2.5 %). This looks like another RCS reset or a configuration change, but
+  it is not in the list of known resets. Until that is confirmed, split it
+  off as its own segment so the earlier changes stay readable:
 
-- **Dark, bands 1–3 (624–1039 nm):** flat within ±0.2 %.
-- **Band 4 (1270 nm):** a slow rise to ≈ +0.5 % by 09-23, then a step to
-  ≈ +1.9 % and a slow relaxation to +1.65 %.
-- **Band 5 (1481 nm):** the same shape at about half the size; band 6
-  (1670 nm) smaller still.
-- PD1 and PD2 agree.
+```bash
+roman-telem --ice-monitor --ice-cache-dir ~/ice_cache --ice-reset-after 11 57 \
+    --plot-output ice_split.png
+```
+
 - The RCS power cycle after pass 11 starts a new segment with its own
-  reference. The warm-up pass 1 is drawn hollow.
+  reference. The warm-up pass 1 is drawn hollow; 1063 passes are small
+  markers.
+
+On 2026-10-01, before 1063 was added, the same command covered 47 passes of
+1039 in 37 s (94 EDB queries).
 
 For a paper figure use `--plot-output ice.pdf --ice-no-title`.

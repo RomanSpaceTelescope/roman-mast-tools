@@ -1,14 +1,41 @@
 # Finding and streaming data: `roman-mast`, `roman-fits`, `roman-metadata`, `roman-view-sca`
 
 These four tools find Roman WFI exposures on MAST and stream them into
-memory, FITS files, DS9 or a metadata CSV. Every other science tool
-(`roman-phot`, `roman-color`, `roman-zoo-force`) uses the same search and
-streaming code, so the selection flags below work there too.
+memory, FITS files, DS9 or a metadata CSV. No bulk download: each SCA file
+is read straight from MAST's storage while the tool runs. Every other
+science tool (`roman-phot`, `roman-color`, `roman-mosaic`,
+`roman-zoo-force`) uses the same search and streaming code, so the
+selection flags below work there too. `roman-fits` also reads MAST's L3
+visit coadds, and the same tools can read L2 files you already have on
+disk (`--l2-dir`).
 
 Examples use program 1062 (2026-09-29: 6 filters, 2 pointings per pass,
-2 passes, good WCS). All of them were run against production MAST on
+2 passes, good WCS). They were run against production MAST on
 2026-10-01. For a guided walk-through see
 [workflows/look-at-an-exposure.md](../workflows/look-at-an-exposure.md).
+
+Co-adding exposures (`roman-fits --stack`, reprojection, drizzle,
+destriping) and gap-filled mosaics are in
+[stacks-and-mosaics.md](stacks-and-mosaics.md).
+
+---
+
+## Before you start: a MAST token
+
+Every MAST search needs a token, public programs included. The tools read
+`MAST_API_TOKEN` first, then a file `mast_api_token.txt` in the current
+folder.
+
+```bash
+export MAST_API_TOKEN=your_token_here
+```
+
+To get one: sign in at [auth.mast.stsci.edu](https://auth.mast.stsci.edu/token)
+with your STScI account and generate an API token. The same token works for
+the Engineering DB (`roman-telem`, see [telemetry.md](telemetry.md)).
+
+No token is needed for local files (`--l2-dir`, below) or for
+`roman-view-sca` given a local folder or a public `s3://` path.
 
 ---
 
@@ -34,25 +61,56 @@ in the file names). One exposure has up to 18 SCA files:
 
 ### Search flags (shared by all tools)
 
+`roman-mast`, `roman-fits`, `roman-metadata`, `roman-phot`, `roman-mosaic`
+and `roman-color` take these. `roman-view-sca` has its own, shorter set
+([below](#roman-view-sca-one-sca-in-ds9-or-matplotlib)).
+
 | Flag | What it means |
 | --- | --- |
 | `--visit-id ID` | Full 19-digit visit ID, or a wildcard such as `01062010010010*` (pass 1 of 1062). The most reliable way to pin a visit. |
 | `--program N` | APT program |
 | `--execution-plan`, `--pass`, `--segment`, `--observation`, `--visit` | The visit-ID fields one at a time |
-| `--exposure N` | Exposure number inside the visit (server-side) |
-| `--filter F158` | Optical element (alias of `--optical-element`); `--no-dark` drops darks |
+| `--exposure N` | Exposure number inside the visit (MAST filters on it) |
+| `--filter F158` | Optical element (alias of `--optical-element`) |
+| `--no-dark` | Drop darks. Ignored when `--filter` is set. |
+| `--exposure-type TYPE` | e.g. `WFI_IMAGE`, `WFI_DARK` |
 | `--detector 4` | One SCA (`WFI04`, `wfi04` or `4`). Not together with `--visit-id` (see below) |
-| `--days N`, `--start-date DATE` | Only exposures taken in the last N days, or on/after DATE (UTC) |
+| `--days N`, `--start-date DATE` | Only exposures taken in the last N days (fractions allowed), or on/after DATE (UTC, e.g. `2026-09-29` or `2026-09-29T12:00:00`). Not both. |
 | `--data-level 1\|2\|gw\|none` | `uncal`, `cal` (default), guide window, or every kind |
-| `--kinds cal,cat_sca` / `--list-kinds` | Exact product kinds; `--list-kinds` prints the menu |
-| `--sca-only` | Per-SCA files only (drops the `p_visit_coadd` mosaic tiles) |
+| `--kinds cal,cat_sca` / `--kinds all` | Exact product kinds (table below); overrides `--data-level` |
+| `--list-kinds` | Print the kinds table and stop. Only `roman-mast` acts on it (see [Things to know](#things-to-know)). |
+| `--sca-only` | Per-SCA files only (drops the `p_visit_coadd` mosaic tiles); same as `--product-type l2` |
+| `--product-type l2\|p_visit_coadd` | Which row family MAST returns |
+| `--enumerate-products` | Ask MAST for the real file list instead of building file names from `fileSetName`. Slow on wide searches; rarely needed. |
+| `--l2-dir PATH` | Read local L2 `_cal.asdf` files instead of MAST ([below](#local-l2-files---l2-dir)) |
 | `--server URL` | Another MAST host. The default, production `mast.stsci.edu`, holds the commissioning data. |
+| `--quiet`, `--color auto\|always\|never`, `--no-color` | Less progress output; terminal colours |
+
+Product kinds (`roman-mast --list-kinds`):
+
+| Kind | Row family | File | What it is |
+| --- | --- | --- | --- |
+| `uncal` | `l2` | `_uncal.asdf` | L1 uncalibrated ramp |
+| `cal` | `l2` | `_cal.asdf` | L2 calibrated rate image (the default) |
+| `wcs` | `l2` | `_wcs.asdf` | L2 WCS solution |
+| `gw` | `l2` | `_gw.asdf` | Guide-window data |
+| `segm_sca` | `l2` | `_segm.asdf` | L4 segmentation map, per SCA |
+| `cat_sca` | `l2` | `_cat.parquet` | L4 source catalog, per SCA |
+| `coadd` | `p_visit_coadd` | `_coadd.asdf` | L3 visit-coadd skycell tile |
+| `segm` | `p_visit_coadd` | `_segm.asdf` | L4 segmentation map of a coadd tile |
+| `cat` | `p_visit_coadd` | `_cat.parquet` | L4 source catalog of a coadd tile |
+
+Kinds only expand rows of their own family: `cal` never invents a file name
+for a coadd row.
 
 > **MAST quirks (measured 2026-10-01).**
 > - **At most four filters per search.** The tools add `product_type`
 >   themselves, and MAST answers `InvalidQueryError` when a search has more
->   than five criteria. `--program 1062 --pass 1 --observation 5 --detector 4`
->   works; adding `--visit 1` fails.
+>   than five criteria. Every flag MAST filters on counts: the visit-ID
+>   fields, `--visit-id`, `--exposure`, `--filter` / `--no-dark`,
+>   `--detector`, `--exposure-type`, `--days` / `--start-date`.
+>   `--program 1062 --pass 1 --observation 5 --detector 4` works; adding
+>   `--visit 1` fails.
 > - **`--visit-id` with `--detector` is ignored.** MAST then returns every
 >   file of that detector in the archive (3000+ rows). Use `--program`,
 >   `--pass`, `--observation` with `--detector`, or `--visit-id` without it
@@ -64,6 +122,11 @@ in the file names). One exposure has up to 18 SCA files:
 >
 > If a search fails, use `--visit-id` (exact or wildcard) and fewer fields,
 > and try again a little later before suspecting your token.
+
+MAST returns at most 5000 rows per search. When a search hits that cap the
+tools split it by pass, then segment, observation and visit, and join the
+pieces. Each split adds a filter, so a very wide search with several
+filters already set can run into the four-filter limit; narrow it instead.
 
 ### Exposure numbers: two different meanings
 
@@ -77,9 +140,83 @@ in the file names). One exposure has up to 18 SCA files:
 
 ---
 
+## Local L2 files (`--l2-dir`)
+
+`roman-mast`, `roman-fits`, `roman-metadata`, `roman-phot`, `roman-mosaic`,
+`roman-color` and `roman-phot-batch` (`slurm/submit.sh`) take
+`--l2-dir PATH` in place of MAST. Typical use: the L2 files that
+`roman-l1-batch` made from L1 ramps (`<root>/<program>/l2`), or a folder of
+`_cal.asdf` files you downloaded. Nothing is fetched from MAST and no token
+is needed. Outputs land where a MAST run would put them.
+
+| `PATH` is | What it means |
+| --- | --- |
+| a folder | Searched recursively for `*_cal.asdf`; `roman-l1-batch`'s unfinished `.tmp-*` folders are skipped |
+| a text file | One path per line (`roman-l1-batch`'s `cal_files.txt`); relative paths are relative to the list; `#` lines are skipped |
+| a `_cal.asdf` file | Just that file |
+
+Repeat the flag to combine several. The usual search flags then pick among
+the local files:
+
+| Flag | Taken from |
+| --- | --- |
+| `--program` … `--visit`, `--visit-id` (wildcards OK), `--exposure`, `--detector`, `--filter`, `--no-dark` | the file name |
+| `--exposure-type`, `--days`, `--start-date` | the file's metadata |
+
+Files are grouped into exposures as MAST groups them. Start/end time,
+exposure time, V1 pointing, PA_V3 and PI come from one file per exposure
+(only the ASDF tree is read, ~0.1–0.3 s per exposure, 8 at a time).
+
+```bash
+L2=$ROMAN_PHOT_OUTPUT_ROOT/01024/l2
+roman-mast   --l2-dir $L2                                   # list the local exposures
+roman-fits   --l2-dir $L2 --pass 27 --observation 8 --to fits
+roman-metadata --l2-dir $L2 --filter F158 --exposures 1     # header CSV
+roman-phot   --l2-dir $L2 --filter F158 --exposure 1        # photometry
+roman-mosaic --l2-dir $L2 --filter F158                     # one mosaic per dither group
+roman-color  --l2-dir $L2 --program 1024 --gray F158 --exposure 1 --sca 1
+slurm/submit.sh --l2-dir $L2                                # photometry of all, on SLURM
+```
+
+`roman-mast --l2-dir` on six 1043 files (EP 3 pass 1, the test set of
+2026-10-06), trimmed:
+
+```
+  #  Visit ID              Prog  EP  Pass  Seg  Obs  Vis   Exp  Filter   SCAs   RA   Dec       V1 RA      V1 Dec   PA(V3)  ...
+  1  0104303001001001001   1043   3     1    1    1    1     1  F062        2    —     —   293.83563   +45.95659  276.649  ...
+  2  0104303001001001001   1043   3     1    1    1    1     2  F062        2    —     —   293.83566   +45.95660  276.649  ...
+  3  0104303001001003001   1043   3     1    1    3    1     1  F129        1    —     —   293.83563   +45.95658  276.649  ...
+  4  0104303001001008001   1043   3     1    1    8    1     1  F213        1    —     —   293.83563   +45.95658  276.649  ...
+```
+
+On the same files `roman-fits --to fits` gave identical pixels and the same
+166-column metadata CSV as a MAST run, in 2.8 s instead of 28 s (two SCAs).
+
+Things to know:
+
+- `_cal` files only. `--coadd`, `--kinds` and `--data-level` other than 2
+  are refused. `roman-fits` says so in one line for `--coadd`/`--kinds`;
+  the other cases stop with a Python `ValueError` traceback that says the
+  same (`local L2 files (l2_dir) are _cal only`).
+- RA/Dec are left empty ("—"): MAST's exposure RA/Dec is the reference
+  point of whichever SCA comes first, so it changes with the SCA. Pointing
+  offsets between exposures use the V1 axis instead, which every file
+  shares.
+- Sibling files next to a `_cal.asdf` (e.g. `roman-l1-batch`'s
+  `_cat.parquet`) are found when a tool asks for a catalog.
+- A file name seen twice keeps the first, with a warning.
+- Reading ASDF needs `asdf` and `roman_datamodels` in the environment.
+- `roman-view-sca` has no `--l2-dir`; give it the folder and file name
+  instead.
+- Running romancal on L1 ramps: `roman-l1-batch`, see
+  [slurm/README.md](../../slurm/README.md#l1--l2-with-romancal-one-task-per-sca-file).
+
+---
+
 ## `roman-mast`: list what is on MAST
 
-Listing is the default; there is no `--list` flag.
+Listing is the default; there is no `--list` flag (and typing `--list`
+prints the kinds table, see [Things to know](#things-to-know)).
 
 ```bash
 # Pass 1 of program 1062: 24 exposures, 18 SCAs each
@@ -88,12 +225,21 @@ roman-mast --visit-id '01062010010010*'
 # Every F158 exposure of observation 5 (both passes)
 roman-mast --program 1062 --observation 5 --filter F158
 
+# One detector: separate fields, not --visit-id (MAST ignores it with --detector)
+roman-mast --program 1062 --pass 1 --observation 5 --detector WFI04
+
 # Last two days, darks excluded, saved as CSV (one row per exposure)
 roman-mast --days 2 --no-dark --csv recent.csv
+
+# Level 1 (uncal) files of one visit
+roman-mast --visit-id 0106201001001005001 --data-level 1
 
 # Which product kinds exist (cal, uncal, cat_sca, coadd, segm, gw, ...)
 roman-mast --list-kinds
 roman-mast --visit-id 0106201001001005001 --data-level none
+
+# L3 visit coadds: one row per visit + filter (see roman-fits --coadd)
+roman-mast --program 1043 --pass 1 --kinds coadd
 ```
 
 Output of the first command, trimmed:
@@ -113,13 +259,16 @@ Output of the first command, trimmed:
 ```
 
 Took 9 s. Visits 1 and 2 of each observation sit at two pointings about
-0.4° apart; the PI, program title and V1 columns are cut here.
+0.4° apart; the PI, program title and V1 columns are cut here. Rows are
+sorted by start time.
 
-Other options: `--max-rows`, `--show-files` (print the file names too),
-`--no-proposal` (hide PI/title), `--enumerate-products` (ask MAST for the
-real file list instead of building names from `fileSetName`; slow),
-`--pitch-roll` (sun pitch and roll per exposure; needs `roman_opup_tools`,
-which is not installed by default), `--quiet`, `--no-color`.
+| Option | What it means |
+| --- | --- |
+| `--max-rows N` | Rows to print (default 100) |
+| `--csv PATH` | Also write one row per exposure: visit fields, filter, start/end, exposure time, RA/Dec, V1 RA/Dec, PA_V3, number of SCAs, PI, title, file names |
+| `--show-files` | Also print the flat file list |
+| `--no-proposal`, `--pi-width N`, `--title-width N` | Hide the PI and program-title columns, or set their width (22 / 40) |
+| `--pitch-roll` | Sun pitch and roll per exposure (also in `--csv`). Needs `roman_opup_tools`, which is not installed by default. |
 
 `program_title` is `WFI_IMAGING` for every commissioning program, and no MAST
 column carries the CAR number. Map a CAR to its APT program and pass from the
@@ -129,10 +278,14 @@ CAR itself.
 
 ## `roman-fits`: stream SCAs to FITS files or DS9
 
-The search flags find exposures; `--exposures` then picks which to write
-(by file-name number, default all) and `--scas` which detectors.
+Selection is two steps: the search flags find exposures; `--exposures`
+then picks which to write (by file-name number, default all) and `--scas`
+which detectors.
 
 ```bash
+# Check the selection without streaming
+roman-fits --visit-id '0106201001001005*' --exposures 1 --list
+
 # Two SCAs of one exposure as FITS (23 s, 67 MB per SCA)
 roman-fits --visit-id 0106201001001005001 --exposures 1 --scas 1,10 \
     --to fits --out-dir /data/wfi
@@ -147,14 +300,14 @@ roman-fits --visit-id 0106201001001005001 --exposures 1-2 --out-dir /data/wfi
 # MAST L4 catalog drawn as regions and DQ bits as coloured layers
 roman-fits --visit-id 0106201001001005001 --exposures 1 --to ds9 --dq-flags default
 
-# Co-add the two repeats per SCA (same pointing, no reprojection)
-roman-fits --visit-id 0106201001001005001 --exposures 1-2 --stack --out-dir /data/wfi
+# Load another exposure into DS9 frame 2 without clearing frame 1 (blink)
+roman-fits --visit-id 0106201001001005001 --exposures 2 --to ds9 --ds9-frame 2
 
-# Check the selection without streaming
-roman-fits --visit-id '0106201001001005*' --exposures 1 --list
+# Co-add the two repeats per SCA (details: stacks-and-mosaics.md)
+roman-fits --visit-id 0106201001001005001 --exposures 1-2 --stack --out-dir /data/wfi
 ```
 
-What the first command prints at the end:
+What the second command prints at the end:
 
 ```
 [roman_mast]   SCA 01: wrote /data/wfi/v0106201001001005001_exp01/sca_01.fits  (4088x4088, 67 MB)
@@ -167,49 +320,207 @@ What the first command prints at the end:
 ### Output layout
 
 ```
-<out-dir>/v{visit_id}_exp{NN}/              one folder per exposure
+<out-dir>/v{visit_id}_exp{NN}/              one folder per exposure (default <out-dir>: current folder)
     sca_{NN}.fits                            fits mode (.fits.fz with --compress)
-    metadata_{visit_id}_exp{NN}.csv          unless --no-metadata
-    catalog/                                 ds9 mode, unless --no-catalog
+    metadata_{visit_id}_exp{NN}.csv          unless --no-metadata (--metadata-dir moves it)
+    catalog/                                 ds9 mode, unless --no-catalog (--catalog-dir moves it)
         r..._wfi{NN}_..._cat.parquet         one per SCA that has an L4 catalog
         catalog_{visit_id}_exp{NN}.reg       all of them as DS9 regions
-<out-dir>/v{visit_id}_stack{NN}/             with --stack
-<out-dir>/coadd/                             with --coadd (MAST mosaic tiles)
+<out-dir>/coadd/r{program}_p_v{visit14}_{filter}/   with --coadd (below)
 ```
 
-Each FITS file is one image (primary HDU): the `cal` science array in
-**DN/s**, with the Roman gwcs approximated as a SIP header (`--sip-degree`,
-default 4, good to about 0.1 px across an SCA). DQ and error arrays are not
-written; DS9 mode shows DQ as overlays. To get MJy/sr, multiply by
-`meta.photometry.conversion_megajanskys` from the metadata CSV (the
-photometry tools do this themselves). For exact astrometry use the gwcs in
-the ASDF file.
+`--stack` writes `v{visit_id}_stack{NN}/` folders instead (NN = number of
+exposures); without `--out-dir` they go under `roman-phot`'s output root,
+`<root>/<program>/exposures/`. See
+[stacks-and-mosaics.md](stacks-and-mosaics.md).
+
+### What is in each FITS file
+
+- The `cal` science array in **DN/s**, float32. Without `--compress` it is
+  the primary HDU; with `--compress` the primary HDU is empty and the image
+  is extension 1 (RICE, 256 × 256 tiles).
+- The Roman gwcs approximated as a SIP header (`--sip-degree`, default 4;
+  see [SIP WCS notes](#sip-wcs-notes)).
+- Header keywords: `VISITID`, `EXPNUM`, `SCANUM`, `DETECTOR`, `FILTER`,
+  `DATE-BEG`, `DATE-END`, `EXPTIME` (effective exposure time),
+  `PHOTMJSR` (DN/s → MJy/sr) and `PIXAR_SR` (nominal pixel area), plus
+  `RA_V1`, `DEC_V1`, `PA_V3` (telescope pointing from MAST) when known.
+- No DQ or error arrays (DS9 mode shows DQ as overlays; `--stack` output
+  has ERR/DQ extensions). For DQ, errors or exact astrometry use the ASDF
+  file itself, e.g. through the [Python API](#python-api).
+
+To get MJy/sr, multiply by `PHOTMJSR` (the photometry tools do this
+themselves).
 
 ### Options
 
 | Option | What it means |
 | --- | --- |
-| `--to fits\|ds9` | Output (default `fits`) |
-| `--exposures 1`, `1-4`, `1,3`, `all` | Which exposures, by file-name number |
+| `--to fits\|ds9` | Output (default `fits`). `mosaic` and `png` are for `--coadd` only. |
+| `--exposures 1`, `1-4`, `1,3`, `all` | Which exposures, by file-name number. Default: every exposure the search found. A number that isn't there is an error. |
 | `--scas 4`, `1-6`, `1,3,5` | Which SCAs (default all) |
 | `--out-dir DIR` | Root for the per-exposure folders (default: current folder) |
 | `--compress` | RICE-compressed `.fits.fz` |
-| `--workers N` | SCAs streamed at once (default 8) |
-| `--stack`, `--stack-weight ivar\|uniform`, `--no-stack-interpolate` | Co-add the selected exposures SCA by SCA. Needs the same pointing (repeats in one visit). Streams one exposure at a time, so memory does not grow with the number of exposures. Pixels bad in every exposure are interpolated unless `--no-stack-interpolate`. |
-| `--coadd` | Stream the MAST mosaic tiles (`p_visit_coadd`) instead |
-| `--dq-flags SPEC` | DS9: one coloured layer per DQ bit, e.g. `default` or `DO_NOT_USE:red,HOT:magenta`. `--no-dq-overlay` turns the default overlay off. |
-| `--ds9-target NAME`, `--ds9-frame N` | Which DS9; load into frame N without clearing others (build a blink sequence) |
-| `--no-catalog`, `--catalog-*` | DS9 catalog overlay: radius, colours, labels, include flagged sources, folder |
-| `--no-metadata`, `--metadata-dir` | The metadata CSV |
-| `--list`, `--max-rows` | Show the selection and stop |
+| `--sip-degree N` | SIP polynomial degree for the FITS WCS (default 4) |
+| `--workers N` | SCAs streamed at once (default 8; 1 = one after the other) |
+| `--no-metadata`, `--metadata-dir DIR` | Skip the metadata CSV, or write it into DIR (no per-exposure subfolder) |
+| `--list`, `--max-rows N` | Show the selection (N rows, default 50) and stop |
+| `--coadd` and its options | L3 visit coadds ([below](#l3-visit-coadds---coadd)) |
+| `--stack` and `--stack-*`, `--group-by`, `--groups`, `--dither-*` | Co-add exposures; see [stacks-and-mosaics.md](stacks-and-mosaics.md) |
+
+DS9 mode (`--to ds9`):
+
+| Option | What it means |
+| --- | --- |
+| `--ds9-target NAME` | XPA name of the DS9 to use (default: the first one found) |
+| `--ds9-frame N` | Load into frame N, leaving other frames alone; run once per frame to build a blink sequence. Default: delete all frames and make a new one. |
+| `--no-dq-overlay` | No DQ overlay (by default every pixel with any DQ bit set is drawn in red) |
+| `--dq-flags SPEC` | One coloured layer per DQ bit instead. `default` = DO_NOT_USE red, SATURATED orange, JUMP_DET green, GW_AFFECTED_DATA cyan, HOT magenta. Or a list: `DO_NOT_USE,SATURATED` (default colours), `DO_NOT_USE:red,HOT:magenta`. Names are those of `roman_datamodels` (`--help` lists all 28); a wrong name stops the run before anything is streamed. |
+| `--no-catalog` | Don't fetch the MAST L4 per-SCA catalog. **Crashes as of 2026-10-07**, see [Things to know](#things-to-know). |
+| `--catalog-radius ARCSEC` | Region radius (default 0.4") |
+| `--catalog-color`, `--catalog-extended-color` | Colours for point-like (`is_extended` false, default green) and extended sources (default yellow; `same` = one colour) |
+| `--catalog-label none\|id\|mag\|full` | Region text: nothing, `SCA{NN}.{label}`, Kron AB mag, or both with error (default `full`) |
+| `--catalog-show-labels` | Always show the text (default: only when a region is selected) |
+| `--catalog-include-flagged` | Keep sources with non-zero `warning_flags` (dropped by default) |
+| `--catalog-dir DIR` | Where the parquet files and `.reg` go (default `<exposure folder>/catalog/`) |
+
+Not every SCA has an L4 catalog on MAST; the missing ones are skipped
+(`L4 catalogs: N/18 SCAs have a cat_sca on MAST`).
+
+### Checking stack groups before streaming
+
+`--list` together with `--stack` prints how the selected exposures would
+be grouped and whether each group is stacked SCA by SCA or reprojected,
+with each member's pointing offset from the first:
+
+```bash
+# One group per dither pattern (same program + filter, boresight within 600")
+roman-fits --program 1084 --filter F158 --stack --group-by dither --list
+
+# The same, written to JSON for roman-group-batch (SLURM)
+roman-fits --program 1084 --filter F158 --stack --group-by dither --list \
+    --groups-json groups.json
+```
+
+| Option | What it means |
+| --- | --- |
+| `--group-by FIELDS` | Split into groups by `program`, `execution_plan`, `pass`, `segment`, `observation`, `visit`, `visit_id`, `exposure`, `filter`, `detector`, and/or `dither` (comma-separated, e.g. `observation,dither`) |
+| `--groups SPEC` | Which groups to use, by the number in the preview (`1`, `1,3`, `2-5`) |
+| `--groups-json PATH` | Write the groups and their members as JSON; only with `--stack --list` |
+| `--dither-radius ARCSEC`, `--dither-max-roll DEG` | What counts as the same dither group (defaults 600" and 1°) |
+
+What the stacks do: [stacks-and-mosaics.md](stacks-and-mosaics.md).
+
+### L3 visit coadds (`--coadd`)
+
+MAST serves each L3 visit coadd (one visit, one filter) as ~100 skycell
+tiles: 5000 × 5000 px at 0.055"/px, in MJy/sr, ~33 MB each. Tiles of one
+projection cell share a pixel grid and overlap by 200 px, so `roman-fits`
+joins them exactly by whole-pixel shifts, with no resampling. Tiles from a
+neighbouring projection cell are reprojected onto the first one.
+
+```bash
+# One row per visit + filter ('#' is what --groups takes)
+roman-fits --program 1043 --pass 1 --coadd --list
+
+# Show the tiles a selection would use, with skycell names and centres
+roman-fits --program 1043 --pass 1 --coadd --groups 1 --near 294.32 46.40 --radius 3 --list
+
+# Whole visit coadd: stitched FITS + quick-look PNG (auto bin: 8x for a full visit)
+roman-fits --program 1043 --pass 1 --coadd --groups 1 --to mosaic --out-dir /tmp/l3
+
+# Full resolution around a position; PNG only
+roman-fits --program 1043 --pass 1 --coadd --groups 1 --near 294.32 46.40 --radius 3 \
+    --bin 1 --to png --out-dir /tmp/l3
+
+# The tiles themselves, one FITS each, as on MAST
+roman-fits --program 1043 --pass 1 --coadd --groups 1 --skycells '292p46x59y6*' --to fits
+```
+
+The `--list` table (program 1043, 2026-10-01; production MAST lists 3867
+L3 tiles in 39 visit coadds for 1043):
+
+```
+  #  Visit ID              Prog  EP  Pass  Seg  Obs  Vis  Filter   Tiles          RA         Dec   ExpTime  Start (UTC)
+  1  0104301001001001001   1043   1     1    1    1    1  F062        99   294.31824   +46.39535     207.7  2026-09-20T09:52:48
+```
+
+| Option | What it means |
+| --- | --- |
+| `--groups SPEC` | Visit coadds by `#` from `--list` (`1`, `1,3`, `2-5`); default all |
+| `--skycells LIST` | Skycell names or patterns (`292p46x55y68`, `292p46x5*`) |
+| `--near RA DEC`, `--radius ARCMIN` | Tiles covering a position (degrees); radius 0 (default) = just the tile(s) containing it |
+| `--to mosaic` | Stitched FITS + quick-look PNG per visit coadd |
+| `--to png` | The PNG only |
+| `--to ds9` | The stitched image in DS9 (one visit coadd per run: the first selected) |
+| `--to fits` | One FITS per tile, as on MAST |
+| `--bin N\|auto` | Block-average factor for the stitched image (1 = native 0.055"/px). `auto` (default) keeps it under 8192 px: 8× (0.44"/px) for a whole visit. |
+| `--max-tiles N` | Refuse to stream more tiles than this in one run (default 200) |
+| `--compress` | RICE-compress the FITS output |
+
+Output in `<out-dir>/coadd/r{program}_p_v{visit14}_{filter}/`
+(`visit14` = the visit ID without the program):
+
+- `r..._{skycell}_{filter}_coadd.fits` (`--to fits`): the tile's pixels,
+  its exact TAN WCS, `BUNIT`, `SKYCELL`, `FILTER`, `DATE-BEG`/`DATE-END`,
+  `MAXEXPT`, `NINPUTS`.
+- `r..._p_v..._{filter}_bin{N}.fits` (`--to mosaic`): the stitched image
+  with exact TAN WCS, `BUNIT`, `FILTER`, `NTILES`, `BINNING`, `NINPUTS`,
+  `DATE-BEG`/`DATE-END`, `MAXEXPT`.
+- `..._bin{N}.png` (`--to mosaic` or `png`): north up, east left, asinh
+  from sky − 1σ to the 99.5th percentile (at most sky + 50σ), with title
+  and colorbar, at most 8192 px on a side.
+
+Results on 1043 (2026-10-01/02):
+
+- Whole visit, F062 (EP 1, obs 1): 99 tiles → 7497 × 7191 px at bin 8, all
+  18 SCAs in place, no seams; 72 L2 inputs; peak memory 1.7 GB.
+- Whole visit, F158 (EP 3, obs 4): 100 tiles in 5 min 14 s; peak 1.8 GB.
+- 3' around a position at `--bin 1`: 10 tiles → 16106 × 10255 px (661 MB
+  FITS), 45 s download, peak 2.8 GB.
+- The visit crosses two projection cells (46 of 99 tiles). Where they
+  overlap, star positions agree to 0.03 px.
+- Per-tile FITS have the same pixels as the MAST file; the header WCS
+  matches the tile's gwcs to better than 1e-6 mas.
+
+Things to know:
+
+- A stitched view is limited to ~2.5 GB of memory. Past that,
+  `roman-fits` stops before downloading and says which `--bin` to use.
+  Coadd tiles stream at most 4 at a time.
+- Coadd tiles have no DQ array, so `--dq-flags` and the DQ overlay don't
+  apply. Stitched outputs carry the science array only (no err, weight or
+  context).
+- Overlapping tile margins hold the same values; across projection cells
+  the stitched image is the mean of the two.
+- `--near` is a box test that assumes tiles are close to north-up, so it
+  can include a neighbouring tile that just misses the point.
+- `--to ds9` for coadds has not been tried with a real DS9.
+- Pick coadds with `--program`/`--pass`/`--observation` rather than
+  `--visit-id`. MAST ignores `visit_id` for coadd rows, so the tool splits
+  a visit ID into all six fields, which is more than the four filters MAST
+  accepts (not tried since the limit appeared).
+
+### SIP WCS notes
+
+Roman ships a gwcs object per SCA. DS9 and classic astropy read FITS
+headers only, so `roman-fits` fits a SIP polynomial to the gwcs
+(`--sip-degree`, default 4). Degree 4 is good to about 0.1 px across an SCA:
+plenty for DS9 mosaics and aperture photometry. For exact astrometry use
+the gwcs in the ASDF file (`dm.meta.wcs`, see the
+[Python API](#python-api)). L3 coadd tiles don't need this: their grid is an
+exact TAN projection.
 
 ---
 
 ## `roman-metadata`: every header keyword in one CSV
 
 Streams the same exposures as `roman-fits`, flattens each SCA's `meta` tree
-into dot-separated columns and writes one row per (exposure, SCA). It runs
-by itself: add `--list` only to preview.
+into dot-separated columns and writes one row per (exposure, SCA). It
+prints the selection first, then exports; add `--list` to stop after the
+selection. (`--no-list` exists but changes nothing: exporting is already
+the default.) `roman-fits` writes the same CSV next to its FITS files
+unless `--no-metadata`.
 
 ```bash
 # Preview, then export exposure 1 of the visit, all SCAs
@@ -220,14 +531,23 @@ roman-metadata --visit-id 0106201001001005001 --exposures 1 -o meta_1062_f158.cs
 roman-metadata --visit-id 0106201001001005001 --data-level 1 --exposures 1-2 --scas 1-6
 ```
 
-Without `--exposures` every exposure the search finds is exported. Columns:
-`visit_id`, `exposure`, `sca`; data statistics (`data_shape`, `data_min`,
-`data_max`, `data_mean`, `data_valid_pixels`, `data_nan_pixels`); and every
-scalar under `meta.*`, e.g. `meta.exposure.start_time`,
-`meta.pointing.target_ra`, `meta.rcs.led`,
-`meta.photometry.conversion_megajanskys`; 166 columns for a 1062 `cal`
-file. Rows are sorted by visit, start time, exposure and SCA. `--workers`
-(default 8) sets the parallel SCA reads. Four SCAs took 29 s.
+| Option | What it means |
+| --- | --- |
+| `--exposures SPEC` | Which exposures, by file-name number (`1`, `1-3`, `1,3`, `all`; default all) |
+| `--scas SPEC` | Which SCAs (default all) |
+| `-o PATH`, `--output PATH` | CSV path. Default `metadata_{visit_id}_exp{NN}.csv` for one exposure, `..._exp{NN}-{MM}.csv` for a range in one visit, `..._plus{K}more.csv` across visits, in the current folder. |
+| `--list`, `--max-rows N` | Show the selection (N rows, default 50) and stop |
+| `--workers N` | SCAs read at once (default 8) |
+
+Columns: `visit_id`, `exposure`, `sca`; the most-used `meta` fields next
+(target RA/Dec, exposure type and times, MA table, statistics, RCS state,
+the visit-ID fields, `meta.visit.nexposures`); data statistics
+(`data_shape`, `data_dtype`, `data_min`, `data_max`, `data_mean`,
+`data_nan_pixels`, `data_valid_pixels`); then every other scalar under
+`meta.*` in alphabetical order, e.g. `meta.photometry.conversion_megajanskys`.
+That is 166 columns for a 1062 `cal` file; four SCAs took 29 s. Rows are
+sorted by visit, start time, exposure and SCA. If fewer exposures come out
+than `meta.visit.nexposures` says, a warning is printed.
 
 Read it with `pd.read_csv(path, dtype={'visit_id': str})`, otherwise pandas
 turns the visit ID into a number and drops its leading zero.
@@ -237,7 +557,9 @@ turns the visit ID into a number and drops its leading zero.
 ## `roman-view-sca`: one SCA in DS9 or matplotlib
 
 An interactive viewer for one SCA, with the H4RG channel grid, DQ overlay
-and an optional quick background fit and aperture photometry.
+and an optional quick aperture photometry. It reads from MAST, a local
+folder or a public `s3://` path (anonymous, e.g. the pre-launch tutorial
+data).
 
 ```bash
 # MAST mode: SCA 10 of exposure 1, F158 observation 5, pass 1, visit 1
@@ -248,32 +570,66 @@ roman-view-sca --program 1062 --pass 1 --observation 5 --visit 1 \
 roman-view-sca --program 1062 --pass 1 --observation 5 --visit 1 \
     --exposure 1 --sca 10 --display mpl --channels --grid
 
-# Quick photometry table (DAOStarFinder + polynomial sky); keep the
-# streamed arrays so the next run is instant
+# Quick photometry table; keep the streamed arrays so the next run is instant
 roman-view-sca --program 1062 --pass 1 --observation 5 --visit 1 \
     --exposure 1 --sca 10 --display mpl --phot --phot-out sca10_phot.csv \
     --cache-dir ./cache
 
-# A local ASDF file (directory + file name)
+# A local ASDF file (folder + file name)
 roman-view-sca --display mpl ./data r0106201001001005001_0001_wfi10_f158_cal.asdf
+
+# Simulated tutorial data on public S3 (no token)
+roman-view-sca --display mpl \
+    s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \
+    r0003201001001001004_0001_wfi11_f106_cal.asdf
 ```
 
-- There is no `--visit-id` here; pin the visit with the separate fields.
+MAST mode starts as soon as any of `--program`, `--pass`,
+`--execution-plan`, `--segment`, `--observation`, `--visit`, `--detector`
+or `--filter` is given; otherwise give a folder (or `s3://` prefix) and a
+file name.
+
+| Option | What it means |
+| --- | --- |
+| `--program`, `--execution-plan`, `--pass`, `--segment`, `--observation`, `--visit` | MAST search fields (no `--visit-id` here; at most four, see the MAST quirks) |
+| `--filter`, `--detector` | More MAST filters (count towards the four) |
+| `--exposure N` | Exposure by file-name number (default 1). If several visits match, the first is used, with a warning: pin the visit. |
+| `--sca N` | Which SCA (required in MAST mode) |
+| `--data-level 1\|2` | `uncal` or `cal` (default 2) |
+| `--list` | Print the matching exposures and stop |
+| `--display ds9\|mpl` | DS9 (default; must be running) or a matplotlib window |
+| `--channels`, `--grid` | Draw the 32 readout-channel dividers, the 8 × 8 section grid |
+| `--no-dq` | No bad-pixel overlay |
+| `--scale zscale`, `--cmap viridis`, `--sip-degree 4`, `--ds9 TARGET` | DS9 only: scale, colour map, SIP degree, which DS9 |
+| `--cache-dir PATH` | Save the streamed data, DQ, error and WCS as `PATH/<file name without .asdf>.npz`; later runs read it instead of streaming |
+| `--phot`, `--phot-out PATH` | Quick aperture photometry, sources drawn on the image; table to CSV |
+| `--bkg`, `--bkg-scale N` | Background model + residuals figure (stretch ±N × rms, default 5). Alone it crashes; works with `--phot`. See below. |
+
+`--phot` options:
+
+| Flag | Default | What it means |
+| --- | --- | --- |
+| `--fwhm N` | 1.5 | Source FWHM, pixels |
+| `--det-sigma N` | 10 | DAOStarFinder threshold, × background rms |
+| `--aper N` | 2.5 | Aperture radius, × FWHM |
+| `--annulus-inner N`, `--annulus-outer N` | 6, 8 | Sky annulus radii, × FWHM |
+| `--snr-threshold N` | 5 | Keep sources above this SNR |
+
+These are **not** the `roman-phot` defaults; use `roman-phot` for science
+photometry ([roman-phot.md](roman-phot.md)).
+
+Things to know:
+
 - `--display mpl` opens a window (`plt.show()`); there is no option to save
-  a PNG, so on a headless machine use `roman-fits` or `roman-color --gray`.
-- `--cache-dir` stores the streamed `data`/`dq`/WCS as `.npz` and reads them
-  back on the next run.
-- DS9-only options: `--scale`, `--cmap`, `--sip-degree`, `--ds9 TARGET`.
-- `--bkg` is meant to subtract a smooth background and show the model and
-  residuals (`--bkg-scale` sets the stretch). As of 2026-10-01 it crashes:
+  a PNG, and on a machine without a display nothing appears. For a picture
+  on a headless machine use `roman-color --gray`
+  ([roman-color.md](roman-color.md)) or `roman-fits`.
+- The background behind `--phot` (and the `--bkg` figure) is a smooth mesh
+  (64-px cells, `photutils.Background2D`), not a polynomial, although the
+  `--help` text still says "polynomial". `--bkg-poly-degree` has no effect.
+- `--bkg` without `--phot` crashes (as of 2026-10-07):
   `TypeError: fit_background() got an unexpected keyword argument
-  'poly_degree'`. The background code moved to a `Background2D` mesh in
-  `photometry.py`, so `--bkg-poly-degree` no longer applies. `--phot`
-  works.
-- `--phot` options and defaults: `--fwhm 1.5` px, `--det-sigma 10`,
-  `--aper 2.5` × FWHM, `--annulus-inner 6` / `--annulus-outer 8` × FWHM,
-  `--snr-threshold 5`. These are **not** the `roman-phot` defaults; use
-  `roman-phot` for science photometry.
+  'poly_degree'`. Add `--phot` to get the figure.
 
 ---
 
@@ -282,7 +638,7 @@ roman-view-sca --display mpl ./data r0106201001001005001_0001_wfi10_f158_cal.asd
 ```python
 import os
 from roman_mast import list_data, print_summary
-from roman_fits import stream_materialized, to_fits_files
+from roman_fits import stream_materialized, to_fits_files, to_ds9, download_catalogs
 
 res = list_data(visit_id='0106201001001005001', sca_only=True)
 print_summary(res)                         # the table roman-mast prints
@@ -296,32 +652,73 @@ dms = stream_materialized(exp, res.missions, scas=[1, 10])
 data = dms[10].data                        # 4088 x 4088 float32, DN/s
 mjysr = data * dms[10].meta.photometry.conversion_megajanskys
 ra, dec = dms[10].meta.wcs(2044, 2044)     # gwcs: pixel -> sky (deg)
+dq = dms[10].dq                            # DQ bits (not in the FITS files)
 
 # Write them as FITS: wfi/sca_01.fits, wfi/sca_10.fits (straight into
 # out_dir; the CLI adds the v{visit}_exp{NN}/ folder)
 os.makedirs('wfi', exist_ok=True)
 to_fits_files(dms, exp, out_dir='wfi')
 
+# DS9 (must be running), with the MAST L4 catalogs as regions
+cats = download_catalogs(exp, res.missions, scas=[1, 10])   # {sca: parquet path or None}
+to_ds9(dms, exp, catalog_paths=cats)
+
 # One-liners (stream + write / stream + DS9)
-res.to_fits(exp, out_dir='wfi', scas=[1])
-res.to_ds9(exp)                            # DS9 must be running
+res.to_fits(exp, out_dir='wfi', scas=[1])  # default out_dir: wfi_fits_{visit}_exp{NN}/
+res.to_ds9(exp)                            # with_catalog=True by default
 ```
 
 `res.stream(key)` returns lazily-opened `AsdfFile`s instead. Their arrays are
 read through MAST pre-signed URLs that expire after about 60 s, so read what
 you need right away or use `stream_materialized`.
 
+Metadata as rows or a CSV:
+
+```python
+from roman_metadata import export_csv, extract_rows, write_metadata_csv
+
+export_csv(res, [1, 2], scas=None, output='meta.csv')   # row numbers of the list
+rows = extract_rows(dms, exp)              # from data already streamed: list of dicts
+write_metadata_csv(dms, exp, output='meta_exp1.csv')
+```
+
 ### Search arguments
 
 `list_data` takes the CLI flags as keyword arguments: `program`,
 `execution_plan`, `pass_` (Python keyword), `segment`, `observation`,
-`visit`, `visit_id`, `exposure`, `detector`, `optical_element`,
-`exposure_type` (`WFI_IMAGE`, `WFI_DARK`, …), `product_type` (`l2` or
-`p_visit_coadd`), `sca_only`, `data_level` (1, 2, `'gw'`, `None`), `kinds`
-(list or `'all'`), `days`, `start_date`, `token`, `server`.
+`visit`, `visit_id`, `exposure`, `detector`, `optical_element` (`'!= DARK'`
+is what `--no-dark` sends), `exposure_type` (`WFI_IMAGE`, `WFI_DARK`, …),
+`product_type` (`l2` or `p_visit_coadd`), `sca_only`, `data_level` (1, 2,
+`'gw'`, `None`), `kinds` (list or `'all'`), `days`, `start_date`,
+`enumerate_products`, `l2_dir` (local files), `token`, `server`.
+`res.exposures` lists the exposures; `res.coadd_groups` the L3 visit
+coadds of a `kinds=['coadd']` search.
 
-### Authentication
+`roman_mast.connect()` (called by `list_data`) reads the token as described
+[above](#before-you-start-a-mast-token).
 
-`roman_mast.connect()` reads `MAST_API_TOKEN`, then a file
-`mast_api_token.txt` in the current folder. Every MAST search needs a
-token, including for public programs.
+---
+
+## Things to know
+
+- **Streaming retries.** A transient error while streaming an SCA is
+  retried 3 times (after 2, 4 and 8 s). A file MAST doesn't have (404) is
+  skipped at once. Either way the run goes on without that SCA and says so.
+- **`--list-kinds` only works in `roman-mast`.** `roman-fits`,
+  `roman-metadata` and the other tools accept it but ignore it, so
+  `roman-fits --list-kinds` runs the search, and without `--list` it
+  streams. Use `roman-mast --list-kinds`.
+- **`roman-mast --list` prints the kinds table** (as of 2026-10-07): there is
+  no `--list` in `roman-mast`, and Python's option-name shortening reads it
+  as `--list-kinds`. Leave it out; listing is the default.
+- **`roman-fits --to ds9 --no-catalog` crashes** (as of 2026-10-07) after
+  streaming, with `AttributeError: 'NoneType' object has no attribute
+  'values'`. Leave `--no-catalog` out; SCAs without a catalog are skipped
+  anyway.
+- **`--to mosaic` / `--to png` are for `--coadd` only.** For a PNG of
+  per-SCA data use `roman-color --gray`; for a gap-filled mosaic,
+  `roman-mosaic` ([stacks-and-mosaics.md](stacks-and-mosaics.md)).
+- **Writing to S3 mounts.** FITS files are written in one sequential write,
+  so output folders on Mountpoint-S3 mounts (RES `/science-*`) work. An
+  existing file can only be replaced if the bucket was mounted with
+  delete/overwrite allowed.
