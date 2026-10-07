@@ -203,12 +203,15 @@ def _claimed_labels(runs_root, this_manifest, stale_hours):
         if stale_hours and now - os.path.getmtime(m) > stale_hours * 3600:
             continue
         try:
-            _, items = read_manifest(m)
+            with open(m) as f:
+                recs = [json.loads(line) for line in f if line.strip()]
         except (OSError, ValueError):
             continue
-        # Skip manifests from other tools (roman-group-batch's items are
-        # groups, not exposures, so they have no 'exp_label').
-        claimed.update(it['exp_label'] for it in items if 'exp_label' in it)
+        # Skip manifests from other tools: roman-group-batch items have no
+        # 'exp_label'; roman-l1-batch items are per-SCA ('type': 'sca_file')
+        # and share labels with phot exposures, so key on type instead.
+        claimed.update(it['exp_label'] for it in recs
+                       if it.get('type') == 'exposure' and 'exp_label' in it)
     return claimed
 
 
