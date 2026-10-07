@@ -2,21 +2,28 @@
 """
 roman_telem_ice.py
 ------------------
-Trend the RCS photodiodes (PD1/PD2) across the ice-monitor program
-(APT 1039 by default).
+Trend the RCS photodiodes (PD1/PD2) across the ice-monitor programs
+(APT 1039, plus 1063 which augments it; DEFAULT_PROGRAMS).
 
-Program structure this module assumes (checked against live MAST, 2026-09):
-each *pass* of the program is one ice-monitor epoch (~15 min), made of a
-fixed sequence of observations, one per RCS illumination step, one exposure
-each.  The PD level differs a lot between steps (e.g. ~0.11 V vs ~0.40 V), so
+Program structure this module assumes (checked against live MAST, 2026-09/10):
+each *pass* of a program is one ice-monitor epoch, made of a fixed sequence
+of observations, one per RCS illumination step.  1039: dark + LED bands 1-6,
+one exposure each (~15 min, every few hours to days).  1063 (2026-09-24 to
+09-27, between 1039 passes 37 and 38): the same seven, then 4 more darks and
+4 more band-3 exposures, one pass every 24 min.  Only the first observation
+of each illumination state in a pass is trended (later ones are flagged
+`repeat`; they agree to < 0.005 %), so both programs measure the same thing.
+The PD level differs a lot between steps (e.g. ~0.11 V vs ~0.40 V), so
 trending is done per step: each step is compared with the same step in a
-reference pass.
+reference pass.  Passes from all programs are merged into one series in
+time order.
 
 Instead of pulling PD telemetry continuously over weeks and shading the
 program windows (`roman-telem rcs_pd --program-spans --program-filter 1039`),
 this module:
 
-  1. asks MAST for every exposure in the program and groups them into passes,
+  1. asks MAST for every exposure in each program and groups them into
+     passes (first 10 visit_id digits, unique across programs and plans),
   2. queries the EDB *only* inside each pass window (plus a small pad),
      optionally caching each pass on disk,
   3. keeps the PD samples that fall inside an exposure, and
@@ -38,6 +45,7 @@ Invoked from the `roman-telem --ice-monitor` CLI flag, or from Python:
 from __future__ import annotations
 
 import os
+import textwrap
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import List, Optional, Sequence, Tuple
@@ -46,7 +54,8 @@ import numpy as np
 import pandas as pd
 
 
-DEFAULT_PROGRAM = 1039
+DEFAULT_PROGRAM = 1039            # the ice monitor; bare pass numbers refer to it
+DEFAULT_PROGRAMS = (1039, 1063)   # 1063: dense 24-min passes, 2026-09-24 to 09-27
 DEFAULT_PD_MNEMONICS = ("WFI_MCE_SRCS_PD1_V", "WFI_MCE_SRCS_PD2_V")
 PD_LABELS = {
     "WFI_MCE_SRCS_PD1_V": "PD1",
@@ -84,6 +93,7 @@ class IceExposure:
     end: pd.Timestamp
     led: Optional[int] = None      # RCS LED band from MAST (None for darks)
     exposure_type: Optional[str] = None
+    repeat: bool = False           # state already observed earlier in the pass
 
 
 @dataclass
@@ -212,6 +222,7 @@ def query_ice_passes(
     out = sorted(passes.values(), key=lambda p: p.start)
     for p in out:
         p.exposures.sort(key=lambda e: e.start)
+        _flag_repeats(p)
 
     if verbose:
         n_exp = sum(len(p.exposures) for p in out)
@@ -220,6 +231,21 @@ def query_ice_passes(
             print(f"  first {out[0].pass_id} @ {out[0].start}, "
                   f"last {out[-1].pass_id} @ {out[-1].start}")
     return out
+
+
+def _flag_repeats(p: IcePass) -> None:
+    """Mark exposures of a state already observed in an earlier observation of
+    the pass (1063's trailing darks and band-3 exposures).  Exposures of the
+    state's first observation all stay unflagged."""
+    first_obs: dict = {}
+    for e in p.exposures:
+        first_obs.setdefault(e.step, e.observation)
+        e.repeat = e.observation != first_obs[e.step]
+
+
+def program_of(pass_id: str) -> int:
+    """'0106302005' -> 1063 (the PPPPP field of the visit_id)."""
+    return int(str(pass_id)[:5])
 
 
 # ---------------------------------------------------------------------------
@@ -343,8 +369,10 @@ def summarize_exposures(samples: pd.DataFrame,
                 if vals.size == 0:
                     continue
                 rows.append({
+                    "program": program_of(p.pass_id),
                     "pass_id": p.pass_id,
                     "step": e.step,
+                    "repeat": e.repeat,
                     "observation": e.observation,
                     "led": e.led,
                     "exposure_type": e.exposure_type,
@@ -363,9 +391,10 @@ def summarize_exposures(samples: pd.DataFrame,
 # RCS resets / segments
 # ---------------------------------------------------------------------------
 
-# Known RCS power cycles, keyed by the last pass *before* the reset.  Each reset
-# starts a new segment that is re-referenced to its own first pass, so the
-# reset offset isn't read as drift.  Override with --ice-reset-after.
+# Known RCS power cycles, keyed by the last pass *before* the reset (full pass
+# id; the reset falls after that pass in time, whichever program comes next).
+# Each reset starts a new segment that is re-referenced to its own first pass,
+# so the reset offset isn't read as drift.  Override with --ice-reset-after.
 KNOWN_RCS_RESETS = {
     "0103902011": "RCS power cycle between passes 11 and 13 (2026-09-13/14)",
 }
@@ -383,27 +412,74 @@ def pass_number(pass_id: str) -> int:
     return int(str(pass_id)[7:10])
 
 
-def _normalize_pass_ids(pass_ids: Sequence[str], known: Sequence[str]) -> List[str]:
-    """Accept full 10-digit pass ids or bare pass numbers ('11')."""
+def _normalize_pass_ids(pass_ids: Sequence[str], known: Sequence[str],
+                        program: int = DEFAULT_PROGRAM) -> List[str]:
+    """Accept full 10-digit pass ids or bare pass numbers ('11').  A bare
+    number refers to `program` (the first --ice-program); other programs'
+    passes need the full id (1063 reuses pass numbers across plans)."""
     out = []
     for p in pass_ids:
         p = str(p).strip()
         if len(p) == 10:
             out.append(p)
             continue
-        hits = [k for k in known if pass_number(k) == int(p)]
+        hits = [k for k in known
+                if program_of(k) == program and pass_number(k) == int(p)]
         if not hits:
-            raise ValueError(f"pass {p!r} not found in the results")
+            raise ValueError(f"pass {p!r} of program {program} not found in the "
+                             f"results (use the full 10-digit pass id for "
+                             f"other programs)")
+        if len(hits) > 1:
+            raise ValueError(f"pass {p!r} is ambiguous ({', '.join(hits)}); "
+                             f"use the full 10-digit pass id")
         out.extend(hits)
     return out
 
 
-def missing_passes(pass_ids: Sequence[str]) -> List[int]:
-    """Pass numbers absent between the first and last pass present."""
-    nums = sorted({pass_number(p) for p in pass_ids})
-    if not nums:
-        return []
-    return sorted(set(range(nums[0], nums[-1] + 1)) - set(nums))
+def missing_passes(pass_ids: Sequence[str]) -> List[str]:
+    """Pass ids absent between the first and last pass present, per program
+    and execution plan (pass numbers restart with each plan in 1063)."""
+    groups: dict = {}
+    for p in set(map(str, pass_ids)):
+        groups.setdefault(p[:7], set()).add(pass_number(p))
+    out = []
+    for prefix, nums in sorted(groups.items()):
+        out += [f"{prefix}{n:03d}"
+                for n in sorted(set(range(min(nums), max(nums) + 1)) - nums)]
+    return out
+
+
+def format_passes(pass_ids: Sequence[str], program: int = DEFAULT_PROGRAM,
+                  label_program: bool = False) -> str:
+    """'passes 12 and 58–70' (consecutive numbers as ranges).  Passes of
+    `program` are given by number, others by full id; with `label_program`
+    each program's list is prefixed with it ('program 1039 passes 2 and 13')."""
+    by_prog: dict = {}
+    for p in sorted(set(map(str, pass_ids))):
+        by_prog.setdefault(program_of(p), []).append(p)
+    parts = []
+    for prog in sorted(by_prog, key=lambda x: (x != program, x)):
+        ids = by_prog[prog]
+        if prog == program:
+            nums = sorted({pass_number(p) for p in ids})
+            items, i = [], 0
+            while i < len(nums):
+                j = i
+                while j + 1 < len(nums) and nums[j + 1] == nums[j] + 1:
+                    j += 1
+                items.append(str(nums[i]) if j - i < 2 else f"{nums[i]}–{nums[j]}")
+                if j - i == 1:
+                    items.append(str(nums[j]))
+                i = j + 1
+            n = len(nums)
+        else:
+            items, n = ids, len(ids)
+        word = "pass" if n == 1 else "passes"
+        text = items[0] if len(items) == 1 else \
+            f"{', '.join(items[:-1])} and {items[-1]}"
+        parts.append(f"{'program ' + str(prog) + ' ' if label_program else ''}"
+                     f"{word} {text}")
+    return "; ".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -414,12 +490,17 @@ def summarize_steps(exp_stats: pd.DataFrame,
                     reference_pass: Optional[str] = None,
                     resets_after: Sequence[str] = (),
                     warmup_passes: Sequence[str] = (),
-                    dark_subtract: bool = True) -> pd.DataFrame:
+                    dark_subtract: bool = True,
+                    include_repeats: bool = False,
+                    reset_times: Optional[dict] = None) -> pd.DataFrame:
     """Per-(pass, step, mnemonic) statistics and percent change relative to the
     same step in a reference pass.
 
     Passes are split into segments at each RCS reset (`resets_after` = the last
-    pass before a reset).  Every segment is referenced to its own first pass
+    pass before a reset; every pass that starts after that pass ends is in the
+    next segment, whatever its program).  `reset_times` ({pass_id: end time})
+    covers reset passes missing from `exp_stats`; resets found in neither are
+    ignored.  Every segment is referenced to its own first pass
     that is not in `warmup_passes` (warm-up passes stay in the table, flagged
     `warmup`), except the segment containing `reference_pass`, which uses it.
 
@@ -432,9 +513,14 @@ def summarize_steps(exp_stats: pd.DataFrame,
 
     A step with several exposures uses the sample-weighted mean of their
     medians; `std` is the in-exposure sample scatter (pooled) and `sem` its
-    standard error (dark SEM added in quadrature when subtracting)."""
+    standard error (dark SEM added in quadrature when subtracting).
+
+    Exposures flagged `repeat` (a state observed again later in the same
+    pass) are left out unless `include_repeats`."""
     if exp_stats.empty:
         return pd.DataFrame()
+    if not include_repeats and "repeat" in exp_stats:
+        exp_stats = exp_stats[~exp_stats["repeat"].astype(bool)]
 
     rows = []
     for (pid, step, mnem), g in exp_stats.groupby(["pass_id", "step", "mnemonic"],
@@ -442,6 +528,7 @@ def summarize_steps(exp_stats: pd.DataFrame,
         w = g["n"].to_numpy(dtype=float)
         std = float(np.sqrt(np.nansum(g["std"] ** 2 * w) / w.sum()))
         rows.append({
+            "program": program_of(pid),
             "pass_id": pid, "step": step, "mnemonic": mnem,
             "observation": ",".join(sorted(set(g["observation"]))),
             "exposure_type": ",".join(sorted(set(map(str, g["exposure_type"])))),
@@ -459,13 +546,18 @@ def summarize_steps(exp_stats: pd.DataFrame,
 
     all_passes = sorted(set(ss["pass_id"]))
     if reference_pass is not None:
-        reference_pass = _normalize_pass_ids([reference_pass], all_passes)[0]
+        reference_pass = _normalize_pass_ids([reference_pass], all_passes,
+                                             program_of(all_passes[0]))[0]
         if reference_pass not in all_passes:
             raise ValueError(f"reference pass {reference_pass!r} not in results")
 
-    # Segment index = number of resets at or before this pass (by pass order)
-    reset_nums = sorted(pass_number(p) for p in resets_after)
-    ss["segment"] = [sum(pass_number(p) > r for r in reset_nums) for p in ss["pass_id"]]
+    # Segment index = number of resets that end before this pass starts (by
+    # time, so passes of different programs interleave correctly)
+    pass_start = exp_stats.groupby("pass_id")["start"].min()
+    pass_end = dict(reset_times or {})
+    pass_end.update(exp_stats.groupby("pass_id")["end"].max())
+    cuts = sorted(pass_end[r] for r in resets_after if r in pass_end)
+    ss["segment"] = [sum(pass_start[p] > c for c in cuts) for p in ss["pass_id"]]
 
     ss["warmup"] = ss["pass_id"].isin(set(warmup_passes))
 
@@ -586,6 +678,9 @@ def plot_ice_trend(
     PD2 overlaid.  RCS resets are drawn as dashed lines, traces break there,
     and each segment is referenced to its own first pass.  The spare grid slot
     carries the key (PD legend, references, missing passes, error note).
+    `program` may be a list; passes of programs after the first are drawn
+    with smaller markers (1063's dense block).  `resets_after` is unused (the
+    reset lines follow the `segment` column) and kept for compatibility.
 
     Y gridlines/ticks are every `ytick_step` percent (default 0.1 %), unless
     that would give more than 12 ticks; None uses matplotlib's automatic ticks.
@@ -602,16 +697,20 @@ def plot_ice_trend(
     mnems = list(dict.fromkeys(sorted(step_stats["mnemonic"])))
     style = {m: _PD_STYLE[i % len(_PD_STYLE)] for i, m in enumerate(mnems)}
     steps = sorted(step_stats["step"].unique(), key=_step_order)
+    programs = ([int(program)] if np.ndim(program) == 0
+                else [int(x) for x in program])
+    if "program" not in step_stats:
+        step_stats = step_stats.assign(program=step_stats["pass_id"].map(program_of))
+    present = sorted(set(step_stats["program"]),
+                     key=lambda x: (programs.index(x) if x in programs else 99, x))
+    primary = present[0]
+    multi = len(present) > 1
 
-    # Reset marker times: midway between the last pass before and first after
-    pass_t = step_stats.groupby("pass_id")["time"].agg(["min", "max"]).sort_index()
-    reset_times = []
-    for r in resets_after:
-        before = pass_t[pass_t.index.map(pass_number) <= pass_number(r)]
-        after = pass_t[pass_t.index.map(pass_number) > pass_number(r)]
-        if not before.empty and not after.empty:
-            t0, t1 = before["max"].iloc[-1], after["min"].iloc[0]
-            reset_times.append(t0 + (t1 - t0) / 2)
+    # Reset marker times: midway between the last pass of a segment and the
+    # first of the next
+    seg_t = step_stats.groupby("segment")["time"].agg(["min", "max"]).sort_index()
+    reset_times = [seg_t["max"].iloc[k] + (seg_t["min"].iloc[k + 1] - seg_t["max"].iloc[k]) / 2
+                   for k in range(len(seg_t) - 1)]
 
     n = len(steps)
     ncols = 2 if n > 1 else 1
@@ -636,11 +735,16 @@ def plot_ice_trend(
                 for _, seg in d.groupby("segment"):
                     ax.plot(seg["time"], seg["change_pct"], color=st["color"],
                             lw=1.1, zorder=2)
-                    ok, wu = seg[~seg["warmup"]], seg[seg["warmup"]]
-                    ax.plot(ok["time"], ok["change_pct"], ls="none", color=st["color"],
-                            marker=st["marker"], ms=2.8, mew=0, zorder=3)
-                    ax.plot(wu["time"], wu["change_pct"], ls="none", color=st["color"],
-                            marker=st["marker"], ms=3.4, mew=0.9, mfc="white", zorder=3)
+                    for prog, pg in seg.groupby("program"):
+                        small = prog != primary
+                        ok, wu = pg[~pg["warmup"]], pg[pg["warmup"]]
+                        ax.plot(ok["time"], ok["change_pct"], ls="none",
+                                color=st["color"], marker=st["marker"],
+                                ms=1.4 if small else 2.8, mew=0, zorder=3)
+                        ax.plot(wu["time"], wu["change_pct"], ls="none",
+                                color=st["color"], marker=st["marker"],
+                                ms=2.0 if small else 3.4, mew=0.9, mfc="white",
+                                zorder=3)
                 levels.append(f"{PD_LABELS.get(m, m)} {d['median'].median():.3f} V")
             ax.axhline(0, color="0.6", lw=0.6, zorder=0)
             for rt in reset_times:
@@ -685,31 +789,32 @@ def plot_ice_trend(
             handles.append(Line2D([], [], color="0.35", ls="none", marker="o",
                                   ms=4, mew=0.9, mfc="white",
                                   label="Warm-up pass (not a reference)"))
+        if multi:
+            handles.append(Line2D([], [], color="0.35", ls="none", marker="o",
+                                  ms=4, mew=0, label=f"Program {primary}"))
+            for prog in present[1:]:
+                handles.append(Line2D([], [], color="0.35", ls="none", marker="o",
+                                      ms=2, mew=0, label=f"Program {prog}"))
         leg = key.legend(handles=handles, loc="upper left", frameon=False,
                          borderaxespad=0, handlelength=2.2)
 
-        ref_nums = sorted({pass_number(p) for p in step_stats["ref_pass"]})
+        ref_ids = sorted(set(step_stats["ref_pass"]))
         miss = missing_passes(step_stats["pass_id"].unique())
         max_err = float(step_stats["change_pct_sem"].max())
-        def _passes(nums):
-            nums = [str(x) for x in nums]
-            if len(nums) == 1:
-                return f"pass {nums[0]}"
-            return f"passes {', '.join(nums[:-1])} and {nums[-1]}"
+        def _passes(ids):
+            return format_passes(ids, primary, label_program=multi)
 
+        per_seg = " (one per RCS segment)" if len(ref_ids) > 1 else ""
         if step_stats["dark_subtracted"].any():
             notes = [
-                "LED panels: median PD voltage during the exposure minus",
-                f"the same pass's dark, relative to {_passes(ref_nums)}"
-                + (" (one per" if len(ref_nums) > 1 else "."),
-            ] + (["RCS segment)."] if len(ref_nums) > 1 else []) + [
+                "LED panels: median PD voltage during the exposure minus the "
+                f"same pass's dark, relative to {_passes(ref_ids)}{per_seg}.",
                 "Dark panel: raw dark voltage, same references.",
             ]
         else:
             notes = [
-                "Each point: median PD voltage during the exposure, relative",
-                f"to the same LED state in {_passes(ref_nums)}"
-                + (" (one per segment)." if len(ref_nums) > 1 else "."),
+                "Each point: median PD voltage during the exposure, relative "
+                f"to the same LED state in {_passes(ref_ids)}{per_seg}.",
             ]
         if miss:
             notes.append(f"No data for {_passes(miss)}.")
@@ -720,16 +825,19 @@ def plot_ice_trend(
         fig.canvas.draw()
         leg_bottom = key.transAxes.inverted().transform(
             (0, leg.get_window_extent().y0))[1]
-        key.text(0.0, leg_bottom - 0.06, "\n".join(notes), transform=key.transAxes,
+        text = "\n".join(textwrap.fill(n, 62) for n in notes)
+        key.text(0.0, leg_bottom - 0.06, text, transform=key.transAxes,
                  ha="left", va="top", fontsize=6.8, color="0.25", linespacing=1.45)
 
         if title:
             n_pass = step_stats["pass_id"].nunique()
             t0 = step_stats["time"].min().strftime("%Y-%m-%d")
             t1 = step_stats["time"].max().strftime("%Y-%m-%d")
+            progs = (f"programs {' + '.join(map(str, present))}" if multi
+                     else f"program {primary}")
             fig.suptitle(
                 f"RCS photodiode stability during the ice monitor "
-                f"(program {program}, {n_pass} passes, {t0} to {t1} UTC)",
+                f"({progs}, {n_pass} passes, {t0} to {t1} UTC)",
                 fontsize=9.5,
             )
 
@@ -751,7 +859,7 @@ def run_ice_trend(
     start=None,
     end=None,
     *,
-    program: int = DEFAULT_PROGRAM,
+    program=DEFAULT_PROGRAMS,
     mnemonics: Sequence[str] = DEFAULT_PD_MNEMONICS,
     server: str = "mast",
     api_token: Optional[str] = None,
@@ -762,6 +870,7 @@ def run_ice_trend(
     resets_after: Optional[Sequence[str]] = None,
     warmup_passes: Optional[Sequence[str]] = None,
     dark_subtract: bool = True,
+    include_repeats: bool = False,
     title: bool = True,
     ytick_step: Optional[float] = 0.1,
     max_retries: int = 3,
@@ -771,21 +880,29 @@ def run_ice_trend(
     show: bool = False,
     verbose: bool = True,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Find the program's passes, pull PD telemetry per pass, reduce, and
+    """Find the programs' passes, pull PD telemetry per pass, reduce, and
     optionally save CSVs / plot.  Returns (exposure_stats, step_stats).
 
-    `resets_after` lists the last pass before each RCS reset (full pass id or
-    pass number); None uses KNOWN_RCS_RESETS for the default program, [] means
-    no resets.  `warmup_passes` works the same way with KNOWN_WARMUP_PASSES.  If `output` is given, step stats go to that path and exposure
-    stats to `<stem>_exposures<ext>`.
+    `program` is one APT program or a list (default DEFAULT_PROGRAMS: 1039
+    and 1063); their passes are merged into one series in time order.
+    `resets_after` lists the last pass before each RCS reset (full pass id, or
+    pass number of the first program); None uses the KNOWN_RCS_RESETS of the
+    selected programs, [] means no resets.  `warmup_passes` works the same way
+    with KNOWN_WARMUP_PASSES.  If `output` is given, step stats go to that
+    path and exposure stats to `<stem>_exposures<ext>`.
     """
-    passes = query_ice_passes(
-        program, start, end,
-        token=mast_token or os.environ.get("MAST_API_TOKEN"),
-        verbose=verbose,
-    )
+    programs = [int(program)] if np.ndim(program) == 0 else [int(p) for p in program]
+    passes = []
+    for prog in programs:
+        passes += query_ice_passes(
+            prog, start, end,
+            token=mast_token or os.environ.get("MAST_API_TOKEN"),
+            verbose=verbose,
+        )
+    passes.sort(key=lambda p: p.start)
+    prog_txt = " + ".join(map(str, programs))
     if not passes:
-        print(f"No program {program} passes found in the requested window.")
+        print(f"No program {prog_txt} passes found in the requested window.")
         return pd.DataFrame(), pd.DataFrame()
 
     samples = fetch_pass_samples(
@@ -801,34 +918,45 @@ def run_ice_trend(
         return exp_stats, pd.DataFrame()
 
     known = sorted(exp_stats["pass_id"].unique())
+    all_ids = sorted({p.pass_id for p in passes})
     if resets_after is None:
-        resets_after = list(KNOWN_RCS_RESETS) if program == DEFAULT_PROGRAM else []
+        resets_after = [r for r in KNOWN_RCS_RESETS if program_of(r) in programs]
     else:
-        resets_after = _normalize_pass_ids(resets_after, known)
-    # Only resets inside the queried range split anything
-    lo, hi = pass_number(known[0]), pass_number(known[-1])
-    resets_after = [r for r in resets_after if lo <= pass_number(r) < hi]
+        resets_after = _normalize_pass_ids(resets_after, all_ids, programs[0])
+    # Only resets inside the queried range split anything: a reset pass
+    # outside the window is before or after every pass in it
+    pass_end = {p.pass_id: p.end for p in passes}
+    t_last = max(p.start for p in passes)
+    resets_after = [r for r in resets_after
+                    if r in pass_end and pass_end[r] < t_last]
     if warmup_passes is None:
-        warmup_passes = list(KNOWN_WARMUP_PASSES) if program == DEFAULT_PROGRAM else []
+        warmup_passes = [w for w in KNOWN_WARMUP_PASSES if program_of(w) in programs]
     else:
-        warmup_passes = _normalize_pass_ids(warmup_passes, known)
+        warmup_passes = _normalize_pass_ids(warmup_passes, known, programs[0])
 
     step_stats = summarize_steps(exp_stats, reference_pass=reference_pass,
                                  resets_after=resets_after,
                                  warmup_passes=warmup_passes,
-                                 dark_subtract=dark_subtract)
+                                 dark_subtract=dark_subtract,
+                                 include_repeats=include_repeats,
+                                 reset_times=pass_end)
 
     if verbose:
+        multi = len(programs) > 1
         if resets_after:
-            print(f"\nRCS resets after pass(es): "
-                  f"{', '.join(str(pass_number(r)) for r in resets_after)}")
+            print(f"\nRCS resets after "
+                  f"{format_passes(resets_after, programs[0], multi)}")
         wu = [w for w in warmup_passes if w in set(known)]
         if wu:
-            print(f"Warm-up pass(es), not used as reference: "
-                  f"{', '.join(str(pass_number(w)) for w in wu)}")
+            print(f"Warm-up {format_passes(wu, programs[0], multi)}, "
+                  f"not used as reference")
+        n_rep = int(exp_stats["repeat"].sum() / max(1, exp_stats["mnemonic"].nunique()))
+        if n_rep:
+            print(f"Repeated-state exposures "
+                  f"{'included' if include_repeats else 'left out'}: {n_rep}")
         miss = missing_passes(known)
         if miss:
-            print(f"Missing passes: {', '.join(map(str, miss))}")
+            print(f"Missing {format_passes(miss, programs[0], multi)}")
         latest = step_stats.sort_values("time").groupby(["mnemonic", "step"]).tail(1)
         cols = ["mnemonic", "step", "ref_pass", "ref_signal",
                 "pass_id", "signal", "change_pct"]
@@ -839,13 +967,14 @@ def run_ice_trend(
     if output:
         stem, ext = os.path.splitext(output)
         ext = ext or ".csv"
+        os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
         step_stats.to_csv(stem + ext, index=False)
         exp_stats.to_csv(f"{stem}_exposures{ext}", index=False)
         print(f"Saved {len(step_stats)} step rows to {stem + ext} and "
               f"{len(exp_stats)} exposure rows to {stem}_exposures{ext}")
 
     if plot_output or show:
-        plot_ice_trend(step_stats, program=program, resets_after=resets_after,
+        plot_ice_trend(step_stats, program=programs, resets_after=resets_after,
                        title=title, ytick_step=ytick_step,
                        output=plot_output, show=show)
 
