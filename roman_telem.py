@@ -18,7 +18,7 @@ Wraps `mast_eng_db_query.MASTEngDBQuery` and adds:
     * Trending plots via --plot-output / --show, with --plot-per-mnemonic
       for one subplot per mnemonic
     * --ice-monitor: per-step RCS photodiode trend over the ice-monitor
-      program (APT 1039), via `roman_telem_ice`
+      programs (APT 1039 + 1063), via `roman_telem_ice`
 """
 
 from __future__ import annotations
@@ -934,7 +934,7 @@ roman-telem --plot-groups wfi_mce_srcs.yaml --list-groups
 roman-telem --plot-groups wfi_mce_srcs.yaml --select-groups pd1,pd2 \\
             -s "2026-05-01" -e "2026-07-02" --plot-output pd_trending.png
 
-# RCS photodiode trend over every ice-monitor (program 1039) pass.
+# RCS photodiode trend over every ice-monitor pass (programs 1039 + 1063).
 # Only the pass windows are pulled from the EDB; --ice-cache-dir keeps them
 # on disk so re-runs only fetch new passes.
 roman-telem --ice-monitor --plot-output ice_pd.png --output ice_pd.csv \\
@@ -943,6 +943,9 @@ roman-telem --ice-monitor -s 2026-09-01 --show
 # Publication figure (vector, no title); RCS reset after pass 11 is the default
 roman-telem --ice-monitor --ice-cache-dir ~/.cache/roman_ice \\
             --plot-output ice_pd.pdf --ice-no-title
+# 1039 alone (without the dense 24-min passes of 1063)
+roman-telem --ice-monitor --ice-program 1039 --ice-cache-dir ~/.cache/roman_ice \\
+            --plot-output ice_pd_1039.png
 """
 
 
@@ -1094,8 +1097,9 @@ def _build_parser() -> argparse.ArgumentParser:
     # --- Ice-monitor PD trending ---
     ice = p.add_argument_group(
         "ice monitor",
-        "Trend RCS photodiodes over the ice-monitor program. Queries MAST for "
-        "the program's exposures, groups them into passes (epochs), pulls PD "
+        "Trend RCS photodiodes over the ice-monitor programs. Queries MAST for "
+        "the programs' exposures, groups them into passes (epochs) in time "
+        "order, pulls PD "
         "telemetry only inside each pass, and reduces it to the in-exposure "
         "median of every illumination step (observation) plus % change vs. the "
         "same step in a reference pass. -m overrides the PD mnemonics; --output "
@@ -1103,8 +1107,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--plot-output/--show plot it.")
     ice.add_argument("--ice-monitor", action="store_true",
                      help="Run the ice-monitor PD trend instead of a plain query.")
-    ice.add_argument("--ice-program", type=int, default=1039, metavar="PROGRAM",
-                     help="APT program of the ice monitor (default: 1039).")
+    ice.add_argument("--ice-program", type=int, nargs="+", default=[1039, 1063],
+                     metavar="PROGRAM",
+                     help="APT program(s) of the ice monitor, merged into one "
+                          "series in time order (default: 1039 1063; 1063 adds "
+                          "a pass every 24 min from 2026-09-24 to 09-27). Bare "
+                          "pass numbers in the other --ice-* options refer to "
+                          "the first one.")
     ice.add_argument("--ice-pad-seconds", type=float, default=60.0,
                      help="Pad each pass's EDB query window by this many seconds "
                           "(default: 60).")
@@ -1112,7 +1121,7 @@ def _build_parser() -> argparse.ArgumentParser:
                      help="Cache per-pass PD telemetry here so re-runs only query "
                           "new passes.")
     ice.add_argument("--ice-reference-pass", default=None, metavar="PASS_ID",
-                     help="Pass (first 10 visit_id digits, e.g. 0103902001) to "
+                     help="Pass (pass number, or first 10 visit_id digits, e.g. 0103902001) to "
                           "normalize %% change against (default: first non-warm-up "
                           "pass of each segment).")
     ice.add_argument("--ice-reset-after", nargs="+", default=None, metavar="PASS",
@@ -1124,6 +1133,11 @@ def _build_parser() -> argparse.ArgumentParser:
                      help="Passes to plot (hollow markers) but never use as a "
                           "reference. Default: known warm-up passes for program "
                           "1039 (pass 1); 'none' disables.")
+    ice.add_argument("--ice-include-repeats", action="store_true",
+                     help="Also use later observations of an LED state already "
+                          "observed in the pass (1063's 4 trailing darks and 4 "
+                          "band-3 exposures). Default: first observation only, "
+                          "as in 1039.")
     ice.add_argument("--ice-no-dark-sub", action="store_true",
                      help="Trend raw LED PD voltages instead of subtracting the "
                           "same pass's dark PD level (default: subtract).")
@@ -1283,6 +1297,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                            else [] if [w.lower() for w in args.ice_warmup_pass] == ["none"]
                            else args.ice_warmup_pass),
             dark_subtract=not args.ice_no_dark_sub,
+            include_repeats=args.ice_include_repeats,
             title=not args.ice_no_title,
             ytick_step=args.ice_ytick_step or None,
             max_retries=args.max_retries,
