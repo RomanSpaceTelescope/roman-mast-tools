@@ -900,13 +900,16 @@ Walks every program folder in a `roman-phot` output root and puts all of them on
 one all-sky map, in equatorial, galactic and ecliptic coordinates. The galactic
 plane (with |b| = 10° lines), the ecliptic and the edges of the Roman continuous
 viewing zones (|ecliptic latitude| = 54°) are always drawn. A second plot puts
-every exposure on a pitch/roll map. It reads only what `roman-phot` already
-wrote (no MAST): normally one small `*_metadata.csv` per exposure.
+every exposure on a pitch/roll map. It reads what `roman-phot` already wrote,
+normally one small `*_metadata.csv` per exposure, so nothing has to be re-run.
+For outputs older than the footprint columns it asks MAST, one query per program
+(see below).
 
 ```bash
 roman-sky /data/phot                          # -> /data/phot/analysis/sky/
 roman-sky /data/phot --programs 1043,1062     # only some programs
 roman-sky /data/phot --bin-deg 5              # coarser fields
+roman-sky /data/phot --positions sources      # old outputs: read source tables, no MAST
 roman-sky /data/phot --positions v1           # V1 pointing only (no footprints)
 roman-sky /data/phot --workers 32             # more parallel reads on S3 / network mounts
 ```
@@ -918,16 +921,32 @@ grows with the number of exposures. Positions come from each exposure's
 sources: field centre = median source position, RA/Dec range = min/max of the
 sources. `roman-phot` writes that footprint into `*_metadata.csv` (`src_ra_deg`,
 `src_dec_deg`, `src_ra_min_deg` … `src_radius_deg`, `src_n`, `src_table`), so
-`roman-sky` does not open the source tables. Older outputs without those columns
-fall back to the source tables, which can be tens of MB per exposure in crowded
-fields (a 1055 M13 SCA: 76 MB); what they give is cached in
-`sky_positions_cache.csv`, so only the first run pays for it. Exposures without
+`roman-sky` does not open the source tables.
+
+Older outputs without those columns are placed from MAST instead: one query per
+program folder under the root (darks excluded, one SCA per exposure, like
+`roman-mast --program P --no-dark --detector 1`). MAST's V1 pointing and PA_V3
+place all 18 SCAs (fixed offsets from V1, measured from MAST's own per-SCA
+RA/Dec: within 4″), anchored on the SCA centre MAST lists. Field centre = mean
+of the SCA centres, range = min/max over the SCA corners. This is the whole WFI
+field, also where `roman-phot` ran on only some SCAs. The answers are cached in
+`sky_mast_cache.csv`, so later runs query MAST only for programs with new
+exposures. 21 programs (4741 exposures) take ~35 s the first time, 2 s after.
+MAST also gives these exposures PA_V3, so they get pitch/roll too. It needs a
+MAST token (`MAST_API_TOKEN`).
+
+Exposures MAST cannot place (not in MAST, or MAST's placeholder pointing
+RA = Dec = PA_V3 = 1) fall back to their source tables, which can be tens of MB
+per exposure in crowded fields (a 1055 M13 SCA: 76 MB; cached in
+`sky_positions_cache.csv`). `--positions sources` does this for every old
+output instead of asking MAST. Darks, failed MAST queries and exposures without
 sources fall back to the V1 pointing in `*_metadata.csv`, which is about 0.6°
-from the WFI centre.
+from the WFI centre. Placeholder pointings are left out.
 
 Pitch and roll come from `pitch_deg` / `roll_deg` in `*_metadata.csv` (filled by
 `roman-phot` when `roman_opup_tools` is installed). Where they are empty but
-`pa_v3_deg` is there (`roman-phot` writes it from now on), `roman-sky` computes
+`pa_v3_deg` is there (`roman-phot` writes it from now on; MAST gives it for older
+outputs), `roman-sky` computes
 them with the same definitions — pitch = Sun angle − 90° (negative = towards
 the Sun), roll = PA_V3 minus the PA that puts the Sun in the V1–V3 plane — using
 astropy's geocentric Sun. Against `roman_opup_tools` with the JPL Sun seen from
@@ -939,11 +958,12 @@ the box is Roman's |pitch| ≤ 36°, |roll| ≤ 15°.
 | --- | --- |
 | `sky_equatorial.png`, `sky_galactic.png`, `sky_ecliptic.png` | Mollweide maps, east to the left, programs labelled at their biggest field |
 | `sky_map.html` | Interactive map: switch frame and projection (Mollweide, Aitoff, globe), zoom, hover a field for its range, filters, passes and dates, click legend entries to hide programs, load a CSV of RA/Dec (e.g. a target list) as an overlay. Uses plotly.js from its CDN, so it needs internet access to open |
-| `sky_pitch_roll.png` | Every exposure's pitch and off-nominal roll, program symbols as on the maps, inside Roman's limits; exposures off the ±45° / ±25° axes (e.g. MAST rows with a placeholder RA = Dec = PA_V3 = 1°) drawn hollow on the edge. Also a panel in `sky_map.html` (hover for filters, dates and an exposure label) |
-| `sky_exposures.csv` | One row per exposure: centre, RA/Dec range, galactic and ecliptic coordinates, V1 pointing, PA_V3, pitch, roll (`pitch_roll_from` = metadata or astropy), filter, time |
+| `sky_pitch_roll.png` | Every exposure's pitch and off-nominal roll, program symbols as on the maps, inside Roman's limits; exposures off the ±45° / ±25° axes drawn hollow on the edge (MAST's placeholder pointing RA = Dec = PA_V3 = 1° gets no pitch/roll). Also a panel in `sky_map.html` (hover for filters, dates and an exposure label) |
+| `sky_exposures.csv` | One row per exposure: centre, RA/Dec range, galactic and ecliptic coordinates, V1 pointing, PA_V3, pitch, roll (`pitch_roll_from` = metadata or astropy), filter, time, `pos_from` (source table name, `mast` or `v1`), `sca_shift_arcsec` (how far MAST's SCA centre is from where its V1 + PA_V3 put it: ~0, 205″ for 1020/1047 and early 1028/1035/1054) |
 | `sky_fields.csv` | One row per field: centre, range, in-CVZ flag, exposures, visits, filters, passes, first/last time |
 | `sky_programs.csv` | One row per program: fields, exposures, filters, dates, fraction in the CVZ, closest approach to the galactic plane |
-| `sky_positions_cache.csv` | Footprints read from source tables of outputs older than the `src_*` metadata columns, keyed by table size and time (`--no-cache` re-reads them) |
+| `sky_mast_cache.csv` | MAST pointings and footprints of outputs older than the `src_*` metadata columns, one row per exposure (`--no-cache` asks MAST again) |
+| `sky_positions_cache.csv` | Footprints read from source tables (exposures MAST cannot place, or `--positions sources`), keyed by table size and time (`--no-cache` re-reads them) |
 
 ## `roman-ext-vet` — Flag Extended-Source Artifacts Across Exposures
 
