@@ -1124,6 +1124,7 @@ def list_data(
     enumerate_products=False,
     days=None,
     start_date=None,
+    l2_dir=None,
 ):
     """Query MAST for Roman WFI data matching the given filters.
 
@@ -1175,11 +1176,27 @@ def list_data(
         strings (``'2025-01-15'``, ``'2025-01-15T12:00:00'``) or a
         ``datetime`` object.  Applied client-side.  Mutually exclusive with
         ``days``.
+    l2_dir : str | list of str, optional
+        Use local L2 `_cal.asdf` files instead of MAST (folders searched
+        recursively, `cal_files.txt` lists or files; e.g. roman-l1-batch's
+        `<root>/<program>/l2`). The filters are applied to the local files;
+        see `list_local`.
 
     Returns
     -------
     DataResults
     """
+    if l2_dir is not None:
+        if kinds is not None or data_level not in (2, None):
+            raise ValueError('local L2 files (l2_dir) are _cal only: '
+                             'drop --kinds / --data-level')
+        return list_local(
+            l2_dir, program=program, execution_plan=execution_plan,
+            pass_=pass_, segment=segment, observation=observation,
+            visit=visit, detector=detector, visit_id=visit_id,
+            exposure=exposure, optical_element=optical_element,
+            exposure_type=exposure_type, days=days, start_date=start_date)
+
     if missions is None:
         with _timed("Authenticating with MAST"):
             missions = connect(token=token, server=server)
@@ -1341,6 +1358,250 @@ def _filter_products_by_kinds(missions, products, kind_names):
         filtered = products[mask]
         _log(f"filename-suffix fallback kept {len(filtered)} of {len(products)} products")
     return filtered
+
+
+# ---------------------------------------------------------------------------
+# Local L2 files (roman-l1-batch output, or any folder of _cal.asdf files)
+# ---------------------------------------------------------------------------
+
+# A per-SCA product filename: fileSetName (no greedy \w+ filter, unlike
+# _FILESET_RE, so the product suffix stays out of it) + `_<suffix>.<ext>`.
+_LOCAL_FILE_RE = re.compile(
+    r'(?P<fileset>r(?P<visit_id>\d{19})_(?P<exposure>\d{4})_wfi(?P<sca>\d{2})'
+    r'_(?P<filter>[A-Za-z0-9]+))_'
+)
+
+
+class LocalMissions:
+    """Stands in for `MastMissions` when the L2 files are on local disk.
+
+    `read_product(filename)` opens the local file with asdf, the same object
+    MAST's `read_product` returns, so every tool that streams through
+    `missions.read_product` (roman_fits._stream_one_sca, stream_exposure,
+    ...) reads the local file instead. `download_file` copies a sibling
+    product (e.g. the `_cat.parquet` roman-l1-batch keeps next to the
+    `_cal.asdf`). Picklable, so roman-phot can hand it to worker processes.
+    """
+    is_local = True
+
+    def __init__(self, paths):
+        self.paths = dict(paths)          # filename -> absolute path
+        self._dirs = {}                   # fileSetName -> folder
+        for fn, path in self.paths.items():
+            m = _LOCAL_FILE_RE.match(fn)
+            if m:
+                self._dirs[m.group('fileset')] = os.path.dirname(path)
+
+    def local_path(self, filename):
+        fn = os.path.basename(str(filename))
+        if fn in self.paths:
+            return self.paths[fn]
+        m = _LOCAL_FILE_RE.match(fn)
+        folder = self._dirs.get(m.group('fileset')) if m else None
+        if folder and os.path.exists(os.path.join(folder, fn)):
+            return os.path.join(folder, fn)
+        raise FileNotFoundError(f'{fn}: not among the local L2 files')
+
+    def read_product(self, uri, **kwargs):
+        import asdf
+        kwargs.setdefault('lazy_load', True)
+        kwargs.setdefault('memmap', False)
+        return asdf.open(self.local_path(uri), **kwargs)
+
+    def download_file(self, uri, *, local_path=None, **kwargs):
+        import shutil
+        try:
+            src = self.local_path(uri)
+        except FileNotFoundError as e:
+            return 'ERROR', str(e), None
+        dest = local_path or os.path.basename(src)
+        if os.path.isdir(dest):
+            dest = os.path.join(dest, os.path.basename(src))
+        if os.path.abspath(dest) != os.path.abspath(src):
+            shutil.copyfile(src, dest)
+        return 'COMPLETE', None, None
+
+
+def find_local_l2(paths):
+    """{filename: path} for every per-SCA `*_cal.asdf` under `paths`.
+
+    Each path may be a folder (searched recursively; roman-l1-batch's
+    `.tmp-*` work folders are skipped), a text file listing files one per
+    line (roman-l1-batch's `cal_files.txt`; relative lines are relative to
+    the list), or a `_cal.asdf` file. A filename seen twice keeps the first.
+    """
+    if isinstance(paths, (str, os.PathLike)):
+        paths = [paths]
+    found = []
+    for p in paths:
+        p = os.path.abspath(os.path.expanduser(os.fspath(p)))
+        if os.path.isdir(p):
+            for root, dirs, files in os.walk(p):
+                dirs[:] = sorted(d for d in dirs if not d.startswith('.tmp-'))
+                found += [os.path.join(root, f) for f in sorted(files)
+                          if f.endswith('_cal.asdf')]
+        elif p.endswith('.asdf'):
+            if not os.path.exists(p):
+                raise FileNotFoundError(f"--l2-dir: no such file: {p}")
+            found.append(p)
+        elif os.path.isfile(p):
+            with open(p) as fh:
+                for line in fh:
+                    line = line.strip()
+                    if line and not line.startswith('#'):
+                        found.append(os.path.join(os.path.dirname(p),
+                                                  os.path.expanduser(line)))
+        else:
+            raise FileNotFoundError(f"--l2-dir: no such file or folder: {p}")
+    out = {}
+    for path in found:
+        fn = os.path.basename(path)
+        if not _LOCAL_FILE_RE.match(fn) or not fn.endswith('_cal.asdf'):
+            _log(f'WARNING: not a per-SCA _cal.asdf name, skipped: {path}')
+        elif not os.path.exists(path):
+            _log(f'WARNING: listed file is missing, skipped: {path}')
+        elif fn in out:
+            if os.path.realpath(out[fn]) != os.path.realpath(path):
+                _log(f'WARNING: {fn} found twice; using {out[fn]}')
+        else:
+            out[fn] = path
+    return out
+
+
+def _local_meta(path):
+    """MAST-style metadata columns for one exposure, from one of its files.
+
+    `ra`/`dec` are left out: MAST's are the `wcsinfo.ra_ref` of whichever
+    SCA row comes first, which differs between SCAs, so pointing offsets
+    (roman_stack) use the V1 axis instead, which every SCA file shares.
+    """
+    import asdf
+
+    def _get(node, *keys):
+        try:
+            for k in keys:
+                node = node[k]
+        except (KeyError, TypeError):
+            return None
+        return node
+
+    def _time(t):
+        return None if t is None else (t.isot if hasattr(t, 'isot') else str(t))
+
+    with asdf.open(path, lazy_load=True, memmap=False) as af:
+        meta = af['roman']['meta']
+        return {
+            'exposure_type': _get(meta, 'exposure', 'type'),
+            'exposure_start_time': _time(_get(meta, 'exposure', 'start_time')),
+            'exposure_end_time': _time(_get(meta, 'exposure', 'end_time')),
+            'exposure_time': _get(meta, 'exposure', 'exposure_time'),
+            'ra_v1': _get(meta, 'pointing', 'ra_v1'),
+            'dec_v1': _get(meta, 'pointing', 'dec_v1'),
+            'pa_v3': _get(meta, 'pointing', 'pa_v3'),
+            'investigator_name': _get(meta, 'program', 'investigator_name'),
+            'program_title': _get(meta, 'program', 'title'),
+        }
+
+
+def list_local(paths, *, program=None, execution_plan=None, pass_=None,
+               segment=None, observation=None, visit=None, detector=None,
+               visit_id=None, exposure=None, optical_element=None,
+               exposure_type=None, days=None, start_date=None, max_workers=8):
+    """`list_data` for local L2 `_cal.asdf` files: a DataResults whose
+    `missions` is a `LocalMissions`, so streaming reads the local files.
+
+    The filters match what MAST would return: the visit_id fields, detector,
+    exposure and filter from the filename (`visit_id` may hold * wildcards,
+    `optical_element` may be '!= DARK'); exposure_type and the date window
+    from the file metadata, read from one file per exposure.
+    """
+    import fnmatch
+    from concurrent.futures import ThreadPoolExecutor
+    from astropy.table import Table
+
+    if days is not None and start_date is not None:
+        raise ValueError("Specify at most one of 'days' and 'start_date'")
+    files = find_local_l2(paths)
+    _log(f'Local L2: {len(files)} _cal.asdf file(s) under '
+         f'{", ".join(map(str, [paths] if isinstance(paths, str) else paths))}')
+
+    want = {'program': program, 'execution_plan': execution_plan,
+            'pass': pass_, 'segment': segment, 'observation': observation,
+            'visit': visit}
+    det = _norm_detector(detector)
+    elem = str(optical_element).strip().upper() if optical_element else None
+    keep = {}
+    for fn, path in files.items():
+        m = _LOCAL_FILE_RE.match(fn)
+        vid = m.group('visit_id')
+        parts = parse_visit_id(vid)
+        if any(v is not None and parts[k] != int(v) for k, v in want.items()):
+            continue
+        if visit_id is not None and not fnmatch.fnmatch(vid, str(visit_id).lstrip('r')):
+            continue
+        if exposure is not None and int(m.group('exposure')) != int(exposure):
+            continue
+        if det is not None and f"WFI{m.group('sca')}" != det:
+            continue
+        f = m.group('filter').upper()
+        if elem is not None:
+            if elem.startswith('!='):
+                if f == elem[2:].strip():
+                    continue
+            elif f != elem:
+                continue
+        keep[fn] = path
+
+    # Exposure-level metadata from one file per exposure (asdf reads only the
+    # tree, ~0.1 s per file).
+    first = {}
+    for fn in sorted(keep):
+        m = _LOCAL_FILE_RE.match(fn)
+        first.setdefault((m.group('visit_id'), m.group('exposure')), keep[fn])
+
+    def _read(path):
+        try:
+            return _local_meta(path)
+        except Exception as e:
+            _log(f'WARNING: could not read metadata from {path}: '
+                 f'{type(e).__name__}: {e}')
+            return {}
+
+    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(first) or 1))) as pool:
+        metas = dict(zip(first, pool.map(_read, first.values())))
+
+    rows = []
+    for fn in sorted(keep):
+        m = _LOCAL_FILE_RE.match(fn)
+        meta = metas[(m.group('visit_id'), m.group('exposure'))]
+        if exposure_type is not None and meta.get('exposure_type') != exposure_type:
+            continue
+        rows.append({'fileSetName': m.group('fileset'), 'visit_id': m.group('visit_id'),
+                     'detector': f"WFI{m.group('sca')}",
+                     'optical_element': m.group('filter').upper(),
+                     'filename': fn, **meta})
+    cols = ['fileSetName', 'visit_id', 'detector', 'optical_element',
+            'exposure_type', 'exposure_start_time', 'exposure_end_time',
+            'exposure_time', 'ra_v1', 'dec_v1', 'pa_v3',
+            'investigator_name', 'program_title', 'filename']
+    results = Table(rows=[[r.get(c) for c in cols] for r in rows], names=cols,
+                    dtype=[object] * len(cols)) if rows else Table(names=cols, dtype=[object] * len(cols))
+    if len(results) and (days is not None or start_date is not None):
+        results = _filter_by_date(results, days=days, start_date=start_date)
+    _log(f'Local L2: {len(results)} file(s) match the filters')
+
+    search = {'l2_dir': paths, **_build_search(
+        program=program, execution_plan=execution_plan, pass_=pass_,
+        segment=segment, observation=observation, visit=visit,
+        detector=detector, visit_id=visit_id, exposure=exposure,
+        optical_element=optical_element, exposure_type=exposure_type)}
+    filtered = results['filename',] if len(results) else Table(names=['filename'], dtype=[object])
+    return DataResults(
+        search=search, data_level=2, results=results, products=filtered,
+        filtered=filtered,
+        missions=LocalMissions({fn: keep[fn] for fn in filtered['filename']}),
+        kind_names=['cal'],
+    )
 
 
 def verify_exposures(res, exposures):
@@ -2004,6 +2265,14 @@ def add_list_data_args(parser):
                         help="MAST server URL override, e.g. "
                              "'https://mastint.stsci.edu' for the I&T instance. "
                              "Temporary; also settable via roman_mast.MAST_SERVER.")
+    parser.add_argument('--l2-dir',          dest='l2_dir', action='append',
+                        default=None, metavar='PATH',
+                        help='Read local L2 _cal.asdf files instead of MAST: '
+                             'a folder (searched recursively), a '
+                             'cal_files.txt list or one file; repeatable. '
+                             "E.g. roman-l1-batch's <root>/<program>/l2. "
+                             'The filters above still select among them; '
+                             'no MAST login is needed.')
     parser.add_argument('--days',            type=float, default=None,
                         metavar='N',
                         help='Keep only exposures from the last N days (UTC). '
@@ -2056,6 +2325,7 @@ def list_data_from_args(args):
         enumerate_products=args.enumerate_products,
         days=getattr(args, 'days', None),
         start_date=getattr(args, 'start_date', None),
+        l2_dir=getattr(args, 'l2_dir', None),
     )
 
 

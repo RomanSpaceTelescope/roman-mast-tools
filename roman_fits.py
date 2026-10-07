@@ -3377,6 +3377,10 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
         except ValueError as e:
             p.error(str(e))
 
+    if getattr(args, 'l2_dir', None) and (
+            getattr(args, 'coadd', False) or getattr(args, 'kinds', None)):
+        p.error('--l2-dir reads per-SCA _cal.asdf files only: drop --coadd / --kinds')
+
     # Propagate --coadd into the kinds/product-type before the MAST query.
     if getattr(args, 'coadd', False) and not getattr(args, 'kinds', None):
         args.kinds = 'coadd'

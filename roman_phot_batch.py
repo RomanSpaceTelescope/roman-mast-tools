@@ -4,8 +4,9 @@
 Four subcommands, built for a plan → array → report cycle that can run
 unattended (see slurm/submit.sh):
 
-    # 1. Plan: find exposures (MAST query, URI list, or S3 prefix), drop the
-    #    ones already done or claimed by an unfinished run, write a manifest.
+    # 1. Plan: find exposures (MAST query, local L2 via --l2-dir, URI list, or
+    #    S3 prefix), drop the ones already done or claimed by an unfinished
+    #    run, write a manifest.
     roman-phot-batch plan --manifest runs/X/manifest.jsonl --chunk 2 \\
         --program 340 --days 2 -- --no-stpsf --bkg-superpixel 512
 
@@ -202,12 +203,15 @@ def _claimed_labels(runs_root, this_manifest, stale_hours):
         if stale_hours and now - os.path.getmtime(m) > stale_hours * 3600:
             continue
         try:
-            _, items = read_manifest(m)
+            with open(m) as f:
+                recs = [json.loads(line) for line in f if line.strip()]
         except (OSError, ValueError):
             continue
-        # Skip manifests from other tools (roman-group-batch's items are
-        # groups, not exposures, so they have no 'exp_label').
-        claimed.update(it['exp_label'] for it in items if 'exp_label' in it)
+        # Skip manifests from other tools: roman-group-batch items have no
+        # 'exp_label'; roman-l1-batch items are per-SCA ('type': 'sca_file')
+        # and share labels with phot exposures, so key on type instead.
+        claimed.update(it['exp_label'] for it in recs
+                       if it.get('type') == 'exposure' and 'exp_label' in it)
     return claimed
 
 
@@ -398,9 +402,10 @@ def cmd_plan(argv):
     else:
         if not roman_phot.has_mast_filter(args) and args.days is None and args.start_date is None:
             sys.exit('[batch] ERROR: give MAST filters (--program/--days/...), '
-                     '--uri-list, or --s3-prefix')
+                     '--l2-dir, --uri-list, or --s3-prefix')
         from roman_mast import list_data_from_args
-        mode = 'mast'
+        # --l2-dir: local L2 files (roman-l1-batch output), same exposure jobs.
+        mode = 'l2' if args.l2_dir else 'mast'
         args.sca_only = True
         # The product-list check runs below, on the candidates only: over a
         # whole --days window it costs minutes, mostly on exposures already done.
@@ -440,6 +445,9 @@ def cmd_plan(argv):
         item = {'exp_label': exp_label}
         if job.exp is not None:
             item['mast'] = _exposure_to_dict(job.exp)
+            if mode == 'l2':
+                item['l2_files'] = {fn: res.missions.local_path(fn)
+                                    for fn in job.exp.filenames}
         else:
             item['uri_pairs'] = [list(p) for p in job.pairs]
         items.append(item)
@@ -520,7 +528,11 @@ def cmd_run(argv):
     failed = []
     if jobs:
         missions = None
-        if phot_args.prefetch and header.get('mode') == 'mast':
+        if header.get('mode') == 'l2':
+            from roman_mast import LocalMissions
+            missions = LocalMissions({fn: path for it in mine
+                                      for fn, path in it.get('l2_files', {}).items()})
+        elif phot_args.prefetch and header.get('mode') == 'mast':
             from roman_mast import connect
             missions = connect(server=phot_args.server)
         failed = roman_phot.run_exposures(phot_args, [j for _, j in jobs],

@@ -19,7 +19,8 @@ slurm/submit_l1.sh and slurm/README.md.
     roman-l1-batch run --manifest runs/X/manifest.jsonl --index $SLURM_ARRAY_TASK_ID
 
     # 3. Report: one row per SCA file in l1_summary.csv, retry.txt with the
-    #    tasks to rerun, and cal_files.txt lists that roman-phot reads.
+    #    tasks to rerun, and cal_files.txt lists (the other tools read the
+    #    folder itself with --l2-dir).
     roman-l1-batch report --manifest runs/X/manifest.jsonl
 
     # Calibrate one local ramp (what each task runs, in a child process).
@@ -29,13 +30,15 @@ Outputs go to <root>/<program>/l2/<exp_label>/ (root = --output-root,
 default $ROMAN_PHOT_OUTPUT_ROOT; exp_label as roman-phot names exposures,
 e.g. 0102405027001002001_0001_f087). An SCA file counts as done when its
 `_cal.asdf` is there; it is moved into place last, so a killed task leaves
-nothing that looks done. The report writes one cal_files.txt per exposure
-folder and one for the program, so
+nothing that looks done. roman-phot, roman-fits, roman-mosaic, roman-color
+and slurm/submit.sh read the result with --l2-dir, in place of MAST:
 
-    roman-phot --uri-file <root>/01024/l2/<exp_label>/cal_files.txt
-    slurm/submit.sh --uri-list <root>/01024/l2/cal_files.txt
+    roman-phot --l2-dir <root>/01024/l2 --filter F158 --exposure 1
+    roman-mosaic --l2-dir <root>/01024/l2 --filter F158
+    slurm/submit.sh --l2-dir <root>/01024/l2
 
-run photometry on the local L2.
+The report also writes one cal_files.txt per exposure folder and one for
+the program (for --l2-dir, roman-phot --uri-file or submit.sh --uri-list).
 """
 
 import argparse

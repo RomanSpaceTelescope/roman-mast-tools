@@ -1199,14 +1199,15 @@ def _worker_missions(server=None, fresh=False):
 
 def phot_one_sca_mast(sca_num, filename, *, phot_kwargs, bkg_kwargs=None,
                       image_mosaic=False, quiet=False, use_mjy=True,
-                      server=None, retries=2, profile_path=None):
+                      server=None, retries=2, profile_path=None, missions=None):
     """Subprocess worker: stream one SCA from MAST *in this worker*, then photometer.
 
     Each worker mints and consumes its own pre-signed URL within seconds, so
     the 60 s expiry trap doesn't apply, nothing is pickled across processes,
     and network reads overlap with other workers' compute. Transient stream
     failures (fsspec surfaces them as bare FileNotFoundError(url)) are retried
-    with backoff; the last retry re-authenticates.
+    with backoff; the last retry re-authenticates. With `missions` (a
+    roman_mast.LocalMissions, from --l2-dir) the SCA is read from local disk.
     """
     import roman_fits
     from roman_mast import close_streams
@@ -1215,13 +1216,18 @@ def phot_one_sca_mast(sca_num, filename, *, phot_kwargs, bkg_kwargs=None,
         timer = StageTimer(f'sca{sca_num:02d}', echo=_sca_logger(quiet, filename[-30:]))
         dm = None
         with timer.stage('stream'):
+            local = missions
             for attempt in range(retries + 1):
-                try:
-                    missions = _worker_missions(server, fresh=(attempt > 0 and attempt == retries))
-                except Exception as exc:
-                    print(f'[roman_phot] WARNING: MAST auth failed in worker: {exc}',
-                          file=sys.stderr)
-                    missions = None
+                if local is not None:
+                    missions = local
+                else:
+                    try:
+                        missions = _worker_missions(
+                            server, fresh=(attempt > 0 and attempt == retries))
+                    except Exception as exc:
+                        print(f'[roman_phot] WARNING: MAST auth failed in worker: {exc}',
+                              file=sys.stderr)
+                        missions = None
                 if missions is not None:
                     sub = {}
                     _, dm = roman_fits._stream_one_sca(sca_num, filename, missions, sub)
@@ -3046,12 +3052,15 @@ def phot_exposure(uri_filename_pairs, *, phot_kwargs=None, bkg_kwargs=None,
 def phot_exposure_mast_stream(exposure, *, server=None, scas=None, phot_kwargs=None,
                               bkg_kwargs=None, out_dir=None, max_workers=8,
                               image_mosaic=False, quiet=False, exp_label=None,
-                              use_mjy=True, pool=None, profile_dir=None):
+                              use_mjy=True, pool=None, profile_dir=None,
+                              local=None):
     """MAST path, default: each worker streams + photometers its own SCA.
 
     No arrays are held in (or pickled from) the main process, and SCA
     downloads overlap with other SCAs' compute. Workers authenticate once
-    via roman_mast.connect() (MAST_API_TOKEN / mast_api_token.txt).
+    via roman_mast.connect() (MAST_API_TOKEN / mast_api_token.txt). With
+    `local` (the roman_mast.LocalMissions of --l2-dir) they read the local
+    files instead; each task carries only its own file's path.
     """
     phot_kwargs = phot_kwargs or {}
     wanted = set(int(s) for s in scas) if scas else None
@@ -3059,10 +3068,13 @@ def phot_exposure_mast_stream(exposure, *, server=None, scas=None, phot_kwargs=N
     for sca_num, fn in zip(exposure.scas, exposure.filenames):
         if wanted is not None and sca_num not in wanted:
             continue
+        task_missions = (type(local)({fn: local.local_path(fn)})
+                         if local is not None else None)
         tasks.append((sca_num, fn, phot_one_sca_mast, (sca_num, fn), dict(
             phot_kwargs=phot_kwargs, bkg_kwargs=bkg_kwargs,
             image_mosaic=image_mosaic, quiet=quiet, use_mjy=use_mjy, server=server,
-            profile_path=_profile_path(profile_dir, exp_label, sca_num))))
+            profile_path=_profile_path(profile_dir, exp_label, sca_num),
+            missions=task_missions)))
     if wanted is not None:
         missing = wanted - {t[0] for t in tasks}
         if missing:
@@ -4215,7 +4227,9 @@ def build_parser():
         '--uri-file', metavar='PATH',
         help='Text file with one S3 (or local) URI per line.  Mutually '
              'exclusive with the MAST query flags above; one of the two must '
-             'be given unless --remake-mosaics is used.',
+             'be given unless --remake-mosaics is used. For local L2 '
+             '(e.g. roman-l1-batch output) prefer --l2-dir: it splits the '
+             'files into exposures and reads their pointing metadata.',
     )
     ap.add_argument(
         '--stack-dir', metavar='PATH',
@@ -4502,11 +4516,15 @@ def _exposure_names(job):
         program = (visit_id[:5] if visit_id and visit_id != 'stack' else 'stack')
         return exp_label, exp_title, program
     first = parse_filename(job.pairs[0][1])
-    exp_label = f'{first["visit_id"]}_{first["exposure_num"]}_{first["filter"].lower()}'
-    exp_title = (f'WFI {first["visit_id"]}  '
+    # Filenames start with 'r'; MAST's visit_id (and the MAST-mode layout)
+    # doesn't.
+    visit_id = first['visit_id']
+    visit_id = visit_id[1:] if visit_id.startswith('r') else visit_id
+    exp_label = f'{visit_id}_{first["exposure_num"]}_{first["filter"].lower()}'
+    exp_title = (f'WFI {visit_id}  '
                  f'Exp: {first["exposure_num"]}  '
                  f'{first["filter"]}')
-    return exp_label, exp_title, first['visit_id'][:5]
+    return exp_label, exp_title, visit_id[:5]
 
 
 def exposure_output_dir(job, output_root):
@@ -4674,7 +4692,9 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
             else:
                 with timer.stage('photometry'):
                     results = phot_exposure_mast_stream(
-                        exp, server=getattr(args, 'server', None), scas=scas, **common)
+                        exp, server=getattr(args, 'server', None), scas=scas,
+                        local=(missions if getattr(missions, 'is_local', False)
+                               else None), **common)
 
             # Compute pitch/roll if roman_opup_tools is available
             with timer.stage('pitch_roll'):
@@ -4857,7 +4877,7 @@ def select_exposures(res, args):
 
 _MAST_FILTER_ARGS = ('program', 'execution_plan', 'pass_', 'segment', 'observation',
                      'visit', 'detector', 'visit_id', 'exposure', 'optical_element',
-                     'exposure_type', 'product_type')
+                     'exposure_type', 'product_type', 'l2_dir')
 
 
 def has_mast_filter(args):
@@ -4954,8 +4974,8 @@ def main(argv=None):
 
     if not use_mast and not args.uri_file and not stack_dir:
         sys.exit(
-            '[roman_phot] ERROR: supply --stack-dir, --uri-file, OR MAST query '
-            'flags (--program / --visit-id / --pass / etc.) unless '
+            '[roman_phot] ERROR: supply --stack-dir, --uri-file, --l2-dir OR MAST '
+            'query flags (--program / --visit-id / --pass / etc.) unless '
             '--remake-mosaics is used'
         )
 
@@ -4984,7 +5004,7 @@ def main(argv=None):
             sys.exit('[roman_phot] ERROR: no exposures found for the given MAST filters')
 
         jobs = [ExposureJob(exp=e) for e in select_exposures(res, args)]
-        missions = res.missions   # only used by --prefetch
+        missions = res.missions   # used by --prefetch, and by --l2-dir's workers
     elif stack_dir:
         # -----------------------------------------------------------------------
         # Stacked-FITS path: load sca_NN.fits from roman-fits --stack output

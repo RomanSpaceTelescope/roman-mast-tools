@@ -246,6 +246,10 @@ FILTER_KEYS = {
     'program', 'pass', 'pass_', 'execution_plan', 'segment', 'observation',
     'visit', 'detector', 'optical_element', 'data_level',
 }
+# --l2-dir: local L2 _cal.asdf files to pick exposures from instead of MAST
+# (roman_mast.list_local); None = MAST.
+L2_DIR = None
+
 INT_KEYS = {'program', 'pass', 'pass_', 'execution_plan', 'segment',
             'observation', 'visit', 'exposure'}
 
@@ -299,7 +303,7 @@ def _resolve_exposure(spec: dict):
     filters = {k: v for k, v in spec.items()
                if k != 'exposure' and (k in FILTER_KEYS or k == 'pass_')}
 
-    res = list_data(**filters)
+    res = list_data(**filters, l2_dir=L2_DIR)
     if res.n_exposures == 0:
         raise RuntimeError(f'No exposures returned for {filters}')
 
@@ -2600,6 +2604,13 @@ def main():
     ap.add_argument('--program', type=int, default=None,
                     help='Global program ID inherited by all three layers '
                          '(override per-layer via the spec).')
+    ap.add_argument('--l2-dir', dest='l2_dir', action='append', default=None,
+                    metavar='PATH',
+                    help='Pick the exposures from local L2 _cal.asdf files '
+                         'instead of MAST: a folder (searched recursively), '
+                         'a cal_files.txt list or one file; repeatable. '
+                         "E.g. roman-l1-batch's <root>/<program>/l2. The "
+                         'specs select among them as they would on MAST.')
     ap.add_argument('--pass', dest='pass_', type=int, default=None,
                     help='Global pass number inherited by all three layers.')
     ap.add_argument('--execution-plan', type=int, default=None,
@@ -2798,6 +2809,8 @@ def main():
                          'run warns and exits cleanly anyway.')
     args = ap.parse_args()
     sky_given = args.sky is not None
+    global L2_DIR
+    L2_DIR = args.l2_dir
 
     for ch in ('blue', 'green', 'red'):
         lim = getattr(args, f'{ch}_limits')
