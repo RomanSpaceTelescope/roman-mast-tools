@@ -811,6 +811,14 @@ class Params:
     max_pixels: int = 400_000
     clip: float = 5.0
     seed: int = 0
+    # Mask pixels whose local (32-px cell) |(delta - P) / P| exceeds this
+    # fraction. 0 disables the cut. On SCAs 9 and 18 the LED illumination
+    # has strong structure the degree-4 polynomial can't follow, so bright
+    # pedestal regions carry a ~2% residual that inflates chi2/dof above 1
+    # and pulls alpha. Dropping those cells before the fit removes the pull.
+    # Default 0.005 (0.5%) leaves well-behaved SCAs (~0.1% residual)
+    # untouched while cutting the bright corners of SCA 9 / 18.
+    max_pedestal_resid: float = 0.005
 
 
 def write_delta_minus_pedestal_fits(path, delta, P, k, alpha, lv_info,
@@ -856,6 +864,27 @@ def level_blocks(off, on, p, rng):
                             channels=p.channels)
     delta_full = delta        # keep for FITS Δ − k·P written after the fit
     P_full = P
+    # Mask cells where the pedestal map does not follow the lamp (SCA 9/18
+    # pay a ~2% penalty from LED non-uniformity the polynomial can't absorb).
+    n_bad_resid = 0
+    if p.max_pedestal_resid > 0:
+        cell = 32
+        med, frac, yc, xc = _cell_medians(delta, bad | src, cell)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            Pc = P[np.clip(np.round(yc).astype(int), 0, P.shape[0] - 1)][
+                :, np.clip(np.round(xc).astype(int), 0, P.shape[1] - 1)]
+            resid = np.where((frac >= 0.25) & (Pc > 0), med / Pc - 1, np.nan)
+        bad_cells = np.abs(resid) > p.max_pedestal_resid
+        if bad_cells.any():
+            ny, nx = P.shape
+            ncy, ncx = bad_cells.shape
+            # Upsample the cell mask back to pixel resolution.
+            cell_mask = np.repeat(np.repeat(bad_cells, cell, axis=0),
+                                  cell, axis=1)
+            resid_bad = np.zeros_like(bad)
+            resid_bad[:cell_mask.shape[0], :cell_mask.shape[1]] = cell_mask
+            n_bad_resid = int(resid_bad.sum())
+            bad = bad | resid_bad
     split = off.first is not None and off.second is not None
     if split:
         halves = [(off.first, off.second), (off.second, off.first)]
@@ -909,6 +938,7 @@ def level_blocks(off, on, p, rng):
     info = {'sky_off': sky, 'P_median': float(np.nanmedian(P[~bad])),
             'P_cell_rms': p_rms, 'split': split, 'null': null_img is not None,
             'n_pix_candidates': int(n_cand), 'n_stars': int(len(out['star']['D'])),
+            'n_bad_resid': n_bad_resid,
             **image_motion(off.data, on.data, P, sky, sy, sx, dy, dx)}
     # 4x-subsampled snapshots for the per-level diagnostic plots (16 MB -> 1 MB
     # per array). Cell-median residual of the pedestal map (full res, saved in
@@ -1007,6 +1037,9 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
                           fits_per_level, p)
             plot_stars_scatter(os.path.join(d, 'stars.png'), result, levels,
                                fits_per_level, p)
+            if len(levels) > 1 and joint:
+                plot_joint_money(os.path.join(d, 'joint_money.png'),
+                                 result, levels, joint, p)
     return result
 
 
@@ -1336,6 +1369,108 @@ def plot_stars_scatter(path, result, levels, fits_per_level, p):
     plt.close(fig)
 
 
+def plot_joint_money(path, result, levels, joint, p):
+    """Joint-fit money plot: for a set with several lamp pedestals, show
+    that all pedestals collapse onto a single CRNL curve when fit with one
+    shared alpha.
+
+    Pixel panel: roman-lolo's observable Q = (R-1)*S_off/phi vs S_off,
+    binned per pedestal, with the joint-alpha model as a single curve.
+    At alpha = 1, Q = 1 for every pedestal (no CRNL). The farther Q
+    departs from 1, the more non-reciprocal the detector.
+
+    Star panel: Delta summed in a 3-px aperture divided by k_j*P_sum
+    (per-level k from the joint fit) vs star flux. At alpha = 1 every
+    pedestal lands at 1."""
+    import matplotlib.pyplot as plt
+    nl = len(levels)
+    if nl < 2 or not joint:
+        return
+    fig, axes = plt.subplots(2, 2, figsize=(14, 9), sharex='col',
+                             gridspec_kw={'height_ratios': [3, 1]})
+    colors = plt.cm.viridis(np.linspace(0.05, 0.85, nl))
+    for c, m in enumerate(('pixel', 'star')):
+        ax, axr = axes[0, c], axes[1, c]
+        jf = joint.get(m)
+        if jf is None:
+            ax.axis('off')
+            axr.axis('off')
+            continue
+        a = jf['alpha']
+        ks = jf['k']
+        all_x_min, all_x_max = np.inf, 0
+        for j, lv in enumerate(levels):
+            b = lv[m]
+            if len(b['D']) < 10:
+                continue
+            k = ks[j] if j < len(ks) else 1.0
+            x = b['x']
+            # Observable: Q = Delta / (k * P_sum) for both methods (sums for
+            # stars, per-pixel for pixels). At alpha = 1 this equals 1.
+            if m == 'pixel':
+                phi = k * b['P']
+            else:
+                phi = k * b['P'].sum(1)
+            with np.errstate(invalid='ignore', divide='ignore'):
+                q = b['D'] / phi
+            lo = max(np.nanpercentile(x, 0.5), 1e-3)
+            hi = np.nanpercentile(x, 99.9)
+            all_x_min = min(all_x_min, lo)
+            all_x_max = max(all_x_max, hi)
+            edges = np.geomspace(lo, hi, _BINS + 1)
+            br = binned(x, q, edges=edges)
+            xm = np.array([r[2] for r in br], float)
+            qm = np.array([r[4] for r in br], float)
+            qe = np.array([r[5] for r in br], float)
+            lab = (f"counts {lv['counts']}: "
+                   f"φ={lv['info']['P_median']:.3g} DN/s, k={k:.4f}")
+            ax.errorbar(xm, qm, qe, fmt='o', ms=5, color=colors[j],
+                        label=lab, capsize=2)
+            # Residual: (data - 1) * 100  so plotted around 0 in %.
+            axr.errorbar(xm, (qm - 1) * 100, qe * 100, fmt='o', ms=4,
+                         color=colors[j], capsize=2, alpha=0.8)
+        # One joint-alpha curve: at a reference pedestal, Q(x; alpha) =
+        # delta_model(x, phi_ref, alpha) / phi_ref. The curve is the same
+        # shape for every pedestal when scaled by its own phi.
+        if np.isfinite(all_x_max) and all_x_max > all_x_min:
+            xs = np.geomspace(all_x_min, all_x_max, 200)
+            # Reference pedestal = joint median across levels (phi_true at sky).
+            phi_ref = float(np.median([
+                true_pedestal(np.median(lv[m]['P']) if m == 'pixel'
+                              else np.median(lv[m]['P'].sum(1)),
+                              lv[m].get('sky', 0.0), a, ks[j], p.s_cal)
+                for j, lv in enumerate(levels) if len(lv[m]['D']) >= 10
+                and j < len(ks)]))
+            ys = delta_model(xs, phi_ref, a, p.s_cal) / phi_ref
+            ax.plot(xs, ys, 'k-', lw=1.5,
+                    label=f'joint α model (φ_ref={phi_ref:.2g})')
+            axr.plot(xs, (ys - 1) * 100, 'k-', lw=1.5)
+        ax.axhline(1, color='gray', ls=':', lw=1, label='α = 1 (reciprocal)')
+        axr.axhline(0, color='gray', ls=':', lw=1)
+        ax.set_xscale('log')
+        ax.set_ylabel('Δ / (k·P)   [1 if reciprocal]')
+        ax.set_title(
+            f"{m}:  joint α = {a:.5f} ± {jf['alpha_err']:.5f}   "
+            f"({jf['crnl_pct_dex']:+.3f} %/dex,  "
+            f"{jf['crnl_pct_4p4dex']:+.3f} %/4.4dex)   "
+            f"χ²/dof = {jf['chi2r']:.2f}",
+            fontsize=10)
+        ax.legend(fontsize=7, loc='best')
+        ax.grid(alpha=0.3, which='both')
+        axr.set_xscale('log')
+        axr.set_ylabel('data − model (%)', fontsize=8)
+        axr.set_xlabel('lamp-off pixel rate (DN/s)' if m == 'pixel'
+                       else 'lamp-off star flux in aperture (DN/s)')
+        axr.grid(alpha=0.3, which='both')
+    fig.suptitle(
+        f"Joint-α money plot  —  {result['set']}  SCA {result['sca']:02d}  "
+        f"({result['filter']}, {nl} pedestals)",
+        fontsize=12)
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
@@ -1634,6 +1769,14 @@ def cmd_run(argv):
                     help='Star aperture radius, px (default 3).')
     ap.add_argument('--max-pixels', type=int, default=400_000,
                     help='Random subsample of fitted pixels per level (default 4e5).')
+    ap.add_argument('--max-pedestal-resid', type=float, default=0.005,
+                    metavar='FRAC',
+                    help='Mask pixels whose local (32-px cell) |(Delta - P) / P| '
+                         'exceeds FRAC before the fit (default 0.005 = 0.5%%). '
+                         'SCAs 9 and 18 have LED non-uniformity the pedestal '
+                         'polynomial can\'t follow; this drops the 2%% '
+                         'bright-region residual there without touching the '
+                         'other SCAs (~0.1%% residual). 0 disables the cut.')
     ap.add_argument('--workers', type=int, default=1,
                     help='Units in parallel (processes, ~1.5 GB each).')
     ap.add_argument('--task', type=int, help='Run only unit TASK of NTASKS (round robin).')
@@ -1657,7 +1800,8 @@ def cmd_run(argv):
     p = Params(s_cal=args.s_cal, snr_min=args.snr_min, rate_min=args.rate_min,
                pedestal=args.pedestal, deg=args.deg, box=args.box,
                channels=args.channels,
-               aperture=args.aperture, max_pixels=args.max_pixels)
+               aperture=args.aperture, max_pixels=args.max_pixels,
+               max_pedestal_resid=args.max_pedestal_resid)
     tasks = [(s, sca, p, args.out_dir, not args.no_plots,
               any(f.source == 'mast' for f in s.files)) for s, sca in todo]
     failed = []
