@@ -812,13 +812,23 @@ class Params:
     clip: float = 5.0
     seed: int = 0
     # Mask pixels whose local (32-px cell) |(delta - P) / P| exceeds this
-    # fraction. 0 disables the cut. On SCAs 9 and 18 the LED illumination
-    # has strong structure the degree-4 polynomial can't follow, so bright
-    # pedestal regions carry a ~2% residual that inflates chi2/dof above 1
-    # and pulls alpha. Dropping those cells before the fit removes the pull.
-    # Default 0.005 (0.5%) leaves well-behaved SCAs (~0.1% residual)
-    # untouched while cutting the bright corners of SCA 9 / 18.
-    max_pedestal_resid: float = 0.005
+    # fraction. 0 disables the cut (default). Experiments on SCAs 9 and 18
+    # show the LED illumination there has a ~2% residual the polynomial
+    # can't follow, but masking the bright regions removes ~75% of the
+    # pixels and biases alpha toward whatever subset survives. Those SCAs
+    # need a different pedestal model (per-level, not shared), not a mask.
+    max_pedestal_resid: float = 0.0
+    # Drop stars whose aperture pixels have a bad DQ (incl. SATURATED) in
+    # the brightest lamp-on exposure of the set, so the same star sample is
+    # usable at every lamp level. Protects against stars that saturate only
+    # at the top pedestal.
+    sat_check_max_pedestal: bool = True
+    # Reuse a pedestal shape fitted at a moderate-flux lamp level (lowest
+    # P_cell_rms) across all levels: P_j(x,y) = amp_j * shape(x,y). Off by
+    # default: on SCAs 9 and 18 the LED illumination shape varies with
+    # intensity, so a shared shape is wrong model. Opt in when you have
+    # evidence the lamp shape is stable.
+    shared_pedestal_shape: bool = False
 
 
 def write_delta_minus_pedestal_fits(path, delta, P, k, alpha, lv_info,
@@ -845,7 +855,7 @@ def write_delta_minus_pedestal_fits(path, delta, P, k, alpha, lv_info,
     fits.PrimaryHDU(data=img, header=hdr).writeto(path, overwrite=True)
 
 
-def level_blocks(off, on, p, rng):
+def level_blocks(off, on, p, rng, *, sat_dq=None, pedestal_shape=None):
     """Pixel and star blocks (plus what the plots/bins need) for one level.
 
     Selecting pixels on S_off/err and fitting Delta = on - off with the same
@@ -856,12 +866,45 @@ def level_blocks(off, on, p, rng):
     share the lamp-on noise, so each point's error is inflated by
     sqrt(1 + rho), rho = var_on / (var_on + var_off). The null test is
     lamp-on exposure 2 minus 1 (no lamp change, independent of the lamp-off
-    noise), divided by the same pedestal."""
+    noise), divided by the same pedestal.
+
+    `sat_dq`: optional DQ array of the brightest lamp-on observation of the
+    set. When given, stars whose aperture touches a BAD_DQ pixel in that
+    DQ are excluded, so the same star sample is usable at every lamp level.
+    `pedestal_shape`: optional (shape(x,y), p_rms) tuple of a template
+    pedestal normalised to its median (so median(shape) = 1). When given,
+    the per-level pedestal map is amp * shape with amp fit by a 3-sigma
+    clipped median of delta / shape; the polynomial fit is skipped."""
     delta = on.data - off.data
     bad = bad_mask(off.dq, on.dq) | ~np.isfinite(delta) | ~np.isfinite(off.data)
     src, sky = source_mask(off.data, off.err, bad)
-    P, p_rms = pedestal_map(delta, bad | src, kind=p.pedestal, deg=p.deg, box=p.box,
-                            channels=p.channels)
+    if pedestal_shape is None:
+        P, p_rms = pedestal_map(delta, bad | src, kind=p.pedestal, deg=p.deg,
+                                box=p.box, channels=p.channels)
+    else:
+        shape, _ = pedestal_shape
+        # Clipped-median amplitude: amp = median(delta / shape) over
+        # unmasked pixels where the shape is positive.
+        ok = ~(bad | src) & np.isfinite(delta) & (shape > 0)
+        if ok.sum() < 1000:
+            P, p_rms = pedestal_map(delta, bad | src, kind=p.pedestal,
+                                    deg=p.deg, box=p.box, channels=p.channels)
+        else:
+            ratio = (delta[ok] / shape[ok]).astype(np.float64)
+            med = float(np.median(ratio))
+            mad = 1.4826 * float(np.median(np.abs(ratio - med)))
+            kp = np.abs(ratio - med) < 3.0 * max(mad, 1e-12)
+            amp = float(np.median(ratio[kp]))
+            P = (amp * shape).astype(np.float32)
+            # Residual rms of the shape fit, same definition as pedestal_map.
+            cell = 32
+            med32, frac32, yc32, xc32 = _cell_medians(delta, bad | src, cell)
+            Pc = P[np.clip(np.round(yc32).astype(int), 0, P.shape[0] - 1)][
+                :, np.clip(np.round(xc32).astype(int), 0, P.shape[1] - 1)]
+            ok32 = (frac32 >= 0.25) & np.isfinite(med32) & (Pc > 0)
+            rel = (med32[ok32] / Pc[ok32] - 1) if ok32.any() else np.array([])
+            p_rms = (float(1.4826 * np.median(np.abs(rel - np.median(rel))))
+                     if len(rel) else float('nan'))
     delta_full = delta        # keep for FITS Δ − k·P written after the fit
     P_full = P
     # Mask cells where the pedestal map does not follow the lamp (SCA 9/18
@@ -918,7 +961,13 @@ def level_blocks(off, on, p, rng):
             'x': x_img[iy, ix].astype(np.float64),
             'null': null_img[iy, ix].astype(np.float64) if null_img is not None
             else np.full(len(iy), np.nan)})
-        sy, sx = find_stars(x_img, x_err, bad, sky, r=p.aperture, nsig=p.star_nsig)
+        # For star selection, add the brightest-lamp-on DQ (SATURATED etc.)
+        # so the same stars survive at every lamp level of the set.
+        star_bad = bad
+        if sat_dq is not None:
+            star_bad = star_bad | ((sat_dq & BAD_DQ) != 0)
+        sy, sx = find_stars(x_img, x_err, star_bad, sky, r=p.aperture,
+                            nsig=p.star_nsig)
         S_pix = gather(x_img, sy, sx, dy, dx)
         flux = S_pix.sum(1) - sky * len(dy)
         ferr = np.sqrt((gather(x_err, sy, sx, dy, dx) ** 2).sum(1))
@@ -967,26 +1016,90 @@ def _fit_summary(fit, j=0):
 
 
 def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
-    """Load one set on one SCA, fit, write the products. Returns the fit dict."""
+    """Load one set on one SCA, fit, write the products. Returns the fit dict.
+
+    When the set has more than one lamp level and p.shared_pedestal_shape
+    is True, we do two passes: pass 1 computes each level's pedestal map
+    and residual, pass 2 refits every level with the pedestal shape of the
+    best-conditioned (lowest-residual) level, scaled by a per-level
+    amplitude. When p.sat_check_max_pedestal is True, the brightest
+    lamp-on observation's DQ is also OR'd into the star selection of every
+    level, so stars that saturate at the top pedestal are excluded in all
+    levels (same star sample for the joint fit)."""
     t0 = time.time()
     rng = np.random.default_rng(p.seed)
     off_files = lset.exposures(lset.off_visit, sca)
     off = load_obs(off_files, missions, keep_pair=len(off_files) >= 2)
-    levels, blocks = [], {'pixel': [], 'star': []}
+
+    # Load every lamp-on observation and compute each level's pedestal map
+    # (no star/pixel selection yet). Keeps DQ + counts so we can pick the
+    # saturation reference and the pedestal-shape reference.
+    ons = []
     for v in lset.on_visits:
         files = lset.exposures(v, sca)
         if not files:
             continue
         on = load_obs(files, missions, keep_pair=len(files) >= 2)
-        lv = level_blocks(off, on, p, rng)
+        delta = on.data - off.data
+        bad0 = (bad_mask(off.dq, on.dq) | ~np.isfinite(delta)
+                | ~np.isfinite(off.data))
+        src0, _ = source_mask(off.data, off.err, bad0)
+        P0, p_rms0 = pedestal_map(delta, bad0 | src0, kind=p.pedestal,
+                                   deg=p.deg, box=p.box, channels=p.channels)
+        ons.append({'on': on, 'visit_id': v, 'P': P0, 'p_rms': float(p_rms0)})
+
+    # Saturation reference: DQ of the brightest-pedestal lamp-on observation.
+    sat_dq = None
+    if p.sat_check_max_pedestal and len(ons) >= 2:
+        imax = int(np.argmax([o['on'].counts or np.nanmedian(o['P'])
+                              for o in ons]))
+        sat_dq = ons[imax]['on'].dq
+        _log(f'{lset.label} SCA {sca:02d}: saturation check uses DQ of '
+             f'{ons[imax]["visit_id"]} (counts {ons[imax]["on"].counts}, '
+             f'P_median {np.nanmedian(ons[imax]["P"]):.3g} DN/s)')
+
+    # Pedestal-shape reference: the level with the lowest P_cell_rms (the
+    # most believable polynomial). Normalize to its median so median(shape)=1.
+    pedestal_shape = None
+    if p.shared_pedestal_shape and len(ons) >= 2:
+        ibest = int(np.argmin([o['p_rms'] if np.isfinite(o['p_rms']) else np.inf
+                               for o in ons]))
+        best = ons[ibest]
+        with np.errstate(invalid='ignore'):
+            med = float(np.nanmedian(best['P'][np.isfinite(best['P'])
+                                                & (best['P'] > 0)]))
+        if med > 0 and np.isfinite(med):
+            shape = (best['P'] / med).astype(np.float32)
+            pedestal_shape = (shape, best['p_rms'])
+            _log(f'{lset.label} SCA {sca:02d}: shared pedestal shape from '
+                 f'{best["visit_id"]} (counts {best["on"].counts}, '
+                 f'P_cell_rms={best["p_rms"]:.4f})')
+
+    levels, blocks = [], {'pixel': [], 'star': []}
+    for o in ons:
+        on = o['on']
+        v = o['visit_id']
+        lv = level_blocks(off, on, p, rng, sat_dq=sat_dq,
+                          pedestal_shape=pedestal_shape)
         lv.update(visit_id=v, led=on.led, counts=on.counts, exptime=on.exptime,
                   n_exp=on.n_exp)
-        del on
+        # Record which reference(s) were used, for traceability.
+        lv['info']['sat_dq_from'] = (ons[int(np.argmax([
+            o2['on'].counts or np.nanmedian(o2['P']) for o2 in ons]))]['visit_id']
+            if sat_dq is not None else '')
+        lv['info']['pedestal_shape_from'] = (ons[int(np.argmin([
+            o2['p_rms'] if np.isfinite(o2['p_rms']) else np.inf
+            for o2 in ons]))]['visit_id']
+            if pedestal_shape is not None else '')
         levels.append(lv)
         for m in blocks:
             blocks[m].append(lv[m])
         _log(f'{lset.label} SCA {sca:02d} {v}: pedestal {lv["info"]["P_median"]:.3g} '
              f'DN/s, {len(lv["pixel"]["D"])} px, {len(lv["star"]["D"])} stars')
+    # Free the per-level lamp-on arrays now that fits are done.
+    for o in ons:
+        o['on'] = None
+    del ons
     result = {'set': lset.label, 'filter': lset.filter, 'sca': sca,
               'off_visit': lset.off_visit, 'n_off_exp': off.n_exp,
               'params': asdict(p), 'levels': [], 'joint': {}}
@@ -1430,8 +1543,11 @@ def plot_joint_money(path, result, levels, joint, p):
             axr.errorbar(xm, (qm - 1) * 100, qe * 100, fmt='o', ms=4,
                          color=colors[j], capsize=2, alpha=0.8)
         # One joint-alpha curve: at a reference pedestal, Q(x; alpha) =
-        # delta_model(x, phi_ref, alpha) / phi_ref. The curve is the same
-        # shape for every pedestal when scaled by its own phi.
+        # delta_model(x, phi_ref, alpha) / phi_ref. The curve shape is
+        # essentially the same for every pedestal when scaled by its own
+        # phi (Q is dimensionless; phi_ref is just the scalar reference).
+        # For the pixel method phi is per-pixel (DN/s); for stars phi is
+        # summed over the aperture (~29 px for r=3), so it is ~29x larger.
         if np.isfinite(all_x_max) and all_x_max > all_x_min:
             xs = np.geomspace(all_x_min, all_x_max, 200)
             # Reference pedestal = joint median across levels (phi_true at sky).
@@ -1442,8 +1558,17 @@ def plot_joint_money(path, result, levels, joint, p):
                 for j, lv in enumerate(levels) if len(lv[m]['D']) >= 10
                 and j < len(ks)]))
             ys = delta_model(xs, phi_ref, a, p.s_cal) / phi_ref
+            # Report per-pixel phi in the label (= phi_ref / n_ap for stars).
+            if m == 'pixel':
+                phi_label = f'φ_ref={phi_ref:.2g} DN/s'
+            else:
+                n_ap = levels[0].get('n_ap') or (
+                    len(levels[0][m]['P'][0]) if levels[0][m]['P'].ndim > 1
+                    else 1)
+                phi_label = (f'φ_ref/px={phi_ref / max(n_ap, 1):.2g} DN/s '
+                             f'({phi_ref:.2g} summed over {n_ap} px)')
             ax.plot(xs, ys, 'k-', lw=1.5,
-                    label=f'joint α model (φ_ref={phi_ref:.2g})')
+                    label=f'joint α model, {phi_label}')
             axr.plot(xs, (ys - 1) * 100, 'k-', lw=1.5)
         ax.axhline(1, color='gray', ls=':', lw=1, label='α = 1 (reciprocal)')
         axr.axhline(0, color='gray', ls=':', lw=1)
@@ -1769,14 +1894,29 @@ def cmd_run(argv):
                     help='Star aperture radius, px (default 3).')
     ap.add_argument('--max-pixels', type=int, default=400_000,
                     help='Random subsample of fitted pixels per level (default 4e5).')
-    ap.add_argument('--max-pedestal-resid', type=float, default=0.005,
+    ap.add_argument('--max-pedestal-resid', type=float, default=0.0,
                     metavar='FRAC',
                     help='Mask pixels whose local (32-px cell) |(Delta - P) / P| '
-                         'exceeds FRAC before the fit (default 0.005 = 0.5%%). '
-                         'SCAs 9 and 18 have LED non-uniformity the pedestal '
-                         'polynomial can\'t follow; this drops the 2%% '
-                         'bright-region residual there without touching the '
-                         'other SCAs (~0.1%% residual). 0 disables the cut.')
+                         'exceeds FRAC before the fit. 0 = disabled (default). '
+                         'Experiments on SCAs 9 and 18 show that masking the '
+                         'bright regions where the LED polynomial fails '
+                         'biases alpha toward whatever subset survives; those '
+                         'SCAs need a different pedestal model, not a mask.')
+    ap.add_argument('--no-sat-check-max-pedestal', dest='sat_check_max_pedestal',
+                    action='store_false',
+                    help='Disable the "same stars at every level" cut. By '
+                         'default stars whose aperture touches a BAD_DQ pixel '
+                         '(incl. SATURATED) in the brightest-pedestal lamp-on '
+                         'observation are dropped at every level, so the joint '
+                         'fit sees the same star sample at every pedestal.')
+    ap.set_defaults(sat_check_max_pedestal=True)
+    ap.add_argument('--shared-pedestal-shape', action='store_true',
+                    help='Reuse a pedestal shape fitted at the lowest-residual '
+                         'level across all levels (P_j = amp_j * shape). '
+                         'Stabilises faint-pedestal levels when the polynomial '
+                         'fit is noisy. Off by default: on SCAs where the LED '
+                         'shape varies with intensity (9, 18) a shared shape '
+                         'is the wrong model.')
     ap.add_argument('--workers', type=int, default=1,
                     help='Units in parallel (processes, ~1.5 GB each).')
     ap.add_argument('--task', type=int, help='Run only unit TASK of NTASKS (round robin).')
@@ -1801,7 +1941,9 @@ def cmd_run(argv):
                pedestal=args.pedestal, deg=args.deg, box=args.box,
                channels=args.channels,
                aperture=args.aperture, max_pixels=args.max_pixels,
-               max_pedestal_resid=args.max_pedestal_resid)
+               max_pedestal_resid=args.max_pedestal_resid,
+               sat_check_max_pedestal=args.sat_check_max_pedestal,
+               shared_pedestal_shape=args.shared_pedestal_shape)
     tasks = [(s, sca, p, args.out_dir, not args.no_plots,
               any(f.source == 'mast' for f in s.files)) for s, sca in todo]
     failed = []
