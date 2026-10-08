@@ -38,12 +38,21 @@ across all lamp levels of a set (joint) and per level:
     star   isolated stars, sum of Delta over a --aperture px circle vs the
            sum of the per-pixel model. Sub-pixel pointing or PSF changes
            between the on and off exposures move flux between pixels; the
-           aperture sum does not care, the per-pixel fit does.
+           aperture sum does not care, the per-pixel fit does. A change of
+           the stars' total flux between exposures (seen in F106 pass 27:
+           bright stars ~0.5% faint in lamp-off exposure 1) enters both.
 
 Both are sigma-clipped (5 sigma, robust), errors from the L2 err arrays,
-scaled by sqrt(chi2/dof) when that is above 1. The null test runs the same
-binning on lamp-on exposure 2 minus exposure 1 (same lamp, consecutive
-exposures): whatever shows up there is not the lamp. Star centroid shifts
+scaled by sqrt(chi2/dof) when that is above 1. That chi2 is per pixel or
+star; the binned chi2 (data bins about model bins, chi2_bin) is the one
+that sees a misfit of the trend, and alpha_consistency tests whether the
+per-level alphas allow one shared alpha. Two null tests use the same
+binning: lamp-on exposure 2 minus 1 and lamp-off exposure 2 minus 1 (no
+lamp change): whatever shows up there is not the lamp. exposure_flux.csv/
+.png give the model-free star flux of every exposure relative to lamp-off
+exposure 1, and with two lamp-off exposures the fit is repeated against
+each one alone (off_exposure_fits; --off-exposure picks the main one).
+Star centroid shifts
 and width changes between the lamp-off and lamp-on observations are
 reported too (shift_x/_y, width_change): they move flux between pixels,
 which the pixel fit reads as non-linearity.
@@ -66,6 +75,8 @@ Outputs (--out-dir):
     <set>/sca_NN/pedestal_resid.png cell median / map − 1 heatmap per level (§2b)
     <set>/sca_NN/rl_plots.png      roman-lolo Plot 1 + Plot 2, per level (§3)
     <set>/sca_NN/stars.png         per-star ratio vs flux + spatial scatter (§4b)
+    <set>/sca_NN/exposure_flux.csv/.png  star flux per exposure vs lamp-off 1
+    <set>/sca_NN/joint_money.png   joint fit, model per level, both chi2
     <set>/sca_NN/delta_minus_pedestal_counts<N>.fits
                                     Δ − k·P (DN/s), per lamp level: residual
                                     structure vs rate is the CRNL signal
@@ -829,6 +840,15 @@ class Params:
     # intensity, so a shared shape is wrong model. Opt in when you have
     # evidence the lamp shape is stable.
     shared_pedestal_shape: bool = False
+    # Which lamp-off exposure Delta is taken against when there are two:
+    # 'both' (default; each in turn, the other one selects), '1' or '2'
+    # (Delta against that exposure, the other one selects). F106 pass 27:
+    # bright stars are ~0.5% fainter in lamp-off exposure 1 than in every
+    # later exposure, lamp-off 2 included, which 'both' reads as CRNL.
+    off_exposure: str = 'both'
+    # With two lamp-off exposures, also fit with each one alone as the
+    # reference and report those alphas (fit.json 'off_exposure_fits').
+    compare_off_exposures: bool = True
 
 
 def write_delta_minus_pedestal_fits(path, delta, P, k, alpha, lv_info,
@@ -930,12 +950,18 @@ def level_blocks(off, on, p, rng, *, sat_dq=None, pedestal_shape=None):
             bad = bad | resid_bad
     split = off.first is not None and off.second is not None
     if split:
+        # (selection + model exposure, Delta reference exposure)
         halves = [(off.first, off.second), (off.second, off.first)]
+        if p.off_exposure in ('1', '2'):
+            halves = [halves[1] if p.off_exposure == '1' else halves[0]]
     else:
         halves = [((off.data, off.err), (off.data, off.err))]
     null_img = None
     if on.first is not None and on.second is not None:
         null_img = on.second[0] - on.first[0]
+    # Lamp-off null: off 2 - off 1, no lamp in either. Anything here (e.g. a
+    # flux change of the bright stars) enters Delta directly.
+    off_null_img = off.second[0] - off.first[0] if split else None
     dy, dx = aperture_offsets(p.aperture)
     var_on = on.err ** 2
     parts = {'pixel': [], 'star': []}
@@ -943,7 +969,7 @@ def level_blocks(off, on, p, rng, *, sat_dq=None, pedestal_shape=None):
     for (x_img, x_err), (r_img, r_err) in halves:
         D = on.data - r_img
         sig = var_on + r_err ** 2
-        if split:       # sig = sqrt(var * (1 + var_on / var))
+        if len(halves) > 1:     # sig = sqrt(var * (1 + var_on / var))
             sig += var_on
         np.sqrt(sig, out=sig)
         with np.errstate(invalid='ignore', divide='ignore'):
@@ -960,7 +986,9 @@ def level_blocks(off, on, p, rng, *, sat_dq=None, pedestal_shape=None):
             'D': D[iy, ix].astype(np.float64), 'sig': sig[iy, ix],
             'x': x_img[iy, ix].astype(np.float64),
             'null': null_img[iy, ix].astype(np.float64) if null_img is not None
-            else np.full(len(iy), np.nan)})
+            else np.full(len(iy), np.nan),
+            'null_off': off_null_img[iy, ix].astype(np.float64)
+            if off_null_img is not None else np.full(len(iy), np.nan)})
         # For star selection, add the brightest-lamp-on DQ (SATURATED etc.)
         # so the same stars survive at every lamp level of the set.
         star_bad = bad
@@ -979,13 +1007,16 @@ def level_blocks(off, on, p, rng, *, sat_dq=None, pedestal_shape=None):
             'sig': np.sqrt((gather(sig, sy, sx, dy, dx) ** 2).sum(1)),
             'x': flux, 'sy': sy, 'sx': sx,
             'null': gather(null_img, sy, sx, dy, dx).sum(1) if null_img is not None
-            else np.full(len(sy), np.nan)})
+            else np.full(len(sy), np.nan),
+            'null_off': gather(off_null_img, sy, sx, dy, dx).sum(1)
+            if off_null_img is not None else np.full(len(sy), np.nan)})
     out = {}
     for m, lst in parts.items():
         out[m] = {'kind': m, 'sky': max(sky, 1e-3),
                   **{k: np.concatenate([d[k] for d in lst]) for k in lst[0]}}
     info = {'sky_off': sky, 'P_median': float(np.nanmedian(P[~bad])),
-            'P_cell_rms': p_rms, 'split': split, 'null': null_img is not None,
+            'P_cell_rms': p_rms, 'split': split, 'off_exposure': p.off_exposure,
+            'null': null_img is not None, 'null_off': off_null_img is not None,
             'n_pix_candidates': int(n_cand), 'n_stars': int(len(out['star']['D'])),
             'n_bad_resid': n_bad_resid,
             **image_motion(off.data, on.data, P, sky, sy, sx, dy, dx)}
@@ -1075,14 +1106,28 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
                  f'{best["visit_id"]} (counts {best["on"].counts}, '
                  f'P_cell_rms={best["p_rms"]:.4f})')
 
-    levels, blocks = [], {'pixel': [], 'star': []}
-    for o in ons:
-        on = o['on']
-        v = o['visit_id']
-        lv = level_blocks(off, on, p, rng, sat_dq=sat_dq,
-                          pedestal_shape=pedestal_shape)
-        lv.update(visit_id=v, led=on.led, counts=on.counts, exptime=on.exptime,
-                  n_exp=on.n_exp)
+    def fit_levels(pp, light=False):
+        levels = []
+        for o in ons:
+            on = o['on']
+            lv = level_blocks(off, on, pp, rng, sat_dq=sat_dq,
+                              pedestal_shape=pedestal_shape)
+            if light:       # alternative reference: keep only what is fitted
+                lv = {k: lv[k] for k in ('pixel', 'star', 'info')}
+            lv.update(visit_id=o['visit_id'], led=on.led, counts=on.counts,
+                      exptime=on.exptime, n_exp=on.n_exp)
+            levels.append(lv)
+        fl_list = [{m: fit_lolo([lv[m]], s_cal=pp.s_cal, clip=pp.clip)
+                    for m in ('pixel', 'star')} for lv in levels]
+        joint = {}
+        if len(levels) > 1:
+            joint = {m: fit_lolo([lv[m] for lv in levels], s_cal=pp.s_cal,
+                                 clip=pp.clip) for m in ('pixel', 'star')}
+        bins = add_bin_stats(fl_list, joint, levels, pp)
+        return levels, fl_list, joint, bins
+
+    levels, fits_per_level, joint, bins = fit_levels(p)
+    for lv in levels:
         # Record which reference(s) were used, for traceability.
         lv['info']['sat_dq_from'] = (ons[int(np.argmax([
             o2['on'].counts or np.nanmedian(o2['P']) for o2 in ons]))]['visit_id']
@@ -1091,38 +1136,62 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
             o2['p_rms'] if np.isfinite(o2['p_rms']) else np.inf
             for o2 in ons]))]['visit_id']
             if pedestal_shape is not None else '')
-        levels.append(lv)
-        for m in blocks:
-            blocks[m].append(lv[m])
-        _log(f'{lset.label} SCA {sca:02d} {v}: pedestal {lv["info"]["P_median"]:.3g} '
-             f'DN/s, {len(lv["pixel"]["D"])} px, {len(lv["star"]["D"])} stars')
-    # Free the per-level lamp-on arrays now that fits are done.
-    for o in ons:
-        o['on'] = None
-    del ons
+        _log(f'{lset.label} SCA {sca:02d} {lv["visit_id"]}: pedestal '
+             f'{lv["info"]["P_median"]:.3g} DN/s, {len(lv["pixel"]["D"])} px, '
+             f'{len(lv["star"]["D"])} stars')
     result = {'set': lset.label, 'filter': lset.filter, 'sca': sca,
               'off_visit': lset.off_visit, 'n_off_exp': off.n_exp,
               'params': asdict(p), 'levels': [], 'joint': {}}
-    fits_per_level = []
-    for lv in levels:
-        fl = {m: fit_lolo([lv[m]], s_cal=p.s_cal, clip=p.clip) for m in blocks}
-        fits_per_level.append(fl)
+    for lv, fl in zip(levels, fits_per_level):
         result['levels'].append({
             'on_visit': lv['visit_id'], 'led': lv['led'], 'counts': lv['counts'],
             'exptime': lv['exptime'], 'n_on_exp': lv['n_exp'], **lv['info'],
             'pixel': _fit_summary(fl['pixel']), 'star': _fit_summary(fl['star'])})
-    joint = {}
-    if len(levels) > 1:
-        for m in blocks:
-            joint[m] = fit_lolo(blocks[m], s_cal=p.s_cal, clip=p.clip)
-            result['joint'][m] = {k: v for k, v in (joint[m] or {}).items()
-                                  if k != 'keep'}
+    for m, jf in joint.items():
+        result['joint'][m] = {k: v for k, v in (jf or {}).items() if k != 'keep'}
+        cons = alpha_consistency(fits_per_level, jf, m)
+        if jf and cons:
+            result['joint'][m]['alpha_consistency'] = cons
+            if cons['p'] < 0.01:
+                _log(f'{lset.label} SCA {sca:02d} {m}: WARNING per-level alphas '
+                     f'disagree with one shared alpha (chi2 {cons["chi2"]:.1f} '
+                     f'for {cons["dof"]} dof, p = {cons["p"]:.2g})')
+    # Same fit with each lamp-off exposure alone as the Delta reference: if
+    # the alphas differ, the two lamp-off exposures differ (see off null).
+    split = off.first is not None and off.second is not None
+    result['off_exposure_fits'] = {}
+    if split and p.compare_off_exposures and p.off_exposure == 'both':
+        from dataclasses import replace
+        for ref in ('1', '2'):
+            lv_r, fl_r, jt_r, _ = fit_levels(replace(p, off_exposure=ref),
+                                             light=True)
+            keys = ('alpha', 'alpha_err', 'crnl_pct_dex', 'crnl_pct_4p4dex',
+                    'crnl_pct_4p4dex_err', 'chi2r', 'chi2_bin', 'n')
+            result['off_exposure_fits'][ref] = {
+                'levels': [{'counts': lv['counts'],
+                            **{m: {k: fl[m].get(k) for k in keys}
+                               for m in ('pixel', 'star') if fl[m]}}
+                           for lv, fl in zip(lv_r, fl_r)],
+                'joint': {m: {k: jf.get(k) for k in keys}
+                          for m, jf in jt_r.items() if jf}}
+            js = result['off_exposure_fits'][ref]['joint'].get('star', {})
+            if js:
+                _log(f'{lset.label} SCA {sca:02d}: Delta vs lamp-off exposure '
+                     f'{ref} only: star alpha = {js["alpha"]:.5f} '
+                     f'± {js["alpha_err"]:.5f}')
+            del lv_r
+    ef_rows, ef_summ = exposure_fluxes(off, ons, p)
+    result['exposure_flux'] = ef_summ
+    # Free the per-level lamp-on arrays now that fits are done.
+    for o in ons:
+        o['on'] = None
+    del ons
     result['seconds'] = round(time.time() - t0, 1)
     if out_dir:
         d = os.path.join(out_dir, lset.label, f'sca_{sca:02d}')
         os.makedirs(d, exist_ok=True)
-        bins = unit_bins(levels, fits_per_level, joint, p)
         write_bins(os.path.join(d, 'bins.csv'), bins)
+        write_rows(os.path.join(d, 'exposure_flux.csv'), ef_rows)
         for lv, fl in zip(levels, fits_per_level):
             fit = fl.get('pixel')
             if fit is None or 'delta_full' not in lv:
@@ -1150,47 +1219,179 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
                           fits_per_level, p)
             plot_stars_scatter(os.path.join(d, 'stars.png'), result, levels,
                                fits_per_level, p)
+            plot_exposure_flux(os.path.join(d, 'exposure_flux.png'), result,
+                               ef_rows)
             if len(levels) > 1 and joint:
                 plot_joint_money(os.path.join(d, 'joint_money.png'),
                                  result, levels, joint, p)
     return result
 
 
-def unit_bins(levels, fits_per_level, joint, p):
-    """Rows of the binned response g = Delta / (k P) per level and method,
-    with the model (per-level fit) and the null test (on 2 - on 1)."""
+def block_bins(b, a, k, p, *, a_joint=None, k_joint=None):
+    """Binned g = Delta / (k P) of one block vs lamp-off rate/flux: data,
+    model at (a, k), optionally the joint model at (a_joint, k_joint) on
+    the same k P scale, and the two null tests (lamp-on 2 - 1, lamp-off
+    2 - 1) on that scale. Bins are geometric between the 0.5 and 99.9
+    percentiles of x."""
+    x = b['x']
+    Psum = b['P'] if b['kind'] == 'pixel' else b['P'].sum(1)
+    den = k * Psum
+    edges = np.geomspace(max(np.nanpercentile(x, 0.5), 1e-3),
+                         np.nanpercentile(x, 99.9), _BINS + 1)
+    gb = binned(x, b['D'] / den, edges=edges)
+    mb = binned(x, _block_model(b, a, k, p.s_cal) / den, edges=edges)
+    jb = (binned(x, _block_model(b, a_joint, k_joint, p.s_cal) / (k_joint * Psum),
+                 edges=edges) if a_joint is not None else None)
+    nulls = {}
+    for key in ('null', 'null_off'):
+        v = b.get(key)
+        nulls[key] = (binned(x, v / den, edges=edges)
+                      if v is not None and np.isfinite(v).any() else None)
     rows = []
-    for j, (lv, fl) in enumerate(zip(levels, fits_per_level)):
-        for m in ('pixel', 'star'):
+    for i, (x0, x1, xm, n, med, err) in enumerate(gb):
+        r = {'x_lo': x0, 'x_hi': x1, 'x_med': xm, 'n': n, 'g': med,
+             'g_err': err, 'g_model': mb[i][4],
+             'g_model_joint': jb[i][4] if jb else np.nan,
+             'alpha': a, 'k': k}
+        for key, nb in nulls.items():
+            r[f'g_{key}'] = nb[i][4] if nb else np.nan
+            r[f'g_{key}_err'] = nb[i][5] if nb else np.nan
+        rows.append(r)
+    return rows
+
+
+def bin_chi2(rows, model_key='g_model'):
+    """(chi2, n_bins) of binned data about a binned model. The per-point
+    chi2r of the fit cannot see a trend that is small against one star's
+    noise but large against a bin's error; this one can."""
+    c, n = 0.0, 0
+    for r in rows:
+        g, e, m = r['g'], r['g_err'], r[model_key]
+        if np.isfinite(g) and np.isfinite(e) and e > 0 and np.isfinite(m):
+            c += ((g - m) / e) ** 2
+            n += 1
+    return float(c), n
+
+
+def alpha_consistency(fits_per_level, joint_fit, m):
+    """chi2 of the per-level alphas about the joint alpha (errors of the
+    per-level fits), dof = levels - 1, and its p-value. A small p means
+    one shared alpha does not describe the levels."""
+    from scipy.stats import chi2 as chi2_dist
+    a, e = [], []
+    for fl in fits_per_level:
+        f = fl.get(m)
+        if f and np.isfinite(f['alpha_err']) and f['alpha_err'] > 0:
+            a.append(f['alpha'])
+            e.append(f['alpha_err'])
+    if len(a) < 2 or not joint_fit:
+        return None
+    c = float(np.sum(((np.array(a) - joint_fit['alpha']) / np.array(e)) ** 2))
+    dof = len(a) - 1
+    return {'chi2': c, 'dof': dof, 'p': float(chi2_dist.sf(c, dof))}
+
+
+def add_bin_stats(fl_list, joint, levels, p):
+    """Bins per level and method (rows for bins.csv) and binned chi2 in the
+    fit dicts: 'chi2_bin' / 'n_bin' per level (own model), and for the
+    joint fit (joint model over every level's bins, dof = bins - 1 - L)."""
+    rows = []
+    for m in ('pixel', 'star'):
+        jf = joint.get(m)
+        jc, jn = 0.0, 0
+        for j, (lv, fl) in enumerate(zip(levels, fl_list)):
             fit, b = fl[m], lv[m]
             if fit is None or len(b['D']) < 10:
                 continue
-            k, a = fit['k'][0], fit['alpha']
-            x = b['x']
-            den = k * (b['P'] if m == 'pixel' else b['P'].sum(1))
-            model = _block_model(b, a, k, p.s_cal) / den
-            g = b['D'] / den
-            lo = max(np.nanpercentile(x, 0.5), 1e-3)
-            hi = np.nanpercentile(x, 99.9)
-            edges = np.geomspace(lo, hi, _BINS + 1)
-            gb = binned(x, g, edges=edges)
-            mb = binned(x, model, edges=edges)
-            nb = (binned(x, b['null'] / den, edges=edges)
-                  if lv['info']['null'] else None)
-            for i, (x0, x1, xm, n, med, err) in enumerate(gb):
+            br = block_bins(b, fit['alpha'], fit['k'][0], p,
+                            a_joint=jf['alpha'] if jf else None,
+                            k_joint=jf['k'][j] if jf else None)
+            c, n = bin_chi2(br)
+            fit['chi2_bin'], fit['n_bin'] = c / max(n - 2, 1), n
+            if jf:
+                c, n = bin_chi2(br, 'g_model_joint')
+                jc, jn = jc + c, jn + n
+            for r in br:
                 rows.append({'level': j, 'on_visit': lv['visit_id'],
-                             'counts': lv['counts'], 'method': m,
-                             'x_lo': x0, 'x_hi': x1, 'x_med': xm, 'n': n,
-                             'g': med, 'g_err': err, 'g_model': mb[i][4],
-                             'g_null': nb[i][4] if nb else np.nan,
-                             'g_null_err': nb[i][5] if nb else np.nan,
-                             'alpha': a, 'k': k})
+                             'counts': lv['counts'], 'method': m, **r})
+        if jf:
+            jf['chi2_bin'] = jc / max(jn - 1 - len(jf['k']), 1)
+            jf['n_bin'] = jn
     return rows
+
+
+def unit_bins(levels, fits_per_level, joint, p):
+    """Rows of bins.csv (see add_bin_stats, which also stores chi2_bin)."""
+    return add_bin_stats(fits_per_level, joint or {}, levels, p)
+
+
+def exposure_fluxes(off, ons, p, n_bins=8):
+    """Model-free star photometry in every exposure of the set: aperture
+    flux (lamp pedestal map of the observation and sky removed) of the
+    isolated lamp-off stars, relative to lamp-off exposure 1, binned by
+    that flux. With no non-linearity and a stable scene every exposure is
+    at 0; a change of the stars between two exposures without a lamp
+    change (off 2 vs off 1) is not CRNL but enters Delta all the same.
+
+    Returns (rows for exposure_flux.csv, per-exposure summary over the
+    stars brighter than the 90th percentile)."""
+    bad = bad_mask(off.dq, *[o['on'].dq for o in ons]) | ~np.isfinite(off.data)
+    src, sky = source_mask(off.data, off.err, bad)
+    sy, sx = find_stars(off.data, off.err, bad, sky, r=p.aperture,
+                        nsig=p.star_nsig)
+    if len(sy) < 20:
+        return [], []
+    dy, dx = aperture_offsets(p.aperture)
+    zero = np.zeros_like(off.data)
+    exps = []
+    for tag, obs, P, counts in ([('off', off, zero, 0)]
+                                + [(f"on{o['on'].counts}", o['on'], o['P'],
+                                    o['on'].counts) for o in ons]):
+        imgs = ([obs.first[0], obs.second[0]] if obs.first is not None
+                and obs.second is not None else [obs.data])
+        for i, img in enumerate(imgs):
+            r = img - P
+            s = float(np.nanmedian(r[~(bad | src)]))
+            exps.append((f'{tag}_{i + 1}' if len(imgs) > 1 else tag,
+                         obs.visit_id, i + 1, counts,
+                         gather(r, sy, sx, dy, dx).sum(1) - s * len(dy)))
+    ref = exps[0][4]
+    ok = ref > 0
+    edges = np.geomspace(np.percentile(ref[ok], 25), np.percentile(ref[ok], 99.9),
+                         n_bins + 1)
+    bright = ref >= np.percentile(ref[ok], 90)
+    rows, summ = [], []
+    for label, visit, n_exp, counts, F in exps:
+        with np.errstate(invalid='ignore', divide='ignore'):
+            q = np.where(ok, F / ref - 1, np.nan)
+        for x0, x1, xm, n, med, err in binned(ref, q, edges=edges):
+            rows.append({'exposure': label, 'visit_id': visit, 'exp': n_exp,
+                         'counts': counts, 'x_lo': x0, 'x_hi': x1, 'x_med': xm,
+                         'n': n, 'ratio_m1': med, 'ratio_m1_err': err})
+        med, err = _robust(q[bright & ok])
+        summ.append({'exposure': label, 'visit_id': visit, 'exp': n_exp,
+                     'counts': counts, 'bright_flux_min': float(np.min(ref[bright])),
+                     'bright_pct': 100 * med, 'bright_pct_err': 100 * err,
+                     'n_bright': int((bright & ok).sum())})
+    return rows, summ
+
+
+def write_rows(path, rows):
+    if not rows:
+        return
+    cols = list(rows[0])
+    with open(path, 'w', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        for r in rows:
+            w.writerow({c: (f'{r[c]:.6g}' if isinstance(r[c], float) else r[c])
+                        for c in cols})
 
 
 def write_bins(path, rows):
     cols = ['level', 'on_visit', 'counts', 'method', 'x_lo', 'x_hi', 'x_med', 'n',
-            'g', 'g_err', 'g_model', 'g_null', 'g_null_err', 'alpha', 'k']
+            'g', 'g_err', 'g_model', 'g_model_joint', 'g_null', 'g_null_err',
+            'g_null_off', 'g_null_off_err', 'alpha', 'k']
     with open(path, 'w', newline='') as f:
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
@@ -1244,7 +1445,12 @@ def plot_unit(path, result, levels, bins):
             ax.plot(x, [r['g_model'] for r in rows], '-', color=colors[j], lw=1.2)
             axn.errorbar(x, [r['g_null'] for r in rows],
                          yerr=[r['g_null_err'] for r in rows], fmt='s', ms=3,
-                         color=colors[j], capsize=2)
+                         color=colors[j], capsize=2,
+                         label='on2 − on1' if j == 0 else None)
+            axn.errorbar(x, [r['g_null_off'] for r in rows],
+                         yerr=[r['g_null_off_err'] for r in rows], fmt='^',
+                         ms=4, mfc='none', color=colors[j], capsize=2,
+                         label='off2 − off1' if j == 0 else None)
         ax.axhline(1, color='k', ls=':', lw=1)
         axn.axhline(0, color='k', ls=':', lw=1)
         ax.set_xscale('log')
@@ -1259,7 +1465,8 @@ def plot_unit(path, result, levels, bins):
         ax.legend(fontsize=7, loc='best')
         ax.grid(alpha=0.3, which='both')
         axn.set_xscale('log')
-        axn.set_ylabel('null: (on2 − on1)/(k·P)', fontsize=8)
+        axn.set_ylabel('null / (k·P)', fontsize=8)
+        axn.legend(fontsize=7, loc='best')
         axn.set_xlabel('lamp-off pixel rate (DN/s)' if m == 'pixel'
                        else 'lamp-off star flux in aperture (DN/s)')
         axn.grid(alpha=0.3, which='both')
@@ -1482,19 +1689,73 @@ def plot_stars_scatter(path, result, levels, fits_per_level, p):
     plt.close(fig)
 
 
+def plot_exposure_flux(path, result, rows):
+    """Star flux in every exposure relative to lamp-off exposure 1 vs star
+    flux (left) and, for the brightest 10% of stars, vs exposure order
+    (right). A reciprocal detector and a stable scene give 0 everywhere;
+    lamp-off 2 away from 0 means the two lamp-off references differ."""
+    import matplotlib.pyplot as plt
+    if not rows:
+        return
+    labels = list(dict.fromkeys(r['exposure'] for r in rows))
+    fig, (ax, ax2) = plt.subplots(1, 2, figsize=(14, 5),
+                                  gridspec_kw={'width_ratios': [3, 2]})
+    colors = plt.cm.viridis(np.linspace(0.05, 0.9, len(labels)))
+    for c, lab in zip(colors, labels):
+        rr = [r for r in rows if r['exposure'] == lab]
+        off = lab.startswith('off')
+        ax.errorbar([r['x_med'] for r in rr],
+                    [100 * r['ratio_m1'] for r in rr],
+                    [100 * r['ratio_m1_err'] for r in rr],
+                    fmt='s-' if off else 'o-', ms=4, lw=1, capsize=2,
+                    color='k' if off else c, mfc='none' if off else c,
+                    label=lab)
+    ax.axhline(0, color='gray', ls=':', lw=1)
+    ax.set_xscale('log')
+    ax.set_xlabel('lamp-off exposure 1 star flux in aperture (DN/s)')
+    ax.set_ylabel('flux / flux(off_1) − 1  (%)')
+    ax.set_title('pedestal-subtracted aperture flux, per exposure', fontsize=10)
+    ax.legend(fontsize=7, ncol=2)
+    ax.grid(alpha=0.3, which='both')
+    s = result.get('exposure_flux') or []
+    if s:
+        ax2.errorbar(range(len(s)), [e['bright_pct'] for e in s],
+                     [e['bright_pct_err'] for e in s], fmt='o', capsize=2,
+                     color='k')
+        ax2.set_xticks(range(len(s)))
+        ax2.set_xticklabels([e['exposure'] for e in s], rotation=45,
+                            ha='right', fontsize=8)
+        ax2.axhline(0, color='gray', ls=':', lw=1)
+        ax2.set_ylabel('flux / flux(off_1) − 1  (%)')
+        ax2.set_title(f"stars > {s[0]['bright_flux_min']:.3g} DN/s "
+                      f"(brightest 10%, n={s[0]['n_bright']})", fontsize=10)
+        ax2.grid(alpha=0.3)
+    fig.suptitle(f"Exposure-to-exposure star flux  —  {result['set']}  "
+                 f"SCA {result['sca']:02d}  ({result['filter']})", fontsize=12)
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
 def plot_joint_money(path, result, levels, joint, p):
     """Joint-fit money plot: for a set with several lamp pedestals, show
     that all pedestals collapse onto a single CRNL curve when fit with one
     shared alpha.
 
     Pixel panel: roman-lolo's observable Q = (R-1)*S_off/phi vs S_off,
-    binned per pedestal, with the joint-alpha model as a single curve.
+    binned per pedestal, with the joint-alpha model.
     At alpha = 1, Q = 1 for every pedestal (no CRNL). The farther Q
     departs from 1, the more non-reciprocal the detector.
 
     Star panel: Delta summed in a 3-px aperture divided by k_j*P_sum
     (per-level k from the joint fit) vs star flux. At alpha = 1 every
-    pedestal lands at 1."""
+    pedestal lands at 1.
+
+    The joint model depends on each level's pedestal, so it is drawn once
+    per level (binned exactly like the data, in that level's colour), and
+    the residual panel is data minus that level's model. Titles give both
+    chi2: per point (what the fit minimises) and per bin (what the eye
+    sees), plus the p-value of one alpha for all levels."""
     import matplotlib.pyplot as plt
     nl = len(levels)
     if nl < 2 or not joint:
@@ -1511,7 +1772,6 @@ def plot_joint_money(path, result, levels, joint, p):
             continue
         a = jf['alpha']
         ks = jf['k']
-        all_x_min, all_x_max = np.inf, 0
         for j, lv in enumerate(levels):
             b = lv[m]
             if len(b['D']) < 10:
@@ -1526,60 +1786,36 @@ def plot_joint_money(path, result, levels, joint, p):
                 phi = k * b['P'].sum(1)
             with np.errstate(invalid='ignore', divide='ignore'):
                 q = b['D'] / phi
+                qmod = _block_model(b, a, k, p.s_cal) / phi
             lo = max(np.nanpercentile(x, 0.5), 1e-3)
             hi = np.nanpercentile(x, 99.9)
-            all_x_min = min(all_x_min, lo)
-            all_x_max = max(all_x_max, hi)
             edges = np.geomspace(lo, hi, _BINS + 1)
             br = binned(x, q, edges=edges)
             xm = np.array([r[2] for r in br], float)
             qm = np.array([r[4] for r in br], float)
             qe = np.array([r[5] for r in br], float)
+            mm = np.array([r[4] for r in binned(x, qmod, edges=edges)], float)
             lab = (f"counts {lv['counts']}: "
                    f"φ={lv['info']['P_median']:.3g} DN/s, k={k:.4f}")
             ax.errorbar(xm, qm, qe, fmt='o', ms=5, color=colors[j],
                         label=lab, capsize=2)
-            # Residual: (data - 1) * 100  so plotted around 0 in %.
-            axr.errorbar(xm, (qm - 1) * 100, qe * 100, fmt='o', ms=4,
+            ax.plot(xm, mm, '-', color=colors[j], lw=1.3)
+            axr.errorbar(xm, (qm - mm) * 100, qe * 100, fmt='o', ms=4,
                          color=colors[j], capsize=2, alpha=0.8)
-        # One joint-alpha curve: at a reference pedestal, Q(x; alpha) =
-        # delta_model(x, phi_ref, alpha) / phi_ref. The curve shape is
-        # essentially the same for every pedestal when scaled by its own
-        # phi (Q is dimensionless; phi_ref is just the scalar reference).
-        # For the pixel method phi is per-pixel (DN/s); for stars phi is
-        # summed over the aperture (~29 px for r=3), so it is ~29x larger.
-        if np.isfinite(all_x_max) and all_x_max > all_x_min:
-            xs = np.geomspace(all_x_min, all_x_max, 200)
-            # Reference pedestal = joint median across levels (phi_true at sky).
-            phi_ref = float(np.median([
-                true_pedestal(np.median(lv[m]['P']) if m == 'pixel'
-                              else np.median(lv[m]['P'].sum(1)),
-                              lv[m].get('sky', 0.0), a, ks[j], p.s_cal)
-                for j, lv in enumerate(levels) if len(lv[m]['D']) >= 10
-                and j < len(ks)]))
-            ys = delta_model(xs, phi_ref, a, p.s_cal) / phi_ref
-            # Report per-pixel phi in the label (= phi_ref / n_ap for stars).
-            if m == 'pixel':
-                phi_label = f'φ_ref={phi_ref:.2g} DN/s'
-            else:
-                n_ap = levels[0].get('n_ap') or (
-                    len(levels[0][m]['P'][0]) if levels[0][m]['P'].ndim > 1
-                    else 1)
-                phi_label = (f'φ_ref/px={phi_ref / max(n_ap, 1):.2g} DN/s '
-                             f'({phi_ref:.2g} summed over {n_ap} px)')
-            ax.plot(xs, ys, 'k-', lw=1.5,
-                    label=f'joint α model, {phi_label}')
-            axr.plot(xs, (ys - 1) * 100, 'k-', lw=1.5)
+        ax.plot([], [], 'k-', lw=1.3, label='joint α model (per level)')
         ax.axhline(1, color='gray', ls=':', lw=1, label='α = 1 (reciprocal)')
         axr.axhline(0, color='gray', ls=':', lw=1)
         ax.set_xscale('log')
         ax.set_ylabel('Δ / (k·P)   [1 if reciprocal]')
-        ax.set_title(
-            f"{m}:  joint α = {a:.5f} ± {jf['alpha_err']:.5f}   "
-            f"({jf['crnl_pct_dex']:+.3f} %/dex,  "
-            f"{jf['crnl_pct_4p4dex']:+.3f} %/4.4dex)   "
-            f"χ²/dof = {jf['chi2r']:.2f}",
-            fontsize=10)
+        cons = alpha_consistency([{m: f.get(m)} for f in result['levels']],
+                                 jf, m)
+        ttl = (f"{m}:  joint α = {a:.5f} ± {jf['alpha_err']:.5f}   "
+               f"({jf['crnl_pct_4p4dex']:+.3f} %/4.4dex)\n"
+               f"χ²/dof per point = {jf['chi2r']:.2f},  "
+               f"per bin = {jf.get('chi2_bin', np.nan):.1f}")
+        if cons:
+            ttl += f",  one α for all levels: p = {cons['p']:.2g}"
+        ax.set_title(ttl, fontsize=10)
         ax.legend(fontsize=7, loc='best')
         ax.grid(alpha=0.3, which='both')
         axr.set_xscale('log')
@@ -1604,7 +1840,7 @@ _SUMMARY_COLS = ['set', 'filter', 'sca', 'level', 'on_visit', 'led', 'counts',
                  'exptime', 'pedestal', 'method', 'alpha', 'alpha_err',
                  'crnl_pct_dex', 'crnl_pct_dex_err',
                  'crnl_pct_4p4dex', 'crnl_pct_4p4dex_err',
-                 'k', 'k_err', 'chi2r', 'n',
+                 'k', 'k_err', 'chi2r', 'chi2_bin', 'n_bin', 'n',
                  'n_clip', 'P_cell_rms', 'shift_x', 'shift_y', 'width_change']
 
 
@@ -1632,6 +1868,10 @@ def summary_rows(results):
                          'k_err': ' '.join(f'{v:.2g}' for v in f['k_err']),
                          **{k: f.get(k) for k in _SUMMARY_COLS
                             if k in f and k not in ('k', 'k_err')}})
+        for ref, v in (r.get('off_exposure_fits') or {}).items():
+            for m, f in (v.get('joint') or {}).items():
+                rows.append({**base, 'level': f'joint_off{ref}', 'method': m,
+                             **{k: f.get(k) for k in _SUMMARY_COLS if k in f}})
     return rows
 
 
@@ -1662,7 +1902,8 @@ def report(out_dir):
     filts += sorted({r['filter'] for r in rows} - set(filts))
     for m, mk, dx in (('pixel', 'o', -0.12), ('star', 's', 0.12)):
         for i, filt in enumerate(filts):
-            sel = [r for r in rows if r['filter'] == filt and r['method'] == m]
+            sel = [r for r in rows if r['filter'] == filt and r['method'] == m
+                   and not str(r['level']).startswith('joint_')]
             joint = [r for r in sel if r['level'] == 'joint']
             use = joint or sel
             y = np.array([r['crnl_pct_dex'] for r in use], float)
@@ -1672,7 +1913,7 @@ def report(out_dir):
                         label=m if i == 0 else None)
         for lset, sca in sorted({(r['set'], r['sca']) for r in rows}):
             sel = sorted([r for r in rows if r['method'] == m and r['sca'] == sca
-                          and r['set'] == lset and r['level'] != 'joint'],
+                          and r['set'] == lset and isinstance(r['level'], int)],
                          key=lambda r: r['pedestal'] or 0)
             if len(sel) > 1:
                 a2.errorbar([r['pedestal'] for r in sel],
@@ -1917,6 +2158,16 @@ def cmd_run(argv):
                          'fit is noisy. Off by default: on SCAs where the LED '
                          'shape varies with intensity (9, 18) a shared shape '
                          'is the wrong model.')
+    ap.add_argument('--off-exposure', choices=('both', '1', '2'), default='both',
+                    help='With two lamp-off exposures: take Delta against each '
+                         'in turn (both, default) or only against exposure 1 '
+                         'or 2 (the other selects the pixels/stars). See '
+                         'exposure_flux.png: if lamp-off 2 differs from 1, '
+                         'the choice changes alpha.')
+    ap.add_argument('--no-compare-off-exposures', dest='compare_off_exposures',
+                    action='store_false',
+                    help='Skip the extra fits with each lamp-off exposure '
+                         'alone (fit.json off_exposure_fits; ~2x run time).')
     ap.add_argument('--workers', type=int, default=1,
                     help='Units in parallel (processes, ~1.5 GB each).')
     ap.add_argument('--task', type=int, help='Run only unit TASK of NTASKS (round robin).')
@@ -1943,7 +2194,9 @@ def cmd_run(argv):
                aperture=args.aperture, max_pixels=args.max_pixels,
                max_pedestal_resid=args.max_pedestal_resid,
                sat_check_max_pedestal=args.sat_check_max_pedestal,
-               shared_pedestal_shape=args.shared_pedestal_shape)
+               shared_pedestal_shape=args.shared_pedestal_shape,
+               off_exposure=args.off_exposure,
+               compare_off_exposures=args.compare_off_exposures)
     tasks = [(s, sca, p, args.out_dir, not args.no_plots,
               any(f.source == 'mast' for f in s.files)) for s, sca in todo]
     failed = []

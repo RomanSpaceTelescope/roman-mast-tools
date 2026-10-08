@@ -186,10 +186,25 @@ How it works:
 
 4. **Unbiased selection.** With two lamp-off exposures, pixels are selected
    on one and Δ uses the other, both ways round (selecting on the same
-   frame pushed α up by 0.0015 in an injection test).
-5. **Checks.** A null test (lamp-on exposure 2 − exposure 1, binned the same
-   way), and the star centroid shift and width change from lamp-off to
-   lamp-on.
+   frame pushed α up by 0.0015 in an injection test). `--off-exposure 1|2`
+   takes Δ against one lamp-off exposure only.
+5. **Checks.**
+   - Two null tests binned the same way: lamp-on exposure 2 − 1 and lamp-off
+     exposure 2 − 1 (no lamp change in either).
+   - Model-free star photometry of every exposure relative to lamp-off
+     exposure 1 (`exposure_flux.png`). Stars that change between the two
+     lamp-off exposures change Δ, and the fit reads that as CRNL.
+   - With two lamp-off exposures, the whole fit is repeated against each one
+     alone (`off_exposure_fits` in fit.json, `joint_off1`/`joint_off2` rows
+     in the summary). If the two αs differ, the lamp-off frames differ.
+   - Two χ² values. `chi2r` is per pixel or star (what the fit minimises).
+     One star's error is ~0.5 % of Δ, so a 0.2 % trend barely moves it.
+     `chi2_bin` compares the binned data with the binned model, i.e. what
+     you see on the plot.
+   - `alpha_consistency`: χ² and p-value of the per-level αs about the joint
+     α. A small p means one power law does not describe the levels (a
+     warning is logged when p < 0.01).
+   - The star centroid shift and width change from lamp-off to lamp-on.
 
 Inputs: local romancal L2 (a folder searched for `*_cal.asdf`, files, or a
 `cal_files.txt`, e.g. what `roman-l1-batch` wrote), or MAST L2 with
@@ -239,6 +254,8 @@ sbatch slurm/run_tool.sbatch roman-lolo report lolo
 | `--channels` | off | Add one offset per 128-column readout channel to the pedestal (bias steps between exposures) |
 | `--aperture` | 3 | Star aperture radius (px) |
 | `--max-pixels` | 4e5 | Random subsample of fitted pixels per level |
+| `--off-exposure both\|1\|2` | both | With two lamp-off exposures: Δ against each in turn, or only against exposure 1 or 2 (the other one selects pixels and stars) |
+| `--no-compare-off-exposures` | | Skip the extra fits against each lamp-off exposure alone (they add ~50 % run time) |
 | `--workers N` | 1 | (set, SCA) units in parallel, one process each |
 | `--task I --ntasks N`, `--slurm-array` | | Run one unit of N (round robin); `--slurm-array` takes them from SLURM |
 | `--no-plots` | | Skip the PNGs |
@@ -251,10 +268,12 @@ sbatch slurm/run_tool.sbatch roman-lolo report lolo
 | --- | --- |
 | `lolo_files.csv` | Every input file and its lamp state |
 | `lolo_sets.csv` | One row per set: the lamp-off and lamp-on observations |
-| `<set>/sca_NN_fit.json` | Fits per level and joint, per estimator |
-| `<set>/sca_NN_bins.csv` | Binned Δ / pedestal vs rate, model, null test |
-| `<set>/sca_NN_stars.csv` | Per star: position, flux, Δ sum, model |
-| `<set>/sca_NN_lolo.png` | Response vs rate (pixel, star) with model and null test, and the pedestal map |
+| `<set>/sca_NN/fit.json` | Fits per level and joint, per estimator, with `chi2_bin`, `alpha_consistency`, `off_exposure_fits` and `exposure_flux` (brightest 10 % of stars per exposure) |
+| `<set>/sca_NN/bins.csv` | Binned Δ / pedestal vs rate: data, per-level model, joint model, both null tests |
+| `<set>/sca_NN/stars.csv` | Per star: position, flux, Δ sum, model |
+| `<set>/sca_NN/exposure_flux.csv`, `.png` | Star flux in every exposure relative to lamp-off exposure 1, binned by flux |
+| `<set>/sca_NN/lolo.png` | Response vs rate (pixel, star) with model and both null tests, and the pedestal map |
+| `<set>/sca_NN/joint_money.png` | Joint fit: the joint model drawn per level, residuals about it, both χ² and the one-α p-value |
 | `lolo_summary.csv` | (`report`) one row per set, SCA, level and estimator |
 | `lolo_alpha.png` | (`report`) CRNL per filter and vs pedestal |
 
@@ -285,6 +304,15 @@ detection. **These numbers test the tool, not the detector.**
   1000 DN/s stars, and one power law does not fit all four levels
   (χ²/dof 1.5–2). Whether that survives a real romancal calibration is the
   first thing to check.
+- Romancal L2, F106, all 18 SCAs (2026-10-08): bright stars (> 500 DN/s in
+  the aperture) are 0.52 % fainter in lamp-off exposure 1 than in exposure
+  2, on every SCA (0.27–0.90 %). Every lamp-on exposure matches exposure 2
+  to about −0.1 %. The other six filters don't show it (< 0.1 %), and the
+  pointing and metadata of the two exposures agree. On SCA 3 the star α is
+  1.0019 ± 0.0001 against lamp-off 1 alone and 0.9992 ± 0.0001 against
+  lamp-off 2 alone (1.0005 with both). The per-point χ²/dof is 1.46, while
+  the binned χ²/dof is 11.8. The per-level αs disagree (p ≈ 1e-48) with
+  either reference, so one power law still doesn't fit.
 
 ### Things to know
 
@@ -297,8 +325,11 @@ detection. **These numbers test the tool, not the detector.**
   lamp-off frame, so joint α errors are somewhat optimistic.
 - Rates stay in DN/s as in L2; no gain is applied (α does not depend on it).
 - All 1024 observations are at one pointing. Persistence or drift that
-  differs between lamp-off and lamp-on would look like CRNL; the null test
-  only covers two exposures within one observation.
+  differs between lamp-off and lamp-on would look like CRNL. The null tests
+  only cover two exposures within one observation; `exposure_flux.png`
+  covers all of them, but only for stars.
+- The extra fits against each lamp-off exposure take the run from about
+  85 s to about 125 s per unit for the 5-level F106 set.
 - The model is re-implemented here (the module is `roman_lolo_fit.py` so it
   can't shadow the `roman_lolo` package).
 - The DQ mask keeps JUMP_DET (it marks bright star cores) and drops
