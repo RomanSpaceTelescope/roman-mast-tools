@@ -375,10 +375,13 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
 | `--destripe`, `--destripe-window ROWS` | Row destriping, see [below](#row-destriping---stack-destripe---destripe) |
 | `--no-register`, `--max-shift PX` | Trust the WCS; largest correction accepted (default 50) |
 | `--tile-size PX` | Full-resolution FITS tiles (default 4096; 0 = no tiles, binned products only) |
+| `--tiles full\|sci\|none` | What the tiles hold: SCI + ERR + NEXP (default), SCI only (enough for roman-zoom, roman-color, `--from-tiles`; ~2–3 bytes/px with `--compress`), or no tiles (`--zoom` still works) |
+| `--write-grid PATH` | Plan one grid covering every selected group, write it as JSON and stop (reads one exposure's WCS) |
+| `--grid-from PATH` | Use that grid instead of planning one, so several filters share pixels (needed by `roman-zoom --rgb`); `--near` still crops it |
 | `--bin N\|auto` | Block-average factor for the binned FITS and PNGs (`auto`: under 8192 px) |
 | `--no-png`, `--compress` | Skip the PNGs; RICE-compressed tiles |
 | `--out-dir DIR` | Root for the group folders (default `<output_root>/<PPPPP>/mosaics/`) |
-| `--scratch-dir DIR`, `--max-mpix N` | Where the memmaps go (default TMPDIR); refuse grids above N Mpx (default 1500 = 27 GB of scratch) |
+| `--scratch-dir DIR`, `--max-mpix N` | Where the memmaps go (default TMPDIR); refuse when the inputs reach more than N Mpx of the grid (default 1500 = 27 GB of scratch) |
 | `--workers N` | SCAs downloading at once (default 3, ~0.25 GB each) |
 | `--zoom [FMT]` | Also write a browser tile pyramid, see [roman-zoom](#roman-zoom-very-large-images-in-a-web-browser) |
 | `--stretch`, `--lo-sigma`, `--hi-pct`, `--hi-sigma`, `--lo`, `--hi` | PNG display, see [Display flags](#display-flags) |
@@ -398,7 +401,7 @@ label plus the number of exposures, e.g.
 | `mosaic_members.csv` | Exposures, pointing offsets, `missing_scas` (never streamed) |
 | `mosaic_inputs.csv` | One row per input SCA: PHOTMJSR, sky subtracted, weight, registration shift, `stripe_rms`, used or left out, seconds |
 | `mosaic_footprint.csv` | The first exposure's SCA outlines on the grid (written first, so it survives a crash); used by `--clip-to-scas`, `roman-color --sca` and the zoom overlay |
-| `<label>_zoom/` | With `--zoom` |
+| `<label>_zoom/` | With `--zoom`, built straight from the accumulators (no tiles read back) |
 
 The exit code is 1 if any group failed, so batch jobs notice.
 `roman-color --mosaic-dir` (grayscale) and `--blue-mosaic/--green-mosaic/--red-mosaic`
@@ -422,9 +425,13 @@ The exit code is 1 if any group failed, so batch jobs notice.
 ### Things to know
 
 - **Time is MAST.** All 36 F158 exposures of 1084 would take ~1.6 h.
-- **Scratch:** ~9–11 GB for one WFI field with 3' dithers. `--max-mpix`
-  refuses a whole program of tiles 0.4° apart in one group: split it with
-  `--group-by` or crop with `--near`.
+- **Scratch:** 18 bytes per covered grid pixel, ~9–11 GB for one WFI field
+  with 3' dithers. The memmaps are sparse files: empty sky inside the grid's
+  bounding box takes no disk (tmpfs, ext4, xfs, Lustre; **not** the
+  Mountpoint-S3 mounts, which can't update a file in place). `--max-mpix`
+  counts the pixels the inputs reach; 1054 plan 3 (84 exposures, 3.4°) is
+  ~11.7 Gpx per filter, ~210 GB of scratch: raise it and give the job a disk
+  (or RAM) that big.
 - `ru_maxrss` can report ~3.5 GB; ~2 GB of that is memmap page cache the
   kernel can drop.
 - `--sky match` replaces each SCA's absolute sky with the group median. Use
@@ -577,8 +584,37 @@ view, so a link can point at one star.
 - Mosaic and FITS inputs are read 1024 rows at a time. Rendered PNG/JPEG
   inputs are loaded whole (about 2× their 8-bit size; 1.5 GB for a 500 Mpx
   RGB).
-- SCA outlines need `mosaic_footprint.csv`. `roman-mosaic --zoom` with
-  `--tile-size 0` is skipped (it needs the full-resolution tiles).
+- SCA outlines need `mosaic_footprint.csv`.
+- Above 1.5 GB the half-resolution level goes to a file in TMPDIR (3 GB
+  gray, 9 GB RGB for a 12 Gpx mosaic); `--format tiff` still loads each
+  level whole.
+
+### Colour at full resolution (`roman-zoom --rgb`)
+
+Three mosaics made on **one grid** give one RGB pyramid with no resampling:
+pixel (x, y) is the same sky in every channel.
+
+```bash
+# 1. One grid for all filters of the selection
+roman-mosaic --program 1054 --execution-plan 3 --group-by filter --write-grid grid.json
+# 2. Each filter on it (SCI-only compressed tiles are enough)
+roman-mosaic --program 1054 --execution-plan 3 --group-by filter --grid-from grid.json \
+    --tiles sci --compress --zoom
+# 3. Blue, green, red
+roman-zoom --rgb <F062 dir> <F184 dir> <F213 dir>
+```
+
+| Option | What it means |
+| --- | --- |
+| `--rgb` | The three PATHs are the blue, green and red mosaic folders |
+| `--red-limits LO HI` (and green, blue) | Stretch limits in MJy/sr (`auto` keeps one side), as roman-color |
+| `--no-shift` | Don't measure / apply a whole-pixel offset of green and red against blue |
+
+- Stretch = roman-color's per-channel asinh (sky − 1 rms to sky +
+  30/25/20 rms for blue/green/red), measured on full-resolution pixels.
+- Pixels missing in any channel are background.
+- The offset between filters is measured once, on 2048 px at the first
+  exposure's centre, and applied in whole pixels.
 
 ---
 
