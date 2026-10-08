@@ -63,6 +63,9 @@ The same steps as `roman_stack` (and its functions): DQ bad-pixel bits
 dropped, JUMP_DET as a tie-break, gwcs-exact pixel maps, normalized bilinear
 resampling, one scalar inverse-variance weight. In addition:
 
+* ``--edge-trim N`` (default 7) drops the outer N rows and columns of every
+  input SCA: the DQ flags miss a bright, noisy band along some SCA edges
+  (SCA 1's top edge in 1084) that otherwise stitches in as lines;
 * ``--destripe`` (off by default) first subtracts the SCA's row stripes on
   its own detector grid (`roman_destripe`; ``stripe_rms`` in
   mosaic_inputs.csv, DN/s);
@@ -371,9 +374,27 @@ def _sky_level(inp) -> float:
     return float(med)
 
 
-def _prepare(inp, mjy: bool, sky: str):
-    """In place: MJy/sr units and per-SCA sky subtraction. Returns
-    (photcal or None, sky level subtracted, in output units)."""
+def _trim_edges(inp, n: int):
+    """In place: drop the outer `n` rows and columns of the SCA (in
+    detector pixels, so crops keep only the edges they still contain)."""
+    if n <= 0:
+        return
+    ny, nx = inp.data.shape
+    x0, y0 = inp.origin
+    keep = np.zeros((ny, nx), dtype=bool)
+    ya, yb = max(0, n - y0), min(ny, SCA_SIZE - n - y0)
+    xa, xb = max(0, n - x0), min(nx, SCA_SIZE - n - x0)
+    if ya < yb and xa < xb:
+        keep[ya:yb, xa:xb] = True
+    for a in (inp.data, inp.mask, inp.var):
+        a[~keep] = 0.0
+    inp.jump[~keep] = 0
+
+
+def _prepare(inp, mjy: bool, sky: str, edge_trim: int = 0):
+    """In place: edge trim, MJy/sr units and per-SCA sky subtraction.
+    Returns (photcal or None, sky level subtracted, in output units)."""
+    _trim_edges(inp, edge_trim)
     cal = _photcal(inp) if mjy else None
     if mjy and cal is None:
         raise ValueError("no PHOTMJSR")
@@ -403,11 +424,13 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                      *, predicted=None, scas=None, weight='ivar',
                      register=True, max_shift_reg=50.0, max_post=0.5,
                      sky='match', max_workers=3, retry_waits=(60, 180),
-                     destripe=None, start=0, ref_exp=None, n_total=None):
+                     destripe=None, edge_trim=0, start=0, ref_exp=None,
+                     n_total=None):
     """Resample every SCA of `exposures` onto `grid` and add it to `acc`.
     SCAs that fail to stream (MAST has 401/5xx spells lasting minutes) are
     tried again after each wait in `retry_waits` (seconds). `destripe`:
-    None, or `roman_destripe.row_offsets` keyword arguments.
+    None, or `roman_destripe.row_offsets` keyword arguments. `edge_trim`:
+    outer rows/columns of each input SCA left out.
 
     A split run (`run_split_stage`) passes one chunk of the group:
     `exposures` are members `start`, `start` + 1, ... of a group of
@@ -454,7 +477,7 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                 mjy = _photcal(inp) is not None
                 _log(f"  units: {'MJy/sr (PHOTMJSR per SCA)' if mjy else 'DN/s (no PHOTMJSR)'}")
             try:
-                cal, level = _prepare(inp, mjy, sky)
+                cal, level = _prepare(inp, mjy, sky, edge_trim)
             except ValueError as e:
                 _log(f"  SCA {inp.sca:02d}: {e}; skipped")
                 continue
@@ -908,7 +931,7 @@ def _scratch_for(grid, label, scratch_dir=None) -> str:
 
 def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
                    weight='ivar', register=True, sky='match', destripe=None,
-                   tile=4096, bin_='auto', max_side=8192, png=True,
+                   edge_trim=0, tile=4096, bin_='auto', max_side=8192, png=True,
                    compress=False, display=None) -> dict:
     """Tiles, binned FITS, PNGs and CSVs of a filled grid. Returns a
     summary dict (no timing)."""
@@ -930,6 +953,7 @@ def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
         'MOSSKY': (sky, "'match': per-SCA sky set to SKYLEVEL"),
         'MOSDSTRP': ((destripe or {}).get('window', 0),
                      'Row destripe window (rows); 0 = off'),
+        'MOSEDGE': (int(edge_trim), 'Input SCA edge rows/cols dropped'),
         'SKYLEVEL': (round(sky0, 6), f'Common sky level [{units}]'),
         'MOSREF': (f'{exps[0].visit_id}_{exps[0].exposure:04d}',
                    'First exposure (registration reference)'),
@@ -980,7 +1004,7 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
                 max_shift_reg=50.0, sky='match', tile=4096, bin_='auto',
                 max_side=8192, png=True, compress=False, workers=3,
                 max_mpix=1500.0, scratch_dir=None, display=None,
-                destripe=None):
+                destripe=None, edge_trim=0):
     """Plan, accumulate and write one mosaic. Returns a summary dict."""
     t0 = time.perf_counter()
     exps = list(exps)
@@ -994,12 +1018,13 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
         members, rows, units, skies = accumulate_group(
             exps, missions, grid, acc, predicted=predicted, scas=scas,
             weight=weight, register=register, max_shift_reg=max_shift_reg,
-            sky=sky, max_workers=workers, destripe=destripe)
+            sky=sky, max_workers=workers, destripe=destripe,
+            edge_trim=edge_trim)
         summary = write_products(
             acc, exps, out_dir, label, members, rows, units or 'DN/s',
             _sky0(skies, sky), weight=weight, register=register, sky=sky,
-            destripe=destripe, tile=tile, bin_=bin_, max_side=max_side,
-            png=png, compress=compress, display=display)
+            destripe=destripe, edge_trim=edge_trim, tile=tile, bin_=bin_,
+            max_side=max_side, png=png, compress=compress, display=display)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     el = time.perf_counter() - t0
@@ -1131,7 +1156,8 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
                     register=True, max_shift_reg=50.0, sky='match',
                     tile=4096, bin_='auto', max_side=8192, png=True,
                     compress=False, workers=3, max_mpix=1500.0,
-                    scratch_dir=None, display=None, destripe=None):
+                    scratch_dir=None, display=None, destripe=None,
+                    edge_trim=0):
     """One stage of a split mosaic: 'ref', a part number (1, 2, ...) or
     'merge'. Every stage must get the same group and options."""
     t0 = time.perf_counter()
@@ -1142,7 +1168,8 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
     parts = split_parts(len(exps), chunk)
     acc_kw = dict(scas=scas, weight=weight, register=register,
                   max_shift_reg=max_shift_reg, sky=sky, max_workers=workers,
-                  destripe=destripe, n_total=len(exps), ref_exp=exps[0])
+                  destripe=destripe, edge_trim=edge_trim, n_total=len(exps),
+                  ref_exp=exps[0])
 
     if stage == 'ref':
         shutil.rmtree(split_dir, ignore_errors=True)
@@ -1182,6 +1209,7 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
             summary = _merge_parts(acc, split_dir, parts, exps, out_dir,
                                    label, sky=sky, weight=weight,
                                    register=register, destripe=destripe,
+                                   edge_trim=edge_trim,
                                    tile=tile, bin_=bin_, max_side=max_side,
                                    png=png, compress=compress,
                                    display=display)
@@ -1683,6 +1711,11 @@ Examples:
                    help="'match' (default): subtract each input SCA's "
                         "sigma-clipped median, add back the median over all "
                         "inputs (no SCA-shaped steps). 'keep': as calibrated.")
+    p.add_argument('--edge-trim', type=int, default=7, metavar='PX',
+                   help='Drop the outer PX rows and columns of every input '
+                        'SCA (default 7): DQ misses a bright, noisy band '
+                        'along some SCA edges that stitches in as lines. '
+                        '0 = keep them.')
     p.add_argument('--destripe', action='store_true',
                    help="Subtract each input SCA's row stripes (offsets "
                         "common to a whole detector row) before resampling. "
@@ -1897,7 +1930,8 @@ Examples:
                 compress=args.compress, workers=args.workers,
                 max_mpix=args.max_mpix, scratch_dir=args.scratch_dir,
                 display=display,
-                destripe=destripe_kwargs(args.destripe, args.destripe_window)))
+                destripe=destripe_kwargs(args.destripe, args.destripe_window),
+                edge_trim=args.edge_trim))
         except (ValueError, RuntimeError) as e:
             _log(f"{name}: {e}")
             failed.append(name)
