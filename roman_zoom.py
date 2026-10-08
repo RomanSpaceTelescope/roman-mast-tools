@@ -54,6 +54,7 @@ from roman_mast import _log
 
 TILE = 256
 STRIP_TILES = 4                 # full-resolution rows per read: 4 tiles
+HALF_IN_RAM = 1_500_000_000     # bytes; bigger half levels go to TMPDIR
 BG = 26                         # roman_color._GRAY_BG, '#1a1a1a'
 FORMATS = ('html', 'mbtiles', 'tiff')
 LEAFLET = 'https://unpkg.com/leaflet@1.9.4/dist'
@@ -96,7 +97,7 @@ class MosaicSource(_Stretched):
                  clip_to_scas=False, display=None):
         from roman_mosaic import MosaicProducts, unit_label
         mp = path if isinstance(path, MosaicProducts) else MosaicProducts(path)
-        if not mp.tiles:
+        if not mp.has_pixels:
             raise ValueError(f"{mp.root}: no full-resolution tiles (made with "
                              f"--tile-size 0?); export its binned FITS instead")
         self.mp = mp
@@ -123,21 +124,8 @@ class MosaicSource(_Stretched):
     def _sample(self, n=2_000_000):
         """Full-resolution pixels on a regular sub-grid of the box (no block
         averaging, so the rms is the per-pixel noise the tiles show)."""
-        x0, x1, y0, y1 = self.box
         step = max(1, int(math.sqrt(self.width * self.height / n)))
-        out = []
-        for f, tx, ty, tw, th in self.mp.tiles:
-            ix0, ix1 = max(tx, x0), min(tx + tw, x1)
-            iy0, iy1 = max(ty, y0), min(ty + th, y1)
-            if ix1 <= ix0 or iy1 <= iy0:
-                continue
-            from roman_mosaic import _sci_hdu
-            with fits.open(f, memmap=True) as hdul:
-                d = np.asarray(_sci_hdu(hdul).data[iy0 - ty:iy1 - ty:step,
-                                                   ix0 - tx:ix1 - tx:step],
-                               dtype=np.float32)
-            out.append(d[np.isfinite(d)])
-        return np.concatenate(out) if out else np.zeros(0, np.float32)
+        return self.mp.sample(self.box, step)
 
     def read(self, r0, r1):
         x0, x1, _, y1 = self.box
@@ -157,6 +145,127 @@ class MosaicSource(_Stretched):
         x0, y1 = self.to_grid()
         return {sca: ([x - x0 + 0.5 for x in xs], [y1 - 0.5 - y for y in ys])
                 for sca, (xs, ys) in sorted(self.mp.footprint.items())}
+
+
+class RGBMosaicSource:
+    """Three roman-mosaic folders on the same grid (`roman-mosaic
+    --grid-from` one grid file) as one RGB picture, at full resolution with
+    no resampling: pixel (x, y) of each channel is the same sky. Stretch =
+    roman-color's per-channel asinh limits (sky − LOW_SIGMA·rms to sky +
+    GAIN_SIGMA·rms, or --red/green/blue-limits) from full-resolution
+    pixels. A residual whole-pixel offset of green and red against blue is
+    measured once by cross-correlation and applied (`shift`). Pixels
+    missing in any channel are left background."""
+    bands = 3
+    CHANNELS = ('blue', 'green', 'red')
+
+    def __init__(self, blue, green, red, *, near=None, radius_arcmin=0.0,
+                 shift=True):
+        from roman_mosaic import MosaicProducts
+        self.mps = {ch: MosaicProducts(p) for ch, p in
+                    zip(self.CHANNELS, (blue, green, red))}
+        ref = self.mp = self.mps['blue']
+        for ch, mp in self.mps.items():
+            if not mp.has_pixels:
+                raise ValueError(f"{mp.root}: no full-resolution tiles")
+            if not _same_grid(ref.grid, mp.grid):
+                raise ValueError(
+                    f"{ch} ({mp.label}) is not on the blue mosaic's grid: make "
+                    f"the three with roman-mosaic --grid-from the same "
+                    f"--write-grid file (or use roman-color --*-mosaic, "
+                    f"which resamples, for binned PNGs)")
+        self.box = (ref.box_near(near[0], near[1], radius_arcmin)
+                    if near is not None else ref.whole())
+        x0, x1, y0, y1 = self.box
+        self.width, self.height = x1 - x0, y1 - y0
+        self.shifts = {ch: (0, 0) for ch in self.CHANNELS}
+        if shift:
+            for ch in ('green', 'red'):
+                self.shifts[ch] = self._measure_shift(ch)
+        self._set_limits()
+        from roman_color import _mosaic_rgb_name
+        self.name = _mosaic_rgb_name(self.mps)[:-len('.png')]
+        if near is not None:
+            self.name += f'_near{near[0]:.4f}{near[1]:+.4f}'
+        self.out_dir = os.path.dirname(ref.root)
+        lines = ['RGB composite  (one grid)']
+        for ch, tag in (('red', 'R'), ('green', 'G'), ('blue', 'B')):
+            m = self.mps[ch]
+            lo, hi = self.limits[ch]
+            lines.append(f'{tag}: {m.label}  {m.filter}  {m.n_exposures()} exp'
+                         f'  [{lo:.3g}, {hi:.3g}] {m.units}')
+        lines += ref.title(1, self.box).replace(
+            'shown binned x1', 'zoom to full resolution').split('\n')[1:]
+        self.title = '\n'.join(lines)
+        self.wcs = ref.grid.wcs
+
+    def _measure_shift(self, ch, size=2048):
+        """(dy, dx) whole grid pixels to add to `ch`'s coordinates, from
+        the central `size` px of the first exposure's middle SCA."""
+        from roman_color import _mosaic_shift
+        ref = self.mp
+        fp = ref.footprint
+        if fp:
+            cx = np.mean([np.mean(x) for x, _ in fp.values()])
+            cy = np.mean([np.mean(y) for _, y in fp.values()])
+        else:
+            cx, cy = ref.grid.nx / 2.0, ref.grid.ny / 2.0
+        h = size // 2
+        box = (max(0, int(cx) - h), min(ref.grid.nx, int(cx) + h),
+               max(0, int(cy) - h), min(ref.grid.ny, int(cy) + h))
+        a, _ = ref.load(1, box)
+        b, _ = self.mps[ch].load(1, box)
+        dy, dx = _mosaic_shift(a, b, size=size)
+        _log(f"rgb: {ch} offset vs blue (dy, dx) = ({dy:+.0f}, {dx:+.0f}) px")
+        return int(round(dy)), int(round(dx))
+
+    def _set_limits(self, n=2_000_000):
+        from astropy.stats import sigma_clipped_stats
+        from roman_color import _channel_limits
+        step = max(1, int(math.sqrt(self.width * self.height / n)))
+        self.limits = {}
+        for ch, mp in self.mps.items():
+            d = mp.sample(self.box, step)
+            med, std = (sigma_clipped_stats(d)[1:] if d.size else (0.0, 1.0))
+            self.limits[ch] = _channel_limits(ch, med, std, tag='zoom ')
+
+    def read(self, r0, r1):
+        from roman_color import _asinh_scale
+        x0, x1, _, y1 = self.box
+        out = np.empty((r1 - r0, x1 - x0, 3), np.uint8)
+        keep = None
+        for k, ch in enumerate(('red', 'green', 'blue')):
+            dy, dx = self.shifts[ch]
+            # value at p = the channel at p − shift
+            sci, _ = self.mps[ch].load(1, (x0 - dx, x1 - dx,
+                                           y1 - r1 - dy, y1 - r0 - dy))
+            sci = np.flipud(sci)
+            ok = np.isfinite(sci)
+            keep = ok if keep is None else keep & ok
+            lo, hi = self.limits[ch]
+            out[..., k] = (255 * _asinh_scale(sci, lo, hi, 'asinh') + 0.5)
+        out[~keep] = BG
+        return out
+
+    def colorbar(self):
+        return None
+
+    def to_grid(self):
+        return self.box[0], self.box[3]
+
+    def outlines(self):
+        x0, y1 = self.to_grid()
+        return {sca: ([x - x0 + 0.5 for x in xs], [y1 - 0.5 - y for y in ys])
+                for sca, (xs, ys) in sorted(self.mp.footprint.items())}
+
+
+def _same_grid(a, b) -> bool:
+    wa, wb = a.wcs.wcs, b.wcs.wcs
+    return (a.nx == b.nx and a.ny == b.ny
+            and np.allclose(wa.crval, wb.crval, rtol=0, atol=1e-9)
+            and np.allclose(wa.crpix, wb.crpix, rtol=0, atol=1e-6)
+            and np.allclose(a.wcs.pixel_scale_matrix, b.wcs.pixel_scale_matrix,
+                            rtol=1e-9, atol=0))
 
 
 class FitsSource(_Stretched):
@@ -459,7 +568,19 @@ def build_pyramid(src, writer, *, tiff=None, tiff_desc=''):
     ntx, nty = math.ceil(w / TILE), math.ceil(h / TILE)
     nx2, ny2 = math.ceil(ntx / 2), math.ceil(nty / 2)
     shape = () if src.bands == 1 else (src.bands,)
-    half = np.full((ny2 * TILE, nx2 * TILE) + shape, BG, np.uint8)
+    half_shape = (ny2 * TILE, nx2 * TILE) + shape
+    half_tmp = None
+    if np.prod(half_shape) > HALF_IN_RAM:
+        # A 12 Gpx mosaic's half level is 3 GB (9 GB in colour): on disk.
+        import tempfile
+        half_tmp = tempfile.mkdtemp(prefix='roman_zoom_')
+        half = np.lib.format.open_memmap(os.path.join(half_tmp, 'half.npy'),
+                                         mode='w+', dtype=np.uint8,
+                                         shape=half_shape)
+        for r in range(0, half_shape[0], 4096):
+            half[r:r + 4096] = BG
+    else:
+        half = np.full(half_shape, BG, np.uint8)
     strip = STRIP_TILES * TILE
 
     def full_res():
@@ -491,18 +612,37 @@ def build_pyramid(src, writer, *, tiff=None, tiff_desc=''):
             pass
     a, z = half, zmax - 1
     while z >= 0:
-        writer.level(a, z)
+        if isinstance(a, np.memmap):
+            _level_in_strips(writer, a, z)
+        else:
+            writer.level(a, z)
         if tw is not None:
             k = 1 << (zmax - z)
             tw.write(np.ascontiguousarray(a[:math.ceil(h / k), :math.ceil(w / k)]),
                      subfiletype=1, **topts)
         if z > 0:
             nty_z, ntx_z = a.shape[0] // TILE, a.shape[1] // TILE
-            a = _padded(_down2(a), math.ceil(nty_z / 2), math.ceil(ntx_z / 2))
+            if isinstance(a, np.memmap):
+                d = np.empty((a.shape[0] // 2, a.shape[1] // 2) + a.shape[2:],
+                             np.uint8)
+                for r in range(0, a.shape[0], 4096):
+                    d[r // 2:(r + 4096) // 2] = _down2(np.asarray(a[r:r + 4096]))
+            else:
+                d = _down2(a)
+            a = _padded(d, math.ceil(nty_z / 2), math.ceil(ntx_z / 2))
         z -= 1
     if tw is not None:
         tw.close()
+    if half_tmp:
+        del a, half
+        shutil.rmtree(half_tmp, ignore_errors=True)
     return zmax
+
+
+def _level_in_strips(writer, a, z, rows=STRIP_TILES * TILE):
+    """writer.level for a level on disk, a strip of tile rows at a time."""
+    for r0 in range(0, a.shape[0], rows):
+        writer.level(np.asarray(a[r0:r0 + rows]), z, ty0=r0 // TILE)
 
 
 # ---------------------------------------------------------------------------
@@ -865,6 +1005,9 @@ Examples:
   roman-zoom <out-dir>/<label> --format html,mbtiles,tiff --stretch sqrt \\
       --near 264.35 73.18 --radius 6
 
+  # Colour from three mosaics on one grid (roman-mosaic --grid-from)
+  roman-zoom --rgb <F062 dir> <F158 dir> <F213 dir> --format html,mbtiles
+
   # A roman-color RGB PNG or a roman-fits stack SCA
   roman-zoom rgb_full.png
   roman-zoom stack/sca_04.fits
@@ -890,6 +1033,22 @@ Examples:
                         "exposure's SCA outlines.")
     p.add_argument('--hdu', default=None,
                    help='FITS: HDU number or name (default: the first 2-D image).')
+    rgb = p.add_argument_group(
+        'colour (--rgb)', 'Three roman-mosaic folders made on one grid '
+        '(roman-mosaic --write-grid, then --grid-from in each), given as '
+        'PATH BLUE GREEN RED: one RGB pyramid at full resolution, no '
+        "resampling, roman-color's per-channel asinh stretch.")
+    rgb.add_argument('--rgb', action='store_true',
+                     help='PATHs are the blue, green and red mosaic folders.')
+    rgb.add_argument('--no-shift', action='store_true',
+                     help='--rgb: do not measure / apply a whole-pixel '
+                          'offset of green and red against blue.')
+    from roman_color import _limit_value
+    for ch in ('red', 'green', 'blue'):
+        rgb.add_argument(f'--{ch}-limits', nargs=2, type=_limit_value,
+                         metavar=('LO', 'HI'), default=None,
+                         help=f'--rgb: {ch} stretch limits (MJy/sr; "auto" '
+                              'keeps one side), as roman-color.')
     add_zoom_args(p)
     add_display_args(p, 'display (mosaics and FITS; image files are used as is)')
     args = p.parse_args()
@@ -897,6 +1056,25 @@ Examples:
         formats = parse_formats(args.format)
     except ValueError as e:
         p.error(str(e))
+    if args.rgb:
+        if len(args.paths) != 3:
+            p.error('--rgb takes three PATHs: blue, green, red')
+        import roman_color
+        for ch in ('blue', 'green', 'red'):
+            lim = getattr(args, f'{ch}_limits')
+            if lim is not None and (lim[0] is not None or lim[1] is not None):
+                roman_color.CHANNEL_LIMITS[ch] = tuple(lim)
+        try:
+            src = RGBMosaicSource(*args.paths, near=args.near,
+                                  radius_arcmin=args.radius,
+                                  shift=not args.no_shift)
+            export(src, formats=formats, out_dir=args.out_dir, name=args.name,
+                   tile_format=args.tile_format, quality=args.quality,
+                   workers=args.zoom_workers)
+        except (ValueError, FileNotFoundError, RuntimeError, OSError) as e:
+            _log(f"rgb: {e}")
+            sys.exit(1)
+        return
     if args.name and len(args.paths) > 1:
         p.error('--name takes one PATH')
     failed = 0

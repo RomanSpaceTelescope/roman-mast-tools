@@ -181,53 +181,14 @@ class MosaicGrid:
         return x, y
 
 
-def plan_grid(foot: dict, members, ref, *, pixel_scale=DEFAULT_PIXEL_SCALE,
-              north_up=False, margin_px=64, near=None,
-              near_radius_arcmin=0.0):
-    """TAN grid covering the reference footprint `foot` shifted to every
-    member's MAST pointing. Returns (MosaicGrid, predicted) where
-    predicted[(visit_id, exposure)][sca] = (x0, x1, y0, y1), the expected
-    bounding box of that input SCA on the grid (before roll margin).
-
-    The tangent point is the centre of the reference footprint. Unless
-    `north_up`, the pixel axes follow the detector axes of the reference SCA
-    nearest that centre (same parity). `near` = (ra, dec) crops the grid to
-    a box of half-width `near_radius_arcmin` (0: one SCA width) around it.
-    """
-    from astropy.wcs import WCS
-
-    if not foot:
-        raise RuntimeError("no reference SCA could be opened for its WCS")
-    ra_all = np.concatenate([f['ra'] for f in foot.values()])
-    dec_all = np.concatenate([f['dec'] for f in foot.values()])
-    v = np.array([np.cos(np.radians(dec_all)) * np.cos(np.radians(ra_all)),
-                  np.cos(np.radians(dec_all)) * np.sin(np.radians(ra_all)),
-                  np.sin(np.radians(dec_all))]).mean(axis=1)
-    ra0 = math.degrees(math.atan2(v[1], v[0])) % 360.0
-    dec0 = math.degrees(math.atan2(v[2], math.hypot(v[0], v[1])))
-
-    s = pixel_scale / 3600.0
-    if north_up:
-        cd = np.array([[-s, 0.0], [0.0, s]])
-    else:
-        def dist(f):
-            dra = (f['ra'].mean() - ra0 + 180.0) % 360.0 - 180.0
-            return math.hypot(dra * math.cos(math.radians(dec0)),
-                              f['dec'].mean() - dec0)
-        central = min(foot.values(), key=dist)
-        cd = s * _polar(central['jac'])
-
-    w = WCS(naxis=2)
-    w.wcs.ctype = ['RA---TAN', 'DEC--TAN']
-    w.wcs.crval = [ra0, dec0]
-    w.wcs.crpix = [1.0, 1.0]
-    w.wcs.cd = cd
-    w.wcs.cunit = ['deg', 'deg']
-    cd_inv = np.linalg.inv(cd)
-
+def _member_boxes(w, foot, members, ref, pixel_scale, margin_px):
+    """{(visit_id, exposure): {sca: (x0, x1, y0, y1)}}: the reference
+    footprint `foot` shifted to each member's MAST pointing, in the pixels
+    of `w` (padded by `margin_px` + the roll swing)."""
+    cd_inv = np.linalg.inv(w.pixel_scale_matrix)
     ref_px = {sca: np.array(w.wcs_world2pix(f['ra'], f['dec'], 0))
               for sca, f in foot.items()}
-    predicted, boxes = {}, []
+    predicted = {}
     for e in members:
         off = pointing_offset(e, ref)
         dx, dy, dpa = (0.0, 0.0, 0.0) if off is None else (off[0], off[1], off[3])
@@ -242,11 +203,65 @@ def plan_grid(foot: dict, members, ref, *, pixel_scale=DEFAULT_PIXEL_SCALE,
             x, y = p[0] + shift[0], p[1] + shift[1]
             boxes_e[sca] = (x.min() - pad, x.max() + pad,
                             y.min() - pad, y.max() + pad)
-            boxes.append(boxes_e[sca])
         predicted[(e.visit_id, e.exposure)] = boxes_e
-    b = np.array(boxes)
-    x_lo, x_hi = math.floor(b[:, 0].min()), math.ceil(b[:, 1].max())
-    y_lo, y_hi = math.floor(b[:, 2].min()), math.ceil(b[:, 3].max())
+    return predicted
+
+
+def plan_grid(foot: dict, members, ref, *, pixel_scale=DEFAULT_PIXEL_SCALE,
+              north_up=False, margin_px=64, near=None,
+              near_radius_arcmin=0.0, grid=None):
+    """TAN grid covering the reference footprint `foot` shifted to every
+    member's MAST pointing. Returns (MosaicGrid, predicted) where
+    predicted[(visit_id, exposure)][sca] = (x0, x1, y0, y1), the expected
+    bounding box of that input SCA on the grid (before roll margin).
+
+    The tangent point is the centre of the reference footprint. Unless
+    `north_up`, the pixel axes follow the detector axes of the reference SCA
+    nearest that centre (same parity). `near` = (ra, dec) crops the grid to
+    a box of half-width `near_radius_arcmin` (0: one SCA width) around it.
+    `grid` (a MosaicGrid, e.g. from `read_grid`) is used as is instead of
+    planning one, so several mosaics share its pixels (`near` still crops).
+    """
+    from astropy.wcs import WCS
+
+    if not foot:
+        raise RuntimeError("no reference SCA could be opened for its WCS")
+    if grid is not None:
+        w = grid.wcs.deepcopy()
+        pixel_scale = abs(np.linalg.det(w.pixel_scale_matrix)) ** 0.5 * 3600
+        predicted = _member_boxes(w, foot, members, ref, pixel_scale, margin_px)
+        x_lo, x_hi, y_lo, y_hi = 0, grid.nx - 1, 0, grid.ny - 1
+    else:
+        ra_all = np.concatenate([f['ra'] for f in foot.values()])
+        dec_all = np.concatenate([f['dec'] for f in foot.values()])
+        v = np.array([np.cos(np.radians(dec_all)) * np.cos(np.radians(ra_all)),
+                      np.cos(np.radians(dec_all)) * np.sin(np.radians(ra_all)),
+                      np.sin(np.radians(dec_all))]).mean(axis=1)
+        ra0 = math.degrees(math.atan2(v[1], v[0])) % 360.0
+        dec0 = math.degrees(math.atan2(v[2], math.hypot(v[0], v[1])))
+
+        s = pixel_scale / 3600.0
+        if north_up:
+            cd = np.array([[-s, 0.0], [0.0, s]])
+        else:
+            def dist(f):
+                dra = (f['ra'].mean() - ra0 + 180.0) % 360.0 - 180.0
+                return math.hypot(dra * math.cos(math.radians(dec0)),
+                                  f['dec'].mean() - dec0)
+            central = min(foot.values(), key=dist)
+            cd = s * _polar(central['jac'])
+
+        w = WCS(naxis=2)
+        w.wcs.ctype = ['RA---TAN', 'DEC--TAN']
+        w.wcs.crval = [ra0, dec0]
+        w.wcs.crpix = [1.0, 1.0]
+        w.wcs.cd = cd
+        w.wcs.cunit = ['deg', 'deg']
+        predicted = _member_boxes(w, foot, members, ref, pixel_scale, margin_px)
+        b = np.array([bx for boxes_e in predicted.values()
+                      for bx in boxes_e.values()])
+        x_lo, x_hi = math.floor(b[:, 0].min()), math.ceil(b[:, 1].max())
+        y_lo, y_hi = math.floor(b[:, 2].min()), math.ceil(b[:, 3].max())
 
     if near is not None:
         half = ((near_radius_arcmin * 60.0) if near_radius_arcmin > 0
@@ -261,20 +276,81 @@ def plan_grid(foot: dict, members, ref, *, pixel_scale=DEFAULT_PIXEL_SCALE,
                              f"group's footprint")
 
     # Re-anchor so the grid starts at pixel (0, 0).
-    w.wcs.crpix = [1.0 - x_lo, 1.0 - y_lo]
+    w.wcs.crpix = [w.wcs.crpix[0] - x_lo, w.wcs.crpix[1] - y_lo]
     for boxes_e in predicted.values():
         for sca, (a, b_, c, d) in boxes_e.items():
             boxes_e[sca] = (a - x_lo, b_ - x_lo, c - y_lo, d - y_lo)
     return MosaicGrid(w, x_hi - x_lo + 1, y_hi - y_lo + 1), predicted
 
 
+def write_grid(path, grid: MosaicGrid, **info):
+    """The grid as JSON (`--write-grid`), for `read_grid` / `--grid-from`."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    _write_json(path, dict(info, wcs=grid.wcs.to_header_string(),
+                           nx=grid.nx, ny=grid.ny))
+
+
+def read_grid(path) -> MosaicGrid:
+    from astropy.wcs import WCS
+    info = _read_json(path)
+    return MosaicGrid(WCS(fits.Header.fromstring(info['wcs'])),
+                      info['nx'], info['ny'])
+
+
+def covered_px(grid: MosaicGrid, predicted, keys=None) -> int:
+    """Grid pixels in the BLOCK x BLOCK blocks the predicted input boxes
+    (of the members `keys`, default all) reach: what the sparse scratch
+    can fill, an upper bound."""
+    occ = np.zeros((-(-grid.ny // BLOCK), -(-grid.nx // BLOCK)), bool)
+    for key, boxes_e in predicted.items():
+        if keys is not None and tuple(key) not in keys:
+            continue
+        for a, b, c, d in boxes_e.values():
+            x0, x1 = max(0, math.floor(a)), min(grid.nx - 1, math.ceil(b))
+            y0, y1 = max(0, math.floor(c)), min(grid.ny - 1, math.ceil(d))
+            if x1 >= x0 and y1 >= y0:
+                occ[y0 // BLOCK:y1 // BLOCK + 1, x0 // BLOCK:x1 // BLOCK + 1] = True
+    return int(occ.sum()) * BLOCK * BLOCK
+
+
 # ---------------------------------------------------------------------------
 # Accumulators and the per-input window roman_stack's resampler works on
 # ---------------------------------------------------------------------------
 
+_NAN_BITS = np.int32(np.array(np.nan, np.float32).view(np.int32))
+BLOCK = 1024                     # occupancy / scan block (grid px)
+
+
+class _RefArray:
+    """The registration reference (float32, NaN = no sky yet), stored with
+    its bits XOR-ed with NaN's so the zeros of a never-written part of the
+    file read back as NaN: the file stays sparse, no NaN fill needed."""
+
+    dtype = np.dtype(np.float32)
+
+    def __init__(self, mm):
+        self.mm = mm if mm.dtype == np.int32 else mm.view(np.int32)
+        self.shape = mm.shape
+
+    def __getitem__(self, k):
+        return (np.asarray(self.mm[k]) ^ _NAN_BITS).view(np.float32)
+
+    def __setitem__(self, k, v):
+        v = np.ascontiguousarray(v, dtype=np.float32)
+        self.mm[k] = v.view(np.int32) ^ _NAN_BITS
+
+    def flush(self):
+        self.mm.flush()
+
+
 class _Accumulators:
     """Disk-backed Σ W·A, Σ W·B, Σ W²·B·C, NEXP and the registration
-    reference for the whole grid."""
+    reference for the whole grid.
+
+    The memmaps are sparse files: only pages an input lands on take disk,
+    so scratch grows with the covered sky, not the grid's bounding box.
+    `occ` marks the BLOCK x BLOCK blocks written to; full-grid passes
+    (tiles, binning, coverage, split hand-over) skip the others."""
 
     def __init__(self, grid: MosaicGrid, scratch: str):
         shape = (grid.ny, grid.nx)
@@ -289,13 +365,30 @@ class _Accumulators:
         self.sum_w = mm('sum_w', np.float32)
         self.sum_w2v = mm('sum_w2v', np.float32)
         self.nexp = mm('nexp', np.int16)
-        self.ref = mm('ref', np.float32)
-        # Fill in strips: one full-grid NaN temporary would be as big as
-        # the memmap.
-        for y0 in range(0, grid.ny, 1024):
-            self.ref[y0:y0 + 1024] = np.nan
+        self.ref = _RefArray(mm('ref', np.int32))
+        self.occ = np.zeros((-(-grid.ny // BLOCK), -(-grid.nx // BLOCK)), bool)
         self.cx = _axis_samples(0, grid.nx)
         self.cy = _axis_samples(0, grid.ny)
+
+    def mark(self, ys: slice, xs: slice):
+        """Blocks touched by the grid region (ys, xs)."""
+        if ys.stop > ys.start and xs.stop > xs.start:
+            self.occ[ys.start // BLOCK:(ys.stop - 1) // BLOCK + 1,
+                     xs.start // BLOCK:(xs.stop - 1) // BLOCK + 1] = True
+
+    def any_in(self, y0, y1, x0=0, x1=None) -> bool:
+        """Whether any block of the region was written to."""
+        x1 = self.grid.nx if x1 is None else x1
+        if y1 <= y0 or x1 <= x0:
+            return False
+        return bool(self.occ[y0 // BLOCK:(y1 - 1) // BLOCK + 1,
+                             x0 // BLOCK:(x1 - 1) // BLOCK + 1].any())
+
+    def blocks(self):
+        """(ys, xs) slices of the written blocks."""
+        for by, bx in zip(*np.nonzero(self.occ)):
+            yield (slice(by * BLOCK, min((by + 1) * BLOCK, self.grid.ny)),
+                   slice(bx * BLOCK, min((bx + 1) * BLOCK, self.grid.nx)))
 
     def flush(self):
         for a in (self.sum_wd, self.sum_w, self.sum_w2v, self.nexp, self.ref):
@@ -517,6 +610,7 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                     row.update(dx_fit=round(float(d[0]), 3),
                                dy_fit=round(float(d[1]), 3))
                 _accumulate(win, res, inp.weight)
+                acc.mark(res[0], res[1])
                 _fill_ref(acc, res)
                 skies.append(level)
             row.pop('out_sca', None)
@@ -609,8 +703,9 @@ def _finish(acc, ys, xs, sky0):
 
 
 def write_tiles(acc, out_dir, label, header_extra, *, tile=4096, sky0=0.0,
-                compress=False):
-    """Full-resolution tiles (SCI + ERR + NEXP) of every non-empty block."""
+                compress=False, sci_only=False):
+    """Full-resolution tiles (SCI + ERR + NEXP, or SCI only) of every
+    non-empty block."""
     from roman_fits import _write_hdulist
 
     grid = acc.grid
@@ -619,6 +714,8 @@ def write_tiles(acc, out_dir, label, header_extra, *, tile=4096, sky0=0.0,
     for ty, y0 in enumerate(range(0, grid.ny, tile)):
         for tx, x0 in enumerate(range(0, grid.nx, tile)):
             ys, xs = slice(y0, min(y0 + tile, grid.ny)), slice(x0, min(x0 + tile, grid.nx))
+            if not acc.any_in(ys.start, ys.stop, xs.start, xs.stop):
+                continue
             sci, err, nexp = _finish(acc, ys, xs, sky0)
             if not (nexp > 0).any():
                 continue
@@ -628,7 +725,15 @@ def write_tiles(acc, out_dir, label, header_extra, *, tile=4096, sky0=0.0,
             hdr['MOSTILE'] = (f'x{tx:02d}y{ty:02d}', 'Tile of the mosaic grid')
             hdr['MOSX0'] = (x0, 'Tile origin on the mosaic grid (0-based x)')
             hdr['MOSY0'] = (y0, 'Tile origin on the mosaic grid (0-based y)')
-            if compress:
+            if sci_only and compress:
+                hdul = fits.HDUList([
+                    fits.PrimaryHDU(),
+                    fits.CompImageHDU(data=sci, header=hdr, name='SCI',
+                                      compression_type='RICE_1',
+                                      tile_shape=(256, 256))])
+            elif sci_only:
+                hdul = fits.HDUList([fits.PrimaryHDU(data=sci, header=hdr)])
+            elif compress:
                 hdul = fits.HDUList([
                     fits.PrimaryHDU(),
                     fits.CompImageHDU(data=sci, header=hdr, name='SCI',
@@ -665,6 +770,8 @@ def binned(acc, b: int, sky0=0.0):
     for r0 in range(0, ny_b, step):
         r1 = min(r0 + step, ny_b)
         ys, xs = slice(r0 * b, r1 * b), slice(0, nx_b * b)
+        if not acc.any_in(ys.start, ys.stop):
+            continue
 
         def blocks(a, dtype=np.float64):
             a = np.asarray(a[ys, xs], dtype=dtype)
@@ -818,15 +925,16 @@ def write_nexp_png(nexp, path: str, *, title: str):
     return path
 
 
-def coverage_stats(acc, step=1024) -> dict:
+def coverage_stats(acc) -> dict:
     """Fraction of the covered hull (pixels with NEXP ≥ 1) by NEXP, from a
-    pass over the NEXP memmap."""
+    pass over the written blocks of the NEXP memmap."""
     counts = np.zeros(1, np.int64)
-    for y0 in range(0, acc.grid.ny, step):
-        c = np.bincount(np.asarray(acc.nexp[y0:y0 + step]).ravel())
+    for ys, xs in acc.blocks():
+        c = np.bincount(np.asarray(acc.nexp[ys, xs]).ravel())
         if len(c) > len(counts):
             counts = np.pad(counts, (0, len(c) - len(counts)))
         counts[:len(c)] += c
+    counts[0] += acc.grid.npix - counts.sum()       # blocks never written
     covered = counts[1:].sum()
     out = {'covered_px': int(covered), 'grid_px': int(counts.sum())}
     if covered:
@@ -895,38 +1003,47 @@ def mosaic_title(label, exps, grid, units, b) -> str:
 
 def plan_mosaic(exps, missions, out_dir, label, *, scas=None,
                 pixel_scale=DEFAULT_PIXEL_SCALE, north_up=False, near=None,
-                near_radius_arcmin=0.0, workers=3, max_mpix=1500.0):
+                near_radius_arcmin=0.0, workers=3, max_mpix=1500.0,
+                grid_from=None):
     """The group's grid: (MosaicGrid, predicted input boxes). Writes
-    mosaic_footprint.csv to `out_dir`."""
+    mosaic_footprint.csv to `out_dir`. `grid_from`: a `write_grid` JSON
+    to use instead of planning a grid."""
     os.makedirs(out_dir, exist_ok=True)
     _log(f"{label}: {len(exps)} exposure(s) → {out_dir}")
     foot = reference_footprint(exps[0], missions, scas=scas,
                                workers=max(workers, 6))
+    shared = read_grid(grid_from) if grid_from else None
     grid, predicted = plan_grid(foot, exps, exps[0], pixel_scale=pixel_scale,
                                 north_up=north_up, near=near,
-                                near_radius_arcmin=near_radius_arcmin)
-    mpix = grid.npix / 1e6
-    _log(f"grid: {grid.nx}x{grid.ny} px ({mpix:.0f} Mpx, "
-         f"{grid.npix * _BYTES_PER_PX / 1e9:.1f} GB of scratch), centre "
-         f"RA {grid.wcs.wcs.crval[0]:.4f} Dec {grid.wcs.wcs.crval[1]:.4f}")
+                                near_radius_arcmin=near_radius_arcmin,
+                                grid=shared)
+    cov = covered_px(grid, predicted) / 1e6
+    _log(f"grid: {grid.nx}x{grid.ny} px ({grid.npix / 1e6:.0f} Mpx"
+         + (f", shared from {grid_from}" if grid_from else '')
+         + f"), inputs reach {cov:.0f} Mpx ({cov * _BYTES_PER_PX / 1e3:.1f} GB "
+         f"of scratch at most), centre RA {grid.wcs.wcs.crval[0]:.4f} "
+         f"Dec {grid.wcs.wcs.crval[1]:.4f}")
     # The first exposure's SCA outlines, for re-rendering one SCA or the
     # native SCA layout from the tiles later (render_tiles, roman-color).
     _write_csv(os.path.join(out_dir, FOOTPRINT_CSV), footprint_rows(foot, grid))
-    if mpix > max_mpix:
+    if cov > max_mpix:
         raise ValueError(
-            f"{label}: grid of {mpix:.0f} Mpx is above --max-mpix "
-            f"{max_mpix:g}. Split the group (--group-by), crop with --near, "
-            f"or use a coarser --pixel-scale.")
+            f"{label}: the inputs reach {cov:.0f} Mpx of the grid, above "
+            f"--max-mpix {max_mpix:g}. Raise it if the scratch has room "
+            f"({cov * _BYTES_PER_PX / 1e3:.0f} GB), split the group "
+            f"(--group-by), crop with --near, or use a coarser --pixel-scale.")
     return grid, predicted
 
 
-def _scratch_for(grid, label, scratch_dir=None) -> str:
-    """A fresh scratch folder with room for the grid's accumulators."""
+def _scratch_for(grid, label, scratch_dir=None, need_px=None) -> str:
+    """A fresh scratch folder with room for the grid's accumulators (sparse
+    files: `need_px` pixels of them get written, default the whole grid)."""
+    need = (grid.npix if need_px is None else need_px) * _BYTES_PER_PX
     scratch = tempfile.mkdtemp(prefix='roman_mosaic_', dir=scratch_dir)
     free = shutil.disk_usage(scratch).free
-    if grid.npix * _BYTES_PER_PX > 0.9 * free:
+    if need > 0.9 * free:
         shutil.rmtree(scratch, ignore_errors=True)
-        raise ValueError(f"{label}: scratch needs {grid.npix * _BYTES_PER_PX / 1e9:.1f} GB, "
+        raise ValueError(f"{label}: scratch needs up to {need / 1e9:.1f} GB, "
                          f"only {free / 1e9:.1f} GB free in {os.path.dirname(scratch)} "
                          f"(set --scratch-dir or TMPDIR)")
     return scratch
@@ -935,9 +1052,12 @@ def _scratch_for(grid, label, scratch_dir=None) -> str:
 def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
                    weight='ivar', register=True, sky='match', destripe=None,
                    edge_trim=0, tile=4096, bin_='auto', max_side=8192, png=True,
-                   compress=False, display=None) -> dict:
-    """Tiles, binned FITS, PNGs and CSVs of a filled grid. Returns a
-    summary dict (no timing)."""
+                   compress=False, display=None, tiles_mode='full',
+                   zoom=None) -> dict:
+    """Tiles, binned FITS, PNGs and CSVs of a filled grid, and with `zoom`
+    (roman_zoom.export keyword arguments) the deep-zoom pyramid, straight
+    from the accumulators. `tiles_mode`: 'full' (SCI + ERR + NEXP), 'sci'
+    or 'none'. Returns a summary dict (no timing)."""
     grid = acc.grid
     if not rows:
         raise RuntimeError(f"{label}: no input SCA landed on the grid")
@@ -964,9 +1084,10 @@ def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
     cov = coverage_stats(acc)
     _log(f"coverage: {cov}")
     tiles = []
-    if tile:
+    if tile and tiles_mode != 'none':
         tiles = write_tiles(acc, os.path.join(out_dir, 'tiles'), label,
-                            extra, tile=tile, sky0=sky0, compress=compress)
+                            extra, tile=tile, sky0=sky0, compress=compress,
+                            sci_only=tiles_mode == 'sci')
     b = (max(1, math.ceil(max(grid.nx, grid.ny) / max_side))
          if str(bin_).lower() == 'auto' else int(bin_))
     sci_b, nexp_b = binned(acc, b, sky0=sky0)
@@ -995,10 +1116,19 @@ def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
             title=title.replace('\n', '   ', 1).split('\n')[0]))
     _write_csv(os.path.join(out_dir, 'mosaic_members.csv'), members)
     _write_csv(os.path.join(out_dir, 'mosaic_inputs.csv'), rows)
+    zoomed = {}
+    if zoom:
+        from roman_zoom import MosaicSource, export
+        hdr_z = fits.Header()
+        for k, v in extra.items():
+            hdr_z[k] = v
+        src = MosaicSource(_AccProducts(acc, out_dir, label, hdr_z, members,
+                                        sky0), display=zoom.get('display'))
+        zoomed = export(src, out_dir=out_dir, **zoom)
     n_out = sum(1 for r in rows if not r['used'])
     return dict(label=label, grid=(grid.nx, grid.ny), bin=b, tiles=tiles,
                 pngs=pngs, coverage=cov, units=units, sky0=sky0,
-                n_inputs=len(rows), n_left_out=n_out)
+                n_inputs=len(rows), n_left_out=n_out, zoom=zoomed)
 
 
 def make_mosaic(exps, missions, out_dir, label, *, scas=None,
@@ -1007,15 +1137,17 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
                 max_shift_reg=50.0, sky='match', tile=4096, bin_='auto',
                 max_side=8192, png=True, compress=False, workers=3,
                 max_mpix=1500.0, scratch_dir=None, display=None,
-                destripe=None, edge_trim=0):
+                destripe=None, edge_trim=0, grid_from=None, tiles_mode='full',
+                zoom=None):
     """Plan, accumulate and write one mosaic. Returns a summary dict."""
     t0 = time.perf_counter()
     exps = list(exps)
     grid, predicted = plan_mosaic(
         exps, missions, out_dir, label, scas=scas, pixel_scale=pixel_scale,
         north_up=north_up, near=near, near_radius_arcmin=near_radius_arcmin,
-        workers=workers, max_mpix=max_mpix)
-    scratch = _scratch_for(grid, label, scratch_dir)
+        workers=workers, max_mpix=max_mpix, grid_from=grid_from)
+    scratch = _scratch_for(grid, label, scratch_dir,
+                           covered_px(grid, predicted))
     try:
         acc = _Accumulators(grid, scratch)
         members, rows, units, skies = accumulate_group(
@@ -1027,7 +1159,8 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
             acc, exps, out_dir, label, members, rows, units or 'DN/s',
             _sky0(skies, sky), weight=weight, register=register, sky=sky,
             destripe=destripe, edge_trim=edge_trim, tile=tile, bin_=bin_,
-            max_side=max_side, png=png, compress=compress, display=display)
+            max_side=max_side, png=png, compress=compress, display=display,
+            tiles_mode=tiles_mode, zoom=zoom)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     el = time.perf_counter() - t0
@@ -1065,32 +1198,51 @@ def _member_keys(exps) -> list:
     return [[e.visit_id, int(e.exposure)] for e in exps]
 
 
-def _touched_box(nexp, step=1024):
+def _touched_box(acc):
     """(y0, y1, x0, x1) bounding box of NEXP > 0, or None."""
-    rows, x0, x1 = [], None, None
-    for r in range(0, nexp.shape[0], step):
-        blk = np.asarray(nexp[r:r + step]) > 0
-        ys = np.flatnonzero(blk.any(axis=1))
-        if ys.size:
-            rows += [r + ys[0], r + ys[-1] + 1]
-            xs = np.flatnonzero(blk.any(axis=0))
-            x0 = xs[0] if x0 is None else min(x0, xs[0])
-            x1 = xs[-1] + 1 if x1 is None else max(x1, xs[-1] + 1)
+    rows, cols = [], []
+    for ys, xs in acc.blocks():
+        blk = np.asarray(acc.nexp[ys, xs]) > 0
+        yy = np.flatnonzero(blk.any(axis=1))
+        if yy.size:
+            xx = np.flatnonzero(blk.any(axis=0))
+            rows += [ys.start + yy[0], ys.start + yy[-1] + 1]
+            cols += [xs.start + xx[0], xs.start + xx[-1] + 1]
     if not rows:
         return None
-    return int(min(rows)), int(max(rows)), int(x0), int(x1)
+    return int(min(rows)), int(max(rows)), int(min(cols)), int(max(cols))
 
 
-def _copy_out(src, box, path, step=1024):
-    """src[box] to a .npy file, a strip at a time."""
+def _box_blocks(acc, box):
+    """(ys, xs) written blocks of `acc`, clipped to box (y0, y1, x0, x1)."""
     y0, y1, x0, x1 = box
-    out = np.lib.format.open_memmap(path, mode='w+', dtype=src.dtype,
+    for ys, xs in acc.blocks():
+        a, b = max(ys.start, y0), min(ys.stop, y1)
+        c, d = max(xs.start, x0), min(xs.stop, x1)
+        if a < b and c < d:
+            yield slice(a, b), slice(c, d)
+
+
+def _copy_out(acc, src, box, path):
+    """src[box] to a .npy file, only the blocks `acc` wrote to (the file
+    stays sparse; the rest reads back as zero, i.e. NaN for the ref)."""
+    y0, y1, x0, x1 = box
+    is_ref = isinstance(src, _RefArray)
+    out = np.lib.format.open_memmap(path, mode='w+',
+                                    dtype=np.int32 if is_ref else src.dtype,
                                     shape=(y1 - y0, x1 - x0))
-    for r in range(y0, y1, step):
-        r1 = min(r + step, y1)
-        out[r - y0:r1 - y0] = src[r:r1, x0:x1]
+    if is_ref:
+        out = _RefArray(out)
+    for ys, xs in _box_blocks(acc, box):
+        out[ys.start - y0:ys.stop - y0, xs.start - x0:xs.stop - x0] = src[ys, xs]
     out.flush()
     del out
+
+
+def _blocks_of(shape, step=BLOCK):
+    for r in range(0, shape[0], step):
+        for c in range(0, shape[1], step):
+            yield slice(r, min(r + step, shape[0])), slice(c, min(c + step, shape[1]))
 
 
 def _json_default(o):
@@ -1120,10 +1272,10 @@ def _save_part(acc, split_dir, k, a, b, members, rows, units, skies,
                ref=False):
     """One part's touched box of the sums (and, for part 0, of the
     registration reference); the JSON is written last and marks it done."""
-    box = _touched_box(acc.nexp)
+    box = _touched_box(acc)
     if box is not None:
         for name in _SUMS + (('ref',) if ref else ()):
-            _copy_out(getattr(acc, name), box, _part_path(split_dir, k, name))
+            _copy_out(acc, getattr(acc, name), box, _part_path(split_dir, k, name))
     _write_json(_part_path(split_dir, k), dict(
         part=k, members_range=[a, b], box=box, units=units,
         skies=[float(v) for v in skies], members=members, rows=rows))
@@ -1160,7 +1312,8 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
                     tile=4096, bin_='auto', max_side=8192, png=True,
                     compress=False, workers=3, max_mpix=1500.0,
                     scratch_dir=None, display=None, destripe=None,
-                    edge_trim=0):
+                    edge_trim=0, grid_from=None, tiles_mode='full',
+                    zoom=None):
     """One stage of a split mosaic: 'ref', a part number (1, 2, ...) or
     'merge'. Every stage must get the same group and options."""
     t0 = time.perf_counter()
@@ -1181,7 +1334,7 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
             exps, missions, out_dir, label, scas=scas,
             pixel_scale=pixel_scale, north_up=north_up, near=near,
             near_radius_arcmin=near_radius_arcmin, workers=workers,
-            max_mpix=max_mpix)
+            max_mpix=max_mpix, grid_from=grid_from)
         _write_json(os.path.join(split_dir, 'grid.json'), dict(
             label=label, wcs=grid.wcs.to_header_string(), nx=grid.nx,
             ny=grid.ny, chunk=chunk, n_parts=len(parts),
@@ -1205,7 +1358,12 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
             raise RuntimeError(f"{label}: planned with --split-chunk "
                                f"{info['chunk']}, part got {chunk}")
 
-    scratch = _scratch_for(grid, label, scratch_dir)
+    keys = None
+    if stage != 'merge':
+        a, b = parts[k]
+        keys = {(e.visit_id, e.exposure) for e in [exps[0]] + exps[a:b]}
+    scratch = _scratch_for(grid, label, scratch_dir,
+                           covered_px(grid, predicted, keys))
     try:
         acc = _Accumulators(grid, scratch)
         if stage == 'merge':
@@ -1215,19 +1373,23 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
                                    edge_trim=edge_trim,
                                    tile=tile, bin_=bin_, max_side=max_side,
                                    png=png, compress=compress,
-                                   display=display)
+                                   display=display, tiles_mode=tiles_mode,
+                                   zoom=zoom)
         else:
             a, b = parts[k]
             if k:
                 ref = _read_json(_part_path(split_dir, 0))
                 if ref['box'] is not None:
                     y0, y1, x0, x1 = ref['box']
-                    src = np.load(_part_path(split_dir, 0, 'ref'),
-                                  mmap_mode='r')
-                    for r in range(y0, y1, 1024):
-                        r1 = min(r + 1024, y1)
-                        acc.ref[r:r1, x0:x1] = src[r - y0:r1 - y0]
-                    del src
+                    src = _RefArray(np.load(_part_path(split_dir, 0, 'ref'),
+                                            mmap_mode='r'))
+                    nexp = np.load(_part_path(split_dir, 0, 'nexp'),
+                                   mmap_mode='r')
+                    for ys, xs in _blocks_of(nexp.shape):
+                        if (np.asarray(nexp[ys, xs]) > 0).any():
+                            acc.ref[y0 + ys.start:y0 + ys.stop,
+                                    x0 + xs.start:x0 + xs.stop] = src[ys, xs]
+                    del src, nexp
             members, rows, units, skies = accumulate_group(
                 exps[a:b], missions, grid, acc, predicted=predicted,
                 start=a, **acc_kw)
@@ -1265,14 +1427,19 @@ def _merge_parts(acc, split_dir, parts, exps, out_dir, label, *, sky,
         if info['box'] is None:
             continue
         y0, y1, x0, x1 = info['box']
-        for name in _SUMS:
-            src = np.load(_part_path(split_dir, info['part'], name),
-                          mmap_mode='r')
-            dst = getattr(acc, name)
-            for r in range(y0, y1, 1024):
-                r1 = min(r + 1024, y1)
-                dst[r:r1, x0:x1] += src[r - y0:r1 - y0]
-            del src
+        srcs = {name: np.load(_part_path(split_dir, info['part'], name),
+                              mmap_mode='r') for name in _SUMS}
+        # Only the blocks the part wrote to: adding its zeros elsewhere
+        # would allocate the whole box on the (sparse) scratch.
+        for ys, xs in _blocks_of(srcs['nexp'].shape):
+            if not (np.asarray(srcs['nexp'][ys, xs]) > 0).any():
+                continue
+            gy = slice(y0 + ys.start, y0 + ys.stop)
+            gx = slice(x0 + xs.start, x0 + xs.stop)
+            for name, src in srcs.items():
+                getattr(acc, name)[gy, gx] += src[ys, xs]
+            acc.mark(gy, gx)
+        del srcs
     acc.flush()
     units = {i['units'] for i in infos} - {None}
     if len(units) > 1:
@@ -1336,6 +1503,12 @@ def _sci_hdu(hdul):
         return hdul[0]
 
 
+def _pixels(hdu):
+    """Sliceable pixels of an image HDU: `.section` reads (and for
+    RICE tiles decompresses) only the rows asked for."""
+    return hdu.section if hasattr(hdu, 'section') else hdu.data
+
+
 class MosaicProducts:
     """A roman-mosaic output folder read back from disk: the full-resolution
     tiles (or, without them, the binned FITS), the grid WCS and size, and
@@ -1393,11 +1566,31 @@ class MosaicProducts:
         self.sky0 = float(hdr.get('SKYLEVEL', 0.0))
         self.filter = str(hdr.get('FILTER', '?'))
         self.members = _read_csv(os.path.join(path, 'mosaic_members.csv'))
-        self.footprint = {}
-        for r in _read_csv(os.path.join(path, FOOTPRINT_CSV)):
-            xs, ys = self.footprint.setdefault(int(r['sca']), ([], []))
-            xs.append(float(r['x']))
-            ys.append(float(r['y']))
+        self.footprint = _read_footprint(path)
+
+    @property
+    def has_pixels(self) -> bool:
+        """Full-resolution pixels available (`load(1, ...)`, `sample`)."""
+        return bool(self.tiles)
+
+    def sample(self, box, step):
+        """Finite full-resolution SCI pixels on every `step`-th row and
+        column of `box` (grid-aligned, no block averaging)."""
+        x0, x1, y0, y1 = box
+        out = []
+        for f, tx, ty, tw, th in self.tiles:
+            ix0, ix1 = max(tx, x0), min(tx + tw, x1)
+            iy0, iy1 = max(ty, y0), min(ty + th, y1)
+            if ix1 <= ix0 or iy1 <= iy0:
+                continue
+            ix0 += -(ix0 - x0) % step
+            iy0 += -(iy0 - y0) % step
+            with fits.open(f, memmap=True) as hdul:
+                d = np.asarray(_pixels(_sci_hdu(hdul))[iy0 - ty:iy1 - ty:step,
+                                                   ix0 - tx:ix1 - tx:step],
+                               dtype=np.float32)
+            out.append(d[np.isfinite(d)])
+        return np.concatenate(out) if out else np.zeros(0, np.float32)
 
     @property
     def pixel_scale(self) -> float:
@@ -1493,7 +1686,7 @@ class MosaicProducts:
             if ix1 <= ix0 or iy1 <= iy0:
                 continue
             with fits.open(f, memmap=True) as hdul:
-                d = np.asarray(_sci_hdu(hdul).data[iy0 - ty:iy1 - ty,
+                d = np.asarray(_pixels(_sci_hdu(hdul))[iy0 - ty:iy1 - ty,
                                                    ix0 - tx:ix1 - tx],
                                dtype=np.float32)
             n_read += 1
@@ -1553,6 +1746,56 @@ class MosaicProducts:
             dec=float(dec[0]), start=start, end=end, nx=self.grid.nx,
             ny=self.grid.ny, scale=self.pixel_scale, b=b,
             region=None if tuple(box) == self.whole() else box)
+
+
+def _read_footprint(path) -> dict:
+    """{sca: (xs, ys)} of mosaic_footprint.csv in the folder `path`."""
+    out = {}
+    for r in _read_csv(os.path.join(path, FOOTPRINT_CSV)):
+        xs, ys = out.setdefault(int(r['sca']), ([], []))
+        xs.append(float(r['x']))
+        ys.append(float(r['y']))
+    return out
+
+
+class _AccProducts(MosaicProducts):
+    """A grid still in its accumulators, read like MosaicProducts at full
+    resolution: `roman-mosaic --zoom` without writing or reading tiles."""
+
+    def __init__(self, acc, out_dir, label, header, members, sky0):
+        self.acc, self.root, self.label = acc, out_dir, label
+        self.tiles, self.binned = [], {}
+        self.header, self.grid = header, acc.grid
+        self.units = header.get('BUNIT', '')
+        self.sky = str(header.get('MOSSKY', 'keep'))
+        self.sky0 = float(sky0)
+        self.filter = str(header.get('FILTER', '?'))
+        self.members = members
+        self.footprint = _read_footprint(out_dir)
+
+    has_pixels = True
+
+    def load(self, b: int = 1, box=None):
+        if b != 1:
+            raise ValueError('accumulators are read at full resolution only')
+        x0, x1, y0, y1 = box or self.whole()
+        sci = np.full((y1 - y0, x1 - x0), np.nan, np.float32)
+        for ys, xs in _box_blocks(self.acc, (y0, y1, x0, x1)):
+            sci[ys.start - y0:ys.stop - y0, xs.start - x0:xs.stop - x0] = \
+                _finish(self.acc, ys, xs, self.sky0)[0]
+        return sci, _binned_wcs(self.grid.wcs, 1, x0, y0)
+
+    def sample(self, box, step):
+        x0, x1, y0, y1 = box
+        out = []
+        for ys, xs in _box_blocks(self.acc, (y0, y1, x0, x1)):
+            ys = slice(ys.start + (-(ys.start - y0) % step), ys.stop, step)
+            xs = slice(xs.start + (-(xs.start - x0) % step), xs.stop, step)
+            if ys.start >= ys.stop or xs.start >= xs.stop:
+                continue
+            d = _finish(self.acc, ys, xs, self.sky0)[0]
+            out.append(d[np.isfinite(d)])
+        return np.concatenate(out) if out else np.zeros(0, np.float32)
 
 
 def _auto_bin(box, max_side=8192) -> int:
@@ -1682,7 +1925,7 @@ the group's first exposure. Dithers fill the chip gaps.
 
 Default <out-dir>: roman-phot's output root + <program>/mosaics/.
 Peak RAM is ~1.5-2.5 GB whatever the number of exposures; scratch disk is
-18 bytes per grid pixel (TMPDIR or --scratch-dir).
+18 bytes per covered grid pixel (sparse files in TMPDIR or --scratch-dir).
 
 Examples:
   # What would be mosaicked (groups, members, offsets), nothing streamed
@@ -1709,6 +1952,13 @@ Examples:
   # Full resolution in a web browser: <label>/<label>_zoom/index.html
   # (tile pyramid; also --zoom html,mbtiles,tiff). See roman-zoom.
   roman-mosaic --from-tiles <out-dir>/<label> --zoom
+
+  # Colour: three filters on one grid, SCI-only compressed tiles, then one
+  # RGB zoom pyramid (no resampling)
+  roman-mosaic --program 1054 --execution-plan 3 --group-by filter --write-grid grid.json
+  roman-mosaic --program 1054 --execution-plan 3 --group-by filter \
+      --grid-from grid.json --tiles sci --compress --zoom
+  roman-zoom --rgb <F062 dir> <F184 dir> <F213 dir>
 """)
     add_list_data_args(p)
     p.add_argument('--exposures', default=None,
@@ -1782,6 +2032,24 @@ Examples:
     p.add_argument('--tile-size', type=int, default=4096, metavar='PX',
                    help='Full-resolution FITS tile size (default 4096; 0 = '
                         'no tiles, binned products only).')
+    p.add_argument('--tiles', choices=('full', 'sci', 'none'), default='full',
+                   help="What the full-resolution FITS tiles hold: 'full' "
+                        "(default: SCI, ERR, NEXP), 'sci' (SCI only, ~40%% "
+                        "of the bytes; with --compress ~2-3 bytes/px; enough "
+                        "for roman-zoom, roman-color and --from-tiles) or "
+                        "'none' (no tiles; --zoom still works, from the "
+                        "accumulators).")
+    p.add_argument('--write-grid', default=None, metavar='PATH',
+                   help='Plan one grid covering every selected group (the '
+                        "first group's first exposure sets the tangent point "
+                        'and axes; --pixel-scale, --north-up, --near apply), '
+                        'write it to PATH (JSON) and stop. Only that '
+                        "exposure's WCS is read.")
+    p.add_argument('--grid-from', default=None, metavar='PATH',
+                   help='Use the --write-grid grid instead of planning one, '
+                        'so mosaics of several filters share pixels '
+                        '(roman-zoom --rgb needs that). --near still crops '
+                        'it; --pixel-scale / --north-up are ignored.')
     p.add_argument('--bin', default='auto',
                    help="Block-average factor for the binned FITS and PNGs; "
                         "'auto' (default) keeps them under 8192 px.")
@@ -1794,8 +2062,10 @@ Examples:
     p.add_argument('--scratch-dir', default=None,
                    help='Where the accumulator memmaps go (default TMPDIR).')
     p.add_argument('--max-mpix', type=float, default=1500.0,
-                   help='Refuse grids larger than this many Mpx (default 1500, '
-                        '27 GB of scratch).')
+                   help='Refuse when the inputs reach more than this many Mpx '
+                        'of the grid (default 1500, 27 GB of scratch; the '
+                        "scratch files are sparse, so empty parts of the "
+                        "grid's bounding box cost nothing).")
     p.add_argument('--workers', type=int, default=3,
                    help='SCAs downloading at once (default 3, ~0.25 GB each).')
     p.add_argument('--list', action='store_true',
@@ -1892,6 +2162,12 @@ Examples:
         p.error('--clip-to-scas, --png and --fits apply with --from-tiles')
     if args.groups_json and not args.list:
         p.error('--groups-json goes with --list')
+    if args.write_grid and args.grid_from:
+        p.error('--write-grid and --grid-from: one or the other')
+    if args.write_grid and (args.list or args.split_stage):
+        p.error('--write-grid runs on its own (no --list / --split-stage)')
+    if args.grid_from and not os.path.exists(args.grid_from):
+        p.error(f'--grid-from {args.grid_from}: no such file')
     if args.split_stage is not None and not args.list:
         st = args.split_stage.strip().lower()
         if not (st in ('ref', 'merge') or (st.isdigit() and int(st) >= 1)):
@@ -1948,6 +2224,28 @@ Examples:
                                      for k, label, m in groups})
         return
 
+    if args.write_grid:
+        ref = groups[0][2][0]
+        everyone = [m for _k, _l, ms in groups for m in ms]
+        foot = reference_footprint(ref, res.missions, scas=scas,
+                                   workers=max(args.workers, 6))
+        grid, predicted = plan_grid(foot, everyone, ref,
+                                    pixel_scale=args.pixel_scale,
+                                    north_up=args.north_up, near=args.near,
+                                    near_radius_arcmin=args.radius)
+        write_grid(args.write_grid, grid, pixel_scale=args.pixel_scale,
+                   north_up=bool(args.north_up),
+                   reference=f'{ref.visit_id}_{ref.exposure:04d}',
+                   groups=[f'{l}_n{len(ms):02d}' for _k, l, ms in groups])
+        _log(f"grid: {grid.nx}x{grid.ny} px ({grid.npix / 1e6:.0f} Mpx) → "
+             f"{args.write_grid}")
+        for _k, label, ms in groups:
+            keys = {(m.visit_id, m.exposure) for m in ms}
+            cov = covered_px(grid, predicted, keys) / 1e6
+            _log(f"  {label}_n{len(ms):02d}: inputs reach {cov:.0f} Mpx "
+                 f"({cov * _BYTES_PER_PX / 1e3:.0f} GB of scratch at most)")
+        return
+
     from roman_destripe import destripe_kwargs
     if args.split_stage and len(groups) != 1:
         p.error(f'--split-stage makes one group; {len(groups)} selected '
@@ -1983,13 +2281,9 @@ Examples:
                 max_mpix=args.max_mpix, scratch_dir=args.scratch_dir,
                 display=display,
                 destripe=destripe_kwargs(args.destripe, args.destripe_window),
-                edge_trim=args.edge_trim))
-            if zoom and args.tile_size:
-                from roman_zoom import export
-                export(out_dir, **zoom)
-            elif zoom:
-                _log(f"{name}: --zoom needs the full-resolution tiles "
-                     f"(--tile-size 0 given); skipped")
+                edge_trim=args.edge_trim, grid_from=args.grid_from,
+                tiles_mode='none' if not args.tile_size else args.tiles,
+                zoom=zoom))
         except (ValueError, RuntimeError) as e:
             _log(f"{name}: {e}")
             failed.append(name)
