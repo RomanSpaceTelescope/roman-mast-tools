@@ -487,10 +487,32 @@ def _trim_edges(inp, n: int):
     inp.jump[~keep] = 0
 
 
-def _prepare(inp, mjy: bool, sky: str, edge_trim: int = 0):
-    """In place: edge trim, MJy/sr units and per-SCA sky subtraction.
-    Returns (photcal or None, sky level subtracted, in output units)."""
+def _feather(inp, n: int, edge_trim: int = 0):
+    """In place: taper the input's mask (its weight per pixel) from ~0 at
+    the (trimmed) SCA edge to 1 at `n` px in, smoothstep, on the detector
+    grid. A/B is unchanged by the mask, so values stay unbiased; whatever
+    step is left between detectors blends over `n` px instead of jumping."""
+    if n <= 0:
+        return
+    ny, nx = inp.data.shape
+    x0, y0 = inp.origin
+
+    def ramp(det):
+        d = np.minimum(det - edge_trim, SCA_SIZE - 1 - edge_trim - det)
+        t = np.clip((d + 0.5) / n, 0.0, 1.0)
+        return (t * t * (3.0 - 2.0 * t)).astype(np.float32)
+
+    tx = ramp(np.arange(x0, x0 + nx, dtype=np.float32))
+    ty = ramp(np.arange(y0, y0 + ny, dtype=np.float32))
+    inp.mask *= np.minimum(ty[:, None], tx[None, :])
+
+
+def _prepare(inp, mjy: bool, sky: str, edge_trim: int = 0, feather: int = 0):
+    """In place: edge trim, feather, MJy/sr units and per-SCA sky
+    subtraction. Returns (photcal or None, sky level subtracted, in output
+    units)."""
     _trim_edges(inp, edge_trim)
+    _feather(inp, feather, edge_trim)
     cal = _photcal(inp) if mjy else None
     if mjy and cal is None:
         raise ValueError("no PHOTMJSR")
@@ -520,13 +542,15 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                      *, predicted=None, scas=None, weight='ivar',
                      register=True, max_shift_reg=50.0, max_post=0.5,
                      sky='match', max_workers=3, retry_waits=(60, 180),
-                     destripe=None, edge_trim=0, start=0, ref_exp=None,
-                     n_total=None):
+                     destripe=None, edge_trim=0, feather=0, start=0,
+                     ref_exp=None, n_total=None, store=None):
     """Resample every SCA of `exposures` onto `grid` and add it to `acc`.
     SCAs that fail to stream (MAST has 401/5xx spells lasting minutes) are
     tried again after each wait in `retry_waits` (seconds). `destripe`:
     None, or `roman_destripe.row_offsets` keyword arguments. `edge_trim`:
-    outer rows/columns of each input SCA left out.
+    outer rows/columns of each input SCA left out. `feather`: weight taper
+    width (px) inside that edge. `store`: an `_OverlapStore` that keeps
+    every accumulated input for --sky overlap.
 
     A split run (`run_split_stage`) passes one chunk of the group:
     `exposures` are members `start`, `start` + 1, ... of a group of
@@ -573,7 +597,7 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                 mjy = _photcal(inp) is not None
                 _log(f"  units: {'MJy/sr (PHOTMJSR per SCA)' if mjy else 'DN/s (no PHOTMJSR)'}")
             try:
-                cal, level = _prepare(inp, mjy, sky, edge_trim)
+                cal, level = _prepare(inp, mjy, sky, edge_trim, feather)
             except ValueError as e:
                 _log(f"  SCA {inp.sca:02d}: {e}; skipped")
                 continue
@@ -613,6 +637,8 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                 acc.mark(res[0], res[1])
                 _fill_ref(acc, res)
                 skies.append(level)
+                if store is not None:
+                    store.add(res, inp.weight, row)
             row.pop('out_sca', None)
             row.update(photmjsr=cal, sky=round(level, 6),
                        x0=res[1].start if res is not None else -1,
@@ -640,6 +666,249 @@ def _sky0(skies, sky) -> float:
     """Common sky level added back at write time: the median of the levels
     subtracted from the input SCAs (0 unless --sky match)."""
     return float(np.median(skies)) if (len(skies) and sky == 'match') else 0.0
+
+
+# ---------------------------------------------------------------------------
+# --sky overlap: per-input offsets (and gains) from where inputs overlap
+# ---------------------------------------------------------------------------
+#
+# Calibration differences between detectors show as SCA-shaped steps. A
+# per-SCA median (--sky match) can't tell them from real structure, but
+# where two inputs cover the same sky their difference is calibration
+# alone, whatever the nebula does. The accumulation pass also keeps each
+# input's resampled (A, B) window on the scratch disk (8 bytes/px) and an
+# OVERLAP_BIN-binned copy in memory. Each overlapping pair gives a robust
+# offset (and with overlap-gain a slope against brightness) of their
+# difference on the common blocks; weighted least squares over all pairs
+# turns those into a correction per input (d → g·d − o; mean o = 0 and
+# mean g = 1 per connected set, so the overall level stays as calibrated),
+# added to Σ W·A from the saved windows: nothing streams twice.
+
+OVERLAP_BIN = 8                  # grid px per side of a measurement block
+_OVERLAP_MIN_COVER = 0.3         # mean B over a block for it to count
+_OVERLAP_MIN_BLOCKS = 50         # common blocks for a pair to count
+_OVERLAP_BYTES_PER_PX = 8        # saved A + B (float32) per input pixel
+OVERLAPS_CSV = 'mosaic_overlaps.csv'
+
+
+class _OverlapStore:
+    """The accumulated inputs of one mosaic, for `sky_overlap`."""
+
+    def __init__(self, scratch: str):
+        self.dir = os.path.join(scratch, 'overlap')
+        os.makedirs(self.dir, exist_ok=True)
+        self.items = []
+
+    def add(self, res, weight: float, row: dict):
+        ys, xs, A, B, _ = res
+        path = os.path.join(self.dir, f'{len(self.items):05d}.npy')
+        np.save(path, np.stack([A, B]))
+        # Blocks on the grid's own OVERLAP_BIN lattice, so any two inputs'
+        # blocks line up.
+        b = OVERLAP_BIN
+        by, bx = ys.start // b, xs.start // b
+        oy, ox = ys.start - by * b, xs.start - bx * b
+        h, w = A.shape
+        nby, nbx = -(-(oy + h) // b), -(-(ox + w) // b)
+        sums = []
+        for arr in (A, B):
+            pad = np.zeros((nby * b, nbx * b), np.float32)
+            pad[oy:oy + h, ox:ox + w] = arr
+            sums.append(pad.reshape(nby, b, nbx, b).sum(axis=(1, 3)))
+        sa, sb = sums
+        with np.errstate(divide='ignore', invalid='ignore'):
+            val = np.where(sb >= _OVERLAP_MIN_COVER * b * b, sa / sb,
+                           np.nan).astype(np.float32)
+        self.items.append(dict(path=path, ys=ys, xs=xs, w=float(weight),
+                               row=row, by=by, bx=bx, val=val))
+
+
+def _robust_fit(a, b, slope: bool, iters: int = 5):
+    """Clipped fit of a − b: a constant, or with `slope` a line in the mean
+    brightness m = (a + b)/2 about its median m0. Stars, cosmic rays and
+    registration residuals fall to the 3σ (MAD) clip.
+    Returns dict(n, off, off_err, slope, slope_err, m0, rms) or None."""
+    d = (a - b).astype(np.float64)
+    m = 0.5 * (a + b).astype(np.float64)
+    keep = np.ones(d.size, bool)
+    m0, c, beta = float(np.median(m)), 0.0, 0.0
+    for _ in range(iters):
+        if keep.sum() < _OVERLAP_MIN_BLOCKS:
+            return None
+        if slope:
+            mk = m[keep] - m0
+            beta, c = np.polyfit(mk, d[keep], 1)
+            model = c + beta * (m - m0)
+        else:
+            c = float(np.median(d[keep]))
+            model = c
+        r = d - model
+        s = 1.4826 * float(np.median(np.abs(r[keep])))
+        if not s > 0:
+            break
+        new = np.abs(r) < 3.0 * s
+        if (new == keep).all():
+            break
+        keep = new
+    n = int(keep.sum())
+    if n < _OVERLAP_MIN_BLOCKS:
+        return None
+    rms = float(np.std(r[keep]))
+    out = dict(n=n, off=float(c), off_err=1.25 * rms / math.sqrt(n),
+               slope=float(beta), slope_err=np.nan, m0=m0, rms=rms)
+    if slope:
+        span = float(np.sum((m[keep] - m0) ** 2))
+        out['slope_err'] = rms / math.sqrt(span) if span > 0 else np.inf
+    return out
+
+
+def _overlap_pairs(items):
+    """(i, j, slices into i's val, slices into j's val) of every pair of
+    inputs with at least _OVERLAP_MIN_BLOCKS common measured blocks."""
+    y0 = np.array([it['by'] for it in items])
+    x0 = np.array([it['bx'] for it in items])
+    y1 = y0 + np.array([it['val'].shape[0] for it in items])
+    x1 = x0 + np.array([it['val'].shape[1] for it in items])
+    out = []
+    for i in range(len(items)):
+        js = np.nonzero((y0[i + 1:] < y1[i]) & (y1[i + 1:] > y0[i])
+                        & (x0[i + 1:] < x1[i]) & (x1[i + 1:] > x0[i]))[0] + i + 1
+        for j in js:
+            a0, a1 = max(y0[i], y0[j]), min(y1[i], y1[j])
+            c0, c1 = max(x0[i], x0[j]), min(x1[i], x1[j])
+            si = (slice(a0 - y0[i], a1 - y0[i]), slice(c0 - x0[i], c1 - x0[i]))
+            sj = (slice(a0 - y0[j], a1 - y0[j]), slice(c0 - x0[j], c1 - x0[j]))
+            ok = (np.isfinite(items[i]['val'][si])
+                  & np.isfinite(items[j]['val'][sj]))
+            if ok.sum() >= _OVERLAP_MIN_BLOCKS:
+                out.append((i, int(j), si, sj, ok))
+    return out
+
+
+def _solve_graph(n, ij, d, err, *, clip=5.0, rounds=3):
+    """x (length n) with x_i − x_j ≈ d for each pair, weighted by 1/err.
+    A weak ridge pins each connected set's mean to 0 (the free constant of
+    differences). Pairs off the solution by > `clip`× the robust scatter
+    of the normalized residuals are dropped and the solve redone.
+    Returns (x, used mask, normalized residuals)."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.linalg import lsqr
+    ij = np.asarray(ij, int).reshape(-1, 2)
+    d, err = np.asarray(d, float), np.asarray(err, float)
+    use = np.isfinite(d) & np.isfinite(err) & (err > 0)
+    x, z = np.zeros(n), np.full(len(d), np.nan)
+    for _ in range(rounds):
+        k = np.nonzero(use)[0]
+        if not len(k):
+            break
+        w = 1.0 / err[k]
+        lam = 1e-3 * float(np.median(w))
+        m = len(k)
+        rows = np.r_[np.arange(m), np.arange(m), m + np.arange(n)]
+        cols = np.r_[ij[k, 0], ij[k, 1], np.arange(n)]
+        vals = np.r_[w, -w, np.full(n, lam)]
+        A = coo_matrix((vals, (rows, cols)), shape=(m + n, n)).tocsr()
+        x = lsqr(A, np.r_[d[k] * w, np.zeros(n)], atol=1e-12, btol=1e-12,
+                 iter_lim=50 * n)[0]
+        z = (x[ij[:, 0]] - x[ij[:, 1]] - d) / err
+        s = 1.4826 * float(np.nanmedian(np.abs(z[use])))
+        new = use & (np.abs(z) <= clip * max(s, 1.0))
+        if (new == use).all():
+            break
+        use = new
+    return x, use, z
+
+
+def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
+                out_dir=None, units=''):
+    """Measure, solve and apply the per-input corrections (see above).
+    Updates each input's row (sky_offset, sky_gain, n_overlaps) and writes
+    OVERLAPS_CSV to `out_dir`. Returns a summary dict."""
+    items = store.items
+    n = len(items)
+    t0 = time.perf_counter()
+    pairs = _overlap_pairs(items)
+    _log(f"sky overlap: {n} input(s), {len(pairs)} overlapping pair(s) "
+         f"(≥ {_OVERLAP_MIN_BLOCKS} common {OVERLAP_BIN}x{OVERLAP_BIN} blocks)")
+    g = np.ones(n)
+    ij = [(i, j) for i, j, *_ in pairs]
+
+    def vals(p, gi=1.0, gj=1.0):
+        i, j, si, sj, ok = p
+        return (items[i]['val'][si][ok] * np.float32(gi),
+                items[j]['val'][sj][ok] * np.float32(gj))
+
+    rec = [dict(i=i, j=j) for i, j in ij]
+    if gain and pairs:
+        # a − b ≈ (o_i − o_j) − (ε_i − ε_j)·m with g = 1 + ε: the slopes
+        # give the gains, then the offsets are measured on gain-corrected
+        # values.
+        fits_g = [_robust_fit(*vals(p), slope=True) for p in pairs]
+        sl = np.array([f['slope'] if f else np.nan for f in fits_g])
+        se = np.array([f['slope_err'] if f else np.nan for f in fits_g])
+        eps, use_g, _ = _solve_graph(n, ij, -sl, se)
+        g = 1.0 + eps
+        for r, f, u in zip(rec, fits_g, use_g):
+            r.update(slope=f['slope'] if f else np.nan,
+                     slope_err=f['slope_err'] if f else np.nan,
+                     m0=f['m0'] if f else np.nan, used_gain=bool(u))
+    fits_o = [_robust_fit(*vals(p, g[p[0]], g[p[1]]), slope=False)
+              for p in pairs]
+    d = np.array([f['off'] if f else np.nan for f in fits_o])
+    de = np.array([f['off_err'] if f else np.nan for f in fits_o])
+    o, use, z = _solve_graph(n, ij, d, de)
+    before = d[use]
+    after = (d - (o[[a for a, _ in ij]] - o[[b for _, b in ij]]))[use] \
+        if ij else np.zeros(0)
+    n_pairs = np.zeros(n, int)
+    for (i, j), u in zip(ij, use):
+        if u:
+            n_pairs[i] += 1
+            n_pairs[j] += 1
+    for r, f, u, zz in zip(rec, fits_o, use, z):
+        r.update(n_blocks=f['n'] if f else 0, diff=f['off'] if f else np.nan,
+                 diff_err=f['off_err'] if f else np.nan,
+                 rms=f['rms'] if f else np.nan, used=bool(u),
+                 resid=(float(zz) * f['off_err']) if f else np.nan)
+
+    # Apply: Σ W·A += W·((g − 1)·A − o·B) from the saved windows.
+    for it, oi, gi in zip(items, o, g):
+        it['row'].update(sky_offset=round(float(oi), 7),
+                         sky_gain=round(float(gi), 6))
+        if oi != 0.0 or gi != 1.0:
+            ab = np.load(it['path'], mmap_mode='r')
+            ys, xs = it['ys'], it['xs']
+            acc.sum_wd[ys, xs] += np.float32(it['w']) * (
+                np.float32(gi - 1.0) * ab[0] - np.float32(oi) * ab[1])
+            del ab
+        os.remove(it['path'])
+    for it, k in zip(items, n_pairs):
+        it['row']['n_overlaps'] = int(k)
+    acc.flush()
+
+    def rms(v):
+        return float(np.sqrt(np.mean(v ** 2))) if len(v) else np.nan
+
+    summ = dict(n_inputs=n, n_pairs=len(pairs), n_used=int(use.sum()),
+                n_alone=int((n_pairs == 0).sum()),
+                rms_before=rms(before), rms_after=rms(after),
+                offset_rms=rms(o), gain_rms=rms(g - 1.0) if gain else 0.0)
+    _log(f"sky overlap: {summ['n_used']}/{len(pairs)} pair(s) used; pair "
+         f"differences rms {summ['rms_before']:.3g} → {summ['rms_after']:.3g} "
+         f"{units}; offsets rms {summ['offset_rms']:.3g}"
+         + (f", gains rms {summ['gain_rms']:.4f}" if gain else '')
+         + (f"; {summ['n_alone']} input(s) with no usable overlap kept as is"
+            if summ['n_alone'] else '')
+         + f" [{time.perf_counter() - t0:.0f} s]")
+    if out_dir:
+        for r in rec:
+            for side in ('i', 'j'):
+                row = items[r[side]]['row']
+                r[f'{side}_visit_id'] = row['visit_id']
+                r[f'{side}_exposure'] = row['exposure']
+                r[f'{side}_sca'] = row['in_sca']
+        _write_csv(os.path.join(out_dir, OVERLAPS_CSV), rec)
+    return summ
 
 
 def _inputs_with_retry(exp, missions, expected, seen, *, weight, max_workers,
@@ -862,7 +1131,7 @@ def unit_label(units, sky, sky0) -> str:
     SCA's sky with the common level `sky0` (pixel values are still `units`,
     but the background is sky0 everywhere, not what each detector saw)."""
     from roman_color import _sky_unit_label
-    return _sky_unit_label(units, None if sky == 'keep' else sky0)
+    return _sky_unit_label(units, sky0 if sky == 'match' else None)
 
 
 def write_png(sci, grid: MosaicGrid, b: int, path: str, *, title: str,
@@ -1035,10 +1304,13 @@ def plan_mosaic(exps, missions, out_dir, label, *, scas=None,
     return grid, predicted
 
 
-def _scratch_for(grid, label, scratch_dir=None, need_px=None) -> str:
+def _scratch_for(grid, label, scratch_dir=None, need_px=None,
+                 extra_bytes=0) -> str:
     """A fresh scratch folder with room for the grid's accumulators (sparse
-    files: `need_px` pixels of them get written, default the whole grid)."""
-    need = (grid.npix if need_px is None else need_px) * _BYTES_PER_PX
+    files: `need_px` pixels of them get written, default the whole grid)
+    plus `extra_bytes` (--sky overlap's saved inputs)."""
+    need = ((grid.npix if need_px is None else need_px) * _BYTES_PER_PX
+            + extra_bytes)
     scratch = tempfile.mkdtemp(prefix='roman_mosaic_', dir=scratch_dir)
     free = shutil.disk_usage(scratch).free
     if need > 0.9 * free:
@@ -1137,8 +1409,8 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
                 max_shift_reg=50.0, sky='match', tile=4096, bin_='auto',
                 max_side=8192, png=True, compress=False, workers=3,
                 max_mpix=1500.0, scratch_dir=None, display=None,
-                destripe=None, edge_trim=0, grid_from=None, tiles_mode='full',
-                zoom=None):
+                destripe=None, edge_trim=0, feather=0, grid_from=None,
+                tiles_mode='full', zoom=None):
     """Plan, accumulate and write one mosaic. Returns a summary dict."""
     t0 = time.perf_counter()
     exps = list(exps)
@@ -1146,15 +1418,29 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
         exps, missions, out_dir, label, scas=scas, pixel_scale=pixel_scale,
         north_up=north_up, near=near, near_radius_arcmin=near_radius_arcmin,
         workers=workers, max_mpix=max_mpix, grid_from=grid_from)
+    overlap = sky.startswith('overlap')
+    extra = 0
+    if overlap:
+        # Upper bound: every predicted input on the grid as a full SCA.
+        n_in = sum(1 for boxes in predicted.values() for a, b, c, d in
+                   boxes.values() if b >= 0 and d >= 0 and a <= grid.nx - 1
+                   and c <= grid.ny - 1) or 18 * len(exps)
+        extra = n_in * SCA_SIZE * SCA_SIZE * _OVERLAP_BYTES_PER_PX
+        _log(f"--sky {sky}: up to {extra / 1e9:.0f} GB more scratch for "
+             f"{n_in} saved input(s)")
     scratch = _scratch_for(grid, label, scratch_dir,
-                           covered_px(grid, predicted))
+                           covered_px(grid, predicted), extra)
     try:
         acc = _Accumulators(grid, scratch)
+        store = _OverlapStore(scratch) if overlap else None
         members, rows, units, skies = accumulate_group(
             exps, missions, grid, acc, predicted=predicted, scas=scas,
             weight=weight, register=register, max_shift_reg=max_shift_reg,
             sky=sky, max_workers=workers, destripe=destripe,
-            edge_trim=edge_trim)
+            edge_trim=edge_trim, feather=feather, store=store)
+        if overlap:
+            sky_overlap(store, acc, gain=sky == 'overlap-gain',
+                        out_dir=out_dir, units=units or '')
         summary = write_products(
             acc, exps, out_dir, label, members, rows, units or 'DN/s',
             _sky0(skies, sky), weight=weight, register=register, sky=sky,
@@ -1312,10 +1598,13 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
                     tile=4096, bin_='auto', max_side=8192, png=True,
                     compress=False, workers=3, max_mpix=1500.0,
                     scratch_dir=None, display=None, destripe=None,
-                    edge_trim=0, grid_from=None, tiles_mode='full',
+                    edge_trim=0, feather=0, grid_from=None, tiles_mode='full',
                     zoom=None):
     """One stage of a split mosaic: 'ref', a part number (1, 2, ...) or
     'merge'. Every stage must get the same group and options."""
+    if sky.startswith('overlap'):
+        raise ValueError(f"--sky {sky} needs every input in one job; "
+                         f"not available with --split-stage")
     t0 = time.perf_counter()
     exps = list(exps)
     # Always a folder of our own: the ref stage empties it, merge removes it.
@@ -1324,7 +1613,8 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
     parts = split_parts(len(exps), chunk)
     acc_kw = dict(scas=scas, weight=weight, register=register,
                   max_shift_reg=max_shift_reg, sky=sky, max_workers=workers,
-                  destripe=destripe, edge_trim=edge_trim, n_total=len(exps),
+                  destripe=destripe, edge_trim=edge_trim, feather=feather,
+                  n_total=len(exps),
                   ref_exp=exps[0])
 
     if stage == 'ref':
@@ -2004,10 +2294,25 @@ Examples:
     p.add_argument('--weight', choices=['ivar', 'uniform'], default='ivar',
                    help="'ivar' (default): one weight per input SCA, 1 / "
                         "median err²; 'uniform': plain mean.")
-    p.add_argument('--sky', choices=['match', 'keep'], default='match',
+    p.add_argument('--sky', choices=['match', 'keep', 'overlap',
+                                     'overlap-gain'], default='match',
                    help="'match' (default): subtract each input SCA's "
                         "sigma-clipped median, add back the median over all "
-                        "inputs (no SCA-shaped steps). 'keep': as calibrated.")
+                        "inputs (no SCA-shaped steps on sparse fields; on "
+                        "nebulae it removes real emission). 'keep': as "
+                        "calibrated. 'overlap': one offset per input SCA "
+                        "from its differences with the inputs it overlaps "
+                        "(structured backgrounds; mean level kept; "
+                        f"{OVERLAPS_CSV}). 'overlap-gain': an offset and a "
+                        "gain. Both keep every input on the scratch disk "
+                        f"({_OVERLAP_BYTES_PER_PX} bytes/px) and need one "
+                        "job (no --split).")
+    p.add_argument('--feather', type=int, default=0, metavar='PX',
+                   help='Taper each input SCA\'s weight from 0 at its '
+                        '(trimmed) edge to full at PX px in (default 0 = '
+                        'off; ~100 blends residual steps). Values are '
+                        'unbiased; edges get noisier where only one SCA '
+                        'covers.')
     p.add_argument('--edge-trim', type=int, default=7, metavar='PX',
                    help='Drop the outer PX rows and columns of every input '
                         'SCA (default 7): DQ misses a bright, noisy band '
@@ -2175,6 +2480,9 @@ Examples:
                     f"got {args.split_stage!r}")
         if not args.split_chunk or args.split_chunk < 1:
             p.error('--split-stage needs --split-chunk N (N >= 1)')
+        if args.sky.startswith('overlap'):
+            p.error(f'--sky {args.sky} needs every input in one job '
+                    f'(no --split-stage)')
         args.split_stage = st
     elif not args.list and (args.split_chunk or args.split_dir):
         p.error('--split-chunk / --split-dir go with --split-stage')
@@ -2281,7 +2589,8 @@ Examples:
                 max_mpix=args.max_mpix, scratch_dir=args.scratch_dir,
                 display=display,
                 destripe=destripe_kwargs(args.destripe, args.destripe_window),
-                edge_trim=args.edge_trim, grid_from=args.grid_from,
+                edge_trim=args.edge_trim, feather=args.feather,
+                grid_from=args.grid_from,
                 tiles_mode='none' if not args.tile_size else args.tiles,
                 zoom=zoom))
         except (ValueError, RuntimeError) as e:

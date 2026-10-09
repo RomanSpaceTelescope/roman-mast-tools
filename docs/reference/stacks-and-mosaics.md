@@ -349,6 +349,10 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
   - `--sky match` (default): subtract the SCA's sigma-clipped median and add
     back the median over all inputs, so detector outlines don't show. The
     PNG colorbar says so. `--sky keep` leaves the data as calibrated;
+    `--sky overlap` fits one offset per SCA from where SCAs overlap, for
+    nebulae and crowded fields (see [below](#sky-levels-on-structured-backgrounds---sky-overlap));
+  - `--feather PX` (off by default) tapers each SCA's weight to 0 over its
+    outer PX pixels, so whatever step is left blends in;
   - registration against what is already on the grid (the first exposure,
     then every registered input as it fills new sky), affine fit in 1024-px
     tiles; inputs still > 0.5 px off are left out. An SCA on empty sky
@@ -371,7 +375,8 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
 | `--north-up` | North-up, east-left grid |
 | `--near RA DEC`, `--radius ARCMIN` | Crop to a box around a position (default half-width: half an SCA) |
 | `--weight ivar\|uniform` | One 1/median err² weight per input SCA (default), or plain mean |
-| `--sky match\|keep` | Common sky level (default) or as calibrated |
+| `--sky match\|keep\|overlap\|overlap-gain` | Common sky level (default), as calibrated, one offset per SCA fitted on the overlaps, or an offset and a gain per SCA ([below](#sky-levels-on-structured-backgrounds---sky-overlap)) |
+| `--feather PX` | Taper each input SCA's weight from 0 at its (trimmed) edge to full at PX px in (default 0 = off) |
 | `--destripe`, `--destripe-window ROWS` | Row destriping, see [below](#row-destriping---stack-destripe---destripe) |
 | `--no-register`, `--max-shift PX` | Trust the WCS; largest correction accepted (default 50) |
 | `--tile-size PX` | Full-resolution FITS tiles (default 4096; 0 = no tiles, binned products only) |
@@ -399,7 +404,8 @@ label plus the number of exposures, e.g.
 | `<label>_binN.png` | Grayscale quick look: title, colorbar, N/E compass |
 | `<label>_nexp_binN.png` | Exposures per pixel, to see how well the gaps are filled |
 | `mosaic_members.csv` | Exposures, pointing offsets, `missing_scas` (never streamed) |
-| `mosaic_inputs.csv` | One row per input SCA: PHOTMJSR, sky subtracted, weight, registration shift, `stripe_rms`, used or left out, seconds |
+| `mosaic_inputs.csv` | One row per input SCA: PHOTMJSR, sky subtracted, weight, registration shift, `stripe_rms`, used or left out, seconds; with `--sky overlap`: `sky_offset` (MJy/sr, subtracted), `sky_gain`, `n_overlaps` |
+| `mosaic_overlaps.csv` | `--sky overlap` only: one row per overlapping pair of input SCAs: blocks used, measured difference ± error, scatter, used in the solve, residual after it |
 | `mosaic_footprint.csv` | The first exposure's SCA outlines on the grid (written first, so it survives a crash); used by `--clip-to-scas`, `roman-color --sca` and the zoom overlay |
 | `<label>_zoom/` | With `--zoom`, built straight from the accumulators (no tiles read back) |
 
@@ -435,7 +441,9 @@ The exit code is 1 if any group failed, so batch jobs notice.
 - `ru_maxrss` can report ~3.5 GB; ~2 GB of that is memmap page cache the
   kernel can drop.
 - `--sky match` replaces each SCA's absolute sky with the group median. Use
-  `--sky keep` for sky-brightness work.
+  `--sky keep` for sky-brightness work. On nebulae and crowded fields the
+  median is mostly real emission, so `match` removes some of it and makes
+  new steps: use `--sky overlap` there.
 - No drizzle and no outlier rejection beyond the DQ flags; ERR ignores the
   correlated noise from bilinear resampling.
 - **`--bin 1` is heavy.** The binned FITS is built in memory (≈ 8 bytes per
@@ -450,6 +458,94 @@ The exit code is 1 if any group failed, so batch jobs notice.
   exposures-per-pixel PNG has been killed for memory, and then the CSVs are
   missing too. `--no-png` avoids it (re-render later with `--from-tiles`).
 - `--destripe-window` does nothing without `--destripe`.
+
+### Sky levels on structured backgrounds (`--sky overlap`)
+
+Small calibration differences between detectors (a few hundredths of a
+MJy/sr) show as SCA-shaped rectangles. On a sparse field `--sky match`
+hides them. On a nebula (1083, Orion) or a crowded field (1054, Galactic
+Centre) each SCA's median is mostly real emission, and every SCA sees a
+different part of it, so `match` both removes real emission and leaves
+steps. `--sky overlap` uses only the places where two input SCAs cover the
+same sky: there the real sky is the same in both, so any difference is
+calibration.
+
+```bash
+# One offset per input SCA (what to use first)
+roman-mosaic --program 1083 --execution-plan 3 --group-by filter --groups 3 --sky overlap
+# Offset and gain per SCA, and a 100-px weight taper at SCA edges
+roman-mosaic ... --sky overlap-gain --feather 100
+```
+
+How it works:
+
+1. **One streaming pass, as usual.** Each input SCA is resampled and added
+   to the sums. Its resampled window is also saved to scratch, and an 8×8
+   px block-averaged copy is kept in memory.
+2. **Each pair of overlapping inputs** (≥ 50 common blocks with ≥ 30 %
+   coverage) gives a clipped (3σ, MAD) median of their difference. Stars,
+   cosmic rays and registration residuals fall to the clip. With
+   `overlap-gain`, a clipped line against the local brightness first gives
+   the gain difference.
+3. **One weighted least-squares solve** over all pairs gives a correction
+   per input (data → gain × data − offset). Pairs off the solution by more
+   than 5× the typical scatter are dropped and the solve redone. The mean
+   offset is 0 (and the mean gain 1) over each connected set of inputs, so
+   the mosaic's overall level stays as calibrated.
+4. **The correction is added to the sums** from the saved windows, then
+   the normal products are written. Nothing is downloaded twice.
+
+What to look at:
+
+- The log line `sky overlap: 60/60 pair(s) used; pair differences rms
+  0.0222 → 0.00146 MJy/sr; offsets rms 0.021`: before and after, over the
+  overlaps.
+- `sky_offset` per SCA in `mosaic_inputs.csv`. A real detector offset is
+  about the same for one SCA in every exposure; check that with a group-by
+  on `in_sca`.
+- `mosaic_overlaps.csv`: pairs with `used` False, or a large `resid`, are
+  where registration or a bad input disagrees.
+
+#### Results (1083 plan 3, F106, 24 exposures, `--near 83.148 -5.7588 --radius 8`)
+
+8729 × 8730 px, 23 input SCAs, 2.1 min per run, three runs on one grid:
+
+| `--sky` | Pair differences rms (MJy/sr) | Offsets rms | By eye (high-pass) |
+| --- | --- | --- | --- |
+| `keep` | 0.0222 | — | every SCA outline visible |
+| `overlap` | 0.0222 → 0.0015 | 0.021 | no outlines |
+| `overlap-gain --feather 100` | 0.0108 → 0.0013 | 0.011, gains rms 0.037 | no outlines |
+
+<p align="center"><img src="../img/mosaic_1083_sky_overlap.jpg" width="720" alt="1083 F106 crop: --sky keep, overlap, overlap-gain; top linear, bottom high-pass"></p>
+
+- **The offsets are real:** one SCA gets about the same offset in each of
+  its exposures (scatter 0.003–0.008 MJy/sr, while SCAs differ by about
+  ±0.03; SCA 1 +0.042, SCA 12 −0.026).
+- **The gains were not:** SCA 1 came out 0.94 ± 0.05 over its three
+  exposures. On a crop this size the gain is mostly fitting noise, and the
+  offsets alone already remove the steps. Use `overlap-gain` only if
+  steps remain where the nebula is brightest.
+- Synthetic check (9 overlapping inputs on a nebula + stars, known
+  corrections): offsets recovered to 0.007 (true spread 0.25), gains to
+  0.0005 (true spread 0.028).
+
+#### Things to know
+
+- **Scratch:** 8 more bytes per pixel of every input SCA (~134 MB per SCA):
+  ~58 GB for 1083 plan 3 per filter (432 SCAs), ~200 GB for 1054 plan 3
+  (1512 SCAs), on top of the 18 bytes per grid pixel. The scratch check
+  counts it.
+- **One job per mosaic:** the fit needs every input, so it doesn't work
+  with `--split` (refused).
+- **Not an absolute sky:** only differences are fitted. A level common to
+  all SCAs (zodi, a calibration offset of the whole set) is left as it was.
+- Inputs with no usable overlap (`n_overlaps` 0) are kept as calibrated.
+- The fit needs real overlap: dithered or tiled programs have plenty. A
+  single exposure has none, since chip gaps don't overlap.
+- With `overlap-gain` the ERR extension is not rescaled by the gain.
+- `--feather` makes pixels near SCA edges noisier where only one SCA
+  covers them (lower weight there, same value). It also narrows
+  the overlap the fit can use, by about a third of PX.
 
 ---
 

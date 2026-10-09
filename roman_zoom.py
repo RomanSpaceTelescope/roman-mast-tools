@@ -96,7 +96,10 @@ class MosaicSource(_Stretched):
     def __init__(self, path, *, near=None, radius_arcmin=0.0,
                  clip_to_scas=False, display=None):
         from roman_mosaic import MosaicProducts, unit_label
-        mp = path if isinstance(path, MosaicProducts) else MosaicProducts(path)
+        # not isinstance: under `python -m roman_mosaic` its classes live in
+        # __main__, a second copy of the module
+        mp = (MosaicProducts(path) if isinstance(path, (str, os.PathLike))
+              else path)
         if not mp.has_pixels:
             raise ValueError(f"{mp.root}: no full-resolution tiles (made with "
                              f"--tile-size 0?); export its binned FITS instead")
