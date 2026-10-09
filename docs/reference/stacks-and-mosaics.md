@@ -657,6 +657,9 @@ roman-zoom rgb_full.png
 
 # The same from roman-mosaic, plus the PNG
 roman-mosaic --from-tiles <out-dir>/<label> --zoom
+
+# Build on local disk, upload one <label>_zoom.tar to S3
+roman-zoom <out-dir>/<label> --work-dir --dest s3://<bucket>/zoom/
 ```
 
 | `--format` | What you get | Opens in |
@@ -674,6 +677,9 @@ roman-mosaic --from-tiles <out-dir>/<label> --zoom
 | `--near RA DEC`, `--radius ARCMIN`, `--clip-to-scas` | Mosaics only: a box, or only the first exposure's SCA outlines |
 | `--hdu HDU` | FITS: which HDU (default: the first 2-D image) |
 | `--tile-format jpg\|png`, `--quality Q`, `--zoom-workers N` | JPEG (default, quality 90) or lossless PNG tiles (~2× bigger); encoding threads (default 4) |
+| `--work-dir [DIR]` | Build in a scratch folder on local disk (bare flag: `$ROMAN_SCRATCH`, `/scratch`, `$TMPDIR` or `/tmp`), pack the html folder into one `<name>_zoom.tar`, copy the files to `--dest`, then delete the scratch (kept, with its path printed, if something fails) |
+| `--dest S3URI\|DIR` | Where the finished files go: `s3://bucket/prefix` (boto3) or a folder, e.g. a Mountpoint-S3 mount (an existing file of the same name is replaced). Default: the usual output folder. Implies `--work-dir` |
+| `--archive tar\|tgz` | `--work-dir`: `.tar` (default; JPEG tiles barely compress) or `.tar.gz` |
 | display flags | Mosaics and FITS, as [above](#display-flags); limits measured on full-resolution pixels |
 
 The browser page pans and zooms down to single pixels, shows RA/Dec and the
@@ -694,7 +700,11 @@ view, so a link can point at one star.
 
 - The page loads Leaflet (~40 kB) from unpkg.com, so it needs internet
   access.
-- A full field is ~10,000 small files; MBTiles is the one-file option.
+- A full field is ~10,000 small files; MBTiles is the one-file option. On
+  EFS or an S3 mount, use `--work-dir --dest s3://...` (also with
+  `roman-mosaic --zoom`): the tiles are written on local disk and only one
+  tar per product is uploaded. Scratch needs about twice the pyramid size
+  (tiles + tar). Untar it to view.
 - Tiles are 8-bit and display-stretched: for looking, not measuring. The
   page shows positions, not pixel values.
 - Mosaic and FITS inputs are read 1024 rows at a time. Rendered PNG/JPEG

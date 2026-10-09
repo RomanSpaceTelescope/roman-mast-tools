@@ -1804,11 +1804,20 @@ def _read_csv(path) -> list:
 
 
 def _sci_hdu(hdul):
-    """SCI image of a tile: the primary HDU, or 'SCI' when RICE-compressed."""
+    """SCI image of a tile: the primary HDU, or 'SCI' when RICE-compressed
+    by this tool. Externally fpack'd tiles (e.g. .fits.fz recompressed for
+    S3 storage) carry no 'SCI' extname and an empty primary HDU, so fall
+    back to the first HDU that actually has pixel data."""
     try:
         return hdul['SCI']
     except KeyError:
+        pass
+    if hdul[0].data is not None or 'MOSX0' in hdul[0].header:
         return hdul[0]
+    for h in hdul[1:]:
+        if h.data is not None or 'MOSX0' in h.header:
+            return h
+    return hdul[0]
 
 
 def _pixels(hdu):
@@ -2179,8 +2188,10 @@ def add_display_args(p, title):
         'Limits: sky + LO_SIGMA·rms up to the HI_PCT percentile, capped at '
         'sky + HI_SIGMA·rms; --lo / --hi (in the mosaic units) override.')
     disp.add_argument('--stretch', default='asinh',
-                      choices=('asinh', 'sqrt', 'log', 'linear'),
-                      help='Intensity stretch (default asinh).')
+                      choices=('asinh', 'sqrt', 'log', 'midtone', 'linear'),
+                      help='Intensity stretch (default asinh). midtone = '
+                           'midtones transfer function, 10%% of the range '
+                           'maps to mid-gray.')
     disp.add_argument('--lo-sigma', type=float, default=-1.0, metavar='K',
                       help='Black level, sky + K·rms (default -1).')
     disp.add_argument('--hi-pct', type=float, default=99.5, metavar='P',
@@ -2453,12 +2464,12 @@ Examples:
     display = display_from_args(args)
     zoom = None
     if args.zoom:
-        from roman_zoom import parse_formats
+        from roman_zoom import parse_formats, stage_kwargs
         try:
             zoom = dict(formats=parse_formats(args.zoom),
                         tile_format=args.tile_format, quality=args.quality,
                         workers=args.zoom_workers, display=display,
-                        tool='roman-mosaic')
+                        tool='roman-mosaic', **stage_kwargs(args))
         except ValueError as e:
             p.error(f'--zoom: {e}')
     if args.from_tiles:

@@ -815,14 +815,21 @@ def _build_channel_mef(sca_layers, ref_hdrs, channel: str,
     return data
 
 
-GRAY_STRETCH = 'asinh'  # module-level knob: 'asinh' | 'sqrt' | 'log'
+GRAY_STRETCH = 'asinh'  # module-level knob: 'asinh' | 'sqrt' | 'log' | ...
+MIDTONE = 0.1  # 'midtone' stretch: the input level that maps to 0.5
+
+
+def _mtf(m, x):
+    """Midtones transfer function (PixInsight's MTF): 0 -> 0, m -> 0.5,
+    1 -> 1. Its inverse is _mtf(1 - m, y)."""
+    return (m - 1.0) * x / ((2.0 * m - 1.0) * x - m)
 
 
 def _asinh_scale(arr, lo, hi, stretch=None):
     """Normalize `arr` to [0, 1], then apply `stretch`. Defaults to the
     module-level GRAY_STRETCH (set by --gray-stretch): 'asinh' (DS9-like,
     Q=10), 'sqrt' (gamma=0.5), 'log' (log10(1+9x); most aggressive at
-    the low end) or 'linear'."""
+    the low end), 'midtone' (MTF with MIDTONE -> 0.5) or 'linear'."""
     x = (arr - lo) / max(hi - lo, 1e-12)
     x = np.clip(np.nan_to_num(x, nan=0.0), 0.0, 1.0)
     s = stretch or GRAY_STRETCH
@@ -830,6 +837,8 @@ def _asinh_scale(arr, lo, hi, stretch=None):
         return np.sqrt(x)
     if s == 'log':
         return np.log10(1.0 + 9.0 * x)  # maps [0,1] -> [0,1]
+    if s == 'midtone':
+        return _mtf(MIDTONE, x)
     if s == 'linear':
         return x
     return np.arcsinh(10.0 * x) / np.arcsinh(10.0)
@@ -1299,6 +1308,8 @@ def _draw_colorbar(im, draw, lo, hi, unit, *, x0, y0, width, fs,
         xs = ys ** 2
     elif s == 'log':
         xs = (10.0 ** ys - 1.0) / 9.0
+    elif s == 'midtone':
+        xs = _mtf(1.0 - MIDTONE, ys)
     elif s == 'linear':
         xs = ys
     else:
@@ -2719,10 +2730,12 @@ def main():
                          '(default 1). Only used when a roman-phot summary '
                          'CSV is found and --gray-lo is not given.')
     ap.add_argument('--gray-stretch', default='asinh',
-                    choices=('asinh', 'sqrt', 'log', 'linear'),
+                    choices=('asinh', 'sqrt', 'log', 'midtone', 'linear'),
                     help='Intensity stretch for --gray (default asinh). '
                          'sqrt (gamma=0.5) and log lift the low end more, '
-                         'exacerbating faint-source contrast.')
+                         'exacerbating faint-source contrast. midtone = '
+                         'midtones transfer function, 10%% of the range '
+                         'maps to mid-gray.')
     ap.add_argument('--gray-no-phot', action='store_true',
                     help='Keep --gray data in native DN/s instead of converting '
                          'to MJy/sr. The stretch limits (--gray-lo/hi/hi-pct/'

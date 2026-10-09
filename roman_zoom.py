@@ -154,17 +154,18 @@ class RGBMosaicSource:
     """Three roman-mosaic folders on the same grid (`roman-mosaic
     --grid-from` one grid file) as one RGB picture, at full resolution with
     no resampling: pixel (x, y) of each channel is the same sky. Stretch =
-    roman-color's per-channel asinh limits (sky − LOW_SIGMA·rms to sky +
+    roman-color's per-channel limits (sky − LOW_SIGMA·rms to sky +
     GAIN_SIGMA·rms, or --red/green/blue-limits) from full-resolution
-    pixels. A residual whole-pixel offset of green and red against blue is
+    pixels, with `stretch` (asinh by default, as roman-color). A residual whole-pixel offset of green and red against blue is
     measured once by cross-correlation and applied (`shift`). Pixels
     missing in any channel are left background."""
     bands = 3
     CHANNELS = ('blue', 'green', 'red')
 
     def __init__(self, blue, green, red, *, near=None, radius_arcmin=0.0,
-                 shift=True):
+                 shift=True, stretch='asinh'):
         from roman_mosaic import MosaicProducts
+        self.stretch = stretch
         self.mps = {ch: MosaicProducts(p) for ch, p in
                     zip(self.CHANNELS, (blue, green, red))}
         ref = self.mp = self.mps['blue']
@@ -246,7 +247,7 @@ class RGBMosaicSource:
             ok = np.isfinite(sci)
             keep = ok if keep is None else keep & ok
             lo, hi = self.limits[ch]
-            out[..., k] = (255 * _asinh_scale(sci, lo, hi, 'asinh') + 0.5)
+            out[..., k] = (255 * _asinh_scale(sci, lo, hi, self.stretch) + 0.5)
         out[~keep] = BG
         return out
 
@@ -891,12 +892,99 @@ def parse_formats(spec) -> list:
     return fmts
 
 
+def default_work_dir() -> str:
+    """Local scratch for --work-dir: $ROMAN_SCRATCH, /scratch, $TMPDIR, /tmp."""
+    for d in (os.environ.get('ROMAN_SCRATCH'), '/scratch',
+              os.environ.get('TMPDIR'), '/tmp'):
+        if d and os.path.isdir(d) and os.access(d, os.W_OK):
+            return d
+    return '/tmp'
+
+
+def _ship(path, dest):
+    """Copy one finished file to `dest` (s3://bucket/prefix or a folder, e.g.
+    a Mountpoint-S3 mount). Returns where it went."""
+    base = os.path.basename(path)
+    if dest.startswith('s3://'):
+        import boto3
+        bucket, _, prefix = dest[5:].partition('/')
+        key = '/'.join(s for s in (prefix.strip('/'), base) if s)
+        _log(f"  upload {base} ({os.path.getsize(path) / 1e6:.0f} MB) "
+             f"→ s3://{bucket}/{key}")
+        boto3.client('s3').upload_file(path, bucket, key)
+        return f's3://{bucket}/{key}'
+    os.makedirs(dest, exist_ok=True)
+    target = os.path.join(dest, base)
+    if os.path.exists(target):     # Mountpoint-S3 refuses in-place overwrites
+        os.remove(target)
+    _log(f"  copy {base} ({os.path.getsize(path) / 1e6:.0f} MB) → {target}")
+    shutil.copyfile(path, target)  # sequential write: fine on Mountpoint-S3
+    return target
+
+
+def _archive_html(zdir, archive) -> str:
+    """One tar(.gz) of a <name>_zoom/ folder, next to it. The JPEG tiles are
+    already compressed, so plain tar is nearly as small and much faster."""
+    import tarfile
+    path = zdir + ('.tar.gz' if archive == 'tgz' else '.tar')
+    with tarfile.open(path, 'w:gz' if archive == 'tgz' else 'w') as tf:
+        tf.add(zdir, arcname=os.path.basename(zdir))
+    return path
+
+
 def export(path_or_src, *, formats=('html',), out_dir=None, name=None,
            near=None, radius_arcmin=0.0, clip_to_scas=False, display=None,
            hdu=None, tile_format='jpg', quality=90, workers=4,
-           tool='roman-zoom') -> dict:
+           tool='roman-zoom', work_dir=None, dest=None,
+           archive='tar') -> dict:
     """Write the deep-zoom products of one input (see the module doc).
+    With `work_dir` (or `dest`) everything is built in a private folder under
+    `work_dir` (default `default_work_dir()`), the html folder is packed into
+    one `<name>_zoom.tar` (`archive` 'tgz': .tar.gz), and the files go to
+    `dest` (s3://bucket/prefix or a folder; default the usual out_dir); the
+    scratch folder is removed once they have arrived.
     Returns {format: path}."""
+    if work_dir is None and dest is None:
+        return _export(path_or_src, formats=formats, out_dir=out_dir,
+                       name=name, near=near, radius_arcmin=radius_arcmin,
+                       clip_to_scas=clip_to_scas, display=display, hdu=hdu,
+                       tile_format=tile_format, quality=quality,
+                       workers=workers, tool=tool)
+    import tempfile
+    base = work_dir or default_work_dir()
+    os.makedirs(base, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix='roman_zoom_', dir=base)
+    ok = False
+    try:
+        src_dir = {}
+        built = _export(path_or_src, formats=formats, out_dir=tmp, name=name,
+                        near=near, radius_arcmin=radius_arcmin,
+                        clip_to_scas=clip_to_scas, display=display, hdu=hdu,
+                        tile_format=tile_format, quality=quality,
+                        workers=workers, tool=tool, _src_dir=src_dir)
+        dest = dest or out_dir or src_dir['out_dir']
+        out = {}
+        for f, p in built.items():
+            if f == 'html':
+                zdir = os.path.dirname(p)
+                _log(f"  pack {os.path.basename(zdir)}/ ({archive})")
+                p = _archive_html(zdir, archive)
+                shutil.rmtree(zdir)
+            out[f] = _ship(p, dest)
+            os.remove(p)
+        ok = True
+        return out
+    finally:
+        if ok:
+            shutil.rmtree(tmp, ignore_errors=True)
+        else:
+            _log(f"  scratch kept for inspection: {tmp}")
+
+
+def _export(path_or_src, *, formats=('html',), out_dir=None, name=None,
+            near=None, radius_arcmin=0.0, clip_to_scas=False, display=None,
+            hdu=None, tile_format='jpg', quality=90, workers=4,
+            tool='roman-zoom', _src_dir=None) -> dict:
     import time
     t0 = time.perf_counter()
     if 'tiff' in formats:
@@ -914,6 +1002,8 @@ def export(path_or_src, *, formats=('html',), out_dir=None, name=None,
             from roman_mosaic import _display_tag
             tag = _display_tag(display)
             name += f'_{tag}' if tag else ''
+    if _src_dir is not None:
+        _src_dir['out_dir'] = src.out_dir
     out_dir = out_dir or src.out_dir
     os.makedirs(out_dir, exist_ok=True)
     zmax = n_levels(src.width, src.height)
@@ -975,6 +1065,32 @@ def add_zoom_args(p):
                    help='JPEG quality of the tiles (default 90).')
     g.add_argument('--zoom-workers', type=int, default=4, metavar='N',
                    help='Tile-encoding threads (default 4).')
+    g.add_argument('--work-dir', nargs='?', const='auto', default=None,
+                   metavar='DIR',
+                   help='Build the products in a scratch folder on local disk '
+                        '(bare flag: $ROMAN_SCRATCH, /scratch, $TMPDIR or '
+                        '/tmp) instead of the output folder, pack the html '
+                        'folder into one <name>_zoom.tar, then copy the '
+                        'files to --dest and remove the scratch. For '
+                        'filesystems (EFS, S3 mounts) that cope badly with '
+                        'the ~100k tile files.')
+    g.add_argument('--dest', default=None, metavar='S3URI|DIR',
+                   help='Where the finished files go: s3://bucket/prefix '
+                        '(boto3) or a folder, e.g. a Mountpoint-S3 mount '
+                        '(default: the usual output folder). Implies '
+                        '--work-dir.')
+    g.add_argument('--archive', choices=('tar', 'tgz'), default='tar',
+                   help='--work-dir: pack the html folder as .tar (default; '
+                        'the JPEG tiles barely compress) or .tar.gz.')
+
+
+def stage_kwargs(args) -> dict:
+    """export() keywords for --work-dir/--dest/--archive."""
+    wd = None if args.work_dir in (None, 'auto') else args.work_dir
+    if args.work_dir is None and args.dest is None:
+        return {}
+    return dict(work_dir=wd or default_work_dir(), dest=args.dest,
+                archive=args.archive)
 
 
 def _cli():
@@ -1040,7 +1156,8 @@ Examples:
         'colour (--rgb)', 'Three roman-mosaic folders made on one grid '
         '(roman-mosaic --write-grid, then --grid-from in each), given as '
         'PATH BLUE GREEN RED: one RGB pyramid at full resolution, no '
-        "resampling, roman-color's per-channel asinh stretch.")
+        "resampling, roman-color's per-channel limits, --stretch (default "
+        "asinh) applied to each channel.")
     rgb.add_argument('--rgb', action='store_true',
                      help='PATHs are the blue, green and red mosaic folders.')
     rgb.add_argument('--no-shift', action='store_true',
@@ -1070,10 +1187,11 @@ Examples:
         try:
             src = RGBMosaicSource(*args.paths, near=args.near,
                                   radius_arcmin=args.radius,
-                                  shift=not args.no_shift)
+                                  shift=not args.no_shift,
+                                  stretch=args.stretch)
             export(src, formats=formats, out_dir=args.out_dir, name=args.name,
                    tile_format=args.tile_format, quality=args.quality,
-                   workers=args.zoom_workers)
+                   workers=args.zoom_workers, **stage_kwargs(args))
         except (ValueError, FileNotFoundError, RuntimeError, OSError) as e:
             _log(f"rgb: {e}")
             sys.exit(1)
@@ -1088,7 +1206,7 @@ Examples:
                    clip_to_scas=args.clip_to_scas,
                    display=display_from_args(args), hdu=args.hdu,
                    tile_format=args.tile_format, quality=args.quality,
-                   workers=args.zoom_workers)
+                   workers=args.zoom_workers, **stage_kwargs(args))
         except (ValueError, FileNotFoundError, RuntimeError, OSError) as e:
             _log(f"{path}: {e}")
             failed += 1
