@@ -521,10 +521,30 @@ What to look at:
 - **The offsets are real:** one SCA gets about the same offset in each of
   its exposures (scatter 0.003–0.008 MJy/sr, while SCAs differ by about
   ±0.03; SCA 1 +0.042, SCA 12 −0.026).
-- **The gains were not:** SCA 1 came out 0.94 ± 0.05 over its three
-  exposures. On a crop this size the gain is mostly fitting noise, and the
-  offsets alone already remove the steps. Use `overlap-gain` only if
-  steps remain where the nebula is brightest.
+- **The gains were not, on this faint crop:** SCA 1 came out 0.94 ± 0.05
+  over its three exposures. The brightness range there is too small to
+  measure a gain.
+- **In the bright core they are** (F213, a 10′ crop on the Trapezium, 35
+  input SCAs, 129 pairs). A gain per SCA repeats from exposure to exposure
+  to 0.007, while SCAs differ by 0.078 (≈ 8 %). With offsets only, the
+  same SCA's offset changes by 0.076 MJy/sr between exposures: the
+  wrong model. Pair residuals after the fit:
+
+  | `--sky` | Pair differences σ (MAD), before → after |
+  | --- | --- |
+  | `overlap` | 0.414 → 0.131 MJy/sr |
+  | `overlap-gain` | 0.060 → 0.027 |
+  | `overlap-gain --feather 100` | 0.049 → 0.018 |
+
+  **Use `overlap-gain` on fields with bright extended emission**, and
+  `overlap` on faint ones. Whether the 8 % is a flat-field/PHOTMJSR
+  difference between detectors or non-linearity at high count rates is
+  not known yet.
+- On the full 1083 plan (432 inputs, 1705 pairs), the first version's
+  error model trusted the statistical pair errors (~1e-4 MJy/sr), so a
+  dozen pairs on the core differing by 3–40 MJy/sr stayed in the solve.
+  The solve now adds the robust scatter of the residuals to every error
+  and clips at 5σ.
 - Synthetic check (9 overlapping inputs on a nebula + stars, known
   corrections): offsets recovered to 0.007 (true spread 0.25), gains to
   0.0005 (true spread 0.028).

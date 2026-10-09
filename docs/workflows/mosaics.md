@@ -209,12 +209,30 @@ print(d.groupby('in_sca').sky_offset.agg(['mean', 'std', 'count']))
 ```
 
 Here the scatter within an SCA was 0.003–0.008 MJy/sr, while SCAs differ by
-about ±0.03 (SCA 1 +0.042, SCA 12 −0.026). `--sky overlap-gain` also fits
-a gain per SCA. Here it gave gains that changed from one exposure to the
-next for the same SCA (SCA 1: 0.94 ± 0.05), so plain `overlap` is the
-choice unless steps remain where the nebula is brightest. `--feather 100`
-blends whatever is left over the outer 100 px of each SCA. It was not
-needed here.
+about ±0.03 (SCA 1 +0.042, SCA 12 −0.026). `--sky overlap-gain` also fits a gain per SCA. On this faint crop it
+gave gains that changed from one exposure to the next for the same SCA
+(SCA 1: 0.94 ± 0.05): too little brightness range to measure one.
+
+**Now the bright core.** The same test on a 10′ crop around the
+Trapezium in F213 (`--near 83.8187 -5.3897 --radius 10`, 35 input SCAs,
+4.5 min each):
+
+```
+--sky overlap                     pair differences σ 0.414 → 0.131 MJy/sr (MAD); offsets rms 0.36
+--sky overlap-gain                pair differences σ 0.0602 → 0.0269 MJy/sr (MAD); offsets rms 0.0636, gains rms 0.0747
+--sky overlap-gain --feather 100  pair differences σ 0.0494 → 0.0182 MJy/sr (MAD); offsets rms 0.0479, gains rms 0.0744
+```
+
+Here the gains repeat for one SCA to 0.007 while SCAs differ by 0.078,
+and offsets alone change by 0.076 MJy/sr between exposures of one SCA. In
+bright emission the detectors differ by a factor, not a constant. So:
+
+| Field | Use |
+| --- | --- |
+| Faint sky, sparse or faint nebulosity | `--sky overlap` |
+| Bright extended emission (1083 Orion, 1054 Galactic Centre) | `--sky overlap-gain --feather 100` |
+
+`--feather 100` blends whatever is left over the outer 100 px of each SCA.
 
 ### 5.4 The three filters on SLURM
 
@@ -223,7 +241,7 @@ cd /path/to/roman-mast-tools
 PARTITION=hpc-big-mem-st MEM=300G ROMAN_SCRATCH=/scratch/$USER \
   slurm/submit_groups.sh roman-mosaic --program 1083 --execution-plan 3 \
     --group-by filter --groups 1-3 --grid-from ~/roman-grids/1083_p3_grid.json \
-    --max-mpix 3500 --sky overlap --tiles sci --compress \
+    --max-mpix 3500 --sky overlap-gain --feather 100 --tiles sci --compress \
     --out-dir /mnt/roman-science-east-2/mrizzo/01083/mosaics
 ```
 
@@ -239,7 +257,7 @@ submit_groups.sh: group 0-2 -> array 11810; report 11811, run dir .../_runs/grou
 | `ROMAN_SCRATCH=/scratch/$USER` | The working arrays go there (`/scratch/$USER/roman-groups-<jobid>`, removed when the task ends). Without it they go to `/tmp`, and the first try failed after a minute: `scratch needs up to 55.8 GB, only 36.0 GB free in /tmp` |
 | `MEM=300G` | Up to 3 tasks share a 1 TB node. The default 16G is meant for one WFI field |
 | `--max-mpix 3500` | The shared grid is 3198 Mpx, above the default 1500. 1054 needs 13000 |
-| `--sky overlap` | Section 5.3. It needs one job per mosaic, so no `--split` |
+| `--sky overlap-gain --feather 100` | Section 5.3 (bright nebula). It needs one job per mosaic, so no `--split` |
 | `--tiles sci --compress` | SCI-only RICE tiles are all `roman-zoom --rgb` reads (~2–3 bytes/px) |
 
 Scratch per task = 18 bytes per covered grid pixel + ~134 MB per input SCA

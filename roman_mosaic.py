@@ -785,23 +785,36 @@ def _overlap_pairs(items):
     return out
 
 
-def _solve_graph(n, ij, d, err, *, clip=5.0, rounds=3):
+def _solve_graph(n, ij, d, err, *, clip=5.0, rounds=8):
     """x (length n) with x_i − x_j ≈ d for each pair, weighted by 1/err.
     A weak ridge pins each connected set's mean to 0 (the free constant of
-    differences). Pairs off the solution by > `clip`× the robust scatter
-    of the normalized residuals are dropped and the solve redone.
-    Returns (x, used mask, normalized residuals)."""
+    differences).
+
+    `err` is statistical only; real pairs disagree by far more (PSF and
+    registration differences, saturated cores; 1083: errors ~1e-4 MJy/sr,
+    pair scatter ~1e-2), which would let a few bad pairs with tiny errors
+    drive the solution. So each round adds a floor in quadrature: the
+    robust (MAD) scatter of the used pairs' residuals, and drops pairs off
+    by more than `clip` × their effective error.
+    Returns (x, used mask, residuals x_i − x_j − d, effective errors)."""
     from scipy.sparse import coo_matrix
     from scipy.sparse.linalg import lsqr
     ij = np.asarray(ij, int).reshape(-1, 2)
     d, err = np.asarray(d, float), np.asarray(err, float)
-    use = np.isfinite(d) & np.isfinite(err) & (err > 0)
-    x, z = np.zeros(n), np.full(len(d), np.nan)
+    ok = np.isfinite(d) & np.isfinite(err) & (err > 0)
+    use = ok.copy()
+    x, r = np.zeros(n), np.full(len(d), np.nan)
+    floor = 0.0
+    # Start from the scatter of the raw differences: the first solve must
+    # not trust the statistical errors either.
+    if use.any():
+        floor = 1.4826 * float(np.median(np.abs(d[use] - np.median(d[use]))))
+    eff = np.sqrt(err ** 2 + floor ** 2)
     for _ in range(rounds):
         k = np.nonzero(use)[0]
         if not len(k):
             break
-        w = 1.0 / err[k]
+        w = 1.0 / eff[k]
         lam = 1e-3 * float(np.median(w))
         m = len(k)
         rows = np.r_[np.arange(m), np.arange(m), m + np.arange(n)]
@@ -810,13 +823,14 @@ def _solve_graph(n, ij, d, err, *, clip=5.0, rounds=3):
         A = coo_matrix((vals, (rows, cols)), shape=(m + n, n)).tocsr()
         x = lsqr(A, np.r_[d[k] * w, np.zeros(n)], atol=1e-12, btol=1e-12,
                  iter_lim=50 * n)[0]
-        z = (x[ij[:, 0]] - x[ij[:, 1]] - d) / err
-        s = 1.4826 * float(np.nanmedian(np.abs(z[use])))
-        new = use & (np.abs(z) <= clip * max(s, 1.0))
+        r = x[ij[:, 0]] - x[ij[:, 1]] - d
+        floor = 1.4826 * float(np.median(np.abs(r[use])))
+        eff = np.sqrt(err ** 2 + floor ** 2)
+        new = ok & (np.abs(r) <= clip * eff)
         if (new == use).all():
             break
         use = new
-    return x, use, z
+    return x, use, r, eff
 
 
 def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
@@ -846,7 +860,7 @@ def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
         fits_g = [_robust_fit(*vals(p), slope=True) for p in pairs]
         sl = np.array([f['slope'] if f else np.nan for f in fits_g])
         se = np.array([f['slope_err'] if f else np.nan for f in fits_g])
-        eps, use_g, _ = _solve_graph(n, ij, -sl, se)
+        eps, use_g, _, _ = _solve_graph(n, ij, -sl, se)
         g = 1.0 + eps
         for r, f, u in zip(rec, fits_g, use_g):
             r.update(slope=f['slope'] if f else np.nan,
@@ -856,20 +870,18 @@ def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
               for p in pairs]
     d = np.array([f['off'] if f else np.nan for f in fits_o])
     de = np.array([f['off_err'] if f else np.nan for f in fits_o])
-    o, use, z = _solve_graph(n, ij, d, de)
-    before = d[use]
-    after = (d - (o[[a for a, _ in ij]] - o[[b for _, b in ij]]))[use] \
-        if ij else np.zeros(0)
+    o, use, resid, eff = _solve_graph(n, ij, d, de)
+    before, after = d[use], resid[use]
     n_pairs = np.zeros(n, int)
     for (i, j), u in zip(ij, use):
         if u:
             n_pairs[i] += 1
             n_pairs[j] += 1
-    for r, f, u, zz in zip(rec, fits_o, use, z):
+    for r, f, u, rr, ee in zip(rec, fits_o, use, resid, eff):
         r.update(n_blocks=f['n'] if f else 0, diff=f['off'] if f else np.nan,
                  diff_err=f['off_err'] if f else np.nan,
                  rms=f['rms'] if f else np.nan, used=bool(u),
-                 resid=(float(zz) * f['off_err']) if f else np.nan)
+                 resid=float(rr), err_eff=float(ee))
 
     # Apply: Σ W·A += W·((g − 1)·A − o·B) from the saved windows.
     for it, oi, gi in zip(items, o, g):
@@ -889,13 +901,19 @@ def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
     def rms(v):
         return float(np.sqrt(np.mean(v ** 2))) if len(v) else np.nan
 
+    def mad(v):
+        return 1.4826 * float(np.median(np.abs(v))) if len(v) else np.nan
+
+    # Robust scatter (1.4826 × median |·|): a few saturated or misregistered
+    # pairs would dominate an rms.
     summ = dict(n_inputs=n, n_pairs=len(pairs), n_used=int(use.sum()),
                 n_alone=int((n_pairs == 0).sum()),
-                rms_before=rms(before), rms_after=rms(after),
+                sigma_before=mad(before), sigma_after=mad(after),
                 offset_rms=rms(o), gain_rms=rms(g - 1.0) if gain else 0.0)
     _log(f"sky overlap: {summ['n_used']}/{len(pairs)} pair(s) used; pair "
-         f"differences rms {summ['rms_before']:.3g} → {summ['rms_after']:.3g} "
-         f"{units}; offsets rms {summ['offset_rms']:.3g}"
+         f"differences σ {summ['sigma_before']:.3g} → "
+         f"{summ['sigma_after']:.3g} {units} (MAD); offsets rms "
+         f"{summ['offset_rms']:.3g}"
          + (f", gains rms {summ['gain_rms']:.4f}" if gain else '')
          + (f"; {summ['n_alone']} input(s) with no usable overlap kept as is"
             if summ['n_alone'] else '')
