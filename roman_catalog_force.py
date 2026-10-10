@@ -13,7 +13,8 @@ at its catalog position, detected there or not:
     correction, on roman-phot's own background-subtracted image
   - ePSF: a flux-only fit of the exposure's own ePSF ({exp}_sca{NN}_epsf.fits)
     at the fixed position, scaled like roman-phot's ePSF fluxes
-    (psf_flux_scale in its summary)
+    (psf_flux_scale in its summary) and then tied to the blind ePSF fluxes
+    of the same stars in the same file (a fixed position reads ~0.5 % low)
 
 Stars take the ePSF flux (aperture where the fit fails); galaxies take the
 aperture flux times their own Kron/aperture ratio from the exposures where
@@ -72,6 +73,7 @@ MIN_SHIFT_PAIRS = 5
 SOURCE_MASK_NSIGMA = 3.0    # pixels above this many sky rms belong to a source
 CHECK_SNR_MIN = 50.0        # blind detections used for the forced/blind checks
 KRON_SNR_MIN = 10.0         # galaxy detections used for the Kron/aperture ratio
+MIN_PSF_CAL_STARS = 10      # stars needed to tie the forced ePSF flux to the blind one
 
 
 def _log(msg):
@@ -530,13 +532,16 @@ def _group_median(keys, values, n):
     return out
 
 
-def _choose(tab, star, max_bad):
+def _choose(tab, star, max_bad, star_flux='psf'):
     """Final forced flux per row: ePSF for stars (aperture where the fit
-    failed), aperture x the source's Kron/aperture ratio for galaxies."""
+    failed; `star_flux='aper'`: aperture, ePSF where the aperture is
+    masked), aperture x the source's Kron/aperture ratio for galaxies."""
     import roman_epsf
     psf_good = (tab['psf_ok'] & np.isfinite(tab['flux_psf'])
                 & (tab['psf_masked'] <= roman_epsf.PSF_EXTRAP_MASKED))
     aper_good = np.isfinite(tab['flux_aper']) & (tab['bad_frac'] <= max_bad)
+    if star_flux == 'aper':
+        psf_good = psf_good & ~aper_good
     n = len(psf_good)
     flux, err = np.full(n, np.nan), np.full(n, np.nan)
     method = np.full(n, '', dtype='U9')
@@ -575,6 +580,14 @@ def read_parts(inp, parts_dir):
         part['det_kind'] = _arr(t, 'det_kind', 'U12', '')
         part['exp'] = np.full(n, labels[info['exp_label']], np.int64)
         part['sca'] = np.full(n, int(info['sca']), int)
+        # A fixed-position ePSF fit reads low by the position error (0.5 %
+        # at SNR > 50 on 1062); tie it to this file's blind ePSF fluxes.
+        ratio = info.get('psf_ratio_med', np.nan)
+        cal = (1.0 / ratio if np.isfinite(ratio) and ratio > 0
+               and info.get('n_check_psf', 0) >= MIN_PSF_CAL_STARS else 1.0)
+        info['psf_cal'] = cal
+        for k in ('flux_psf', 'flux_psf_err'):
+            part[k] = part[k] * cal
         infos.append(info)
         parts.append(part)
     if not parts:
@@ -582,7 +595,7 @@ def read_parts(inp, parts_dir):
     return {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}, infos
 
 
-def merge(inp, parts_dir, out_dir, *, max_bad=0.1, fmt='csv', quiet=False):
+def merge(inp, parts_dir, out_dir, *, max_bad=0.1, star_flux='psf', fmt='csv', quiet=False):
     """Read every part; write the long table, the per-SCA table and the filled catalog."""
     from astropy.table import Table
     import roman_catalog
@@ -608,7 +621,7 @@ def merge(inp, parts_dir, out_dir, *, max_bad=0.1, fmt='csv', quiet=False):
     hit &= np.isfinite(r)
     kron = _group_median(src[hit], r[hit], n_src)
     tab['kron_ratio'] = kron[src]
-    flux, err, method, ok = _choose(tab, star[src], max_bad)
+    flux, err, method, ok = _choose(tab, star[src], max_bad, star_flux)
 
     # Per-exposure columns: blind where detected, forced where not.
     n_fill = np.zeros(n_src, int)
@@ -700,7 +713,8 @@ def merge(inp, parts_dir, out_dir, *, max_bad=0.1, fmt='csv', quiet=False):
             r = r[np.isfinite(r)]
             if len(r):
                 _log(f'forced/blind {name} flux, same stars (SNR >= {CHECK_SNR_MIN:.0f}): '
-                     f'median {np.median(r):.4f} (SCA files {r.min():.4f}-{r.max():.4f})')
+                     f'median {np.median(r):.4f} (SCA files {r.min():.4f}-{r.max():.4f})'
+                     + ('; forced ePSF fluxes divided by it' if name == 'psf' else ''))
     return cat, long, infos
 
 
@@ -728,6 +742,10 @@ def build_parser():
     sel.add_argument('--scas', default=None, help='Only these SCAs (e.g. 9,10 or 1-6)')
     sel.add_argument('--max-bad', type=float, default=0.1, metavar='FRAC',
                      help='Aperture fluxes with more of the aperture masked are not used')
+    sel.add_argument('--star-flux', choices=('psf', 'aper'), default='psf',
+                     help='Forced flux of stars: the ePSF fit at the fixed position, tied '
+                          'per SCA file to the blind ePSF fluxes (aperture where it fails), '
+                          'or the aperture flux (ePSF where the aperture is masked)')
     sel.add_argument('--epsf-lib', default=None, metavar='DIR',
                      help='ePSF library, for exposures roman-phot ran with --epsf-lib '
                           '(default: their {exp}_sca{NN}_epsf.fits, the middle zone)')
@@ -772,7 +790,8 @@ def main(argv=None):
     _log(f'{prefix}: {len(inp.catalog)} sources, {len(inp.exps)} exposures, '
          f'{len(inp.det["src"])} detections ({time.time() - t0:.1f}s)')
     if args.merge:
-        return 0 if merge(inp, parts_dir, out_dir, max_bad=args.max_bad, fmt=args.format,
+        return 0 if merge(inp, parts_dir, out_dir, max_bad=args.max_bad,
+                          star_flux=args.star_flux, fmt=args.format,
                           quiet=args.quiet) is not None else 1
 
     scas = set(parse_int_spec(args.scas)) if args.scas else None
@@ -840,7 +859,8 @@ def main(argv=None):
     for name in failed:
         _log(f'FAILED: {name}')
     if args.task is None:
-        merge(inp, parts_dir, out_dir, max_bad=args.max_bad, fmt=args.format, quiet=args.quiet)
+        merge(inp, parts_dir, out_dir, max_bad=args.max_bad, star_flux=args.star_flux,
+              fmt=args.format, quiet=args.quiet)
     return 1 if failed else 0
 
 
