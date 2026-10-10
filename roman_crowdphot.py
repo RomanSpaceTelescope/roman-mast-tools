@@ -36,12 +36,13 @@ CRDS_SERVER_DEFAULT = 'https://roman-crds.stsci.edu'
 CRDS_PATH_DEFAULT = os.path.join('~', 'crds_cache')
 PIXEL_SCALE_ARCSEC = 0.11
 
-# CrowdPhot's Roman default (Roman.load_l2): pixels with these DQ bits are
-# left out of detection and the fit (zero weight).
-BAD_DQ_BITS = 1 | 1048576   # DO_NOT_USE | NO_LIN_CORR
-# The crowding check also leaves out DEAD, HOT and WARM pixels: single hot
-# pixels would count as stars.
-CHECK_DQ_BITS = BAD_DQ_BITS | 1024 | 2048 | 4096
+# Pixels with these DQ bits are left out of detection and the fit (zero
+# weight) and of the crowding check: CrowdPhot's Roman default (DO_NOT_USE,
+# NO_LIN_CORR) plus DEAD, HOT and WARM. With the default alone 38 % of the
+# CrowdPhot sources on 1043 WFI01 F062 sat on HOT pixels. JUMP_DET stays in:
+# it flags the cores of real bright stars.
+BAD_DQ_BITS = 1 | 1048576 | 1024 | 2048 | 4096
+CHECK_DQ_BITS = BAD_DQ_BITS
 
 # Crowding check (crowding_metrics / is_crowded): stars per arcmin^2 in a box
 # above which the box is crowded, the share of crowded boxes that makes the

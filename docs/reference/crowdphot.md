@@ -156,26 +156,43 @@ arrays plus a `job.toml` into a temporary folder and runs
 `julia/crowdphot/run_crowdphot.jl` on it. The Julia script loads the CRDS
 ePSF (`psf` = with inter-pixel capacitance, G2V, in focus), multiplies the
 pixel area map into the image and the errors, uses 1/err² as weights (0 on
-bad pixels) and runs CrowdPhot's multipass fitter with the settings of
+DO_NOT_USE, NO_LIN_CORR, DEAD, HOT and WARM pixels; CrowdPhot's own Roman
+default masks only the first two, which left 38 % of the sources on 1043
+WFI01 F062 sitting on HOT pixels) and runs CrowdPhot's multipass fitter with the settings of
 CrowdPhot's Roman example. It writes `catalog.csv` (CrowdPhot's `to_table`)
 and `run.toml`. One Julia process per SCA; loading the precompiled package
 takes a few seconds.
 
 ## Things to know
 
-- **Time and memory** (M13 core, WFI02, 359 000 sources, 2026-10-10): 50 s
+- **Time and memory** (M13 core, WFI02, 358 000 sources, 2026-10-10): 50 s
   for the fit, 58 s for the Julia process, peak 3.8 GB in Julia on top of
   the roman-phot worker. The first SCA of a detector + filter also
   downloads the 180 MB ePSF (~20 s).
-- **The CRDS ePSF is sharper than the real PSF.** On isolated M13 stars
-  the model puts 6–8 % of the flux too much in the central pixel and 12 %
-  too little in the ring around it, for faint and bright stars alike, so
-  PSF fluxes come out 8–14 % below a 6 px aperture. The defocus-1 slice of
-  the same file is far too broad. Treat `mag_ab` as relative until the PSF
-  model comes from the data (see the PR's follow-ups).
+- **Fluxes vs. roman-phot** (stars with SNR > 50 found by both, CrowdPhot
+  PSF flux / roman-phot aperture-corrected `flux_aper`): 1043 WFI01 F062
+  1.012 (robust sd 0.08); M13 WFI02 F146 0.96 beyond 1500 px from the
+  centre, 0.89 at 700–1500 px, 0.80 inside 700 px (there the aperture also
+  holds neighbours' light).
+- **The CRDS ePSF does not match the in-flight F146 core.** On isolated
+  M13 stars the model puts 5–8 % of the flux too much in the central pixel
+  and 12–13 % too little in the ring around it, for faint and bright stars
+  alike (the `psf_noipc` variant is the same; the defocus-1 slice is far
+  too broad). The ePSF files are pre-flight (useafter 2020). A PSF model
+  from the data would fix it (see the PR's follow-ups).
+- **Many more sources than roman-phot**, also on sparse SCAs: 22 700 on 1043
+  WFI01 F062 vs. 1 680 roman-phot point sources (98 % of those found again
+  within 1 px); 8 200 of them have SNR > 10, 23 % are sharper than the PSF
+  (`cp_spread_model` < −0.005) and 19 % sit on JUMP_DET pixels. Cut on SNR
+  and `cp_spread_model` before using them.
 - **Magnitudes vs. the rest of roman-phot.** CrowdPhot SCAs use the L2
-  file's own zeropoint; roman-phot falls back to 27.5 without `crds`
-  installed (see [roman-phot.md](roman-phot.md#things-to-know)).
+  file's own zeropoint (25.28 on 1043 WFI01 F062); roman-phot falls back to
+  27.5 without `crds` installed (see
+  [roman-phot.md](roman-phot.md#things-to-know)), so the same star comes
+  out 2.24 mag brighter in a CrowdPhot row there.
+- **`bkg_level_mjysr`** for CrowdPhot SCAs is the background-map median
+  (with `--bkg-mosaic`, the default), else NaN: CrowdPhot subtracts its own
+  background map and fits each star with zero background.
 - **Point sources only.** Galaxies in a crowded SCA are fitted as stars;
   `cp_spread_model` is the hint.
 - **Not with** `--legacy-phot`, `--bkg-only` or grism/prism exposures (the

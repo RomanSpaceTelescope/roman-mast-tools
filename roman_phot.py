@@ -900,12 +900,12 @@ def _maybe_crowdphot(data_dn, err_dn, dq, detector, sca_num, filter_name, start_
             info['phot_method'] = 'roman-phot (crowdphot failed)'
             return None, info
     from astropy.table import Table
-    bkg = np.asarray(pts['cp_bkg'], float) if 'cp_bkg' in pts.colnames else np.array([])
-    bkg = bkg[np.isfinite(bkg)]
     conv = photmjsr if photmjsr else float('nan')
     diag = {
         'detector': detector, 'filter': filter_name,
-        'bkg_level': float(np.median(bkg)) if bkg.size else float('nan'),
+        # CrowdPhot fits stars on its own background map (per-star bkg = 0);
+        # the background-map median replaces this when --bkg-mosaic runs.
+        'bkg_level': float('nan'),
         # Residual (data - all fitted stars - background) spread, MJy/sr.
         'bkg_rms_median': 1.4826 * float(run.get('residual_mad', float('nan'))) * conv,
         'n_sources': len(pts), 'n_point_final': len(pts), 'n_extended_final': 0,
@@ -1081,6 +1081,12 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                     )
                 except Exception as exc:
                     _record('bkg_map_fine', exc, 'full background map')
+        if crowd_res is not None and bkg_map_fit is not None:
+            # The map is fitted on the DN/s image: convert like the data.
+            finite = bkg_map_fit[np.isfinite(bkg_map_fit)]
+            scale = (conversion_megajanskys
+                     if use_mjy and conversion_megajanskys is not None else 1.0)
+            diag['bkg_level'] = float(np.median(finite)) * scale if len(finite) else float('nan')
         if (_bkg_only or phot_failed) and bkg_map_fit is not None:
             finite = bkg_map_fit[np.isfinite(bkg_map_fit)]
             diag['bkg_level'] = float(np.median(finite)) if len(finite) > 0 else float('nan')
