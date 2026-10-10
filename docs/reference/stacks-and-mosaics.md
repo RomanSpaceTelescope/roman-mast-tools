@@ -688,6 +688,31 @@ pixel under the cursor (TAN + SIP, as astropy), goes to a typed position
 (mosaics), and has the colorbar and N/E compass. The address bar keeps the
 view, so a link can point at one star.
 
+### "What is this?" (right-click)
+
+Right-click a spot (long press on a touch screen) on any image with a WCS:
+
+| In the popup | What it means |
+| --- | --- |
+| Position | RA/Dec of the spot, sexagesimal and degrees |
+| SIMBAD list | Up to 10 SIMBAD objects nearest the spot: name (links to its SIMBAD page), type, distance, Gaia G / 2MASS J, H where SIMBAD has them. Search radius = 15 screen pixels at the current zoom, at least 2", like Aladin's own right-click |
+| **Aladin preview** | Opens Aladin Lite in a panel on the right, centred on the spot (yellow cross), at the image's screen scale and orientation, so the two sides show the same sky the same way round |
+| Aladin Lite ↗, SIMBAD ↗, NED ↗ | The same position in a new tab: Aladin Lite's website, a SIMBAD cone search, a NED cone search |
+
+The Aladin panel:
+
+| Control | What it means |
+| --- | --- |
+| survey menu | Background: DSS2 colour (default), 2MASS JHK, Pan-STARRS DR1 (dec > −30°), Legacy Surveys DR10, unWISE. Aladin's own layer button (left) lists every HiPS |
+| follow | Aladin moves and zooms with the Roman view (on by default) |
+| same orientation | Aladin turned (and mirrored, if the image is) like the image; off = north up, east left |
+| new tab ↗ | The panel's view on Aladin Lite's website |
+
+Aladin draws the image outline (blue), the first exposure's SCA outlines,
+the Roman view (dashed) and SIMBAD objects (pink circles; click one for its
+details). Right-clicking inside Aladin gives Aladin's own menu, with its
+"What is this?".
+
 ### Results (1084 pass 2 F158, 12 exposures, 28323 × 18070 px; PR #105)
 
 - 8 zoom levels, 10579 tiles: 18 s and 1.3 GB peak for all three formats
@@ -699,7 +724,18 @@ view, so a link can point at one star.
 ### Things to know
 
 - The page loads Leaflet (~40 kB) from unpkg.com, so it needs internet
-  access.
+  access. "What is this?" asks SIMBAD (CDS) and loads Aladin Lite v3.8.2
+  (~1.8 MB, only when the panel is first opened) from aladin.cds.unistra.fr.
+  Offline, the popup says SIMBAD did not answer and the rest of the page
+  works.
+- The SIMBAD list is nearest-first by catalogue position: a big galaxy or
+  cluster whose centre is outside the radius is not listed (zoom out, or use
+  the Aladin panel's circles). SIMBAD has nothing for most faint Roman
+  sources; that is normal.
+- Aladin can only turn and scale the sky, not stretch it. On a stack in
+  native detector pixels (non-square on the sky by a few % near the field
+  edges) the two sides agree to ~2 % in scale (1055 SCA 2: 93 vs 91–95
+  screen px over 20").
 - A full field is ~10,000 small files; MBTiles is the one-file option. On
   EFS or an S3 mount, use `--work-dir --dest s3://...` (also with
   `roman-mosaic --zoom`): the tiles are written on local disk and only one
