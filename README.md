@@ -262,6 +262,7 @@ which command made a folder. Setup, sizing and retries:
 | `roman-view-sca` | One SCA in DS9 or matplotlib, with a quick photometry option | [data-access](docs/reference/data-access.md) |
 | `roman-color` | RGB composite of three filters, or a full-resolution grayscale PNG: one SCA, the focal plane, stacks or mosaics | [roman-color](docs/reference/roman-color.md) |
 | `roman-mosaic` | Gap-filled sky mosaics straight from MAST, one per dither group; `--from-tiles` re-renders | [stacks-and-mosaics](docs/reference/stacks-and-mosaics.md) |
+| `roman-rcal-mosaic` | The same mosaic with romancal's L3 pipeline (skymatch, outlier detection, drizzle), compared with roman-mosaic | [stacks-and-mosaics](docs/reference/stacks-and-mosaics.md#romancals-own-mosaic-pipeline-roman-rcal-mosaic) |
 | `roman-zoom` | Tile pyramid of a mosaic or big image for the browser (HTML), map viewers (MBTiles) or BigTIFF | [stacks-and-mosaics](docs/reference/stacks-and-mosaics.md) |
 | `roman-group-batch` | `roman-fits --stack` or `roman-mosaic` as a SLURM array, one task per group | [stacks-and-mosaics](docs/reference/stacks-and-mosaics.md) |
 | `roman-phot` | Photometry of every SCA: point / extended / bright-star / artifact catalogs, ePSF fluxes, background, zodi and sky-model maps, zoo pages | [roman-phot](docs/reference/roman-phot.md) |

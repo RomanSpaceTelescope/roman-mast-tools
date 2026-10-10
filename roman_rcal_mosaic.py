@@ -41,8 +41,8 @@ isolated stars (`compare_mosaics`). Also on its own:
 ``roman-rcal-mosaic --compare A B``.
 
 Memory: the pipeline holds whole input SCAs (data, err, dq and three
-variance arrays, ~0.4 GB each). ``--on-disk`` (default) keeps the model
-library in temporary files and loads one model at a time; outlier detection
+variance arrays, ~0.4 GB each). By default (no ``--in-memory``) the model
+library lives in temporary files and loads one model at a time; outlier detection
 still resamples onto a grid covering all its inputs, whatever ``--near``
 says. Keep groups small (``--near`` / ``--scas``) on a laptop.
 """
@@ -584,6 +584,10 @@ def make_rcal_mosaic(exps, missions, out_dir, label, *, scas=None,
         w = fits_wcs_of(model)
         ny, nx = model.data.shape
         grid = MosaicGrid(WCS(w.to_header()), nx, ny)
+        # The planned grid's SCA outlines don't apply to romancal's grid.
+        fp = os.path.join(out_dir, 'mosaic_footprint.csv')
+        if os.path.exists(fp):
+            os.remove(fp)
     # Per-input table: where each SCA landed, sky level, outliers.
     by_file = {}
     for step_name, rows in info['inputs'].items():
@@ -609,7 +613,8 @@ def make_rcal_mosaic(exps, missions, out_dir, label, *, scas=None,
         header_extra={'RCALVER': (rc_version, 'romancal version')})
     run = dict(label=label, romancal=rc_version,
                roman_datamodels=_version('roman_datamodels'),
-               stcal=_version('stcal'), crds_context=_crds_context(model),
+               stcal=_version('stcal'),
+               crds_context_inputs=_crds_context(inputs[0]['path']),
                grid_mode=grid_mode, grid=[grid.nx, grid.ny],
                n_exposures=len(exps), n_inputs=len(inputs), steps=steps,
                on_disk=on_disk, fetch_seconds=round(t_fetch, 1),
@@ -646,11 +651,14 @@ def _version(mod):
         return None
 
 
-def _crds_context(model):
+def _crds_context(path):
+    """CRDS context the (first) input L2 file was calibrated with."""
     try:
-        return str(model.meta.ref_file.crds.context)
+        import roman_datamodels as rdm
+        with rdm.open(path, lazy_load=True) as dm:
+            return str(dm.meta.ref_file.crds.context)
     except Exception:
-        return os.environ.get('CRDS_CONTEXT')
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -851,11 +859,20 @@ def compare_mosaics(rc_dir, rm_dir, out_dir, *, max_mpix=150.0) -> dict:
     # Large-scale difference: 64-px block medians of the sky pixels.
     bs = 64
     ny, nx = d.shape
-    blk = np.where(sky_px, d, np.nan)[:ny // bs * bs, :nx // bs * bs]
+
+    def block_medians(im):
+        blk = np.where(sky_px, im, np.nan)[:ny // bs * bs, :nx // bs * bs]
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)
+            return np.nanmedian(blk.reshape(ny // bs, bs, nx // bs, bs),
+                                axis=(1, 3))
+
     import warnings
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore', RuntimeWarning)
-        bmed = np.nanmedian(blk.reshape(ny // bs, bs, nx // bs, bs), axis=(1, 3))
+    bmed = block_medians(d)
+    # Flatness of each mosaic's own background (SCA steps, gradients).
+    for name, im in (('rc', a0), ('rm', b0)):
+        res[f'bkg_block64_rms_{name}'] = round(
+            _robust(block_medians(im).ravel())[1], 6)
     res['diff_block64_rms'] = round(_robust(bmed.ravel())[1], 6)
     res['diff_block64_p2_p98'] = [round(float(v), 6) for v in
                                   np.nanpercentile(bmed, [2, 98])] \
@@ -1062,7 +1079,9 @@ Examples:
     g.add_argument('--grid', choices=('mosaic', 'romancal'), default='mosaic',
                    help="'mosaic' (default): roman-mosaic's grid, given to "
                         "romancal's resample as output_wcs. 'romancal': let "
-                        "romancal pick (north up, covering every input; "
+                        "romancal pick (its default orientation, from the "
+                        "inputs; rotation 0 with --north-up; covering every "
+                        "input; "
                         "--near only selects the inputs).")
     g.add_argument('--pixel-scale', type=float, default=DEFAULT_PIXEL_SCALE,
                    metavar='ARCSEC', help='Output pixel scale (default 0.11).')

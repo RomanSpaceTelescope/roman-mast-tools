@@ -1,4 +1,4 @@
-# Stacks, mosaics and browser zooms: `roman-fits --stack`, `roman-mosaic`, `roman-zoom`, `roman-group-batch`
+# Stacks, mosaics and browser zooms: `roman-fits --stack`, `roman-mosaic`, `roman-rcal-mosaic`, `roman-zoom`, `roman-group-batch`
 
 These tools combine several exposures into one image. All of them stream the
 L2 `cal` files from MAST one exposure at a time, so memory does not grow with
@@ -566,6 +566,159 @@ What to look at:
 - `--feather` makes pixels near SCA edges noisier where only one SCA
   covers them (lower weight there, same value). It also narrows
   the overlap the fit can use, by about a third of PX.
+
+---
+
+## romancal's own mosaic pipeline (`roman-rcal-mosaic`)
+
+Makes the same mosaic as `roman-mosaic` with STScI's L2 → L3 pipeline,
+romancal's `MosaicPipeline` (flux → skymatch → outlier_detection → drizzle
+resample, as in the roman_notebooks `mosaic_pipeline` tutorial), on the
+same grid, and compares the two pixel for pixel. Use it to see what the
+official L3 code does with real WFI data, and to try its settings.
+
+```bash
+# One 1084 visit around one position (9 SCA files, ~2 min, peak 3 GB)
+roman-rcal-mosaic --program 1084 --filter F158 --pass 3 --group-by visit_id \
+    --groups 1 --near 264.4151 73.0640 --radius 2 --out-dir rc --input-dir l2cache
+# The same with roman-mosaic (same selection and crop = same grid), then compare
+roman-mosaic --program 1084 --filter F158 --pass 3 --group-by visit_id \
+    --groups 1 --near 264.4151 73.0640 --radius 2 --out-dir rm
+roman-rcal-mosaic --compare rc/<label> rm/<label>
+# Settings that match roman-mosaic (see Results); files in l2cache are reused
+roman-rcal-mosaic ... --input-dir l2cache --weight-type exptime --good-bits mosaic \
+    --compare-to rm/<label>
+```
+
+It needs romancal (≥ 1.1) in the environment; the pipeline itself needs no
+CRDS reference files, but stpipe looks up parameter files there
+(`CRDS_SERVER_URL` defaults to roman-crds.stsci.edu, `CRDS_PATH` to
+`~/crds_cache`).
+
+### How it runs
+
+1. Plans roman-mosaic's grid (`--near`, `--radius`, `--pixel-scale`,
+   `--north-up`, `--grid-from` as there) and picks the input SCA files that
+   reach it, checked against each file's own WCS.
+2. Downloads them (`--input-dir` keeps them for the next run; `--l2-dir`
+   uses local files in place).
+3. Writes an association and runs `MosaicPipeline` with the grid given to
+   the resample step as `output_wcs` (`--grid romancal`: romancal picks the
+   grid: covering every input, oriented like the inputs, or north up with
+   `--north-up`).
+4. Writes romancal's L3 file and the same products as roman-mosaic, so
+   `roman-mosaic --from-tiles`, `roman-zoom` and `roman-color --mosaic-dir`
+   read the folder.
+
+### Options
+
+As roman-mosaic for selection, groups and grid, plus:
+
+| Option | What it means |
+| --- | --- |
+| `--grid mosaic\|romancal` | roman-mosaic's grid (default) or romancal's own |
+| `--skymatch match\|global\|local\|global+match\|skip` | skymatch method (default `match`, romancal's) |
+| `--no-outlier`, `--outlier-snr`, `--outlier-scale`, `--outlier-maskpt` | outlier_detection on/off and thresholds |
+| `--pixfrac`, `--kernel` | drizzle settings (default 1.0, square) |
+| `--weight-type ivm\|exptime\|ivm-sky` | resample weights (default `ivm`, romancal's; see Results) |
+| `--good-bits BITS\|mosaic` | DQ bits treated as good; `mosaic` = all but roman-mosaic's bad classes |
+| `--catalog` | also run source_catalog |
+| `--in-memory` | keep every input in RAM (default: on disk, one at a time) |
+| `--input-dir DIR`, `--keep-inputs` | where the inputs go and whether they stay |
+| `--compare-to DIR` / `--compare RCAL MOSAIC` | compare with a roman-mosaic folder on the same grid |
+
+### Outputs
+
+```
+<out>/<label>/
+    <label>_coadd.asdf          romancal's L3 (MosaicModel: data, err, weight, context, ...)
+    tiles/<label>_xNNyNN.fits   SCI (MJy/sr), ERR, NEXP (inputs per pixel), WHT
+    <label>_binN.fits / .png    quick look (+ _nexp_binN.png)
+    <label>_asn.json, <label>_grid_wcs.asdf   what was run
+    romancal.log                the pipeline's log
+    rcal_inputs.csv             per input SCA: where it lands, skymatch level, outlier pixels
+    rcal_run.json               versions, settings, per-step time and peak RAM, coverage
+    mosaic_members.csv, mosaic_footprint.csv
+    compare/compare.json, compare_stars.csv, compare.png   (--compare-to)
+```
+
+`compare.json`: covered pixels in each, sky and clipped pixel noise,
+difference rms (per pixel and 64-px blocks), each mosaic's own 64-px
+background rms, how often one has more inputs per pixel, aperture flux
+ratios of isolated point sources (r = 4 and 10 px, local sky; median,
+scatter, bright and faint halves), PSF concentration ratio, centroid
+offsets, and one- or two-pixel spikes in roman-mosaic that romancal removed.
+
+### Results (1084 pass 3, F158, visit 1, 4 exposures, 2' box; PR #132)
+
+romancal 1.1.0, 9 SCA files, 2184 × 2184 px. romancal takes 1.6 min and
+peaks at 3.0 GB (skymatch), roman-mosaic 1.6 min. Stars are compared with
+251 isolated point sources.
+
+| romancal settings | star flux romancal / roman-mosaic | scatter | pixels < −5σ | centroid rms |
+| --- | --- | --- | --- | --- |
+| default (`ivm`, `~DO_NOT_USE`) | 0.973 | 2.5 % | 5604 | 0.014 px |
+| default, no outlier detection | 0.972 | 2.8 % | 39328 | 0.018 px |
+| `--weight-type exptime` | 1.0006 | 0.9 % | 8749 | 0.013 px |
+| `--good-bits mosaic` | 0.975 | 2.1 % | 547 | 0.011 px |
+| both | 1.0005 | 0.3 % | 588 | 0.008 px |
+
+roman-mosaic has 731 pixels below −5σ. Pixel noise agrees within 1 %;
+background flatness (64-px blocks) is 0.0018 MJy/sr in both.
+
+- **Default weights make stars faint.** `ivm` weights each input pixel by
+  1/var_rnoise. MAST L2 files carry no var_rnoise, so romancal rebuilds it
+  as err² − var_poisson, and that grows with the pixel's own signal (1.5×
+  at 0.5–1 DN/s above sky, 3× at 3–10, 8× above 50). Where a star pixel is
+  brighter in one exposure it gets less weight, so the mean is biased low.
+  roman-mosaic uses one weight per SCA.
+- **Bad pixels get in.** The default `good_bits='~DO_NOT_USE'` keeps HOT,
+  UNRELIABLE_SLOPE, NO_GAIN_VALUE, ... pixels; on SCA 1 these are
+  over-subtracted (median −1.6 DN/s). Outlier detection removes most of
+  them, not all: they are the black dots in star and galaxy cores.
+- **Outlier detection works on cosmic rays.** roman-mosaic has no outlier
+  rejection: 49 one- or two-pixel spikes in its mosaic, 48 gone in romancal.
+- romancal keeps SCA edge rows roman-mosaic trims (`--edge-trim 7`): 2 % of
+  pixels have one more input, and a few stars on the bright edge band get
+  hot cores.
+- Sky: romancal's `match` keeps the lowest input's level (0.135 MJy/sr),
+  roman-mosaic's the median (0.146). Between them, SCA-shaped steps of
+  ±0.001 MJy/sr (0.13σ per pixel).
+
+### Results (1055 M13 core, F146, observation 3, SCA 2, 8 exposures, 1' box)
+
+8 SCA files at 4 pointings, 1093 × 1093 px; romancal 1.3 min, peak 2.6 GB.
+
+| romancal settings | star flux romancal / roman-mosaic | scatter | centroid rms |
+| --- | --- | --- | --- |
+| default | 0.747 (bright half 0.708) | 9.7 % | 0.115 px |
+| `--weight-type exptime --good-bits mosaic` | 1.0017 | 0.75 % | 0.016 px |
+
+On the 239 stars measured in both runs the default gives 0.762, from 0.86
+for the faintest quarter to 0.71–0.72 for the brightest half: the brighter
+the star, the more the `ivm` weights pull it down. With the bad DQ classes
+dropped, drizzle leaves holes in some bright cores that roman-mosaic's
+interpolation fills, so fewer stars pass the comparison's full-coverage cut
+(241 of 543).
+
+### Things to know
+
+- Outlier detection resamples onto a grid covering every input, whatever
+  `--near` says (1084: 9728 × 8616 px for a 2184² crop). Its median cube is
+  on disk (the default; `--in-memory` keeps it in RAM), but the step is the
+  slowest (50 s).
+- skymatch borrows every input from the model library at once, so its
+  memory grows with the number of input SCAs even in the default on-disk
+  mode: 3.0 GB with 9 inputs; 18 inputs (M13, 1.5' box) were OOM-killed
+  on an 8 GB machine. Keep groups small (`--near`, `--scas`) there.
+- `--grid romancal` makes a grid covering every selected input (`--near`
+  only picks the inputs), and the L3 model is held in memory (~30 bytes/px):
+  keep the input list short.
+- stpipe asks CRDS for `pars-mosaicpipeline` and logs an error when there
+  is none (harmless).
+- romancal 1.1's `asn.dump()` takes no `format` argument (the tutorial's
+  `dump(format='json')` fails), and asn members resolve against the asn's
+  folder; the tool handles both.
 
 ---
 
