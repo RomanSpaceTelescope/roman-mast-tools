@@ -771,11 +771,7 @@ derived:
     units: K
     inputs: {T_C: CDHA_TCS_WTSC22P}
     formula: "T_C + 273.15"
-  WFI_ENCL_FRM_PX_PY_NR_HP_WTSC23P_K:        # Encl Frame near +X+Y HP
-    units: K
-    inputs: {T_C: CDHA_TCS_WTSC23P}
-    formula: "T_C + 273.15"
-  WFI_ENCL_CAP_WTSC24P_K:                    # Enclosure Cap
+ WFI_ENCL_CAP_WTSC24P_K:                    # Enclosure Cap
     units: K
     inputs: {T_C: CDHA_TCS_WTSC24P}
     formula: "T_C + 273.15"
