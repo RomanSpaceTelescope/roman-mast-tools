@@ -265,6 +265,7 @@ which command made a folder. Setup, sizing and retries:
 | `roman-zoom` | Tile pyramid of a mosaic or big image for the browser (HTML), map viewers (MBTiles) or BigTIFF | [stacks-and-mosaics](docs/reference/stacks-and-mosaics.md) |
 | `roman-group-batch` | `roman-fits --stack` or `roman-mosaic` as a SLURM array, one task per group | [stacks-and-mosaics](docs/reference/stacks-and-mosaics.md) |
 | `roman-phot` | Photometry of every SCA: point / extended / bright-star / artifact catalogs, ePSF fluxes, background, zodi and sky-model maps, zoo pages | [roman-phot](docs/reference/roman-phot.md) |
+| `roman-phot --crowdphot` | Crowded SCAs (globular clusters, galactic plane) measured by CrowdPhot.jl (Julia) | [crowdphot](docs/reference/crowdphot.md) |
 | `roman-zodi` | Predicted zodiacal light (zodipy) for any pointing, time and filter | [roman-phot](docs/reference/roman-phot.md#predicted-zodiacal-light-roman-zodi) |
 | `roman-rbt` | Predicted total sky (STScI Roman Background Tool: zodi + galactic + thermal) | [roman-phot](docs/reference/roman-phot.md#predicted-total-sky-roman-rbt) |
 | `roman-epsf-lib` | Build and check a 9-zone ePSF library per filter and SCA | [epsf-library](docs/reference/epsf-library.md) |

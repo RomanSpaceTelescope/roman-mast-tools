@@ -215,6 +215,9 @@ Point-source `mag_ab` at SNR 50–500 scatters 0.3–0.5 mag around `mag_aper`
 on M13 and the LMC, and "extended" rows inside a cluster are mostly blends
 of stars.
 
+For crowded-field *photometry*, `--crowdphot auto` sends crowded SCAs to
+CrowdPhot.jl (Julia) instead: [crowdphot.md](crowdphot.md).
+
 ### Columns worth knowing
 
 - **Point sources and bright stars.** `flux_corrected`,
@@ -316,6 +319,7 @@ Each fix can be turned off to compare with older catalogs:
 | `--no-ext-screen` | F: keep every row D/E call extended. Also turns off G |
 | `--no-ext-context` | G: keep extended rows on diffraction spikes; no `on_spike`/`fragment` flags |
 | `--no-crowded` | H: no local background in crowded islands, one PSF width for all SNRs |
+| `--crowdphot auto\|on` | Crowded SCAs (auto) or all SCAs (on) measured by CrowdPhot.jl instead; needs Julia, see [crowdphot.md](crowdphot.md) |
 | `--legacy-classify` | All of the above (A–H): the pre-2026-09 catalogs, no artifact table |
 | `--conc-ext-nsigma N` (3) | E: extended if this many σ below the stellar-locus concentration |
 | `--psf-ext-nsigma N` (2) | D/E: extended if this many σ wider than the PSF |
