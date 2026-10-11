@@ -204,7 +204,6 @@ groups:
     y_label: Temperature (K)
     mnemonics:
       WFI_ENCL_FRM_NR_LATCH_A_WTSC22P_K:  "Encl Frame near Latch A"
-      WFI_ENCL_FRM_PX_PY_NR_HP_WTSC23P_K: "Encl Frame near +X+Y HP"
       WFI_ENCL_CAP_WTSC24P_K:             "Encl Cap near Snout"
 
   # -----------------------------------------------------------------
@@ -770,10 +769,6 @@ derived:
   WFI_ENCL_FRM_NR_LATCH_A_WTSC22P_K:         # Encl Frame near Latch A
     units: K
     inputs: {T_C: CDHA_TCS_WTSC22P}
-    formula: "T_C + 273.15"
-  WFI_ENCL_FRM_PX_PY_NR_HP_WTSC23P_K:        # Encl Frame near +X+Y HP
-    units: K
-    inputs: {T_C: CDHA_TCS_WTSC23P}
     formula: "T_C + 273.15"
   WFI_ENCL_CAP_WTSC24P_K:                    # Enclosure Cap
     units: K

@@ -857,6 +857,68 @@ _ARTIFACT_COLS = ('label', 'x_centroid', 'y_centroid', 'detected_in', 'class',
                   'concentration', 'ext_score', 'win_big', 'win_big_excess')
 
 
+def _maybe_crowdphot(data_dn, err_dn, dq, detector, sca_num, filter_name, start_time,
+                     photmjsr, pixel_area, wcs_hdr, phot_kwargs, quiet, timer, record):
+    """--crowdphot: crowding check, then CrowdPhot.jl on a crowded SCA.
+
+    Returns ((point_table, ext_table, diag) or None, crowd_info). None = run
+    roman-phot's own pipeline (not crowded, or CrowdPhot failed: recorded as
+    a 'crowdphot' stage error). crowd_info goes into the summary either way.
+    """
+    import roman_crowdphot as rcp
+    mode = phot_kwargs.get('crowdphot', 'off')
+    opts = phot_kwargs.get('crowdphot_opts') or {}
+    info = {'phot_method': 'roman-phot'}
+    with _stage(timer, 'crowd_check'):
+        try:
+            m = rcp.crowding_metrics(data_dn, dq, wcs_hdr)
+            crowded, why = rcp.is_crowded(m, opts)
+        except Exception as exc:
+            record('crowd_check', exc, 'crowding check')
+            m, crowded, why = {}, False, f'check failed: {exc}'
+    info.update(crowd_density_median=m.get('density_median', float('nan')),
+                crowd_density_p90=m.get('density_p90', float('nan')),
+                crowd_density_max=m.get('density_max', float('nan')),
+                crowd_box_frac=m.get('crowd_box_frac', float('nan')),
+                glat=m.get('glat', float('nan')))
+    use = mode == 'on' or crowded
+    if not quiet:
+        print(f'[roman_phot] SCA {sca_num:02d}: crowding: {why} -> '
+              f'{"CrowdPhot" if use else "roman-phot pipeline"}'
+              f'{" (--crowdphot on)" if mode == "on" and not crowded else ""}',
+              file=sys.stderr)
+    if not use:
+        return None, info
+    with _stage(timer, 'crowdphot'):
+        try:
+            pts, run = rcp.run_sca(
+                data_dn, err_dn, dq, detector=detector, filter_name=filter_name,
+                start_time=start_time, photmjsr=photmjsr, pixel_area=pixel_area,
+                opts=opts, quiet=quiet, sca_tag=f'sca{sca_num:02d}')
+        except Exception as exc:
+            record('crowdphot', exc, 'CrowdPhot (falling back to the roman-phot pipeline)')
+            info['phot_method'] = 'roman-phot (crowdphot failed)'
+            return None, info
+    from astropy.table import Table
+    conv = photmjsr if photmjsr else float('nan')
+    diag = {
+        'detector': detector, 'filter': filter_name,
+        # CrowdPhot fits stars on its own background map (per-star bkg = 0);
+        # the background-map median replaces this when --bkg-mosaic runs.
+        'bkg_level': float('nan'),
+        # Residual (data - all fitted stars - background) spread, MJy/sr.
+        'bkg_rms_median': 1.4826 * float(run.get('residual_mad', float('nan'))) * conv,
+        'n_sources': len(pts), 'n_point_final': len(pts), 'n_extended_final': 0,
+        'zp_ab_used': float(pts.meta.get('zp_ab', float('nan'))),
+        'crowdphot_passes': run.get('n_passes', 0),
+        'crowdphot_failed_fits': run.get('n_failed', 0),
+        'crowdphot_epsf': run.get('epsf_ref', ''),
+        'crowdphot_t_fit': run.get('t_fit', float('nan')),
+    }
+    info['phot_method'] = 'crowdphot'
+    return (pts, Table(), diag), info
+
+
 def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                    image_mosaic, quiet, conversion_megajanskys, use_mjy,
                    filter_name, start_time, pixel_area, wcs_hdr, timer):
@@ -870,6 +932,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
     the result's 'stage_errors' list (written to errors.json by the caller).
     """
     data_dn = data  # keep DN/s copy for background maps
+    err_dn = err    # and of err, for --crowdphot
     if use_mjy and conversion_megajanskys is not None:
         data = data * conversion_megajanskys
     if phot_kwargs.get('synth_err'):
@@ -914,7 +977,17 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
     art_phot = None
     bs_phot = None
     phot_failed = False
-    if _is_spectroscopic or _bkg_only:
+    # --crowdphot auto|on: crowded SCAs go to CrowdPhot.jl instead of the
+    # pipeline below (roman_crowdphot). If it fails the pipeline runs.
+    crowd_res, crowd_info = None, {}
+    if (phot_kwargs.get('crowdphot', 'off') != 'off' and not _is_spectroscopic
+            and not _bkg_only and not phot_kwargs.get('use_legacy')):
+        crowd_res, crowd_info = _maybe_crowdphot(data_dn, err_dn, dq, detector, sca_num, filter_name,
+                                     start_time, conversion_megajanskys, pixel_area,
+                                     wcs_hdr, phot_kwargs, quiet, timer, _record)
+    if crowd_res is not None:
+        pts_phot, ext_phot, diag = crowd_res
+    elif _is_spectroscopic or _bkg_only:
         pts_phot, ext_phot, diag = _no_phot()
     else:
         try:
@@ -939,6 +1012,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
             _record('photometry', exc, 'photometry')
             phot_failed = True
             pts_phot, ext_phot, diag = _no_phot()
+    diag.update(crowd_info)
 
     for tbl in (pts_phot, ext_phot, art_phot, bs_phot):
         if tbl is not None and len(tbl) > 0:
@@ -1007,6 +1081,12 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                     )
                 except Exception as exc:
                     _record('bkg_map_fine', exc, 'full background map')
+        if crowd_res is not None and bkg_map_fit is not None:
+            # The map is fitted on the DN/s image: convert like the data.
+            finite = bkg_map_fit[np.isfinite(bkg_map_fit)]
+            scale = (conversion_megajanskys
+                     if use_mjy and conversion_megajanskys is not None else 1.0)
+            diag['bkg_level'] = float(np.median(finite)) * scale if len(finite) else float('nan')
         if (_bkg_only or phot_failed) and bkg_map_fit is not None:
             finite = bkg_map_fit[np.isfinite(bkg_map_fit)]
             diag['bkg_level'] = float(np.median(finite)) if len(finite) > 0 else float('nan')
@@ -1602,18 +1682,20 @@ def _rbt_summary(results, info):
 
 
 def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
-                                 pitch=None, roll=None, exp_label=None, zodi=None,
-                                 rbt=None, quiet=False):
+                                 pitch=None, roll=None, pa_v3=None, exp_label=None,
+                                 zodi=None, rbt=None, footprint=None, quiet=False):
     """Write a small per-exposure metadata CSV: RA/DEC, ecliptic, galactic, time,
-    pitch, roll and the focal-plane zodi and rbt predictions (`zodi`, `rbt`,
-    see _zodi_summary / _rbt_summary)."""
+    pitch, roll, PA_V3, the focal-plane zodi and rbt predictions (`zodi`, `rbt`,
+    see _zodi_summary / _rbt_summary) and the sources' sky footprint
+    (`footprint`, roman_sky.footprint_metadata: roman-sky reads it instead of
+    the source tables)."""
     import csv
     row = {'exp_label': exp_label,
            'exp_start': str(exp_start).split('.')[0] if exp_start is not None else '',
            'ra_deg': ra, 'dec_deg': dec,
            'ecl_lon_deg': None, 'ecl_lat_deg': None,
            'gal_l_deg': None, 'gal_b_deg': None,
-           'pitch_deg': pitch, 'roll_deg': roll,
+           'pitch_deg': pitch, 'roll_deg': roll, 'pa_v3_deg': pa_v3,
            # Always present so the batch run index keeps one schema.
            'zodi_exp_mjysr': None, 'bkg_over_zodi_exp': None, 'zodi_filter': None,
            'zodi_model': None, 'zodi_extrap_frac': None,
@@ -1622,6 +1704,7 @@ def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
            'rbt_day': None}
     row.update(zodi or {})
     row.update(rbt or {})
+    row.update(footprint or {})
     if ra is not None and dec is not None:
         try:
             from astropy.coordinates import SkyCoord
@@ -3293,11 +3376,16 @@ def load_uri_file(path):
 # Summary table builder
 # ---------------------------------------------------------------------------
 
+_CROWD_KEYS = ('crowd_density_median', 'crowd_density_p90', 'crowd_density_max',
+               'crowd_box_frac', 'glat', 'crowdphot_t_fit')
+
+
 def build_summary(results, sca_maps_full_fit=None):
     """Build an astropy Table with one row per SCA."""
     from astropy.table import Table
 
     rows = []
+    with_crowd = any('phot_method' in (r.get('diag') or {}) for r in results)
     for r in results:
         sca = r['sca']
         det = r['detector']
@@ -3391,6 +3479,11 @@ def build_summary(results, sca_maps_full_fit=None):
                 'n_psf_trend_bins': int(diag.get('n_psf_trend_bins', 0)),
                 **{f'n_ext_screen_{k}': int(diag.get(f'n_ext_screen_{k}', 0))
                    for k in _EXT_SCREEN_REASONS},
+                # --crowdphot: which photometry ran and the crowding check
+                # behind it (stars/arcmin^2 per 256 px box, |b|).
+                **({'phot_method': str(diag.get('phot_method', '')),
+                    **{k: float(diag.get(k, float('nan'))) for k in _CROWD_KEYS}}
+                   if with_crowd else {}),
             })
         else:
             # Legacy structure (old photometry.run_aperture_photometry path)
@@ -3669,7 +3762,7 @@ def _render_sca_overlay(thumb, pt, ext, out_path, *, art=None, bs=None, gaia=Non
 
 def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                       ra=None, dec=None, exp_start=None, pitch=None, roll=None,
-                      program_dir=None, unit='MJy/sr', pool=None, timer=None):
+                      pa_v3=None, program_dir=None, unit='MJy/sr', pool=None, timer=None):
     """Write CSV/PNG outputs from a completed photometry results list.
 
     Shared by both the MAST and URI-file code paths so the output logic
@@ -3719,6 +3812,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                             print(f'[roman_phot] wrote {path}', file=sys.stderr)
 
         pt_combined = None
+        ext_combined = None
         combined = None
         if _new_style:
             pt_tables  = [r['point_table'] for r in results
@@ -3837,10 +3931,16 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                 print(f'[roman_phot] summary ({len(summary)} SCAs) -> {p(f"{exp_label}_summary.csv")}',
                       file=sys.stderr)
 
+        # Footprint of the sources, from the catalogs just written (point,
+        # combined, extended: the order roman-sky reads them in).
+        from roman_sky import footprint_metadata
+        footprint = footprint_metadata([('point_sources', pt_combined), ('sources', combined),
+                                        ('extended_sources', ext_combined)])
         _write_exposure_metadata_csv(
             p(f'{exp_label}_metadata.csv'),
-            ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll,
-            exp_label=exp_label, zodi=zodi_meta, rbt=rbt_meta, quiet=args.quiet,
+            ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll, pa_v3=pa_v3,
+            exp_label=exp_label, zodi=zodi_meta, rbt=rbt_meta, footprint=footprint,
+            quiet=args.quiet,
         )
 
     # Per-SCA source overlay PNGs (always written when image_mosaic is enabled)
@@ -4307,6 +4407,36 @@ def build_parser():
                          'width for all SNRs, even when the PSF stars are only the brightest '
                          '(then ordinary stars come out too_sharp artifacts). Sparse fields '
                          'are the same either way.')
+    cp = ap.add_argument_group(
+        'CrowdPhot.jl (crowded fields; needs Julia, see docs/reference/crowdphot.md)')
+    cp.add_argument('--crowdphot', choices=('off', 'auto', 'on'), default='off',
+                    help='auto: check each SCA for crowding (star-peak density, '
+                         '--crowd-max-glat) and photometer crowded ones with CrowdPhot.jl '
+                         '(simultaneous ePSF fit of every star, CRDS ePSF) instead of the '
+                         'roman-phot pipeline; on: every SCA. Point sources only (no '
+                         'extended/bright-star/artifact tables on those SCAs). '
+                         '(default: %(default)s)')
+    cp.add_argument('--crowd-density', type=float, default=1500.0, metavar='N',
+                    help='auto: a 256 px box is crowded above N stars per arcmin^2 '
+                         '(5-sigma peaks; default: %(default)s)')
+    cp.add_argument('--crowd-min-frac', type=float, default=0.2, metavar='F',
+                    help='auto: the SCA is crowded when crowded boxes cover this share '
+                         'of it (default: %(default)s)')
+    cp.add_argument('--crowd-max-glat', type=float, default=0.0, metavar='DEG',
+                    help='auto: also crowded when the SCA centre is within DEG of the '
+                         'galactic plane (default: %(default)s = off)')
+    cp.add_argument('--crowdphot-fit', choices=('simultaneous', 'sequential'),
+                    default='simultaneous',
+                    help='CrowdPhot fitter (default: %(default)s)')
+    cp.add_argument('--crowdphot-fit-rad', type=float, default=5.0, metavar='PX',
+                    help='CrowdPhot fitting box half-width (default: %(default)s)')
+    cp.add_argument('--crowdphot-sigma', type=float, default=5.0, metavar='N',
+                    help='CrowdPhot detection threshold (default: %(default)s)')
+    cp.add_argument('--crowdphot-max-iter', type=int, default=3, metavar='N',
+                    help='CrowdPhot detect/fit passes at most (default: %(default)s)')
+    cp.add_argument('--crowdphot-keep', default=None, metavar='DIR',
+                    help='keep each SCA\'s CrowdPhot job folder (inputs, catalog.csv, '
+                         'residual.f32) under DIR, for debugging')
     ap.add_argument('--no-psf-phot', action='store_true',
                     help='Measure point sources and bright stars with aperture photometry '
                          '(the pre-2026-09-29 fluxes) instead of the ePSF fit. Bright-star '
@@ -4558,6 +4688,13 @@ def phot_kwargs_from_args(args):
         conc_ext_nsigma=args.conc_ext_nsigma,
         psf_ext_nsigma=args.psf_ext_nsigma,
         crowded=not (args.no_crowded or args.legacy_classify),
+        crowdphot=getattr(args, 'crowdphot', 'off'),
+        crowdphot_opts=dict(
+            crowd_density=args.crowd_density, crowd_min_frac=args.crowd_min_frac,
+            crowd_max_glat=args.crowd_max_glat, fit_type=args.crowdphot_fit,
+            fit_rad=args.crowdphot_fit_rad, detect_sigma=args.crowdphot_sigma,
+            max_iter=args.crowdphot_max_iter,
+            keep=(os.path.abspath(args.crowdphot_keep) if args.crowdphot_keep else None)),
     )
 
 
@@ -4657,7 +4794,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                   max_workers=n_workers, image_mosaic=args.image_mosaic,
                   quiet=args.quiet, exp_label=exp_label, use_mjy=use_mjy,
                   pool=pool, profile_dir=profile_dir)
-    ra = dec = exp_start = pitch_deg = roll_deg = None
+    ra = dec = exp_start = pitch_deg = roll_deg = pa_v3 = None
     stream_timings = None
 
     with _maybe_cprofile(main_prof):
@@ -4697,7 +4834,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                     if not args.quiet:
                         print(f'[roman_phot] WARNING: could not compute pitch/roll: {e}',
                               file=sys.stderr)
-            ra, dec = exp.ra_v1, exp.dec_v1
+            ra, dec, pa_v3 = exp.ra_v1, exp.dec_v1, exp.pa_v3
             exp_start = str(exp.exposure_start_time) if exp.exposure_start_time else None
         elif job.stack_dir is not None:
             # Stacked-FITS path: load arrays from sca_NN.fits, dispatch
@@ -4730,7 +4867,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
             exp_label=exp_label, exp_title=exp_title,
             out_dir=out_dir, p=p,
             ra=ra, dec=dec, exp_start=exp_start, pitch=pitch_deg, roll=roll_deg,
-            program_dir=program_dir,
+            pa_v3=pa_v3, program_dir=program_dir,
             unit='DN/s' if args.DN else 'MJy/sr',
             pool=pool, timer=timer,
         )
@@ -4953,6 +5090,13 @@ def main(argv=None):
     if args.remake_mosaics:
         _remake_mosaics(args)
         return
+
+    if args.crowdphot != 'off' and not (args.list or getattr(args, 'list_kinds', False)):
+        import roman_crowdphot
+        try:
+            roman_crowdphot.check_install(quiet=args.quiet)
+        except RuntimeError as exc:
+            sys.exit(f'[roman_phot] ERROR: {exc}')
 
     # ---------------------------------------------------------------------------
     # Determine input mode: MAST query, local URI file, or stacked FITS dir
