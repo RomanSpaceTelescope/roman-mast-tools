@@ -35,10 +35,9 @@ about 0.6 deg from the WFI field centre, and gives no range.
 Pitch and roll come from `*_metadata.csv` (`pitch_deg`, `roll_deg`, written by
 roman-phot when roman_opup_tools is installed). When they are missing but the
 V1 pointing, `pa_v3_deg` (from MAST for old outputs) and the start time are
-there, they are computed here with the same definitions (pitch = Sun angle - 90
-deg, roll = PA_V3 minus the PA that puts the Sun in the V1-V3 plane), using
-astropy's geocentric Sun, which is 0.1-0.3 deg from the Sun seen from Roman at
-L2 (JPL, Sep-Oct 2026). MAST's placeholder pointing gets no pitch/roll.
+there, they are computed here with roman_opup_tools, as `roman-mast
+--pitch-roll` (pitch = Sun angle - 90 deg, roll = PA_V3 minus the nominal PA).
+MAST's placeholder pointing gets no pitch/roll.
 
 Outputs (default `{root}/analysis/sky/`):
 
@@ -819,31 +818,18 @@ def scan(root, programs=None, positions='auto', workers=8, cache=None, mast_cach
     return rows
 
 
-def sun_pitch_roll(ra_v1, dec_v1, pa_v3, times):
-    """(pitch, roll) in deg from the V1 pointing, PA_V3 and UTC start times.
-
-    Same definitions as roman_mast.compute_pitch_roll (roman_opup_tools):
-    pitch = Sun angle - 90 (negative = towards the Sun), roll = -(PA_V3 - PA_nom)
-    wrapped to +-180, where PA_nom is the position angle of the Sun seen from V1
-    (V3 in the V1-Sun plane, on the Sun side). The Sun is astropy's geocentric
-    one, 0.1-0.3 deg from the Sun seen from Roman (JPL, Sep-Oct 2026).
-    """
-    from astropy.coordinates import SkyCoord, get_sun
-    from astropy.time import Time
-    import astropy.units as u
-    sun = get_sun(Time(list(times), scale='utc'))
-    # GCRS RA/Dec = the direction from Earth; `.icrs` would be seen from the
-    # barycentre, where the Sun is almost at the origin.
-    s = SkyCoord(ra=sun.ra, dec=sun.dec)
-    b = SkyCoord(ra=np.asarray(ra_v1, float) * u.deg, dec=np.asarray(dec_v1, float) * u.deg)
-    pitch = b.separation(s).deg - 90.0
-    roll = -wrap180(np.asarray(pa_v3, float) - b.position_angle(s).deg)
-    return pitch, roll
+def opup_pitch_roll(ra_v1, dec_v1, pa_v3, time):
+    """(pitch, roll) in deg via roman_mast.compute_pitch_roll (roman_opup_tools'
+    RomanPointing), as `roman-mast --pitch-roll`."""
+    from types import SimpleNamespace
+    from roman_mast import compute_pitch_roll
+    return compute_pitch_roll(SimpleNamespace(ra_v1=float(ra_v1), dec_v1=float(dec_v1),
+                                              pa_v3=float(pa_v3), exposure_start_time=time))
 
 
 def fill_pitch_roll(rows):
     """Pitch/roll for records whose metadata lacks them but has V1, PA_V3 and a
-    start time (`pitch_roll_from` = 'astropy'; PA_V3 may come from MAST, see
+    start time (`pitch_roll_from` = 'opup'; PA_V3 may come from MAST, see
     apply_mast). MAST's placeholder pointing gets none, also not from metadata."""
     bad = [r for r in rows if placeholder_pointing(r['ra_v1'], r['dec_v1'])]
     for r in bad:
@@ -857,14 +843,23 @@ def fill_pitch_roll(rows):
     if not todo:
         return
     try:
-        pitch, roll = sun_pitch_roll([r['ra_v1'] for r in todo], [r['dec_v1'] for r in todo],
-                                     [r['pa_v3'] for r in todo],
-                                     [r['exp_start'].replace(' ', 'T') for r in todo])
-    except Exception as exc:                   # noqa: BLE001 - one bad time string
-        _log(f'could not compute pitch/roll: {exc}')
+        import roman_opup_tools  # noqa: F401
+    except ImportError:
+        _log(f'roman_opup_tools not installed: no pitch/roll for {len(todo)} exposure(s) '
+             f'without it in their metadata')
         return
-    for r, p, q in zip(todo, pitch, roll):
-        r.update(pitch_deg=float(p), roll_deg=float(q), pitch_roll_from='astropy')
+    n_fail = 0
+    for r in todo:
+        try:
+            p, q = opup_pitch_roll(r['ra_v1'], r['dec_v1'], r['pa_v3'],
+                                   r['exp_start'].replace(' ', 'T'))
+        except Exception:                      # noqa: BLE001 - one bad time string
+            n_fail += 1
+            continue
+        if p is not None:
+            r.update(pitch_deg=float(p), roll_deg=float(q), pitch_roll_from='opup')
+    if n_fail:
+        _log(f'could not compute pitch/roll for {n_fail} exposure(s)')
 
 
 # ---------------------------------------------------------------------------
@@ -1158,7 +1153,7 @@ def attitude_groups(exposures, step=ATTITUDE_STEP):
                     'x': float(np.clip(p, -PITCH_AXIS, PITCH_AXIS)),
                     'y': float(np.clip(q, -ROLL_AXIS, ROLL_AXIS)),
                     'outside': abs(p) > PITCH_AXIS or abs(q) > ROLL_AXIS,
-                    'astropy': any(r['pitch_roll_from'] == 'astropy' for r in rs),
+                    'computed': any(r['pitch_roll_from'] == 'opup' for r in rs),
                     'filters': ' '.join(sorted({r['filter'] for r in rs if r['filter']},
                                                key=_filter_key)),
                     'first_start': starts[0] if starts else '',
@@ -1227,11 +1222,11 @@ def plot_pitch_roll(exposures, styles, path, *, title):
                    labelcolor=_TEXT, fontsize=7, title='program', title_fontsize=8,
                    handletextpad=0.3, columnspacing=1.0, borderaxespad=0.6)
         fig.legends[-1].get_title().set_color(_INK)
-    n_calc = sum(r['pitch_roll_from'] == 'astropy' for r in exposures)
+    n_calc = sum(r['pitch_roll_from'] == 'opup' for r in exposures)
     n_out = sum(g['n'] for g in groups if g['outside'])
     notes = []
     if n_calc:
-        notes.append(f'{n_calc} computed from V1 + PA_V3 with astropy\'s Sun (±0.3°)')
+        notes.append(f'{n_calc} computed from V1 + PA_V3 with roman_opup_tools')
     if n_out:
         notes.append(f'{n_out} off the axes (hollow, on the edge)')
     if n_have < len(exposures):
@@ -1394,7 +1389,7 @@ def _hover_attitude(g):
     return (f'<b>program {html.escape(g["program"])}</b> · {g["n"]} exposure'
             f'{"s" if g["n"] > 1 else ""}<br>'
             f'pitch {g["pitch"]:+.2f}°  roll {g["roll"]:+.2f}°'
-            + (' (astropy Sun)' if g['astropy'] else '') + '<br>'
+            + (' (computed, opup)' if g['computed'] else '') + '<br>'
             f'{html.escape(g["filters"])}<br>e.g. {html.escape(g["label"])}'
             + (f'<br>{g["first_start"][:16]} → {g["last_start"][:16]}'
                if g['first_start'] else ''))
