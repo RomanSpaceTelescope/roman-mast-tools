@@ -468,6 +468,13 @@ with the default 10,000-source cap.
 - Trend vs P1 at P3 (+1.5 d): F158 −0.05 ± 0.06 %, F184 −0.33 ± 0.03 %,
   F213 −0.37 ± 0.06 %. F062 reads +0.88 % but depends on magnitude,
   which points at PSF width rather than throughput.
+- With pass 4 of F158/F184/F213 added (2026-10-11, 64 exposures,
+  `--drop-exposures F062:1`, 6 s): P4 (+5.2 d) F158 +0.22 ± 0.05 %, F184
+  −1.04 ± 0.03 %, F213 −0.99 ± 0.03 %. By colour (F062 − F213 thirds) the
+  F184/F213 losses agree within 0.1 % (colour term −0.04 ± 0.02 and
+  −0.03 ± 0.02 % per mag): grey. F062 is not: at the same magnitude the red
+  third gained ~1 % more than the blue and middle thirds, which fits a PSF
+  that narrowed after P1 (red stars have the broader F062 PSF).
 
 ### Things to know
 
@@ -480,6 +487,9 @@ with the default 10,000-source cap.
   filter pair. Equal-size groups and the colour term don't care; the axis
   values and `--color-edges` are in that shifted scale. The Gaia panel of
   the population plot shows the offset.
+- Use a wide colour baseline. F158 − F213 spans only ~0.2 mag for stars, so
+  its colour term is noisy (± 0.2 % per mag on 1043) and set by the faint
+  stars with the largest colour errors.
 - The colour needs both filters: red stars are faint in F062, so `auto`
   (F062 − F213 on 1043) leaves out red stars faint in F062 (about a third
   of the trend stars on 1043). `--color F158-F213` keeps nearly all, but the
