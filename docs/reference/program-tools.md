@@ -307,6 +307,23 @@ roman-catalog-plots /data/phot/01062/catalog/01062_catalog.csv --out-dir plots -
 | `{prefix}_summary.csv` | Per filter: sources, stars, galaxies, area, count peak, 5σ / 10σ magnitudes (also with errors rescaled to the observed repeat scatter), repeat floor (mmag, one detection about the mean), faint-star error scale, Gaia RP offset and scatter |
 | `{prefix}_repeat_exposures.csv` | Per exposure: median offset and scatter of its bright stars from their means (an exposure-to-exposure zeropoint check) |
 
+### Stellar colour
+
+A filter's median change mixes stars of every colour. If a loss depends on
+wavelength inside the band (ice absorbs more at some wavelengths than
+others), red and blue stars change by different amounts and the median
+depends on the field's mix. Each star's colour comes from its mean
+magnitude in two filters over all its detections (every epoch, exposure and
+SCA), or from Gaia G − RP. The trend stars are split into groups of equal
+size. The colour term is the slope of a straight-line fit of each star's
+change against its colour, with clipping at 3σ, so `+` means red stars got
+brighter than blue ones. A grey change, and the epoch's zeropoint error,
+move only the line's offset, so the colour term is free of both. The second
+fit adds a magnitude term: when the change also depends on magnitude and
+colour and magnitude are correlated in the field, the colour-only slope
+picks that up. If the two fits disagree, check the magnitude dependence
+before calling it colour.
+
 ### Real example
 
 1062 EP1 pass 1, exposure 1 of every visit in F106, F129, F158 and F184
@@ -352,6 +369,9 @@ roman-trend /data/phot/01043 --max-zp-offset 20 --cell 512     # outlier exposur
 roman-trend /data/phot/01043 --region 10:1024:2048:1024:2048   # one box on SCA 10
 roman-trend /data/phot/01043 --ref-epoch "EP3 P2"              # change vs another epoch
 roman-trend /data/phot/01043 --filter F158,F213 --kinds point,bright_star   # add saturated stars
+roman-trend /data/phot/01043 --drop-exposures F062:1           # without exposure 1 of every F062 visit
+roman-trend /data/phot/01043 --color F087-F158 --color-groups 4   # colour groups from another pair
+roman-trend /data/phot/01043 --color gaia                      # colour groups by Gaia G - RP
 ```
 
 | Option | Default | What it means |
@@ -363,13 +383,33 @@ roman-trend /data/phot/01043 --filter F158,F213 --kinds point,bright_star   # ad
 | `--ref-epoch` | `first` | Reference epoch: `first`, `mean` (each star's mean over all epochs) or a label such as `"EP3 P2"` |
 | `--max-mag-err` | 0.02 | Stars in the trend need an epoch-mean mag error below this |
 | `--floor-err` | 0.01 | The repeatability floor uses stars with a visit-mean mag error below this |
-| `--max-zp-offset MMAG` | off | Per visit, drop the exposure furthest from the others while it is more than MMAG off (repeat). Trend only |
-| `--drop-exposures N,...` | | Leave these exposure numbers (within each visit) out of the trend |
+| `--drop-exposures SPEC,...` | | Leave these exposures out (see the table below) |
+| `--drop-list FILE` | | More drop specs from a text file, one per line, `#` comments |
+| `--max-zp-offset MMAG` | off | Then, per visit, drop the exposure furthest from the others while it is more than MMAG off (repeat) |
 | `--cell N` | off | Also trend per N×N-pixel cell on the 4096-pixel detector grid (128 = one readout channel), and map the last epoch |
 | `--region SCA:X0:X1:Y0:Y1` | | Trend only this box (`roman-phot` x/y pixels) |
+| `--color` | `auto` | Stellar colour for the colour plots: `auto` (bluest − reddest filter in the table), two filters such as `F062-F158`, `gaia` (G − RP of the Gaia-matched stars) or `none` |
+| `--color-groups` | 3 | Colour groups with equal numbers of trend stars |
+| `--color-edges C1,C2,...` | | Group edges instead (in the colour's AB scale) |
+| `--max-color-err` | 0.05 | Stars need a colour error below this for the colour plots |
 | `--min-stars` | 10 | Fewest stars per filter, epoch and region for a trend point |
 | `--out-dir` | `PROGRAM/analysis/trend` | Output folder |
 | `--name`, `--title` | catalog prefix | File prefix, plot title prefix |
+
+Drop specs (`--drop-exposures`, `--drop-list`):
+
+| Spec | What it means |
+| --- | --- |
+| `1` | Exposure 1 of every visit, every filter |
+| `F062:1` | Exposure 1 of every F062 visit (on 1043 the first visit after the slew, broad and faint) |
+| `F062:1:EP3 P2` | Exposure 1 of the F062 visit of that epoch only |
+| `0104303002001001001` | Every exposure of that visit |
+| `0104303002001001001_0001_f062` | That one exposure |
+
+Dropped exposures leave the repeatability statistics, the epoch zeropoint
+errors and the trend. The exposure zeropoint table and plot still list them
+(`dropped` = `user` or `zp_offset`, hollow markers), so you can see why;
+the repeatability with every exposure is printed to the log.
 
 ### Outputs
 
@@ -382,11 +422,34 @@ roman-trend /data/phot/01043 --filter F158,F213 --kinds point,bright_star   # ad
 | `{prefix}_repeat_exposures.csv`, `.png` | Each exposure's zeropoint vs its visit (median of its stars with error < 20 mmag), by exposure number, with `roman-phot`'s PSF width (`epsf_ee50`, `epsf_ee80`), PSF flux scale and background for that exposure |
 | `{prefix}_trend.csv`, `.png` | Median flux change of stars vs the reference epoch, per filter and epoch: whole field (`sca` 0), per SCA, per cell (`cell_x`, `cell_y` with `--cell`) |
 | `{prefix}_trend_cells_{filter}.png` | Focal-plane map of each cell's change at the last epoch minus the whole field's (needs `--cell`) |
+| `{prefix}_population.png` | The trend stars by colour group: colour histogram, colour-magnitude, colour-colour (stellar locus), Roman colour vs Gaia G − RP with a line fit, magnitudes of each group, stars per SCA |
+| `{prefix}_color_groups.csv` | Per colour group: colour range and median, trend stars and their median magnitude per filter, Gaia G − RP median, star fraction |
+| `{prefix}_star_colors.csv` | Per trend star: colour, error, group, mean magnitude per filter, Gaia G and G − RP |
+| `{prefix}_trend_color.csv`, `.png` | The trend per colour group (`color_group`, `color_label`): whole field (`sca` 0) and per SCA; the plot shows the whole field with all stars dashed |
+| `{prefix}_trend_vs_color.png` | Each star's change vs its colour, per filter: medians in 8 equal-size colour bins per epoch, the straight-line fit dashed, the last epoch's stars as dots |
+| `{prefix}_color_slope.csv`, `.png` | The colour term: slope of change vs colour (% and mmag per mag of colour) per filter and epoch, whole field and per SCA, from a colour-only fit and a fit with a magnitude term (`mag_slope_mmag`) |
 
 Changes are in % of flux, positive = brighter, so ice shows up as a growing
 negative %. Trend errors combine the stars' scatter with the epoch's
 zeropoint error from its exposure-to-exposure scatter; that part does not
 average down with more stars.
+
+### Stellar colour
+
+A filter's median change mixes stars of every colour. If a loss depends on
+wavelength inside the band (ice absorbs more at some wavelengths than
+others), red and blue stars change by different amounts and the median
+depends on the field's mix. Each star's colour comes from its mean
+magnitude in two filters over all its detections (every epoch, exposure and
+SCA), or from Gaia G − RP. The trend stars are split into groups of equal
+size. The colour term is the slope of a straight-line fit of each star's
+change against its colour, with clipping at 3σ, so `+` means red stars got
+brighter than blue ones. A grey change, and the epoch's zeropoint error,
+move only the line's offset, so the colour term is free of both. The second
+fit adds a magnitude term: when the change also depends on magnitude and
+colour and magnitude are correlated in the field, the colour-only slope
+picks that up. If the two fits disagree, check the magnitude dependence
+before calling it colour.
 
 ### Real example
 
@@ -407,9 +470,19 @@ with the default 10,000-source cap.
 
 ### Things to know
 
-- An exposure far off the rest of its visit moves its epoch's mean. Only the
-  trend drops exposures (`--max-zp-offset`, `--drop-exposures`); the
-  repeatability tables always use every exposure.
+- An exposure far off the rest of its visit moves its epoch's mean. Drop it
+  (`--drop-exposures`, `--max-zp-offset`): it then leaves the repeatability
+  tables and the trend, and stays marked in the exposure zeropoint table.
+  Drop the same exposure number in every epoch (e.g. `F062:1`), including
+  the reference, or the trend compares different parts of the visit.
+- With the 27.5 fallback zeropoint, Roman colours are off by a constant per
+  filter pair. Equal-size groups and the colour term don't care; the axis
+  values and `--color-edges` are in that shifted scale. The Gaia panel of
+  the population plot shows the offset.
+- The colour needs both filters: red stars are faint in F062, so `auto`
+  (F062 − F213 on 1043) leaves out red stars faint in F062 (about a third
+  of the trend stars on 1043). `--color F158-F213` keeps nearly all, but the
+  near-infrared colour range of stars is small.
 - Fluxes are `roman-phot`'s PSF fluxes scaled to a fixed aperture, so a
   change in PSF width shows up as a flux change. Check `epsf_ee80` in the
   exposures table before reading a trend as throughput.
