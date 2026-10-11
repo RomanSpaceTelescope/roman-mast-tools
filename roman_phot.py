@@ -1602,18 +1602,20 @@ def _rbt_summary(results, info):
 
 
 def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
-                                 pitch=None, roll=None, exp_label=None, zodi=None,
-                                 rbt=None, quiet=False):
+                                 pitch=None, roll=None, pa_v3=None, exp_label=None,
+                                 zodi=None, rbt=None, footprint=None, quiet=False):
     """Write a small per-exposure metadata CSV: RA/DEC, ecliptic, galactic, time,
-    pitch, roll and the focal-plane zodi and rbt predictions (`zodi`, `rbt`,
-    see _zodi_summary / _rbt_summary)."""
+    pitch, roll, PA_V3, the focal-plane zodi and rbt predictions (`zodi`, `rbt`,
+    see _zodi_summary / _rbt_summary) and the sources' sky footprint
+    (`footprint`, roman_sky.footprint_metadata: roman-sky reads it instead of
+    the source tables)."""
     import csv
     row = {'exp_label': exp_label,
            'exp_start': str(exp_start).split('.')[0] if exp_start is not None else '',
            'ra_deg': ra, 'dec_deg': dec,
            'ecl_lon_deg': None, 'ecl_lat_deg': None,
            'gal_l_deg': None, 'gal_b_deg': None,
-           'pitch_deg': pitch, 'roll_deg': roll,
+           'pitch_deg': pitch, 'roll_deg': roll, 'pa_v3_deg': pa_v3,
            # Always present so the batch run index keeps one schema.
            'zodi_exp_mjysr': None, 'bkg_over_zodi_exp': None, 'zodi_filter': None,
            'zodi_model': None, 'zodi_extrap_frac': None,
@@ -1622,6 +1624,7 @@ def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
            'rbt_day': None}
     row.update(zodi or {})
     row.update(rbt or {})
+    row.update(footprint or {})
     if ra is not None and dec is not None:
         try:
             from astropy.coordinates import SkyCoord
@@ -3669,7 +3672,7 @@ def _render_sca_overlay(thumb, pt, ext, out_path, *, art=None, bs=None, gaia=Non
 
 def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                       ra=None, dec=None, exp_start=None, pitch=None, roll=None,
-                      program_dir=None, unit='MJy/sr', pool=None, timer=None):
+                      pa_v3=None, program_dir=None, unit='MJy/sr', pool=None, timer=None):
     """Write CSV/PNG outputs from a completed photometry results list.
 
     Shared by both the MAST and URI-file code paths so the output logic
@@ -3719,6 +3722,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                             print(f'[roman_phot] wrote {path}', file=sys.stderr)
 
         pt_combined = None
+        ext_combined = None
         combined = None
         if _new_style:
             pt_tables  = [r['point_table'] for r in results
@@ -3837,10 +3841,16 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                 print(f'[roman_phot] summary ({len(summary)} SCAs) -> {p(f"{exp_label}_summary.csv")}',
                       file=sys.stderr)
 
+        # Footprint of the sources, from the catalogs just written (point,
+        # combined, extended: the order roman-sky reads them in).
+        from roman_sky import footprint_metadata
+        footprint = footprint_metadata([('point_sources', pt_combined), ('sources', combined),
+                                        ('extended_sources', ext_combined)])
         _write_exposure_metadata_csv(
             p(f'{exp_label}_metadata.csv'),
-            ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll,
-            exp_label=exp_label, zodi=zodi_meta, rbt=rbt_meta, quiet=args.quiet,
+            ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll, pa_v3=pa_v3,
+            exp_label=exp_label, zodi=zodi_meta, rbt=rbt_meta, footprint=footprint,
+            quiet=args.quiet,
         )
 
     # Per-SCA source overlay PNGs (always written when image_mosaic is enabled)
@@ -4657,7 +4667,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                   max_workers=n_workers, image_mosaic=args.image_mosaic,
                   quiet=args.quiet, exp_label=exp_label, use_mjy=use_mjy,
                   pool=pool, profile_dir=profile_dir)
-    ra = dec = exp_start = pitch_deg = roll_deg = None
+    ra = dec = exp_start = pitch_deg = roll_deg = pa_v3 = None
     stream_timings = None
 
     with _maybe_cprofile(main_prof):
@@ -4697,7 +4707,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                     if not args.quiet:
                         print(f'[roman_phot] WARNING: could not compute pitch/roll: {e}',
                               file=sys.stderr)
-            ra, dec = exp.ra_v1, exp.dec_v1
+            ra, dec, pa_v3 = exp.ra_v1, exp.dec_v1, exp.pa_v3
             exp_start = str(exp.exposure_start_time) if exp.exposure_start_time else None
         elif job.stack_dir is not None:
             # Stacked-FITS path: load arrays from sca_NN.fits, dispatch
@@ -4730,7 +4740,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
             exp_label=exp_label, exp_title=exp_title,
             out_dir=out_dir, p=p,
             ra=ra, dec=dec, exp_start=exp_start, pitch=pitch_deg, roll=roll_deg,
-            program_dir=program_dir,
+            pa_v3=pa_v3, program_dir=program_dir,
             unit='DN/s' if args.DN else 'MJy/sr',
             pool=pool, timer=timer,
         )
