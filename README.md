@@ -908,6 +908,7 @@ roman-trend /data/phot/01043 --color gaia                        # colour groups
 | `{prefix}_population.png`, `{prefix}_color_groups.csv` | The trend stars by colour group (default bluest − reddest filter, 3 equal-size groups): colour histogram, colour-magnitude, colour-colour, vs Gaia G − RP, magnitudes and SCAs per group |
 | `{prefix}_trend_color.csv`, `{prefix}_trend_color.png` | The trend per colour group |
 | `{prefix}_trend_vs_color.png`, `{prefix}_color_slope.csv`, `{prefix}_color_slope.png` | Each star's change vs its colour, and the colour term (slope, % per mag of colour) per filter and epoch |
+| `{prefix}_trend_color_mag.csv`, `{prefix}_trend_color_mag.png` | Change per colour group and magnitude bin: tells a colour effect from a magnitude effect |
 | `{prefix}_trend_cells_{filter}.png` | Focal-plane map of each cell's change at the last epoch minus the whole field's (needs `--cell`) |
 
 An exposure far off the rest of its visit moves its epoch's mean: on 1043 the

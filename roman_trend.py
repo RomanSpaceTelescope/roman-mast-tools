@@ -63,6 +63,7 @@ Outputs (PROGRAM/analysis/trend/, prefix = 5-digit program or --name):
     {prefix}_trend_color.csv, .png change per filter, epoch and colour group
                                    (sca 0 = whole field, + per SCA)
     {prefix}_trend_vs_color.png    each star's change vs its colour (binned)
+    {prefix}_trend_color_mag.csv, .png  change per colour group and magnitude bin
     {prefix}_color_slope.csv, .png colour term per filter, epoch (and SCA)
 
 Usage
@@ -928,6 +929,30 @@ def change_vs_color_bins(chc, *, n_bins=8, min_n=10):
     return pd.DataFrame(rows)
 
 
+def change_by_color_mag(chc, *, bin_mag=0.5, min_n=10):
+    """Per filter, epoch (not the reference), colour group and bin of the
+    star's reference-epoch magnitude: median change (pct) and its error
+    1.25 sigma / sqrt(n). Separates a colour effect from a magnitude effect
+    when red and blue stars have different magnitudes."""
+    import pandas as pd
+    d = chc[(chc['color_group'] > 0) & (chc['epoch'] != chc['ref_epoch'])]
+    if d.empty:
+        return pd.DataFrame()
+    mag = AB_UJY_ZP - 2.5 * np.log10(d['F_ref'])
+    d = d.assign(mag_lo=np.floor(mag / bin_mag) * bin_mag)
+    rows = []
+    for (f, ek, ep, ref, g, lo), t in d.groupby(['filter', 'epoch_key', 'epoch', 'ref_epoch',
+                                                  'color_group', 'mag_lo']):
+        if len(t) < min_n:
+            continue
+        rows.append({'filter': f, 'epoch_key': ek, 'epoch': ep, 'ref_epoch': ref,
+                     'color_group': int(g), 'mag_lo': lo, 'mag_hi': lo + bin_mag,
+                     'mag': lo + bin_mag / 2, 'n_stars': len(t),
+                     'pct': float(np.median(t['pct'])),
+                     'pct_err': 1.2533 * robust_sigma(t['pct']) / np.sqrt(len(t))})
+    return pd.DataFrame(rows)
+
+
 # ---------------------------------------------------------------------------
 # Plots (dark style of roman-catalog-plots)
 # ---------------------------------------------------------------------------
@@ -1413,6 +1438,38 @@ def plot_change_vs_color(chc, bins, slopes, path=None, *, title='', name='colour
                             f'(binned medians; dashed = fit)', legend)
 
 
+def plot_change_color_mag(cm, path=None, *, title='', labels=None, filters=None):
+    """Change vs reference-epoch magnitude at each filter's last epoch, one line
+    per colour group: lines apart at the same magnitude = a colour effect;
+    lines that slope together = a magnitude effect."""
+    import roman_catalog_plots as cp
+    import matplotlib.pyplot as plt
+    filters = filters or filter_order(cm['filter'].unique())
+    groups = sorted(int(g) for g in cm['color_group'].unique())
+    gcol = _group_colors(groups)
+    labels = labels or {g: f'group {g}' for g in groups}
+    fig, axes = cp._grid(plt, len(filters), panel=(4.2, 3.2))
+    for ax, f in zip(axes, filters):
+        t = cm[cm['filter'] == f]
+        if t.empty:
+            ax.set_title(f.upper(), fontsize=10)
+            continue
+        t = t[t['epoch_key'] == t['epoch_key'].max()]
+        ax.set_title(f'{f.upper()}  {t["epoch"].iloc[0]}', fontsize=10)
+        for i, g in enumerate(groups):
+            gg = t[t['color_group'] == g]
+            if len(gg):
+                ax.errorbar(gg['mag'] + (i - (len(groups) - 1) / 2) * 0.04, gg['pct'],
+                            gg['pct_err'], fmt='o-', color=gcol[g], ms=4, lw=1.3, capsize=2)
+        ax.axhline(0, color=cp._TEXT, lw=0.6)
+        ax.set_xlabel(f'{f.upper()} in the reference epoch (AB)', fontsize=9)
+        ax.set_ylabel('flux change vs ref (%)', fontsize=9)
+    ref = cm['ref_epoch'].iloc[0] if len(cm) else ''
+    legend = cp._legend(plt, [(gcol[g], labels.get(g, str(g)), 'o', '-') for g in groups])
+    return _done(fig, path, f'{title}: change vs {ref} by magnitude and colour, last epoch',
+                 legend)
+
+
 def plot_color_slopes(slopes, path=None, *, title='', name='colour', filters=None, t0=None):
     """Colour term (% flux change per mag of colour) vs time, per filter, from
     the colour-only fit and the fit with a magnitude term. 0 = grey change.
@@ -1582,6 +1639,12 @@ def trend_by_color(df, ch, tr, args, *, det_path, out, title, kinds, scas, dropp
     slopes.to_csv(out('color_slope.csv'), index=False, float_format='%.4f')
     _log(f'wrote {out("color_slope.csv")}')
     plot_change_vs_color(chc, bins, slopes, out('trend_vs_color.png'), title=title, name=name)
+    cm = change_by_color_mag(chc, min_n=args.min_stars)
+    if len(cm):
+        cm.insert(5, 'color_label', cm['color_group'].map(labels))
+        cm.to_csv(out('trend_color_mag.csv'), index=False, float_format='%.4f')
+        _log(f'wrote {out("trend_color_mag.csv")}')
+        plot_change_color_mag(cm, out('trend_color_mag.png'), title=title, labels=labels)
     plot_color_slopes(slopes, out('color_slope.png'), title=title, name=name, t0=t0)
     w = slopes[slopes['sca'] == 0]
     print(w[['filter', 'epoch', 'n_fit', 'slope_pct', 'slope_pct_err', 'slope_magfit_pct',

@@ -427,6 +427,7 @@ the repeatability with every exposure is printed to the log.
 | `{prefix}_star_colors.csv` | Per trend star: colour, error, group, mean magnitude per filter, Gaia G and G − RP |
 | `{prefix}_trend_color.csv`, `.png` | The trend per colour group (`color_group`, `color_label`): whole field (`sca` 0) and per SCA; the plot shows the whole field with all stars dashed |
 | `{prefix}_trend_vs_color.png` | Each star's change vs its colour, per filter: medians in 8 equal-size colour bins per epoch, the straight-line fit dashed, the last epoch's stars as dots |
+| `{prefix}_trend_color_mag.csv`, `.png` | Change per colour group and 0.5-mag bin of the reference-epoch magnitude; the plot shows each filter's last epoch. Groups apart at the same magnitude = colour; groups that slope together = magnitude |
 | `{prefix}_color_slope.csv`, `.png` | The colour term: slope of change vs colour (% and mmag per mag of colour) per filter and epoch, whole field and per SCA, from a colour-only fit and a fit with a magnitude term (`mag_slope_mmag`) |
 
 Changes are in % of flux, positive = brighter, so ice shows up as a growing
