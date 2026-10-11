@@ -1,4 +1,4 @@
-# Program-level tools: `roman-catalog`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-phot-batch`
+# Program-level tools: `roman-catalog`, `roman-catalog-force`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-phot-batch`
 
 `roman-phot` works one exposure at a time. These tools run it over many
 exposures, or read what it wrote for many exposures and combine them:
@@ -6,6 +6,7 @@ exposures, or read what it wrote for many exposures and combine them:
 | Tool | What it does |
 | --- | --- |
 | [`roman-catalog`](#roman-catalog-one-catalog-per-program) | One source catalog per program: cross-matched on the sky, Roman source IDs, Gaia DR3 names, fluxes per exposure and per filter |
+| [`roman-catalog-force`](#roman-catalog-force-fill-the-catalogs-gaps-with-forced-photometry) | After `roman-catalog`: re-streams each covering SCA once and measures every catalog source (aperture + ePSF) in every exposure that covers it, detected there or not |
 | [`roman-catalog-plots`](#roman-catalog-plots-diagnostic-plots-for-a-program-catalog) | Standard plots and a per-filter summary of that catalog: Hess and color-color diagrams, counts, depth, repeatability, a Gaia zeropoint check |
 | [`roman-trend`](#roman-trend-photometry-trends-over-epochs) | For fields that are revisited (the 1043 ice monitor): how well back-to-back exposures repeat, and how each filter's flux changes from epoch to epoch |
 | [`roman-sky`](#roman-sky-where-every-program-points-on-the-sky) | All programs in an output folder on one all-sky map |
@@ -16,8 +17,9 @@ exposures, or read what it wrote for many exposures and combine them:
 
 Most of them take the **program folder** that `roman-phot` wrote,
 `<output_root>/<PPPPP>` (e.g. `/data/phot/01062`); `roman-sky` takes the
-output root itself. Only `roman-zoo-force` and `roman-phot-batch` (MAST) and
-the Gaia step of `roman-catalog` need the network.
+output root itself. Only `roman-zoo-force`, `roman-catalog-force` and
+`roman-phot-batch` (MAST) and the Gaia step of `roman-catalog` need the
+network.
 
 Walk-throughs on real data:
 [workflows/program-catalog.md](../workflows/program-catalog.md) and
@@ -30,6 +32,7 @@ Walk-throughs on real data:
     <PPPPP>/
         exposures/<exp_label>/...    roman-phot (one folder per exposure)
         catalog/                     roman-catalog
+        catalog/forced/              roman-catalog-force (parts/ = one file per SCA file)
         analysis/catalog_plots/      roman-catalog-plots
         analysis/trend/              roman-trend
         analysis/ext_vet/            roman-ext-vet
@@ -138,6 +141,132 @@ To look at the result, run [`roman-catalog-plots`](#roman-catalog-plots-diagnost
 - With `--max-sources`, Gaia stars whose Roman source was cut count as
   missed in `gaia_recovered_frac`. In a field with more than 10,000 sources
   brighter than about G = 20 that lowers it; use `--max-sources 0` there.
+
+---
+
+## `roman-catalog-force`: fill the catalog's gaps with forced photometry
+
+`roman-catalog` only has a flux where `roman-phot` detected the source. A
+star seen in F106 and F158 often has no F184 flux, and sources near the
+threshold drop in and out between repeats. `roman-catalog-force` runs once
+the whole program is processed and merged. It re-streams every SCA that
+covers a catalog source (one more download of each), and measures **every
+catalog source at its catalog position in every exposure that covers it**,
+detected there or not. The gaps in the per-exposure columns are filled, and
+per-filter forced means are added.
+
+```bash
+roman-catalog /data/phot/01062 --max-sources 0         # first: the blind catalog
+roman-catalog-force /data/phot/01062 --plan            # which SCA files would be streamed
+roman-catalog-force /data/phot/01062 --workers 2       # stream, measure, merge -> catalog/forced/
+roman-catalog-force /data/phot/01062 --scas 9,10       # a test on two SCAs
+roman-catalog-force /data/phot/01062 --merge --star-flux aper   # re-merge only, aperture fluxes for stars
+
+# SLURM: one array task per SCA file (or fewer tasks, round robin), then the merge
+roman-catalog-force /data/phot/01062 --plan            # last line: --array=0-N
+sbatch --array=0-N slurm/run_tool.sbatch roman-catalog-force /data/phot/01062 --slurm-array
+sbatch --dependency=afterany:JOBID slurm/run_tool.sbatch roman-catalog-force /data/phot/01062 --merge
+```
+
+Each SCA file is one unit with its own output file in `forced/parts/`, so
+tasks share nothing and a rerun skips finished units (`--redo` measures
+them again). It needs the roman-phot exposure folders (point catalogs,
+summaries, `{exp}_sca{NN}_epsf.fits`) and the `roman-catalog` outputs
+(catalog, detections and exposures tables).
+
+### How it works
+
+1. **Plan.** For each exposure, a cubic sky→pixel map per SCA from its own
+   point sources (as `roman-ext-vet`) says which SCA covers each catalog
+   source. Only those SCA files are streamed.
+2. **Same image as roman-phot.** The SCA is converted to MJy/sr and goes
+   through `roman-phot`'s own bad-pixel mask, background, saturation and
+   hot-pixel masks.
+3. **Position.** The catalog position (mean over detections) through the
+   file's WCS, moved by the median offset to this SCA's blind point
+   detections of the same sources (a few hundredths of a pixel on 1062).
+4. **Aperture.** `roman-phot`'s point-source aperture (2.5 × FWHM), sky
+   annulus (10–15 × FWHM, sources masked) and aperture correction
+   (interpolated from the point catalog's `ap_corr`).
+5. **ePSF.** A flux-only fit of the exposure's ePSF at the fixed position,
+   neighbours' pixels left out, times `roman-phot`'s `psf_flux_scale`.
+   A fixed position reads a little low (the true position differs by
+   ~0.03 px), so the forced ePSF fluxes are then tied to the blind ePSF
+   fluxes of the same stars in the same file (median ratio, SNR ≥ 50).
+6. **Choose.** Stars and ambiguous sources: the ePSF flux, the aperture
+   where the fit fails (`--star-flux aper` reverses this). Galaxies: the
+   aperture flux × the source's own Kron/aperture ratio (`kron_ratio`,
+   median over the exposures where `roman-phot` gave it a Kron flux), so
+   it is on the scale of the blind Kron fluxes. Rows on the edge or with
+   more than `--max-bad` of the aperture masked are not used.
+7. **Merge.** Per-exposure columns: the blind flux where there is one, the
+   forced flux where not. Per filter: a forced inverse-variance mean over
+   every covering exposure, detected or not.
+
+### Options
+
+| Option | Default | What it means |
+| --- | --- | --- |
+| `PROGRAM_DIR` | | `roman-phot` program folder |
+| `--catalog-dir` | `PROGRAM_DIR/catalog` | Where `roman-catalog` wrote its tables |
+| `--name` | the only `*_catalog.csv` there | Catalog prefix |
+| `--out-dir` | `CATALOG_DIR/forced` | Output folder |
+| `--filter`, `--scas` | all | Only these filters / SCAs (`9,10`, `1-6`) |
+| `--max-bad` | 0.1 | Aperture fluxes with more of the aperture masked are not used |
+| `--star-flux` | `psf` | `psf` or `aper`: which forced flux stars get |
+| `--epsf-lib DIR` | | For exposures `roman-phot` ran with `--epsf-lib`: fit with the library (else the middle-zone ePSF file) |
+| `--plan` | | Print the SCA files and how many sources (and gaps) each has, then stop |
+| `--merge` | | Only merge the finished units |
+| `--redo` | | Measure finished units again |
+| `--workers` | 2 | SCA files in parallel (threads; ~1.5 GB each) |
+| `--task K --ntasks N`, `--slurm-array` | | Only units K, K+N, … (no merge) |
+| `--server` | | MAST server, as `roman-phot` |
+| `--l2-dir DIR` | | Read the `*_cal.asdf` files from this folder instead of MAST (untested) |
+| `--format` | csv | Format of the filled catalog: `csv`, `fits`, `parquet` |
+
+### Outputs (`catalog/forced/`)
+
+| File | One row per | Contents |
+| --- | --- | --- |
+| `{prefix}_catalog_forced.*` | source | The `roman-catalog` table with the per-exposure gaps filled, plus `n_filled`, `kron_ratio`, `n_filters_forced` and per filter `{f}_forced_flux`, `_flux_err`, `_mag`, `_mag_err`, `_nobs`, `_chi2nu`, `{f}_nfilled`. `{f}_flux` etc. stay the blind means |
+| `{prefix}_forced.csv` | source × covering exposure | `detected` (any blind detection there), `det_kind`, `x`/`y`, `edge`, `bad_frac`, `flux_aper`, `flux_psf` (+ errors, µJy, ePSF already tied), `psf_chi2r`, `psf_masked`, `kron_ratio`, the chosen `flux`, `flux_err`, `snr`, `mag_ab`, `flux_method` (`psf`, `aper`, `aper_kron`), `in_mean` |
+| `{prefix}_forced_scas.csv` | SCA file | WCS shift, forced/blind ratios and scatter for the same stars (`aper_ratio_med`, `psf_ratio_med`), the ePSF tie `psf_cal`, timing |
+
+### Real example (1062 EP1 pass 1, SCAs 9 and 10, 12 exposures, 2026-10-10)
+
+- 24 SCA files, 72,930 source × exposure pairs, 17,548 of them not
+  detected. ~25 s and 1.5 GB per SCA file (15 s stream, 9 s background),
+  5 min with 2 threads.
+- Same stars, same file, SNR ≥ 50: forced/blind aperture flux 1.0000
+  (scatter 0.02 %); fixed-position ePSF 0.995–0.999 before the tie. With
+  the position left free the ePSF fit gives the blind flux exactly, so the
+  difference is the position alone. It grows to 1–2 % at SNR 5–20.
+- Blank sky (2,836 random positions > 2″ from any source): aperture SNR
+  has a robust σ of 0.93, ePSF 1.25 (ePSF errors ~25 % too small, as in
+  `roman-phot`); ~1 % are above SNR 5.
+- Stars with a flux in all four filters: 41 % → 99 %; F184 alone 47 % →
+  99 %. Galaxies in all four: 54 % → 99 %.
+- Gap fills have a median SNR of 9–15: real sources below `roman-phot`'s
+  detection threshold. 1,388 were detections `roman-phot` put in its
+  artifact table in that exposure.
+
+### Things to know
+
+- One more download of every covering SCA (~130 MB each), the price of
+  measuring after the whole program is in.
+- The positions are the catalog's mean positions; proper motions are not
+  applied.
+- For bright stars a fixed position adds ~0.5 % scatter, so their forced
+  means repeat worse (median χ²/ν 9–13 vs 6 blind at 16–20 mag in F106/F158). The
+  per-exposure columns keep the blind flux wherever there is one.
+- Galaxy forced fluxes rest on one Kron/aperture ratio per source (median
+  1.36 on 1062, 16–84 % range 1.09–2.20). That ratio is a colour-free
+  assumption.
+- A gap can also be a source that `roman-phot` deblended differently or
+  called an artifact in that exposure; the forced flux is then the light
+  at that position, which can overlap the neighbour's catalog entry.
+- `detected` means any blind detection of the source in that exposure,
+  whatever its kind; only `detected = False` rows fill gaps.
 
 ---
 

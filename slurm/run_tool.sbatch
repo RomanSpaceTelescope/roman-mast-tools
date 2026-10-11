@@ -1,6 +1,7 @@
 #!/bin/bash
 # Manual single-job runner for roman-mosaic / roman-color / roman-fits / roman-phot
-# (and roman-lolo, also as an array: one task per (set, SCA) with --slurm-array).
+# (and roman-lolo, also as an array: one task per (set, SCA) with --slurm-array;
+# roman-catalog-force, an array over SCA files with --slurm-array, then --merge).
 #
 # Usage:
 #   sbatch slurm/run_tool.sbatch roman-phot    <args...>
@@ -8,6 +9,8 @@
 #   sbatch slurm/run_tool.sbatch roman-mosaic  <args...>
 #   sbatch slurm/run_tool.sbatch roman-color   <args...>
 #   sbatch slurm/run_tool.sbatch roman-fits    <args...>
+#   sbatch --array=0-N slurm/run_tool.sbatch roman-catalog-force PROGRAM_DIR --slurm-array
+#   sbatch --dependency=afterany:JOB slurm/run_tool.sbatch roman-catalog-force PROGRAM_DIR --merge
 #
 # Same resource settings as phot_array.sbatch (18 CPUs, 60G, 4h).
 #SBATCH --job-name=roman-tool
@@ -21,7 +24,7 @@ set -euo pipefail
 source "$ROMAN_PHOT_ENV"
 
 if [[ $# -lt 1 ]]; then
-    echo "usage: sbatch $0 <roman-phot|roman-mosaic|roman-color|roman-fits|roman-lolo> [args...]" >&2
+    echo "usage: sbatch $0 <roman-phot|roman-mosaic|roman-color|roman-fits|roman-lolo|roman-catalog-force> [args...]" >&2
     exit 2
 fi
 
@@ -29,7 +32,7 @@ TOOL="$1"
 shift
 
 case "$TOOL" in
-    roman-phot|roman-mosaic|roman-color|roman-fits|roman-lolo) ;;
+    roman-phot|roman-mosaic|roman-color|roman-fits|roman-lolo|roman-catalog-force) ;;
     *) echo "unsupported tool: $TOOL" >&2; exit 2 ;;
 esac
 

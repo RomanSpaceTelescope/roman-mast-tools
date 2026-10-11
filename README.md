@@ -1953,6 +1953,7 @@ it: `roman-phot --epsf-lib-add LIB` → `roman-epsf-lib build LIB` →
 ```bash
 roman-catalog /data/phot/01062 --list                 # which exposures would be merged
 roman-catalog /data/phot/01062 --max-sources 0        # merge, Gaia DR3 names, every source kept
+roman-catalog-force /data/phot/01062                  # forced photometry of every source in every covering exposure
 roman-catalog-plots /data/phot/01062                  # Hess, colour-colour, counts, depth, repeatability, vs Gaia
 roman-sky /data/phot                                  # every program in the output root on one sky map
 ```
@@ -2092,6 +2093,7 @@ which command made a folder. Setup, sizing and retries:
 | `roman-epsf-lib-batch` | The library build as a SLURM array | [epsf-library](docs/reference/epsf-library.md) |
 | `roman-phot-batch` | `roman-phot` over many exposures as a SLURM array | [program-tools](docs/reference/program-tools.md), [slurm/README.md](slurm/README.md) |
 | `roman-catalog` | Merge a program's catalogs into one source list with Roman IDs and Gaia names | [program-tools](docs/reference/program-tools.md) |
+| `roman-catalog-force` | Forced aperture + ePSF photometry of every catalog source in every covering exposure (re-streams once), filling the gaps | [program-tools](docs/reference/program-tools.md) |
 | `roman-catalog-plots` | Diagnostic plots of that catalog: Hess, colour-colour, counts, depth, repeatability, Gaia | [program-tools](docs/reference/program-tools.md) |
 | `roman-trend` | Repeatability and epoch-to-epoch photometric trends for revisited fields | [program-tools](docs/reference/program-tools.md) |
 | `roman-sky` | All programs in an output root on one all-sky map (PNG + interactive HTML) | [program-tools](docs/reference/program-tools.md) |

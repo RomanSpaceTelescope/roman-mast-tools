@@ -272,10 +272,11 @@ def _solve(A, w, d):
     return sol, cov, ok
 
 
-def _fit_box(data_sub, err, mask, x, y, labels, segm, psf, half, fit_bkg):
+def _fit_box(data_sub, err, mask, x, y, labels, segm, psf, half, fit_bkg,
+             n_iter=PSF_N_ITER):
     """Fit F (and dx, dy; optional constant sky) for stars at (x, y) in a
     (2*half+1)^2 box. Pixels that are masked, non-finite or in another
-    source's segment get zero weight."""
+    source's segment get zero weight. `n_iter=0` keeps (x, y) fixed."""
     ny, nx = data_sub.shape
     k = np.arange(-half, half + 1)
     oy, ox = (a.ravel() for a in np.meshgrid(k, k, indexing='ij'))
@@ -294,7 +295,7 @@ def _fit_box(data_sub, err, mask, x, y, labels, segm, psf, half, fit_bkg):
     x0, y0 = x.copy(), y.copy()
     extra = [np.ones(px.shape)] if fit_bkg else []
     h = 0.05
-    for _ in range(PSF_N_ITER):
+    for _ in range(n_iter):
         dx, dy = px - x0[:, None], py - y0[:, None]
         p = psf(dx, dy)
         gx = (psf(dx - h, dy) - psf(dx + h, dy)) / (2 * h)   # d model / d x0 (unit flux)
@@ -345,7 +346,8 @@ def _recenter_on_saturation(x, y, saturated, radius=PSF_RECENTER_PIX):
 
 
 def psf_photometry(x, y, data_sub, err, mask, epsf_arr, oversampling, *,
-                   labels=None, segm=None, saturated=None, recenter=False, psf_for=None):
+                   labels=None, segm=None, saturated=None, recenter=False, psf_for=None,
+                   fixed=False):
     """ePSF flux of every star at (x, y), same model for bright and faint.
 
     A 7x7 box by default; when the core is saturated (a `saturated` pixel in
@@ -358,7 +360,8 @@ def psf_photometry(x, y, data_sub, err, mask, epsf_arr, oversampling, *,
     star at its saturated cluster (`_recenter_on_saturation`) and fits it
     in the big box. `psf_for(x, y)`, when given, returns the model for the
     stars at (x, y) (a position-dependent library ePSF,
-    roman_epsf_lib.EPSFGrid.at) and replaces epsf_arr.
+    roman_epsf_lib.EPSFGrid.at) and replaces epsf_arr. `fixed` fits the
+    flux only, at the given positions (forced photometry).
 
     Returns a dict of arrays: flux, flux_err, x, y, chi2r, npix, masked
     (fraction of the star's model flux on masked pixels), box, ok.
@@ -381,11 +384,12 @@ def psf_photometry(x, y, data_sub, err, mask, epsf_arr, oversampling, *,
     moved = np.zeros(n, bool)
     if recenter and saturated is not None:
         x, y, moved = _recenter_on_saturation(x, y, saturated)
+    n_iter = 0 if fixed else PSF_N_ITER
     for s in range(0, n, PSF_CHUNK):
         sl = slice(s, s + PSF_CHUNK)
         sub_lab = None if lab is None else lab[sl]
         r = _fit_box(data_sub, err, mask, x[sl], y[sl], sub_lab, seg,
-                     psf_for(x[sl], y[sl]), PSF_FIT_HALF, False)
+                     psf_for(x[sl], y[sl]), PSF_FIT_HALF, False, n_iter)
         r['box'] = np.full(len(r['flux']), 2 * PSF_FIT_HALF + 1)
         big = ~(r['masked'] <= PSF_BIG_BOX_MASKED)
         if saturated is not None:
@@ -394,7 +398,7 @@ def psf_photometry(x, y, data_sub, err, mask, epsf_arr, oversampling, *,
         if len(big):
             rb = _fit_box(data_sub, err, mask, x[sl][big], y[sl][big],
                           None if sub_lab is None else sub_lab[big], seg,
-                          psf_for(x[sl][big], y[sl][big]), PSF_FIT_HALF_SAT, True)
+                          psf_for(x[sl][big], y[sl][big]), PSF_FIT_HALF_SAT, True, n_iter)
             for k in rb:
                 r[k][big] = rb[k]
             r['box'][big] = 2 * PSF_FIT_HALF_SAT + 1
