@@ -840,8 +840,8 @@ def main() -> None:
     parser.add_argument(
         "--programs",
         nargs="+",
-        default=["01020", "01022", "01043", "01062", "01083"],
-        help="Program IDs to load (default: 01020 01022 01043 01062)",
+        default=["01020", "01022", "01043", "01062", "01087", "01086", "01084"],
+        help="Program IDs to load",
     )
     parser.add_argument(
         "--base-path",
