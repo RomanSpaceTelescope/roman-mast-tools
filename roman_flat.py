@@ -376,6 +376,9 @@ def measure_sca(files, bad_bits):
             _log(f'{os.path.basename(fi.key)}: FAILED: {row["error"]}')
         row['read_s'] = round(time.time() - t0, 1)
         rows.append(row)
+        if row['state'] == 'ok':
+            _log(f"WFI{fi.sca:02d} {len(rows)}/{len(files)}: {fi.exp_label} "
+                 f"{row['median_e_s']:.3f} e/s ({row['read_s']:.0f}s)")
     return rows
 
 
@@ -526,8 +529,10 @@ def plot_levels(path, exps, sca_rows):
         y = e['mean_median_e_s']
         lo, hi = e['min_median_e_s'], e['max_median_e_s']
         ax.plot([i, i], [lo, hi], color=c, lw=2, alpha=0.6, solid_capstyle='round')
-        ax.plot(i, y, mk, color=c, ms=8, mec='white', mew=1.5,
-                mfc=c if e['kind'] == 'flat' else 'none')
+        if e['kind'] == 'flat':
+            ax.plot(i, y, mk, color=c, ms=8, mec='white', mew=1.5)
+        else:
+            ax.plot(i, y, mk, color=c, ms=8, mfc='none', mew=1.5)
     pos = [e['mean_median_e_s'] for e in exps]
     if min(pos) > 0:
         ax.set_yscale('log')
@@ -548,8 +553,8 @@ def plot_levels(path, exps, sca_rows):
     if any(e['kind'] == 'dark' for e in exps):
         handles.append(Line2D([], [], marker='o', ls='', color=DARK_COLOR, mfc='none',
                               ms=8, label='dark'))
-    ax.legend(handles=handles, ncol=min(5, len(handles)), fontsize=8, frameon=False,
-              loc='upper left')
+    ax.legend(handles=handles, fontsize=8, frameon=False, loc='upper left',
+              bbox_to_anchor=(1.01, 1.0))
     prog = exps[0]['visit_id'][:5]
     ax.set_title(f'Program {prog}: RCS flats and darks, median count rate per '
                  f'exposure (bar = lowest to highest SCA)', fontsize=10)
@@ -557,19 +562,22 @@ def plot_levels(path, exps, sca_rows):
     # SCA x exposure ratio map (flats only, where the ratio means something).
     flats = [e for e in exps if e['kind'] == 'flat' and e['mean_median_e_s'] > 0]
     if flats:
+        scas = [s for s in range(1, N_SCA + 1)
+                if any(np.isfinite(e[f'median_e_s_wfi{s:02d}']) for e in flats)]
         M = np.array([[e[f'median_e_s_wfi{s:02d}'] / e['mean_median_e_s']
-                       for e in flats] for s in range(1, N_SCA + 1)], dtype=float)
+                       for e in flats] for s in scas], dtype=float)
         dev = np.nanmax(np.abs(M - 1)) if np.isfinite(M).any() else 0.1
         dev = max(0.02, min(dev, 0.5))
         im = ax2.imshow(M, aspect='auto', cmap='RdBu_r', vmin=1 - dev, vmax=1 + dev,
                         interpolation='nearest')
-        ax2.set_yticks(range(N_SCA))
-        ax2.set_yticklabels([f'WFI{s:02d}' for s in range(1, N_SCA + 1)], fontsize=7)
+        ax2.set_yticks(range(len(scas)))
+        ax2.set_yticklabels([f'WFI{s:02d}' for s in scas], fontsize=7)
         ax2.set_xticks(range(len(flats)))
         ax2.set_xticklabels([f"o{int(e['visit_id'][13:16])}e{e['exposure']}"
                              for e in flats], rotation=90, fontsize=7)
         fig.colorbar(im, ax=ax2, label='SCA median / exposure mean', shrink=0.9)
-        ax2.set_title('Flats: each SCA relative to the mean of the 18', fontsize=10)
+        ax2.set_title(f'Flats: each SCA relative to the mean of the {len(scas)} measured',
+                      fontsize=10)
     else:
         ax2.set_visible(False)
     fig.savefig(path, dpi=130)
