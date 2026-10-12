@@ -521,6 +521,10 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
             # --mosaic-dir: MJy/sr on a known pixel area, nothing to look up.
             zp_ab = float(phot_kwargs['zp_ab_fixed'])
             zp_info = {'zp_ab': zp_ab, 'pixel_area_sr': pixel_area, 'source': 'mosaic'}
+        elif phot_kwargs.get('zp_ab_mjysr') is not None:
+            # L2 converted to MJy/sr (_phot_core): nominal pixel area, as before.
+            zp_ab = float(phot_kwargs['zp_ab_mjysr'])
+            zp_info = {'zp_ab': zp_ab, 'pixel_area_sr': pixel_area, 'source': 'mjysr'}
         else:
             try:
                 _, _, zp_ab, zp_info = apply_pam_and_get_zeropoint(
@@ -1012,9 +1016,18 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                 with _stage(timer, 'legacy_phot'):
                     pts_phot, ext_phot, diag = _run_legacy_photometry(data, dq, phot_kwargs)
             else:
+                kw = phot_kwargs
+                if (use_mjy and conversion_megajanskys is not None
+                        and kw.get('zp_ab_fixed') is None):
+                    # data is MJy/sr now: CRDS photmjsr gives the DN/s zeropoint,
+                    # which would count the conversion twice.
+                    from roman_photometry import ROMAN_PIXEL_SCALE_ARCSEC
+                    area = (pixel_area if pixel_area and np.isfinite(pixel_area)
+                            else (ROMAN_PIXEL_SCALE_ARCSEC / 206265.0) ** 2)
+                    kw = dict(kw, zp_ab_mjysr=mosaic_zp_ab(area))
                 pts_phot, ext_phot, diag = _run_pointext_photometry(
                     data, err, dq, detector, filter_name, start_time, pixel_area,
-                    phot_kwargs, timer=timer,
+                    kw, timer=timer,
                 )
                 bkg_model = diag.pop('bkg_model', None)
                 diag.pop('intermediates', None)

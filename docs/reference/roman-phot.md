@@ -180,7 +180,13 @@ does not redraw the zodi or rbt maps.
 5. **Point-source and bright-star fluxes.** Aperture photometry first, then
    the ePSF fit (below).
 6. **Extended fluxes.** Kron flux.
-7. **Zeropoint.** `zp_ab` from the CRDS photometry reference file. This
+7. **Zeropoint.** In MJy/sr (the default), `zp_ab` = −2.5 log10(10⁶ Ω) + 8.90
+   with Ω the file's nominal pixel area (≈ 25.31–25.35). Before 2026-10-12 it
+   was the CRDS `photmjsr` (DN/s) zeropoint applied to MJy/sr data, so
+   per-exposure magnitudes were too faint by −2.5 log10(`conversion_megajanskys`)
+   (0.1–0.65 mag, SCA-dependent; mosaic catalogs were not affected); re-run
+   roman-phot (and roman-catalog etc. after it) on older outputs. With `--DN`,
+   `zp_ab` comes from the CRDS photometry reference file. This
    needs the `crds` package, which `pip install -e .` does **not** install
    (see [INSTALL.md](../../INSTALL.md)). Without it, or without a reachable
    CRDS server, every SCA gets `zp_ab` = 27.5. Only a Python warning says
