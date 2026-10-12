@@ -354,7 +354,7 @@ SCA:
 | `median_dn_s` | median count rate of the SCA's good pixels, DN/s (as in L2) |
 | `median_e_s` | median of DN/s × gain, pixel by pixel, with the CRDS gain map (e/px/s) |
 | `mean_median_e_s` | per exposure: the mean of the SCA medians, e/px/s |
-| `lamp_e_s` | flat median minus the SCA's dark level (mean of the darks' medians) |
+| `dark_e_s` | the SCA's dark level (mean of the darks' medians), listed for reference: nothing is dark-subtracted |
 | `rms_pct` | pixel-to-pixel spread (1.4826 × MAD) over the median: flat non-uniformity (empty for darks) |
 | `n_masked` | pixels left out: not finite, gain not finite or ≤ 0, or a bad DQ bit |
 
@@ -362,7 +362,8 @@ Flats come from MAST L2. Darks (`WFI_IM_DARK`) have no L2 on MAST (only
 L1 ramps), so they are calibrated to L2 with `roman-l1-batch` (romancal,
 the same pipeline as the archive) and read from that folder:
 `$ROMAN_PHOT_OUTPUT_ROOT/<program>/l2` is picked up automatically, and
-`--calibrate-darks` runs `roman-l1-batch` first.
+`--calibrate-darks` runs `roman-l1-batch` first, without romancal's `dark_current`
+step. No dark is subtracted from the flats either: every level is as measured.
 
 ```bash
 # Darks to L2 with romancal (one SCA file at a time, files already done are
@@ -386,9 +387,9 @@ roman-flat --program 1051 --observation 2 --scas 1-3 --out-dir flat_test
 | --- | --- |
 | `INPUT ...` | local L2: folders (searched for `*_cal.asdf`), files or `.txt` lists. Local files win over MAST rows of the same SCA file |
 | `--program`, `--pass`, `--observation`, `--scas` | what to measure; `--program` reads the flats from MAST |
-| `--no-darks` | flats only, no dark subtraction |
+| `--no-darks` | flats only |
 | `--no-mast` | local files only |
-| `--calibrate-darks` | run `roman-l1-batch plan` + `run` on the program's dark ramps into `--output-root` first (needs romancal); `--l1-skip refpix` etc. passes steps to skip, `--scratch` where the ramps go |
+| `--calibrate-darks` | run `roman-l1-batch plan` + `run` on the program's dark ramps into `--output-root` first (needs romancal); romancal's `dark_current` step is always skipped (the darks are measured as they come off the ramp fit); `--l1-skip refpix` etc. skips more steps, `--scratch` where the ramps go |
 | `--workers N` | download threads (default 4) |
 | `--list` | print the files and stop |
 | `--no-plot` | no PNG |
@@ -424,11 +425,12 @@ roman-flat --program 1051 --observation 2 --scas 1-3 --out-dir flat_test
   context (`$CRDS_CONTEXT` overrides), fetched over CRDS's web API into
   `$CRDS_PATH` (64 MB per SCA, no `crds` package needed). The gain the L2
   pipeline used is in `l2_gain_ref`.
-- MAST flats are dark-subtracted (romancal `dark` step) and not
-  flat-fielded. Darks calibrated with the same steps measure what is left
-  after the CRDS dark, so `lamp_*` subtracts a small residual, not the full
-  dark current. To measure the dark current itself, calibrate the darks with
-  `--l1-skip dark_current` into a separate root.
+- MAST flats were dark-subtracted by the archive pipeline (romancal
+  `dark_current`) and are not flat-fielded; roman-flat can't undo that. The
+  darks it calibrates skip `dark_current`, so they measure the full dark
+  current. Darks already in the L2 folder from an earlier run with the dark
+  step still have it subtracted (`step_dark` column): recalibrate them into
+  a fresh `--output-root`.
 - One SCA file takes ~18 s from MAST (data + DQ only). All of 1051 (1080
   flat + 54 dark files) took 93 min with 4 threads, 0.7 GB resident.
 - romancal on a 1051 dark (11 resultants) needs more than ~5 GB; it was
