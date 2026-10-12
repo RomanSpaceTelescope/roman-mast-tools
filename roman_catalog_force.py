@@ -136,6 +136,48 @@ class Inputs:
         return _arr(self.catalog, 'dec')
 
 
+DET_CHUNK_BYTES = 200_000_000   # astropy parses ~5x the text size: read the detections in pieces
+
+
+def _read_detections(det_path, source_ids, exp_labels):
+    """Detection arrays (src/exp = row in the catalog / exposures table) of
+    {prefix}_detections.csv, read DET_CHUNK_BYTES of text at a time (whole,
+    the 2.4 GB 1043 file took 11 GB to parse); rows of unknown sources or
+    exposures dropped."""
+    from astropy.table import Table
+    names = ['roman_source_id', 'exp_label', 'sca', 'kind', 'catalog_id', 'x', 'y',
+             'flux', 'flux_err', 'flux_method']
+    with open(det_path) as f:
+        header = f.readline().strip().split(',')
+    keep_names = [n for n in names if n in header]
+    if os.path.getsize(det_path) > DET_CHUNK_BYTES:
+        from astropy.io import ascii
+        chunks = ascii.read(det_path, format='csv', include_names=keep_names, guess=False,
+                            fast_reader={'chunk_size': DET_CHUNK_BYTES,
+                                         'chunk_generator': True})
+    else:
+        chunks = [Table.read(det_path, format='ascii.csv', include_names=keep_names,
+                             fast_reader=True)]
+    pieces = []
+    for t in chunks:
+        d = dict(src=_index_of(source_ids, np.asarray(t['roman_source_id'], str)),
+                 exp=_index_of(exp_labels, np.asarray(t['exp_label'], str)))
+        keep = (d['src'] >= 0) & (d['exp'] >= 0)
+        d = {k: v[keep] for k, v in d.items()}
+        d['sca'] = _arr(t, 'sca', int, -1)[keep]
+        d['catalog_id'] = _arr(t, 'catalog_id', np.int64, -1)[keep]
+        d['kind'] = np.asarray(_arr(t, 'kind', 'U12', ''), str)[keep]
+        d['method'] = np.asarray(_arr(t, 'flux_method', 'U4', ''), str)[keep]
+        for k in ('x', 'y', 'flux', 'flux_err'):
+            d[k] = _arr(t, k)[keep]
+        pieces.append(d)
+        del t
+    det = {}
+    for k in list(pieces[0]):
+        det[k] = np.concatenate([p.pop(k) for p in pieces])
+    return det
+
+
 def load_inputs(program_dir, cat_dir, prefix, cat_path):
     from astropy.table import Table
     import roman_catalog
@@ -154,19 +196,8 @@ def load_inputs(program_dir, cat_dir, prefix, cat_path):
              f'{program_dir}; they are left out: {", ".join(missing[:4])}'
              f'{" ..." if len(missing) > 4 else ""}')
     exps = [found[lab] for lab in labels if lab in found]
-    t = _read(det_path, ['roman_source_id', 'exp_label', 'sca', 'kind', 'catalog_id', 'x', 'y',
-                         'flux', 'flux_err', 'flux_method'])
-    det = dict(src=_index_of(np.asarray(cat['roman_source_id'], str),
-                             np.asarray(t['roman_source_id'], str)),
-               exp=_index_of(np.array([e.label for e in exps]), np.asarray(t['exp_label'], str)))
-    keep = (det['src'] >= 0) & (det['exp'] >= 0)
-    det = {k: v[keep] for k, v in det.items()}
-    det['sca'] = _arr(t, 'sca', int, -1)[keep]
-    det['catalog_id'] = _arr(t, 'catalog_id', np.int64, -1)[keep]
-    det['kind'] = np.asarray(t['kind'], str)[keep]
-    det['method'] = np.asarray(_arr(t, 'flux_method', 'U4', ''), str)[keep]
-    for k in ('x', 'y', 'flux', 'flux_err'):
-        det[k] = _arr(t, k)[keep]
+    det = _read_detections(det_path, np.asarray(cat['roman_source_id'], str),
+                           np.array([e.label for e in exps]))
     inp = Inputs(prefix=prefix, catalog=cat, exps=exps, det=det)
     for i, e in enumerate(exps):
         s = _read(os.path.join(e.path, f'{e.label}_summary.csv'),
@@ -544,22 +575,43 @@ def _choose(tab, star, max_bad, star_flux='psf'):
         psf_good = psf_good & ~aper_good
     n = len(psf_good)
     flux, err = np.full(n, np.nan), np.full(n, np.nan)
-    method = np.full(n, '', dtype='U9')
+    method = np.zeros(n, np.int8)                   # index into METHODS
     use = star & psf_good
-    flux[use], err[use], method[use] = tab['flux_psf'][use], tab['flux_psf_err'][use], 'psf'
+    flux[use], err[use], method[use] = tab['flux_psf'][use], tab['flux_psf_err'][use], 1
     use = star & ~psf_good & aper_good
-    flux[use], err[use], method[use] = tab['flux_aper'][use], tab['flux_aper_err'][use], 'aper'
+    flux[use], err[use], method[use] = tab['flux_aper'][use], tab['flux_aper_err'][use], 2
     use = ~star & aper_good & np.isfinite(tab['kron_ratio'])
     k = tab['kron_ratio'][use]
     flux[use], err[use] = tab['flux_aper'][use] * k, tab['flux_aper_err'][use] * k
-    method[use] = 'aper_kron'
+    method[use] = 3
     ok = np.isfinite(flux) & np.isfinite(err) & (err > 0) & ~tab['edge']
     return flux, err, method, ok
 
 
+METHODS = np.array(['', 'psf', 'aper', 'aper_kron'])
+WRITE_CHUNK = 500_000       # rows of {prefix}_forced.csv formatted at a time
+
+
+def _peak_gb():
+    """Peak resident memory of this process so far, in GB."""
+    import resource
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6
+
+
+_PART_FLOATS = ('x', 'y', 'bad_frac', 'ap_corr', 'flux_aper', 'flux_aper_err', 'flux_psf',
+                'flux_psf_err', 'psf_chi2r', 'psf_masked')
+_PART_COLS = _PART_FLOATS + ('src', 'detected', 'edge', 'psf_ok', 'det_kind')
+
+
 def read_parts(inp, parts_dir):
-    """(column arrays over every finished unit, list of unit infos)."""
+    """(column arrays over every finished unit, list of unit infos).
+
+    Compact: src int32, exp int16, sca int8, det_kind an int8 index into
+    tab['det_kinds']. The parts are joined one column at a time, each
+    column's pieces dropped as soon as it is joined, so the peak is the
+    table plus one column rather than twice the table."""
     labels = {e.label: i for i, e in enumerate(inp.exps)}
+    kinds = {'': 0}
     infos, parts = [], []
     for jp in sorted(glob.glob(os.path.join(parts_dir, '*.json'))):
         cp = jp[:-5] + '.csv'
@@ -569,17 +621,18 @@ def read_parts(inp, parts_dir):
             info = json.load(f)
         if info['exp_label'] not in labels:
             continue
-        t = _read(cp)
+        t = _read(cp, _PART_COLS)
         n = len(t)
-        part = {k: _arr(t, k) for k in ('x', 'y', 'bad_frac', 'ap_corr', 'flux_aper',
-                                        'flux_aper_err', 'flux_psf', 'flux_psf_err',
-                                        'psf_chi2r', 'psf_masked')}
-        part['src'] = _arr(t, 'src', np.int64, -1)
+        part = {k: _arr(t, k) for k in _PART_FLOATS}
+        part['src'] = _arr(t, 'src', np.int64, -1).astype(np.int32)
         for k in ('detected', 'edge', 'psf_ok'):
             part[k] = _arr(t, k, int, 0).astype(bool)
-        part['det_kind'] = _arr(t, 'det_kind', 'U12', '')
-        part['exp'] = np.full(n, labels[info['exp_label']], np.int64)
-        part['sca'] = np.full(n, int(info['sca']), int)
+        uk, inv = np.unique(_arr(t, 'det_kind', 'U12', ''), return_inverse=True)
+        code = np.array([kinds.setdefault(str(s), len(kinds)) for s in uk], np.int8)
+        part['det_kind'] = code[inv.ravel()] if n else np.zeros(0, np.int8)
+        del t
+        part['exp'] = np.full(n, labels[info['exp_label']], np.int16)
+        part['sca'] = np.full(n, int(info['sca']), np.int8)
         # A fixed-position ePSF fit reads low by the position error (0.5 %
         # at SNR > 50 on 1062); tie it to this file's blind ePSF fluxes.
         ratio = info.get('psf_ratio_med', np.nan)
@@ -592,11 +645,41 @@ def read_parts(inp, parts_dir):
         parts.append(part)
     if not parts:
         return None, infos
-    return {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}, infos
+    tab = {}
+    for k in list(parts[0]):
+        tab[k] = np.concatenate([p.pop(k) for p in parts])
+    tab['det_kinds'] = np.array(sorted(kinds, key=kinds.get))
+    return tab, infos
+
+
+def _write_forced_csv(path, order, cols):
+    """Write rows `order` of `cols` (name -> (array, labels or None)) as CSV,
+    WRITE_CHUNK rows at a time; `labels[array]` gives a coded column's text.
+    Same text as astropy's ascii.csv writer (repr floats, True/False)."""
+    import csv
+    names = list(cols)
+    with open(path, 'w', newline='') as f:
+        w = csv.writer(f, lineterminator='\n')
+        w.writerow(names)
+        for a in range(0, len(order), WRITE_CHUNK):
+            idx = order[a:a + WRITE_CHUNK]
+            out = []
+            for name in names:
+                v, labels = cols[name]
+                v = v[idx]
+                if labels is not None:
+                    v = labels[v]
+                if v.dtype.kind == 'f':
+                    out.append([repr(x) for x in v.tolist()])
+                else:
+                    out.append(v.tolist())
+            w.writerows(zip(*out))
 
 
 def merge(inp, parts_dir, out_dir, *, max_bad=0.1, star_flux='psf', fmt='csv', quiet=False):
-    """Read every part; write the long table, the per-SCA table and the filled catalog."""
+    """Read every part; write the long table, the per-SCA table and the filled catalog.
+    Returns (filled catalog, path of {prefix}_forced.csv, unit infos). Drops
+    `inp.det` once the Kron ratios are measured, to save memory."""
     from astropy.table import Table
     import roman_catalog
     from roman_catalog import _mag
@@ -604,6 +687,9 @@ def merge(inp, parts_dir, out_dir, *, max_bad=0.1, star_flux='psf', fmt='csv', q
     if tab is None:
         _log(f'no finished units in {parts_dir}')
         return None
+    if not quiet:
+        _log(f'read {len(tab["src"])} forced measurements from {len(infos)} SCA files '
+             f'(peak {_peak_gb():.1f} GB)')
     cat = inp.catalog.copy()
     n_src, n_exp = len(cat), len(inp.exps)
     star = np.asarray(cat['class'], str) != 'galaxy'
@@ -613,15 +699,26 @@ def merge(inp, parts_dir, out_dir, *, max_bad=0.1, star_flux='psf', fmt='csv', q
     # the blind catalog has its Kron flux (extended detection, SNR >= 10).
     det = inp.det
     with np.errstate(invalid='ignore', divide='ignore'):
-        ext = (det['kind'] == 'extended') & (det['flux'] / det['flux_err'] >= KRON_SNR_MIN)
-    j = _index_of(det['src'][ext] * n_exp + det['exp'][ext], src * n_exp + exp)
-    hit = (j >= 0) & (tab['flux_aper'] > 0) & (tab['bad_frac'] <= max_bad) & ~tab['edge']
+        ext = np.flatnonzero((det['kind'] == 'extended')
+                             & (det['flux'] / det['flux_err'] >= KRON_SNR_MIN))
+    j = _index_of(det['src'][ext] * n_exp + det['exp'][ext],
+                  src.astype(np.int64) * n_exp + exp)
+    hit = np.flatnonzero((j >= 0) & (tab['flux_aper'] > 0) & (tab['bad_frac'] <= max_bad)
+                         & ~tab['edge'])
     with np.errstate(invalid='ignore', divide='ignore'):
-        r = det['flux'][ext][np.maximum(j, 0)] / tab['flux_aper']
-    hit &= np.isfinite(r)
-    kron = _group_median(src[hit], r[hit], n_src)
+        r = det['flux'][ext][j[hit]] / tab['flux_aper'][hit]
+    keep = np.isfinite(r)
+    kron = _group_median(src[hit][keep], r[keep], n_src)
+    del det, ext, j, hit, r, keep
+    # The detections are not needed past this point (9.3 M rows on 1043).
+    inp.det = None
     tab['kron_ratio'] = kron[src]
     flux, err, method, ok = _choose(tab, star[src], max_bad, star_flux)
+    del star
+
+    # Rows grouped by exposure once, instead of an (exp == i) mask per exposure.
+    by_exp = np.argsort(exp, kind='stable')
+    bounds = np.searchsorted(exp[by_exp], np.arange(n_exp + 1))
 
     # Per-exposure columns: blind where detected, forced where not.
     n_fill = np.zeros(n_src, int)
@@ -630,13 +727,14 @@ def merge(inp, parts_dir, out_dir, *, max_bad=0.1, star_flux='psf', fmt='csv', q
         key = e.key
         if f'{key}_flux' not in cat.colnames:
             continue
-        m = (exp == i) & ~tab['detected'] & ok
-        s = src[m]
+        rows = by_exp[bounds[i]:bounds[i + 1]]
+        rows = rows[~tab['detected'][rows] & ok[rows]]
+        s = src[rows]
         col = _arr(cat, f'{key}_flux')
         colerr = _arr(cat, f'{key}_flux_err')
         gap = ~np.isfinite(col[s])
-        col[s[gap]] = flux[m][gap]
-        colerr[s[gap]] = err[m][gap]
+        col[s[gap]] = flux[rows][gap]
+        colerr[s[gap]] = err[rows][gap]
         cat[f'{key}_flux'] = col
         cat[f'{key}_flux_err'] = colerr
         cat[f'{key}_flux'].unit = cat[f'{key}_flux_err'].unit = 'uJy'
@@ -645,20 +743,24 @@ def merge(inp, parts_dir, out_dir, *, max_bad=0.1, star_flux='psf', fmt='csv', q
     cat['n_filled'] = n_fill
 
     # Per-filter forced means: every covering exposure, detected or not.
-    filt = np.array([e.filter for e in inp.exps])[exp]
+    filters = np.array(list(dict.fromkeys(e.filter for e in inp.exps)))
+    exp_filt = _index_of(filters, np.array([e.filter for e in inp.exps])).astype(np.int8)
     n_filt = np.zeros(n_src, int)
-    for f in dict.fromkeys(e.filter for e in inp.exps):
-        m = ok & (filt == f)
-        w = np.where(m, 1.0 / np.where(m, err, 1.0) ** 2, 0.0)
-        sw = np.bincount(src, w, minlength=n_src)
-        swf = np.bincount(src, w * np.where(m, flux, 0.0), minlength=n_src)
-        nobs = np.bincount(src, m.astype(float), minlength=n_src).astype(int)
+    for fi, f in enumerate(filters):
+        rows = np.concatenate([by_exp[bounds[i]:bounds[i + 1]]
+                               for i in np.flatnonzero(exp_filt == fi)])
+        rows = np.sort(rows[ok[rows]])          # same summation order as a full-row mask
+        s, fl = src[rows], flux[rows]
+        w = 1.0 / err[rows] ** 2
+        sw = np.bincount(s, w, minlength=n_src)
+        swf = np.bincount(s, w * fl, minlength=n_src)
+        nobs = np.bincount(s, minlength=n_src).astype(int)
         with np.errstate(invalid='ignore', divide='ignore'):
             mean = np.where(sw > 0, swf / sw, np.nan)
             merr = np.where(sw > 0, 1.0 / np.sqrt(sw), np.nan)
-            chi2 = np.bincount(src, np.where(m, w * (flux - np.nan_to_num(mean[src])) ** 2, 0.0),
-                               minlength=n_src)
+            chi2 = np.bincount(s, w * (fl - np.nan_to_num(mean[s])) ** 2, minlength=n_src)
             chi2nu = np.where(nobs > 1, chi2 / np.maximum(nobs - 1, 1), np.nan)
+        del rows, s, fl, w
         mag, mag_err = _mag(mean, merr)
         cat[f'{f}_forced_flux'] = mean
         cat[f'{f}_forced_flux_err'] = merr
@@ -674,25 +776,28 @@ def merge(inp, parts_dir, out_dir, *, max_bad=0.1, star_flux='psf', fmt='csv', q
 
     os.makedirs(out_dir, exist_ok=True)
     p = inp.prefix
+    # One row per (source, covering exposure), sorted, written in chunks: the
+    # text columns come from the per-source / per-exposure arrays per chunk.
     order = np.lexsort((exp, src))
     mag, mag_err = _mag(flux, err)
     with np.errstate(invalid='ignore', divide='ignore'):
         snr = flux / err
-    long = Table()
-    long['roman_source_id'] = np.asarray(cat['roman_source_id'], str)[src]
-    long['exp_label'] = np.array([e.label for e in inp.exps])[exp]
-    long['filter'] = filt
-    long['sca'] = tab['sca']
+    cols = {'roman_source_id': (src, np.asarray(cat['roman_source_id'], str)),
+            'exp_label': (exp, np.array([e.label for e in inp.exps])),
+            'filter': (exp, filters[exp_filt]),
+            'sca': (tab['sca'], None)}
     for k in ('x', 'y', 'detected', 'det_kind', 'edge', 'bad_frac', 'ap_corr', 'flux_aper',
               'flux_aper_err', 'flux_psf', 'flux_psf_err', 'psf_ok', 'psf_chi2r', 'psf_masked',
               'kron_ratio'):
-        long[k] = tab[k]
-    long['flux'], long['flux_err'], long['snr'] = flux, err, snr
-    long['mag_ab'], long['mag_err'] = mag, mag_err
-    long['flux_method'] = method
-    long['in_mean'] = ok
-    long = long[order]
-    long.write(os.path.join(out_dir, f'{p}_forced.csv'), format='ascii.csv', overwrite=True)
+        cols[k] = (tab[k], tab['det_kinds'] if k == 'det_kind' else None)
+    cols.update(flux=(flux, None), flux_err=(err, None), snr=(snr, None),
+                mag_ab=(mag, None), mag_err=(mag_err, None),
+                flux_method=(method, METHODS), in_mean=(ok, None))
+    forced_path = os.path.join(out_dir, f'{p}_forced.csv')
+    _write_forced_csv(forced_path, order, cols)
+    del cols, order, mag, mag_err, snr
+    if not quiet:
+        _log(f'wrote {forced_path} (peak {_peak_gb():.1f} GB)')
 
     infos = sorted(infos, key=lambda d: (d['exp_label'], d['sca']))
     lead = ['exp_label', 'filter', 'sca']
@@ -715,7 +820,7 @@ def merge(inp, parts_dir, out_dir, *, max_bad=0.1, star_flux='psf', fmt='csv', q
                 _log(f'forced/blind {name} flux, same stars (SNR >= {CHECK_SNR_MIN:.0f}): '
                      f'median {np.median(r):.4f} (SCA files {r.min():.4f}-{r.max():.4f})'
                      + ('; forced ePSF fluxes divided by it' if name == 'psf' else ''))
-    return cat, long, infos
+    return cat, forced_path, infos
 
 
 # ---------------------------------------------------------------------------
@@ -788,7 +893,8 @@ def main(argv=None):
     t0 = time.time()
     inp = load_inputs(args.path, cat_dir, prefix, cat_path)
     _log(f'{prefix}: {len(inp.catalog)} sources, {len(inp.exps)} exposures, '
-         f'{len(inp.det["src"])} detections ({time.time() - t0:.1f}s)')
+         f'{len(inp.det["src"])} detections ({time.time() - t0:.1f}s, '
+         f'peak {_peak_gb():.1f} GB)')
     if args.merge:
         return 0 if merge(inp, parts_dir, out_dir, max_bad=args.max_bad,
                           star_flux=args.star_flux, fmt=args.format,

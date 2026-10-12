@@ -29,6 +29,17 @@ F062:1 = exposure 1 of every F062 visit) and --max-zp-offset leave such
 exposures out of the repeatability statistics and the trend; the exposure
 zeropoint table and plot keep them, marked as dropped.
 
+Star detections with a poor ePSF fit are left out first: failed or
+extrapolated fits, aperture-fallback fluxes, and fits whose chi2r is more
+than --psf-chi2r-clip robust sigma above the chi2r locus of their filter,
+SCA and magnitude (chi2r grows with flux, so the cut follows the locus;
+--max-psf-chi2r adds a fixed ceiling, --no-psf-cut turns it off). The
+fraction dropped per exposure is psf_cut_frac in the exposure table.
+
+--forced trends roman-catalog-force's table instead (every catalog source
+measured at its catalog position in every covering exposure; stars by a
+fixed-position ePSF fit) and writes to PROGRAM/analysis/trend_forced/.
+
 3. Stellar colour (--color, default the bluest minus the reddest filter).
    A filter's median change mixes stars of every colour; a loss that depends
    on wavelength inside the band changes red and blue stars differently.
@@ -49,6 +60,8 @@ Outputs (PROGRAM/analysis/trend/, prefix = 5-digit program or --name):
     {prefix}_repeat_exposures.csv  per exposure: zeropoint vs its visit, plus the
                                    median over SCAs of roman-phot's PSF width,
                                    PSF flux scale and background
+    {prefix}_psf_cut.csv           per filter, exposure and SCA: detections, ePSF
+                                   fits matched, detections cut
     {prefix}_trend.csv             per filter, epoch and region (sca 0 = all
                                    SCAs; cell -1 = whole SCA): median change
     {prefix}_repeat.png            scatter vs magnitude, one panel per filter
@@ -77,6 +90,8 @@ Usage
     roman-trend /data/phot/01043 --drop-exposures F062:1  # without exposure 1 of every F062 visit
     roman-trend /data/phot/01043 --color F087-F158 --color-groups 4
     roman-trend /data/phot/01043 --color gaia             # groups by Gaia G - RP
+    roman-trend /data/phot/01043 --forced                 # roman-catalog-force photometry
+    roman-trend /data/phot/01043 --psf-chi2r-clip 2.5     # harder ePSF quality cut
 
 The notebook notebooks/photometry_trending.ipynb drives the same functions
 interactively (pick filter, SCA, cell size and box).
@@ -111,9 +126,27 @@ def _log(msg):
 # Input
 # ---------------------------------------------------------------------------
 
-def find_inputs(path):
+_TABLE_RE = re.compile(r'^(?P<prefix>.+)_(?P<kind>detections|forced)\.(?P<ext>csv|parquet|fits)$')
+
+
+def table_layout(path):
+    """(prefix, forced, catalog folder, extension) of a roman-catalog detections
+    table ({prefix}_detections.*) or a roman-catalog-force per-detection table
+    (catalog/forced/{prefix}_forced.*); prefix None for any other file."""
+    d = os.path.dirname(os.path.abspath(path))
+    m = _TABLE_RE.match(os.path.basename(path))
+    if not m or m['prefix'].endswith('_catalog'):     # {prefix}_catalog_forced: per source
+        return None, False, d, None
+    forced = m['kind'] == 'forced'
+    if forced and os.path.basename(d) == 'forced':
+        d = os.path.dirname(d)
+    return m['prefix'], forced, d, m['ext']
+
+
+def find_inputs(path, forced=False):
     """(detections table, exposures table or None, default output folder) for a
-    program folder, its catalog/ folder, or a *_detections.* file."""
+    program folder, its catalog/ folder, or a *_detections.* file. forced: the
+    roman-catalog-force table (catalog/forced/{prefix}_forced.*) instead."""
     import glob
     path = os.path.normpath(path)
     if os.path.isfile(path):
@@ -121,23 +154,29 @@ def find_inputs(path):
     else:
         d = os.path.join(path, 'catalog') if os.path.isdir(os.path.join(path, 'catalog')) \
             else path
-        hits = sorted(glob.glob(os.path.join(d, '*_detections.*')))
-        if not hits:
-            raise SystemExit(f'[roman_trend] no *_detections table in {d}; run roman-catalog '
-                             f'first (without --no-detections)')
+        if forced:
+            d = os.path.join(d, 'forced') if os.path.isdir(os.path.join(d, 'forced')) else d
+            hits = sorted(p for p in glob.glob(os.path.join(d, '*_forced.*'))
+                          if table_layout(p)[1])
+            if not hits:
+                raise SystemExit(f'[roman_trend] no *_forced table in {d}; run '
+                                 f'roman-catalog-force first')
+        else:
+            hits = sorted(glob.glob(os.path.join(d, '*_detections.*')))
+            if not hits:
+                raise SystemExit(f'[roman_trend] no *_detections table in {d}; run '
+                                 f'roman-catalog first (without --no-detections)')
         det = hits[0]
         if len(hits) > 1:
             _log(f'several detection tables in {d}; using {os.path.basename(det)}')
-    m = re.match(r'^(?P<prefix>.+)_detections\.(?P<ext>csv|parquet|fits)$',
-                 os.path.basename(det))
+    prefix, is_forced, cat_dir, ext = table_layout(det)
     exp = None
-    if m:
-        exp = os.path.join(os.path.dirname(det), f'{m["prefix"]}_exposures.{m["ext"]}')
+    if prefix:
+        exp = os.path.join(cat_dir, f'{prefix}_exposures.{ext}')
         exp = exp if os.path.exists(exp) else None
-    cat_dir = os.path.dirname(os.path.abspath(det))
     prog = os.path.dirname(cat_dir)
-    out = (os.path.join(prog, 'analysis', 'trend')
-           if os.path.isdir(os.path.join(prog, 'exposures')) else cat_dir)
+    out = (os.path.join(prog, 'analysis', 'trend_forced' if is_forced else 'trend')
+           if os.path.isdir(os.path.join(prog, 'exposures')) else os.path.dirname(det))
     return det, exp, out
 
 
@@ -192,10 +231,18 @@ def load_detections(path, *, filters=None, kinds=('point',), scas=None, exposure
     mag, mag_err, and x_det / y_det (pixels on the 4096 detector grid).
     `kinds` keeps only those detection kinds (point, bright_star, extended);
     bright stars are saturated, so the default is point sources only.
+
+    A roman-catalog-force table (one row per source and covering exposure,
+    detected or not) works too: its kind is the catalog class (star = point,
+    galaxy = extended, else ambiguous), bright_star where the blind detection
+    was one.
     """
     want = ['roman_source_id', 'exp_label', 'filter', 'sca', 'kind', 'x', 'y',
-            'flux', 'flux_err', 'in_mean']
+            'flux', 'flux_err', 'in_mean', 'catalog_id', 'flux_method',
+            'det_kind', 'psf_chi2r', 'psf_ok']
     df = _read_table(path, want)
+    if 'kind' not in df:
+        df['kind'] = forced_kinds(df, catalog_path(path), quiet=quiet)
     df['filter'] = df['filter'].astype(str).str.lower()
     n0 = len(df)
     keep = np.isfinite(df['flux']) & np.isfinite(df['flux_err']) & (df['flux'] > 0) \
@@ -236,7 +283,135 @@ def load_detections(path, *, filters=None, kinds=('point',), scas=None, exposure
     return df
 
 
-_SUMMARY_COLS = ('zp_ab', 'fwhm_psf', 'epsf_fwhm', 'epsf_ee50', 'epsf_ee80', 'psf_flux_scale',
+def forced_kinds(df, catalog, quiet=False):
+    """Detection kind per row of a roman-catalog-force table (see load_detections)."""
+    det_kind = df['det_kind'] if 'det_kind' in df else None
+    if catalog is None:
+        if not quiet:
+            _log('no roman-catalog catalog next to the forced table: kind from the blind '
+                 'detection only (undetected rows count as point)')
+        kind = det_kind.fillna('point') if det_kind is not None else 'point'
+        return kind
+    cls = _read_table(catalog, ['roman_source_id', 'class']).set_index('roman_source_id')['class']
+    kind = df['roman_source_id'].map(cls).map({'star': 'point', 'galaxy': 'extended'}) \
+        .fillna('ambiguous')
+    if det_kind is not None:
+        kind = kind.where(det_kind != 'bright_star', 'bright_star')
+    return kind
+
+
+# ---------------------------------------------------------------------------
+# ePSF fit quality
+# ---------------------------------------------------------------------------
+
+_PSF_TABLES = (('point_sources', 'point'), ('bright_stars', 'bright_star'))
+_PSF_BAD_FLAGS = ('failed', 'extrapolated')
+_STAR_KINDS = ('point', 'bright_star')
+
+
+def _read_psf_fit(prog, lab, kinds):
+    import pandas as pd
+    out = []
+    for suffix, kind in _PSF_TABLES:
+        p = os.path.join(prog, 'exposures', lab, f'{lab}_{suffix}.csv')
+        if kind in kinds and os.path.exists(p):
+            t = pd.read_csv(p, usecols=lambda c: c in ('source_id', 'sca', 'x', 'y', 'psf_chi2r',
+                                                       'psf_fit_flag'))
+            out.append(t.assign(exp_label=lab, kind=kind))
+    return out
+
+
+def attach_psf_fit(df, det_path, *, workers=8, quiet=False):
+    """Adds psf_chi2r (reduced chi2 of the star's ePSF fit) and psf_bad (no
+    usable ePSF fit: failed or extrapolated, flux not from the ePSF, or no
+    unmasked pixel) to the star rows of df.
+
+    A forced table carries both. For a roman-catalog detections table they
+    come from roman-phot's {exp_label}_point_sources / _bright_stars.csv in
+    PROGRAM/exposures/, matched on SCA, source_id and x/y (source_id alone
+    repeats between detection passes). Rows without a match get NaN / False.
+    """
+    import pandas as pd
+    from concurrent.futures import ThreadPoolExecutor
+    star = df['kind'].isin(_STAR_KINDS).to_numpy()
+    not_psf = star & (df['flux_method'] != 'psf').to_numpy() if 'flux_method' in df \
+        else np.zeros(len(df), bool)
+    if 'psf_chi2r' in df:                                  # forced table
+        bad = not_psf | (star & ~df['psf_ok'].astype(str).str.lower().isin(['true', '1']))
+        return df.assign(psf_bad=np.asarray(bad, bool))
+    df = df.assign(psf_chi2r=np.nan, psf_bad=np.asarray(not_psf, bool))
+    if 'catalog_id' not in df:
+        if not quiet:
+            _log('detections table has no catalog_id: no ePSF fit quality')
+        return df
+    prog = os.path.dirname(table_layout(det_path)[2])
+    kinds = set(df.loc[star, 'kind'])
+    labels = df.loc[star, 'exp_label'].unique()
+    with ThreadPoolExecutor(workers) as pool:        # network mounts: latency-bound
+        parts = [t for ts in pool.map(lambda lab: _read_psf_fit(prog, lab, kinds), labels)
+                 for t in ts]
+    if not parts:
+        if not quiet:
+            _log(f'no roman-phot source tables under {prog}/exposures: no ePSF fit quality')
+        return df
+    fit = pd.concat(parts, ignore_index=True)
+    keys = ['exp_label', 'kind', 'sca', 'catalog_id', '_xr', '_yr']
+    fit = fit.rename(columns={'source_id': 'catalog_id'}).assign(
+        _xr=np.round(fit['x'] * 10).astype(np.int64), _yr=np.round(fit['y'] * 10).astype(np.int64))
+    fit = fit.drop_duplicates(keys)[keys + ['psf_chi2r', 'psf_fit_flag']]
+    k = df[['exp_label', 'kind', 'sca', 'catalog_id']].assign(
+        _xr=np.round(df['x'] * 10).astype(np.int64), _yr=np.round(df['y'] * 10).astype(np.int64))
+    m = k.merge(fit, on=keys, how='left')
+    df['psf_chi2r'] = m['psf_chi2r'].to_numpy()
+    df['psf_bad'] |= m['psf_fit_flag'].isin(_PSF_BAD_FLAGS).to_numpy()
+    if not quiet:
+        n = int(star.sum())
+        _log(f'ePSF fit quality matched for {int(np.isfinite(df["psf_chi2r"]).sum())} of {n} '
+             f'star detections ({len(labels)} exposures)')
+    return df
+
+
+def psf_quality_cut(df, *, clip=3.0, max_chi2r=None, bin_mag=0.5, min_n=20, quiet=False):
+    """Leave out star detections with a poor ePSF fit.
+
+    Dropped: psf_bad rows (attach_psf_fit), chi2r <= 0 (no unmasked pixel),
+    chi2r above max_chi2r, and (clip > 0) chi2r more than `clip` robust sigma
+    above the chi2r locus of its filter, SCA and bin_mag magnitude bin, in
+    log10 chi2r. chi2r grows with flux (ePSF model mismatch; on 1043 F158 the
+    median is ~1.2 at mag 22 and ~7-15 at mag 17-18), so a single threshold
+    would drop the bright stars. The locus pools every exposure, so an exposure
+    with a broader PSF loses more stars. Bins with < min_n fits are not
+    clipped. Rows without a fit (not stars, no match) are kept.
+
+    Returns (kept rows, per filter / exposure / SCA table of n and n_cut).
+    """
+    import pandas as pd
+    chi = df['psf_chi2r'].to_numpy(float)
+    has = np.isfinite(chi)
+    bad = df['psf_bad'].to_numpy(bool) | (has & ~(chi > 0))
+    if max_chi2r is not None:
+        bad |= has & (chi > max_chi2r)
+    if clip and clip > 0:
+        lc = np.where(has & ~bad, np.log10(np.where(chi > 0, chi, 1.0)), np.nan)
+        g = pd.DataFrame({'filter': df['filter'].to_numpy(), 'sca': df['sca'].to_numpy(),
+                          'b': np.floor(df['mag'].to_numpy() / bin_mag), 'lc': lc})
+        grp = g.groupby(['filter', 'sca', 'b'])['lc']
+        stats = grp.agg(med='median', sig=robust_sigma, n='count')
+        s = g.join(stats, on=['filter', 'sca', 'b'])
+        bad |= ((s['n'] >= min_n) & (s['lc'] > s['med'] + clip * s['sig'])).to_numpy()
+    tab = df[['filter', 'exp_label', 'sca']].assign(n_cut=bad, n_fit=has) \
+        .groupby(['filter', 'exp_label', 'sca'], sort=False) \
+        .agg(n=('n_cut', 'size'), n_fit=('n_fit', 'sum'), n_cut=('n_cut', 'sum')).reset_index()
+    if not quiet:
+        f = tab.groupby('filter')[['n', 'n_cut']].sum()
+        _log(f'ePSF quality cut (clip {clip} sigma above the chi2r locus'
+             f'{f", chi2r <= {max_chi2r}" if max_chi2r is not None else ""}, flagged fits): '
+             + ', '.join(f'{k.upper()} {100 * r.n_cut / max(r.n, 1):.1f} %'
+                         for k, r in f.iterrows()) + ' of detections dropped')
+    return df[~bad].reset_index(drop=True), tab
+
+
+_SUMMARY_COLS =('zp_ab', 'fwhm_psf', 'epsf_fwhm', 'epsf_ee50', 'epsf_ee80', 'psf_flux_scale',
                  'bkg_level_mjysr', 'n_point')
 
 
@@ -247,7 +422,7 @@ def exposure_summaries(det_path, labels, quiet=False):
     Warns when zp_ab differs between exposures of one filter and SCA: the
     trend would then show the zeropoint change."""
     import pandas as pd
-    prog = os.path.dirname(os.path.dirname(os.path.abspath(det_path)))
+    prog = os.path.dirname(table_layout(det_path)[2])
     rows = []
     for lab in labels:
         p = os.path.join(prog, 'exposures', lab, f'{lab}_summary.csv')
@@ -692,13 +867,16 @@ def color_name(color):
 
 
 def catalog_path(det_path):
-    """roman-catalog's {prefix}_catalog table next to a detections table, or None."""
-    m = re.match(r'^(?P<prefix>.+)_detections\.(?P<ext>csv|parquet|fits)$',
-                 os.path.basename(det_path))
-    if not m:
+    """roman-catalog's {prefix}_catalog table next to a detections (or forced)
+    table, or None."""
+    prefix, _, cat_dir, ext = table_layout(det_path)
+    if not prefix:
         return None
-    p = os.path.join(os.path.dirname(det_path), f'{m["prefix"]}_catalog.{m["ext"]}')
-    return p if os.path.exists(p) else None
+    for e in dict.fromkeys((ext, 'csv')):
+        p = os.path.join(cat_dir, f'{prefix}_catalog.{e}')
+        if os.path.exists(p):
+            return p
+    return None
 
 
 def star_colors(df, color, *, catalog=None, max_err=0.05):
@@ -1523,7 +1701,23 @@ def build_parser():
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     ap.add_argument('path', metavar='PATH',
                     help='roman-catalog output: the program folder, its catalog/ folder, or '
-                         'a *_detections.csv/.parquet/.fits file')
+                         'a *_detections.csv/.parquet/.fits file (or with --forced, '
+                         'roman-catalog-force\'s *_forced.csv)')
+    ap.add_argument('--forced', action='store_true',
+                    help='Use roman-catalog-force\'s per-detection table '
+                         '(catalog/forced/{prefix}_forced.csv: every catalog source measured at '
+                         'its catalog position in every covering exposure) instead of the '
+                         'blind detections; output to PROGRAM/analysis/trend_forced')
+    ap.add_argument('--psf-chi2r-clip', type=float, default=3.0, metavar='K',
+                    help='Drop star detections whose ePSF fit chi2r is more than K robust sigma '
+                         'above the chi2r locus of their filter, SCA and 0.5-mag bin (log10 '
+                         'chi2r); 0 = off')
+    ap.add_argument('--max-psf-chi2r', type=float, default=None, metavar='X',
+                    help='Also drop star detections with ePSF fit chi2r above X (chi2r grows '
+                         'with flux, so this mostly removes bright stars)')
+    ap.add_argument('--no-psf-cut', action='store_true',
+                    help='No ePSF quality cut at all (also keeps failed/extrapolated fits and '
+                         'aperture-fallback fluxes)')
     ap.add_argument('--filter', default=None, help='Filters, e.g. F158,F213 (default: all)')
     ap.add_argument('--scas', default=None, help='SCAs to use, e.g. 1,10 (default: all)')
     ap.add_argument('--kinds', default='point',
@@ -1575,6 +1769,15 @@ def color_spec_on(spec):
     return (spec or 'none').strip().lower() not in ('none', 'off', '')
 
 
+def apply_psf_cut(df, det_path, args, quiet=False):
+    """main()'s ePSF quality cut: (df, per exposure/SCA cut table or None)."""
+    if args.no_psf_cut:
+        return df, None
+    df = attach_psf_fit(df, det_path, quiet=quiet)
+    return psf_quality_cut(df, clip=args.psf_chi2r_clip, max_chi2r=args.max_psf_chi2r,
+                           quiet=quiet)
+
+
 def trend_by_color(df, ch, tr, args, *, det_path, out, title, kinds, scas, dropped, zp_err):
     """The colour part of main(): star colours, groups, population plots,
     trend per colour group, change vs colour and the colour term."""
@@ -1588,6 +1791,7 @@ def trend_by_color(df, ch, tr, args, *, det_path, out, title, kinds, scas, dropp
     if any(f not in set(df['filter']) for f in need):
         dfc = load_detections(det_path, filters=need, kinds=kinds, scas=scas,
                               epoch_by=args.epoch_by, quiet=True)
+        dfc = apply_psf_cut(dfc, det_path, args, quiet=True)[0]
         dfc = drop_exposures(dfc, labels=dropped, quiet=True)
     name = color_name(color)
     if color != 'gaia':
@@ -1656,13 +1860,13 @@ def main(argv=None):
     import matplotlib
     matplotlib.use('Agg')
     args = build_parser().parse_args(argv)
-    det_path, exp_path, out_dir = find_inputs(args.path)
+    det_path, exp_path, out_dir = find_inputs(args.path, forced=args.forced)
     out_dir = args.out_dir or out_dir
-    m = re.match(r'^(.+)_detections\.', os.path.basename(det_path))
-    name = args.name or (m[1] if m else 'trend')
+    prefix, forced, _, _ = table_layout(det_path)
+    name = args.name or prefix or 'trend'
     if args.region is not None:
         name += '_region_{}_{}-{}_{}-{}'.format(*args.region)
-    title = args.title or name
+    title = args.title or (f'{name} (forced)' if forced else name)
     if args.cell and (args.cell < 16 or _SCA_FULL % args.cell):
         raise SystemExit('[roman_trend] --cell must divide 4096 (e.g. 128, 256, 512, 1024)')
 
@@ -1671,11 +1875,15 @@ def main(argv=None):
     scas = [int(s) for s in args.scas.split(',')] if args.scas else None
     df = load_detections(det_path, exposures=exp_path, filters=filters, kinds=kinds, scas=scas,
                          epoch_by=args.epoch_by)
+    df, psf_cut = apply_psf_cut(df, det_path, args)
     if df.empty:
         _log('no detections left after the selection')
         return 1
     os.makedirs(out_dir, exist_ok=True)
     out = lambda s: os.path.join(out_dir, f'{name}_{s}')     # noqa: E731
+    if psf_cut is not None:
+        psf_cut.to_csv(out('psf_cut.csv'), index=False)
+        _log(f'wrote {out("psf_cut.csv")}')
 
     ep = epochs_table(df)
     _log('epochs:\n' + ep.to_string(index=False))
@@ -1719,6 +1927,9 @@ def main(argv=None):
         if len(summ):
             med = summ.drop(columns='sca').groupby('exp_label').median()
             exps = exps.join(med, on='exp_label')
+        if psf_cut is not None:
+            c = psf_cut.groupby('exp_label')[['n', 'n_cut']].sum()
+            exps['psf_cut_frac'] = exps['exp_label'].map(c['n_cut'] / c['n'].clip(lower=1))
         tables = {'filters': rep['filters'], 'mag': rep['mag'], 'visits': rep['visits'],
                   'exposures': exps}
         for k, t in tables.items():

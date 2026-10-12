@@ -18,7 +18,7 @@ and [`slurm/README.md`](../../slurm/README.md).
 
 ## Choosing the input
 
-There are four ways to say what to measure. Give one of them.
+There are five ways to say what to measure. Give one of them.
 
 | Input | What it means |
 | --- | --- |
@@ -26,6 +26,7 @@ There are four ways to say what to measure. Give one of them.
 | `--l2-dir PATH` | Local L2 `*_cal.asdf` files instead of MAST: a folder (searched recursively), a `cal_files.txt` list, or one file; repeatable. The search flags above still pick among them, and no MAST login is needed. Made for `roman-l1-batch` output (`<root>/<program>/l2`). |
 | `--uri-file PATH` | A text file with one S3 or local path per line (`#` comments OK). The files must keep the MAST names (`r<visit_id>_<NNNN>_wfiNN_<filter>_cal.asdf`). All lines are treated as one exposure, and there is no pointing metadata. For local files prefer `--l2-dir`. |
 | `--stack-dir PATH` | A folder of `sca_NN.fits` written by `roman-fits --stack` ([stacks-and-mosaics.md](stacks-and-mosaics.md)). Measured as if it were one exposure. Reprojected stacks carry ERR and DQ, which are used; same-SCA stacks have neither, so the error is made up from the image and no pixel is flagged. |
+| `--mosaic-dir PATH` | A `roman-mosaic` folder (or its `tiles/`). Each full-res tile is measured like an SCA (see [Mosaic tiles](#mosaic-tiles)). |
 
 ```bash
 roman-phot --visit-id '01062010010010*' --list                 # what would run
@@ -35,6 +36,7 @@ roman-phot --program 1062 --observation 5 --filter F158        # all 8 F158 expo
 roman-phot --l2-dir $ROMAN_PHOT_OUTPUT_ROOT/01024/l2 --filter F158 --exposure 1   # local L2, no MAST
 roman-phot --uri-file my_files.txt                             # S3 or local paths, one per line
 roman-phot --stack-dir stacks/0106201001001005001_f158         # a roman-fits --stack folder
+roman-phot --mosaic-dir 01084/mosaics/filter_F158_n91           # a roman-mosaic folder
 roman-phot --remake-mosaics <exp_folder>/<exp_label>_mosaic_data.npz   # redraw background mosaics only
 ```
 
@@ -62,6 +64,42 @@ own folder:
 
 With `--stack-dir`, `exp_label` is the stack folder name plus the filter,
 and `<PPPPP>` comes from the visit ID in the stack header.
+
+With `--mosaic-dir`, the folder is `<PPPPP>/mosaic_phot/<MOSLABEL>/`
+(e.g. `01084/mosaic_phot/filter_F158_n91/`), kept out of `exposures/` so
+`roman-catalog` and the other program tools don't read the mosaic as one
+more exposure.
+
+### Mosaic tiles
+
+`--mosaic-dir` reads the full-res tiles (`*_xNNyNN.fits`: SCI in MJy/sr,
+ERR, NEXP) of a `roman-mosaic` folder. One worker per tile:
+
+- Each tile is padded with `--mosaic-pad` px (default 128) from its
+  neighbours, so a source on a tile edge is detected and measured whole. A
+  source belongs to the tile its centre is in, so there are no duplicates
+  across tiles.
+- Pixels with NEXP = 0 (gaps, outside the mosaic) are masked. There is no
+  other DQ: anything that got into the mosaic (hot pixels, persistence) is
+  measured.
+- The zeropoint comes from the pixel area in the WCS:
+  `zp = −2.5 log10(1e6 Ω) + 8.90` for MJy/sr pixels. CRDS is not used.
+- The aperture correction is one value per tile: STPSF's value at the centre
+  of `WFI10`, which stands in for the missing detector. The ePSF is built
+  from each tile's own stars, as for an SCA.
+- Tiles are numbered 1…N in name order. That number goes in the `sca`
+  column and the `sca{NN}` file names. Extra columns: `tile` (`x01y03`),
+  `x_mosaic`/`y_mosaic` (0-based mosaic grid pixel) and `nexp` (exposures
+  at the source).
+- No image or background mosaics, zodi or rbt, since these assume the 18 SCAs
+  of one exposure. `--crowdphot` and `--epsf-lib-add` are refused.
+  `--mosaic-tiles x01y03,x01y04` (or tile numbers) runs a subset.
+
+On 1084 F158 (`filter_F158_n91`, 91 exposures), two tiles took 200 s with
+2 workers and ≤ 2.8 GB per worker. They gave 8100 and 9100 point
+sources, with no pair closer than 0.2″ across the shared edge.
+Roman − Gaia RP at G − RP = 0.8 was +0.08 mag (single exposures of the same
+area: +0.13).
 
 Every file in the folder starts with `{exp_label}_`:
 
