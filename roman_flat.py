@@ -299,16 +299,16 @@ def gain_map(sca, start):
     import asdf
     from roman_crowdphot import crds_references
     det = f'WFI{sca:02d}'
-    with _GAIN_LOCK:
+    with _GAIN_LOCK:    # one download / read per reference, shared by threads
         path = crds_references(det, 'DARK', start or '2026-10-01T00:00:00',
                                reftypes=('gain',))['gain']
-    name = os.path.basename(path)
-    if name not in _GAIN_CACHE:
-        with asdf.open(path, lazy_load=True, memmap=False) as af:
-            g = np.array(af.tree['roman']['data'], dtype=np.float32)
-        b = REF_BORDER
-        _GAIN_CACHE[name] = g[b:-b, b:-b] if g.shape[0] == 4096 else g
-    return _GAIN_CACHE[name], name
+        name = os.path.basename(path)
+        if name not in _GAIN_CACHE:
+            with asdf.open(path, lazy_load=True, memmap=False) as af:
+                g = np.array(af.tree['roman']['data'], dtype=np.float32)
+            b = REF_BORDER
+            _GAIN_CACHE[name] = g[b:-b, b:-b] if g.shape[0] == 4096 else g
+        return _GAIN_CACHE[name], name
 
 
 def _robust(v):
@@ -344,15 +344,17 @@ def sca_stats(data, dq, gain, bad_bits=None):
         out.update(p01_e_s=float(p[0]), p05_e_s=float(p[1]),
                    p95_e_s=float(p[2]), p99_e_s=float(p[3]))
     out['gain_median'] = float(np.median(gain[good])) if good.any() else float('nan')
-    # Pixel-to-pixel spread relative to the level: flat non-uniformity.
+    # Pixel-to-pixel spread relative to the level: flat non-uniformity
+    # (left empty where the noise is bigger than the level, e.g. darks).
     med = out['median_e_s']
-    out['rms_pct'] = 100 * out['std_e_s'] / med if med and med > 0 else float('nan')
+    out['rms_pct'] = (100 * out['std_e_s'] / med if np.isfinite(med) and med > out['std_e_s']
+                      else float('nan'))
     return out
 
 
 def measure_sca(files, bad_bits):
-    """Rows for one SCA's files (a download thread: one gain map, one SCA
-    image at a time)."""
+    """Rows for some of one SCA's files (a download thread: one SCA image
+    at a time)."""
     rows = []
     for fi in files:
         t0 = time.time()
@@ -382,26 +384,35 @@ def measure_sca(files, bad_bits):
     return rows
 
 
-def measure(files, workers=4):
-    """sca_stats for every file, one thread per SCA at a time."""
+def measure(files, workers=4, chunk=16):
+    """sca_stats for every file. Work goes out SCA by SCA in chunks of
+    `chunk` files, so the threads mostly share one SCA's gain map and the
+    last SCAs still use every thread; a gain map is dropped when its SCA
+    is done."""
     bad_bits = _bad_bits()
     by_sca = {}
     for fi in files:
         by_sca.setdefault(fi.sca, []).append(fi)
+    left = {sca: -(-len(fl) // chunk) for sca, fl in by_sca.items()}
     rows, done = [], 0
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        futs = {pool.submit(measure_sca, fl, bad_bits): sca
-                for sca, fl in sorted(by_sca.items())}
+        futs = {pool.submit(measure_sca, fl[i:i + chunk], bad_bits): sca
+                for sca, fl in sorted(by_sca.items())
+                for i in range(0, len(fl), chunk)}
         for fut in as_completed(futs):
             sca = futs[fut]
             got = fut.result()
             rows += got
             done += len(got)
-            ok = [r for r in got if r['state'] == 'ok']
-            _log(f'WFI{sca:02d}: {len(ok)}/{len(got)} file(s) measured '
+            left[sca] -= 1
+            if left[sca]:
+                continue
+            mine = [r for r in rows if r['sca'] == sca]
+            ok = sum(r['state'] == 'ok' for r in mine)
+            _log(f'WFI{sca:02d}: {ok}/{len(mine)} file(s) measured '
                  f'({done}/{len(files)} total)')
             with _GAIN_LOCK:    # this SCA is done; drop its gain map
-                for r in got:
+                for r in mine:
                     _GAIN_CACHE.pop(r.get('gain_ref'), None)
     rows.sort(key=lambda r: (str(r.get('start', '')), r['exp_label'], r['sca']))
     return rows
@@ -637,7 +648,7 @@ def main(argv=None):
                     help='Where --calibrate-darks downloads the ramps (default $TMPDIR).')
     ap.add_argument('--out-dir', default='flat_stats', help='Output folder.')
     ap.add_argument('--workers', type=int, default=4,
-                    help='Download threads, one SCA each (~0.5 GB per thread).')
+                    help='Download threads (default 4; ~0.3 GB each).')
     ap.add_argument('--no-plot', action='store_true')
     ap.add_argument('--list', action='store_true',
                     help='Only list the files that would be measured.')

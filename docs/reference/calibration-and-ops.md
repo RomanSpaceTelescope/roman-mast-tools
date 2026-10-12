@@ -355,7 +355,7 @@ SCA:
 | `median_e_s` | median of DN/s × gain, pixel by pixel, with the CRDS gain map (e/px/s) |
 | `mean_median_e_s` | per exposure: the mean of the SCA medians, e/px/s |
 | `lamp_e_s` | flat median minus the SCA's dark level (mean of the darks' medians) |
-| `rms_pct` | pixel-to-pixel spread (1.4826 × MAD) over the median: flat non-uniformity |
+| `rms_pct` | pixel-to-pixel spread (1.4826 × MAD) over the median: flat non-uniformity (empty for darks) |
 | `n_masked` | pixels left out: not finite, gain not finite or ≤ 0, or a bad DQ bit |
 
 Flats come from MAST L2. Darks (`WFI_IM_DARK`) have no L2 on MAST (only
@@ -389,7 +389,7 @@ roman-flat --program 1051 --observation 2 --scas 1-3 --out-dir flat_test
 | `--no-darks` | flats only, no dark subtraction |
 | `--no-mast` | local files only |
 | `--calibrate-darks` | run `roman-l1-batch plan` + `run` on the program's dark ramps into `--output-root` first (needs romancal); `--l1-skip refpix` etc. passes steps to skip, `--scratch` where the ramps go |
-| `--workers N` | download threads (default 4), one SCA each |
+| `--workers N` | download threads (default 4) |
 | `--list` | print the files and stop |
 | `--no-plot` | no PNG |
 
@@ -429,8 +429,8 @@ roman-flat --program 1051 --observation 2 --scas 1-3 --out-dir flat_test
   after the CRDS dark, so `lamp_*` subtracts a small residual, not the full
   dark current. To measure the dark current itself, calibrate the darks with
   `--l1-skip dark_current` into a separate root.
-- One SCA file takes ~18 s from MAST (data + DQ only). 1051 is 1080 flat
-  files: ~80 min with 4 threads, ~0.5 GB per thread.
+- One SCA file takes ~18 s from MAST (data + DQ only). All of 1051 (1080
+  flat + 54 dark files) took 93 min with 4 threads, 0.7 GB resident.
 - romancal on a 1051 dark (11 resultants) needs more than ~5 GB; it was
   killed for memory on a 7.6 GB machine, also with `refpix` skipped. Run
   `roman-l1-batch` on SLURM (or a bigger machine) for the darks.
