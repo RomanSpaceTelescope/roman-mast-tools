@@ -1,11 +1,12 @@
-# Calibration and operations: `roman-l1-batch`, `roman-lolo`, `roman-cmdlog`, `roman-s3-check`
+# Calibration and operations: `roman-l1-batch`, `roman-lolo`, `roman-flat`, `roman-cmdlog`, `roman-s3-check`
 
-Four tools that sit around the main data tools rather than on top of them:
+Five tools that sit around the main data tools rather than on top of them:
 
 | You want to... | Tool |
 | --- | --- |
 | make L2 files yourself for a program MAST has only as L1 ramps (e.g. 1024) | [`roman-l1-batch`](#roman-l1-batch-l1--l2-with-romancal-on-slurm) |
 | measure count-rate non-linearity from lamp-on / lamp-off pairs (1024 pass 27) | [`roman-lolo`](#roman-lolo-count-rate-non-linearity-from-lamp-on--lamp-off) |
+| measure RCS flat and dark levels per SCA in DN/s and e/s (1051 RCS tuning) | [`roman-flat`](#roman-flat-rcs-flat-and-dark-levels-per-sca) |
 | find out which command made a file, and re-run it | [`roman-cmdlog`](#roman-cmdlog-what-was-run-and-what-it-wrote) |
 | understand what S3 traffic costs on AWS, and why | [`roman-s3-check`](#roman-s3-check-s3-traffic-costs) |
 
@@ -336,6 +337,103 @@ detection. **These numbers test the tool, not the detector.**
   DO_NOT_USE, SATURATED, GW_AFFECTED_DATA, OUTLIER, DEAD, HOT, NONLINEAR,
   NO_FLAT_FIELD, NO_GAIN_VALUE, NO_LIN_CORR, NO_SAT_CHECK and
   REFERENCE_PIXEL.
+
+---
+
+## `roman-flat`: RCS flat and dark levels per SCA
+
+RCS (relative calibration system) flats are exposures with the DARK optical
+element and exposure type `WFI_FLAT`: an LED (band 1–6, bank 1 or 2) lights
+the detectors. Program 1051 (RCS tuning test, 2026-10-06) steps each LED and
+bank through four levels plus one short bright `IM_DIAGNOSTIC` exposure, after
+three darks. `roman-flat` measures how much signal each exposure put on each
+SCA:
+
+| Number | What it means |
+| --- | --- |
+| `median_dn_s` | median count rate of the SCA's good pixels, DN/s (as in L2) |
+| `median_e_s` | median of DN/s × gain, pixel by pixel, with the CRDS gain map (e/px/s) |
+| `mean_median_e_s` | per exposure: the mean of the SCA medians, e/px/s |
+| `lamp_e_s` | flat median minus the SCA's dark level (mean of the darks' medians) |
+| `rms_pct` | pixel-to-pixel spread (1.4826 × MAD) over the median: flat non-uniformity |
+| `n_masked` | pixels left out: not finite, gain not finite or ≤ 0, or a bad DQ bit |
+
+Flats come from MAST L2. Darks (`WFI_IM_DARK`) have no L2 on MAST (only
+L1 ramps), so they are calibrated to L2 with `roman-l1-batch` (romancal,
+the same pipeline as the archive) and read from that folder:
+`$ROMAN_PHOT_OUTPUT_ROOT/<program>/l2` is picked up automatically, and
+`--calibrate-darks` runs `roman-l1-batch` first.
+
+```bash
+# Darks to L2 with romancal (one SCA file at a time, files already done are
+# skipped), then measure flats + darks
+roman-flat --program 1051 --calibrate-darks --output-root /data/roman --out-dir flat_1051
+
+# Darks already calibrated (roman-l1-batch on SLURM): they are found under
+# $ROMAN_PHOT_OUTPUT_ROOT/01051/l2
+roman-flat --program 1051 --out-dir flat_1051
+
+# What would be measured
+roman-flat --program 1051 --list
+
+# A quick look: one LED / bank, three SCAs
+roman-flat --program 1051 --observation 2 --scas 1-3 --out-dir flat_test
+```
+
+### Options
+
+| Option | What it does |
+| --- | --- |
+| `INPUT ...` | local L2: folders (searched for `*_cal.asdf`), files or `.txt` lists. Local files win over MAST rows of the same SCA file |
+| `--program`, `--pass`, `--observation`, `--scas` | what to measure; `--program` reads the flats from MAST |
+| `--no-darks` | flats only, no dark subtraction |
+| `--no-mast` | local files only |
+| `--calibrate-darks` | run `roman-l1-batch plan` + `run` on the program's dark ramps into `--output-root` first (needs romancal); `--l1-skip refpix` etc. passes steps to skip, `--scratch` where the ramps go |
+| `--workers N` | download threads (default 4), one SCA each |
+| `--list` | print the files and stop |
+| `--no-plot` | no PNG |
+
+### Outputs (in `--out-dir`, default `flat_stats`)
+
+- `flat_sca_stats.csv`: one row per exposure and SCA. Medians, robust σ,
+  3σ-clipped means in DN/s and e/s, 1/5/95/99 % points in e/s, the dark
+  level and `lamp_*`, median gain, counts of masked, non-finite, bad-gain
+  pixels and of the DQ flags DO_NOT_USE, SATURATED, JUMP_DET, DEAD, HOT,
+  WARM, NO_GAIN_VALUE, MAST's own `image_median`, the RCS settings from the
+  file (`led`, `bank`, `rcs_counts`, `rcs_electronics`), MA table, number
+  of resultants, gain reference used, and which romancal steps ran
+  (`step_refpix`, `step_dark`, ...).
+- `flat_exposures.csv`: one row per exposure (flats and darks). Mean,
+  standard deviation, lowest and highest of the SCA medians (with the SCA
+  numbers), mean in DN/s, mean `lamp_e_s`, total masked / saturated /
+  jump-flagged pixels, and one `median_e_s_wfiNN` column per SCA.
+- `flat_levels.png`: top, the mean of the SCA medians per exposure in time
+  order (colour = LED, circle/square = bank 1/2, bar = lowest to highest
+  SCA, hollow gray = darks); bottom, each SCA's median over the exposure
+  mean for every flat.
+
+### Things to know
+
+- Masked = DQ bits of the stack's bad class (DO_NOT_USE, DROPOUT,
+  NON_SCIENCE, DEAD, HOT, WARM, NONLINEAR, BAD_REF_PIXEL, NO_FLAT_FIELD,
+  NO_GAIN_VALUE, NO_LIN_CORR, UNRELIABLE_SLOPE, UNRELIABLE_FLAT,
+  REFERENCE_PIXEL), plus non-finite rates and bad gain. SATURATED and
+  JUMP_DET pixels are counted and kept: the ramp fit uses their good
+  resultants, and pixels saturated from the first resultant are DO_NOT_USE.
+- Gain: the best CRDS `gain` reference for each SCA in the operational
+  context (`$CRDS_CONTEXT` overrides), fetched over CRDS's web API into
+  `$CRDS_PATH` (64 MB per SCA, no `crds` package needed). The gain the L2
+  pipeline used is in `l2_gain_ref`.
+- MAST flats are dark-subtracted (romancal `dark` step) and not
+  flat-fielded. Darks calibrated with the same steps measure what is left
+  after the CRDS dark, so `lamp_*` subtracts a small residual, not the full
+  dark current. To measure the dark current itself, calibrate the darks with
+  `--l1-skip dark_current` into a separate root.
+- One SCA file takes ~18 s from MAST (data + DQ only). 1051 is 1080 flat
+  files: ~80 min with 4 threads, ~0.5 GB per thread.
+- romancal on a 1051 dark (11 resultants) needs more than ~5 GB; it was
+  killed for memory on a 7.6 GB machine, also with `refpix` skipped. Run
+  `roman-l1-batch` on SLURM (or a bigger machine) for the darks.
 
 ---
 

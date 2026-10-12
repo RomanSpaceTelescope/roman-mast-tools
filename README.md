@@ -2118,6 +2118,7 @@ which command made a folder. Setup, sizing and retries:
 | `roman-zoo-align` | The same objects in the same grid in every exposure, plus difference zoos | [program-tools](docs/reference/program-tools.md) |
 | `roman-l1-batch` | romancal L1 → L2 for programs with no archive L2, as a SLURM array | [calibration-and-ops](docs/reference/calibration-and-ops.md) |
 | `roman-lolo` | Count-rate non-linearity from lamp-on / lamp-off L2 | [calibration-and-ops](docs/reference/calibration-and-ops.md) |
+| `roman-flat` | RCS flat and dark levels per SCA in DN/s and e/s (CRDS gain), masked pixels, one CSV row per exposure | [calibration-and-ops](docs/reference/calibration-and-ops.md) |
 | `roman-cmdlog` | What was run, where, and what it wrote | [calibration-and-ops](docs/reference/calibration-and-ops.md) |
 | `roman-s3-check` | Where this machine's S3 traffic goes and what it costs | [calibration-and-ops](docs/reference/calibration-and-ops.md) |
 | `roman-telem` | Engineering DB telemetry: query, save, plot, CAR bands, RCS ice monitor | [telemetry](docs/reference/telemetry.md) |
