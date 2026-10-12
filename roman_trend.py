@@ -23,9 +23,21 @@ Positive change = brighter than the reference. Ice on the detector would
 show up as a growing loss in the filters where ice absorbs.
 
 An exposure whose zeropoint is far off the rest of its visit (on 1043 the
-first exposure of some visits is 0.1-0.2 mag faint with a broader PSF) moves
-its epoch's mean. --max-zp-offset or --drop-exposures leave such exposures
-out of the trend; the repeatability tables always use every exposure.
+first exposure of the F062 visit, the first after the slew, is 50-90 mmag
+faint with a broader PSF) moves its epoch's mean. --drop-exposures (e.g.
+F062:1 = exposure 1 of every F062 visit) and --max-zp-offset leave such
+exposures out of the repeatability statistics and the trend; the exposure
+zeropoint table and plot keep them, marked as dropped.
+
+3. Stellar colour (--color, default the bluest minus the reddest filter).
+   A filter's median change mixes stars of every colour; a loss that depends
+   on wavelength inside the band changes red and blue stars differently.
+   Each star gets a colour from its mean magnitudes (or Gaia G - RP), the
+   trend stars are split into colour groups of equal size, and the tool
+   plots the population (colour histogram, colour-magnitude, colour-colour,
+   vs Gaia, magnitudes and SCAs per group), the trend per colour group, each
+   star's change vs its colour, and the colour term (slope of change vs
+   colour, with and without a magnitude term) vs time.
 
 Outputs (PROGRAM/analysis/trend/, prefix = 5-digit program or --name):
 
@@ -45,6 +57,14 @@ Outputs (PROGRAM/analysis/trend/, prefix = 5-digit program or --name):
                                    per SCA plus the whole field
     {prefix}_trend_cells_{filter}.png  focal-plane map of the change per cell
                                    at the last epoch (needs --cell)
+    {prefix}_color_groups.csv      per colour group: colour range, stars, magnitudes
+    {prefix}_star_colors.csv       per trend star: colour, group, mean magnitudes
+    {prefix}_population.png        the trend stars by colour group
+    {prefix}_trend_color.csv, .png change per filter, epoch and colour group
+                                   (sca 0 = whole field, + per SCA)
+    {prefix}_trend_vs_color.png    each star's change vs its colour (binned)
+    {prefix}_trend_color_mag.csv, .png  change per colour group and magnitude bin
+    {prefix}_color_slope.csv, .png colour term per filter, epoch (and SCA)
 
 Usage
 -----
@@ -54,6 +74,9 @@ Usage
     roman-trend /data/phot/01043 --region 10:1024:2048:1024:2048   # SCA 10 box
     roman-trend /data/phot/01043 --ref-epoch "EP3 P2" --epoch-by pass
     roman-trend /data/phot/01043 --max-zp-offset 20      # trend without outlier exposures
+    roman-trend /data/phot/01043 --drop-exposures F062:1  # without exposure 1 of every F062 visit
+    roman-trend /data/phot/01043 --color F087-F158 --color-groups 4
+    roman-trend /data/phot/01043 --color gaia             # groups by Gaia G - RP
 
 The notebook notebooks/photometry_trending.ipynb drives the same functions
 interactively (pick filter, SCA, cell size and box).
@@ -400,17 +423,61 @@ def outlier_exposures(exposures, max_offset_mmag):
     return bad
 
 
-def drop_exposures(df, *, numbers=None, labels=None, quiet=False):
-    """df without the exposures numbered `numbers` (within each visit, e.g. [1])
-    or listed in `labels` (exp_label)."""
+_VISIT_RE = re.compile(r'^\d{19}$')
+
+
+def drop_spec_mask(df, spec):
+    """Rows of df matched by one drop spec:
+
+      N                exposure N of every visit (e.g. 1)
+      FILTER:N         exposure N of that filter's visits (e.g. F062:1)
+      FILTER:N:EPOCH   only in that epoch (e.g. 'F062:1:EP3 P2')
+      VISIT_ID         every exposure of that visit (19 digits)
+      EXP_LABEL        that exposure (e.g. 0104303001001001001_0001_f062)
+    """
+    s = str(spec).strip()
+    if _LABEL_RE.match(s.lower()):
+        return (df['exp_label'] == s.lower()).to_numpy()
+    if _VISIT_RE.match(s):
+        return (df['visit_id'] == s).to_numpy()
+    parts = [p.strip() for p in s.split(':', 2)]
+    try:
+        if len(parts) == 1:
+            return (df['exposure'] == int(parts[0])).to_numpy()
+        m = (df['filter'] == parts[0].lower()) & (df['exposure'] == int(parts[1]))
+    except ValueError:
+        raise SystemExit(f'[roman_trend] bad exposure spec {spec!r}: use N, FILTER:N, '
+                         f'FILTER:N:EPOCH, a visit_id or an exp_label') from None
+    if len(parts) == 3:
+        m &= df['epoch'] == parts[2]
+    return m.to_numpy()
+
+
+def read_drop_list(path):
+    """Drop specs from a text file: one per line (or comma-separated), # comments."""
+    specs = []
+    with open(path) as fh:
+        for line in fh:
+            line = line.split('#', 1)[0].strip()
+            specs += [s.strip() for s in line.split(',') if s.strip()]
+    return specs
+
+
+def drop_exposures(df, *, specs=None, labels=None, numbers=None, quiet=False):
+    """df without the exposures matched by `specs` (see drop_spec_mask: 1,
+    'F062:1', an exp_label, ...) or listed in `labels` (exp_label).
+    `numbers` is the older name of `specs`."""
     keep = np.ones(len(df), bool)
-    if numbers:
-        keep &= ~df['exposure'].isin([int(n) for n in numbers])
+    for s in list(specs or []) + list(numbers or []):
+        m = drop_spec_mask(df, s)
+        if not m.any() and not quiet:
+            _log(f'exposure spec {s!r} matches no detection')
+        keep &= ~m
     if labels:
-        keep &= ~df['exp_label'].isin(list(labels))
+        keep &= ~df['exp_label'].isin(list(labels)).to_numpy()
     if not quiet and not keep.all():
         gone = sorted(df.loc[~keep, 'exp_label'].unique())
-        _log(f'dropped {len(gone)} exposure(s) from the trend: {", ".join(gone)}')
+        _log(f'dropped {len(gone)} exposure(s): {", ".join(gone)}')
     return df[keep].reset_index(drop=True)
 
 
@@ -507,17 +574,19 @@ def epoch_zp_errors(exposures):
                  else np.nan).rename('zp_err_mmag').reset_index()
 
 
-def trend(ch, *, cell=None, region=None, min_n=10, zp_errors=None):
+def trend(ch, *, cell=None, region=None, min_n=10, zp_errors=None, by=None):
     """Median change per filter and epoch for the whole field (sca 0), per SCA
     (cell -1) and, with `cell`, per superpixel cell (cell_x, cell_y); with
     `region` = (sca, x0, x1, y0, y1), only for that box (sca = its SCA).
+    `by` = extra columns of `ch` to split every group by (e.g. ['color_group']).
     Groups with fewer than min_n stars are left out.
 
     dmag_err_mmag / pct_err combine star_err_mmag (scatter of the stars) with
     zp_err_mmag, the zeropoint error of the epoch and of the reference from
     epoch_zp_errors() (0 where unknown)."""
     import pandas as pd
-    base = ['filter', 'epoch_key', 'epoch', 'ref_epoch']
+    by = list(by or [])
+    base = ['filter', 'epoch_key', 'epoch', 'ref_epoch'] + by
     parts = []
     if region is not None:
         r = _summarize(ch[in_region(ch, region)], base, min_n)
@@ -552,11 +621,11 @@ def trend(ch, *, cell=None, region=None, min_n=10, zp_errors=None):
     t['dmag_err_mmag'] = np.hypot(t['star_err_mmag'], zp)
     t['pct_err'] = 100.0 * 0.4 * np.log(10) * t['dmag_err_mmag'] / 1000.0
     order = {f: i for i, f in enumerate(filter_order(t['filter'].unique()))}
-    t = t.sort_values(['filter', 'sca', 'cell_x', 'cell_y', 'epoch_key'],
+    t = t.sort_values(['filter'] + by + ['sca', 'cell_x', 'cell_y', 'epoch_key'],
                       key=lambda c: c.map(order) if c.name == 'filter' else c)
-    cols = ['filter', 'sca', 'cell_x', 'cell_y', 'epoch', 'epoch_key', 'ref_epoch', 'mjd',
-            'n_stars', 'dmag_mmag', 'dmag_err_mmag', 'star_err_mmag', 'zp_err_mmag',
-            'scatter_mmag', 'pct', 'pct_err']
+    cols = ['filter'] + by + ['sca', 'cell_x', 'cell_y', 'epoch', 'epoch_key', 'ref_epoch',
+                              'mjd', 'n_stars', 'dmag_mmag', 'dmag_err_mmag', 'star_err_mmag',
+                              'zp_err_mmag', 'scatter_mmag', 'pct', 'pct_err']
     if region is not None:
         cols.append('region')
     return t[cols].reset_index(drop=True)
@@ -579,6 +648,309 @@ def cell_maps(tr, filt, epoch, cell, value='pct', relative=False):
         a[g['cell_y'].to_numpy(int), g['cell_x'].to_numpy(int)] = g[value].to_numpy(float)
         maps[int(sca)] = a
     return maps
+
+
+# ---------------------------------------------------------------------------
+# Stellar colour
+# ---------------------------------------------------------------------------
+#
+# A filter's median change mixes stars of every colour. If the throughput loss
+# depends on wavelength inside the band (ice absorbs more at some wavelengths
+# than others), red and blue stars fade by different amounts and the median
+# depends on the field's mix of stars. These functions give each star a colour,
+# split the trend stars into colour groups, and fit the change against colour.
+
+def table_filters(det_path):
+    """Filters in a detections table, blue to red."""
+    t = _read_table(det_path, ['filter'])
+    return filter_order(t['filter'].astype(str).str.lower().unique())
+
+
+def parse_color(spec, filters):
+    """--color value -> (blue, red) filter pair, 'gaia', or None (off).
+
+    'auto' = the bluest and the reddest of `filters` (None with fewer than two),
+    'F062-F158' = that pair, 'gaia' = Gaia G - RP from the roman-catalog
+    catalog, 'none' = no colour analysis."""
+    s = (spec or 'none').strip().lower()
+    if s in ('none', 'off', ''):
+        return None
+    if s == 'gaia':
+        return 'gaia'
+    if s == 'auto':
+        fs = filter_order(filters)
+        return (fs[0], fs[-1]) if len(fs) >= 2 else None
+    m = re.match(r'^(f\d{3})\s*-\s*(f\d{3})$', s)
+    if not m or m[1] == m[2]:
+        raise SystemExit(f'[roman_trend] --color must be auto, none, gaia or two filters such '
+                         f'as F062-F158 (got {spec!r})')
+    return m[1], m[2]
+
+
+def color_name(color):
+    return 'G - RP' if color == 'gaia' else f'{color[0].upper()} - {color[1].upper()}'
+
+
+def catalog_path(det_path):
+    """roman-catalog's {prefix}_catalog table next to a detections table, or None."""
+    m = re.match(r'^(?P<prefix>.+)_detections\.(?P<ext>csv|parquet|fits)$',
+                 os.path.basename(det_path))
+    if not m:
+        return None
+    p = os.path.join(os.path.dirname(det_path), f'{m["prefix"]}_catalog.{m["ext"]}')
+    return p if os.path.exists(p) else None
+
+
+def star_colors(df, color, *, catalog=None, max_err=0.05):
+    """One row per star (index roman_source_id) with its colour.
+
+    Columns: mag_{f} / err_{f} for every filter in df (inverse-variance mean
+    flux over all of the star's detections in that filter: every epoch,
+    exposure and SCA), color and color_err (NaN where color_err >= max_err),
+    and from the roman-catalog catalog (when given) class, gaia_g and
+    gaia_g_rp. color = 'gaia' uses gaia_g_rp (Gaia-matched stars only,
+    color_err 0)."""
+    import pandas as pd
+    m = _ivar_mean(df, ['roman_source_id', 'filter']).reset_index()
+    m = m[m['F'] > 0]
+    m['mag'] = AB_UJY_ZP - 2.5 * np.log10(m['F'])
+    m['err'] = SIGMA_TO_MAGERR * m['S'] / m['F']
+    out = pd.DataFrame(index=pd.Index(sorted(m['roman_source_id'].unique()),
+                                      name='roman_source_id'))
+    for f in filter_order(m['filter'].unique()):
+        g = m[m['filter'] == f].set_index('roman_source_id')
+        out[f'mag_{f}'] = g['mag']
+        out[f'err_{f}'] = g['err']
+    if catalog is not None:
+        cat = _read_table(catalog, ['roman_source_id', 'class', 'gaia_g_mag', 'gaia_rp_mag'])
+        cat = cat.set_index('roman_source_id')
+        if 'class' in cat:
+            out['class'] = cat['class'].reindex(out.index)
+        if 'gaia_g_mag' in cat and 'gaia_rp_mag' in cat:
+            g = cat['gaia_g_mag'].reindex(out.index).astype(float)
+            out['gaia_g'] = g
+            out['gaia_g_rp'] = g - cat['gaia_rp_mag'].reindex(out.index).astype(float)
+    if color == 'gaia':
+        if 'gaia_g_rp' not in out:
+            raise SystemExit('[roman_trend] --color gaia needs the roman-catalog catalog with '
+                             'gaia_g_mag and gaia_rp_mag next to the detections table')
+        out['color'] = out['gaia_g_rp']
+        out['color_err'] = np.where(np.isfinite(out['color']), 0.0, np.nan)
+    else:
+        b, r = color
+        for f in (b, r):
+            if f'mag_{f}' not in out:
+                raise SystemExit(f'[roman_trend] no {f.upper()} detections for the colour '
+                                 f'{color_name(color)}')
+        out['color'] = out[f'mag_{b}'] - out[f'mag_{r}']
+        out['color_err'] = np.hypot(out[f'err_{b}'], out[f'err_{r}'])
+    bad = ~(out['color_err'] < max_err)
+    out.loc[bad, 'color'] = np.nan
+    return out
+
+
+def color_edges(colors, n=3, edges=None):
+    """Inner group edges (n - 1 values): `edges` as given (sorted), or quantiles
+    of `colors` so every group holds the same number of stars."""
+    if edges is not None and len(edges):
+        return np.sort(np.asarray(edges, float))
+    c = np.asarray(colors, float)
+    c = c[np.isfinite(c)]
+    if n < 2 or len(c) < n:
+        return np.array([])
+    return np.quantile(c, np.arange(1, n) / n)
+
+
+def assign_color_groups(colors, edges):
+    """Group 1 (bluest) .. len(edges) + 1 (reddest) per star; 0 = no colour."""
+    c = np.asarray(colors, float)
+    g = np.searchsorted(np.asarray(edges, float), c, side='right') + 1
+    return np.where(np.isfinite(c), g, 0)
+
+
+def color_group_labels(edges, name='colour'):
+    """{group: label} such as 'F062 - F213 < 1.20', '1.20 - 1.80', '>= 1.80'."""
+    e = list(edges)
+    if not e:
+        return {1: f'all ({name})'}
+    lab = {1: f'{name} < {e[0]:.2f}', len(e) + 1: f'{name} >= {e[-1]:.2f}'}
+    for i in range(1, len(e)):
+        lab[i + 1] = f'{name} {e[i - 1]:.2f} to {e[i]:.2f}'
+    return lab
+
+
+def add_colors(ch, stars, edges):
+    """ch with color, color_err, color_group (0 = no colour) per star."""
+    c = stars[['color', 'color_err']]
+    out = ch.join(c, on='roman_source_id')
+    out['color_group'] = assign_color_groups(out['color'], edges)
+    return out
+
+
+def color_group_table(stars, chc, edges, name):
+    """Per colour group: colour range and median, number of trend stars, and per
+    trend filter the stars in its reference epoch and their median magnitude
+    there, Gaia G - RP median and star fraction (from the catalog class) where
+    known."""
+    import pandas as pd
+    trend_ids = chc.loc[chc['color_group'] > 0, ['roman_source_id', 'color_group']] \
+        .drop_duplicates('roman_source_id').set_index('roman_source_id')['color_group']
+    s = stars.loc[trend_ids.index].assign(color_group=trend_ids)
+    labels = color_group_labels(edges, name)
+    lo = np.concatenate([[-np.inf], edges])
+    hi = np.concatenate([edges, [np.inf]])
+    rows = []
+    for gi in range(1, len(edges) + 2):
+        g = s[s['color_group'] == gi]
+        r = {'color_group': gi, 'label': labels[gi], 'color_lo': lo[gi - 1],
+             'color_hi': hi[gi - 1], 'n_stars': len(g),
+             'color_median': float(np.median(g['color'])) if len(g) else np.nan}
+        for f in filter_order(chc['filter'].unique()):
+            ref = chc[(chc['color_group'] == gi) & (chc['filter'] == f)
+                      & (chc['epoch'] == chc['ref_epoch'])]
+            r[f'{f}_n'] = int(ref['roman_source_id'].nunique())
+            r[f'{f}_mag_median'] = float(np.median(AB_UJY_ZP - 2.5 * np.log10(ref['F_ref']))) \
+                if len(ref) else np.nan
+        if 'gaia_g_rp' in g:
+            ok = np.isfinite(g['gaia_g_rp'])
+            r['n_gaia'] = int(ok.sum())
+            r['gaia_g_rp_median'] = float(np.median(g.loc[ok, 'gaia_g_rp'])) if ok.any() \
+                else np.nan
+        if 'class' in g:
+            known = g['class'].notna()
+            r['star_frac'] = float((g.loc[known, 'class'] == 'star').mean()) if known.any() \
+                else np.nan
+        rows.append(r)
+    return pd.DataFrame(rows)
+
+
+def _robust_lsq(X, y, clip=3.0, n_iter=10):
+    """Least squares with iterative clipping of residuals beyond clip x robust
+    sigma. Returns (coefficients, errors, points used, residual sigma)."""
+    good = np.isfinite(y) & np.all(np.isfinite(X), axis=1)
+    ok = good.copy()
+    for _ in range(n_iter):
+        if ok.sum() <= X.shape[1] + 1:
+            return np.full(X.shape[1], np.nan), np.full(X.shape[1], np.nan), int(ok.sum()), \
+                np.nan
+        beta = np.linalg.lstsq(X[ok], y[ok], rcond=None)[0]
+        r = y - X @ beta
+        s = robust_sigma(r[ok])
+        new = good & (np.abs(r) <= clip * s)
+        if (new == ok).all():
+            break
+        ok = new
+    dof = max(1, int(ok.sum()) - X.shape[1])
+    s2 = float(np.sum(r[ok] ** 2) / dof)
+    try:
+        cov = s2 * np.linalg.inv(X[ok].T @ X[ok])
+        err = np.sqrt(np.diag(cov))
+    except np.linalg.LinAlgError:
+        err = np.full(X.shape[1], np.nan)
+    return beta, err, int(ok.sum()), float(np.sqrt(s2))
+
+
+_PCT_PER_MMAG = -100.0 * 0.4 * np.log(10) / 1000.0     # small changes: % flux per mmag
+
+
+def color_slopes(chc, *, min_n=20, clip=3.0):
+    """Per filter, epoch (not the reference) and SCA (0 = all): straight-line
+    fits of each star's change against its colour.
+
+    Two fits, both with outliers clipped at `clip` robust sigma:
+      colour only:       dmag = a + b (color - c0)
+      colour + mag:      dmag = a + b (color - c0) + c (mag - m0)
+    with c0, m0 the medians of the stars (mag = the star's reference-epoch
+    magnitude in that filter). b is the colour term in mmag of change per mag
+    of colour (+ = red stars fade more); the second fit keeps a magnitude
+    dependence (PSF width in a fixed aperture, background) from passing as a
+    colour term when colour and magnitude are correlated. A grey change (and
+    the epoch's zeropoint error) only moves a, not b.
+    """
+    import pandas as pd
+    d = chc[(chc['color_group'] > 0) & (chc['epoch'] != chc['ref_epoch'])].copy()
+    d['ref_mag'] = AB_UJY_ZP - 2.5 * np.log10(d['F_ref'])
+    rows = []
+    for whole in (True, False):
+        keys = ['filter', 'epoch_key', 'epoch', 'ref_epoch'] + ([] if whole else ['sca'])
+        for k, g in d.groupby(keys, sort=False):
+            if len(g) < min_n:
+                continue
+            k = dict(zip(keys, k))
+            y = 1000 * g['dmag'].to_numpy(float)
+            c0, m0 = float(np.median(g['color'])), float(np.median(g['ref_mag']))
+            dc = g['color'].to_numpy(float) - c0
+            dm = g['ref_mag'].to_numpy(float) - m0
+            one = np.ones(len(g))
+            b1, e1, n1, s1 = _robust_lsq(np.column_stack([one, dc]), y, clip)
+            b2, e2, n2, _ = _robust_lsq(np.column_stack([one, dc, dm]), y, clip)
+            rows.append({**k, 'sca': 0 if whole else int(k['sca']),
+                         'mjd': float(np.median(g['mjd'])), 'n_stars': len(g), 'n_fit': n1,
+                         'color0': c0, 'color_p10': float(np.percentile(g['color'], 10)),
+                         'color_p90': float(np.percentile(g['color'], 90)), 'mag0': m0,
+                         'offset_mmag': b1[0], 'slope_mmag': b1[1], 'slope_err_mmag': e1[1],
+                         'slope_pct': _PCT_PER_MMAG * b1[1],
+                         'slope_pct_err': abs(_PCT_PER_MMAG) * e1[1],
+                         'slope_magfit_mmag': b2[1], 'slope_magfit_err_mmag': e2[1],
+                         'slope_magfit_pct': _PCT_PER_MMAG * b2[1],
+                         'slope_magfit_pct_err': abs(_PCT_PER_MMAG) * e2[1],
+                         'mag_slope_mmag': b2[2], 'mag_slope_err_mmag': e2[2],
+                         'resid_sigma_mmag': s1})
+    if not rows:
+        return pd.DataFrame()
+    t = pd.DataFrame(rows)
+    order = {f: i for i, f in enumerate(filter_order(t['filter'].unique()))}
+    return t.sort_values(['filter', 'sca', 'epoch_key'],
+                         key=lambda c: c.map(order) if c.name == 'filter' else c) \
+        .reset_index(drop=True)
+
+
+def change_vs_color_bins(chc, *, n_bins=8, min_n=10):
+    """Per filter and epoch: median change (pct) of the stars in n_bins colour
+    bins holding equal numbers of stars (bin edges from all trend stars), with
+    its error 1.25 sigma / sqrt(n)."""
+    import pandas as pd
+    d = chc[chc['color_group'] > 0]
+    if d.empty:
+        return pd.DataFrame()
+    stars = d.drop_duplicates('roman_source_id')['color']
+    edges = np.unique(np.quantile(stars, np.linspace(0, 1, n_bins + 1)))
+    idx = np.clip(np.searchsorted(edges, d['color'], side='right') - 1, 0, len(edges) - 2)
+    rows = []
+    for (f, ek, ep, ref, b), g in d.assign(cbin=idx).groupby(
+            ['filter', 'epoch_key', 'epoch', 'ref_epoch', 'cbin']):
+        if len(g) < min_n:
+            continue
+        rows.append({'filter': f, 'epoch_key': ek, 'epoch': ep, 'ref_epoch': ref,
+                     'color_lo': edges[b], 'color_hi': edges[b + 1],
+                     'color': float(np.median(g['color'])), 'mjd': float(np.median(g['mjd'])),
+                     'n_stars': len(g), 'pct': float(np.median(g['pct'])),
+                     'pct_err': 1.2533 * robust_sigma(g['pct']) / np.sqrt(len(g))})
+    return pd.DataFrame(rows)
+
+
+def change_by_color_mag(chc, *, bin_mag=0.5, min_n=10):
+    """Per filter, epoch (not the reference), colour group and bin of the
+    star's reference-epoch magnitude: median change (pct) and its error
+    1.25 sigma / sqrt(n). Separates a colour effect from a magnitude effect
+    when red and blue stars have different magnitudes."""
+    import pandas as pd
+    d = chc[(chc['color_group'] > 0) & (chc['epoch'] != chc['ref_epoch'])]
+    if d.empty:
+        return pd.DataFrame()
+    mag = AB_UJY_ZP - 2.5 * np.log10(d['F_ref'])
+    d = d.assign(mag_lo=np.floor(mag / bin_mag) * bin_mag)
+    rows = []
+    for (f, ek, ep, ref, g, lo), t in d.groupby(['filter', 'epoch_key', 'epoch', 'ref_epoch',
+                                                  'color_group', 'mag_lo']):
+        if len(t) < min_n:
+            continue
+        rows.append({'filter': f, 'epoch_key': ek, 'epoch': ep, 'ref_epoch': ref,
+                     'color_group': int(g), 'mag_lo': lo, 'mag_hi': lo + bin_mag,
+                     'mag': lo + bin_mag / 2, 'n_stars': len(t),
+                     'pct': float(np.median(t['pct'])),
+                     'pct_err': 1.2533 * robust_sigma(t['pct']) / np.sqrt(len(t))})
+    return pd.DataFrame(rows)
 
 
 # ---------------------------------------------------------------------------
@@ -658,28 +1030,38 @@ def _epoch_colors(keys):
 
 
 def plot_repeat_exposures(rep, path=None, *, title='', filters=None):
-    """Exposure zeropoint vs its visit, by exposure number, one line per epoch."""
+    """Exposure zeropoint vs its visit, by exposure number, one line per epoch.
+    Exposures with a non-empty `dropped` column are drawn hollow."""
     import roman_catalog_plots as cp
     import matplotlib.pyplot as plt
     ex = rep['exposures']
     filters = filters or filter_order(ex['filter'].unique())
     colors = _epoch_colors(ex['epoch_key'])
     labels = dict(zip(ex['epoch_key'], ex['epoch']))
+    gone = (ex['dropped'].fillna('').astype(str) != '') if 'dropped' in ex \
+        else ex['exp_label'].isna() & False
     fig, axes = cp._grid(plt, len(filters))
     for ax, f in zip(axes, filters):
         e = ex[ex['filter'] == f]
         ax.set_title(f.upper(), fontsize=10)
         for (ek, v), g in e.groupby(['epoch_key', 'visit_id']):
             ax.plot(g['exposure'], g['zp_offset_mmag'], 'o-', color=colors[ek], ms=4, lw=1)
+            d = g[gone.loc[g.index]]
+            if len(d):
+                ax.plot(d['exposure'], d['zp_offset_mmag'], 'o', color=colors[ek], ms=7,
+                        mfc=cp._SURFACE, mew=1.5, zorder=4)
         ax.axhline(0, color=cp._TEXT, lw=0.6)
         ax.set_xlabel('exposure in visit', fontsize=9)
         ax.set_ylabel('zeropoint vs visit (mmag)', fontsize=9)
         if len(e):
             ax.set_xticks(sorted(e['exposure'].unique()))
             cp._note(ax, f'rms {np.std(e["zp_offset_mmag"]):.1f} mmag', loc='lower right')
-    legend = cp._legend(plt, [(colors[k], labels[k], 'o', '-') for k in sorted(colors)])
+    legend = cp._legend(plt, [(colors[k], labels[k], 'o', '-') for k in sorted(colors)])[:10]
+    if gone.any():
+        legend.append(plt.Line2D([], [], ls='', marker='o', color=cp._TEXT, mfc=cp._SURFACE,
+                                 mew=1.5, markersize=7, label='dropped'))
     return _done(fig, path, f'{title}: exposure zeropoints within each visit (median of bright '
-                            f'stars; + = fainter)', legend[:10])
+                            f'stars; + = fainter)', legend)
 
 
 def plot_trend(tr, path=None, *, title='', filters=None, scas=None, cells=None,
@@ -788,6 +1170,338 @@ def plot_cell_map(tr, filt, epoch, cell, path, *, title=None, value='pct', relat
     return path
 
 
+def _group_colors(groups):
+    """Blue-to-red colours for colour groups 1..n (bluest first)."""
+    import matplotlib
+    groups = sorted(groups)
+    cmap = matplotlib.colormaps['coolwarm']
+    n = len(groups)
+    return {g: cmap(0.08 + 0.84 * i / max(1, n - 1)) for i, g in enumerate(groups)}
+
+
+def _time_x(t, t0):
+    """x values (days since t0, or the epoch key when no times are known)."""
+    return _days(t['mjd'], t0) if np.isfinite(t0) else t['epoch_key']
+
+
+def _label_x(ax, t, t0):
+    ax.set_xlabel('days since first epoch' if np.isfinite(t0) else 'epoch', fontsize=9)
+    if not np.isfinite(t0) and len(t):
+        keys = sorted(t['epoch_key'].unique())
+        ax.set_xticks(keys)
+        ax.set_xticklabels([dict(zip(t['epoch_key'], t['epoch']))[k] for k in keys], fontsize=7)
+
+
+def plot_population(stars, chc, edges, color, path=None, *, title=''):
+    """The stars behind the trend, by colour group: colour histogram,
+    colour-magnitude diagram, colour-colour diagram, Gaia G - RP vs the colour,
+    magnitude distribution and stars per SCA of each group."""
+    import roman_catalog_plots as cp
+    import matplotlib.pyplot as plt
+    name = color_name(color)
+    groups = list(range(1, len(edges) + 2))
+    gcol = _group_colors(groups)
+    labels = color_group_labels(edges, name)
+    ids = chc.loc[chc['color_group'] > 0].drop_duplicates('roman_source_id')
+    tg = ids.set_index('roman_source_id')['color_group']
+    s = stars.loc[tg.index].assign(color_group=tg)
+    allc = stars[np.isfinite(stars['color'])]
+    mags = [c[4:] for c in stars.columns if c.startswith('mag_')]
+    mags = filter_order(mags)
+    ref_f = color[1] if color != 'gaia' else ('gaia_g' if 'gaia_g' in stars else mags[-1])
+    mcol = 'gaia_g' if ref_f == 'gaia_g' else f'mag_{ref_f}'
+    mlab = 'Gaia G' if ref_f == 'gaia_g' else ref_f.upper()
+    fig, axes = cp._grid(plt, 6, panel=(4.0, 3.4), ncols=3)
+    xlim = cp._color_range(allc['color'].to_numpy(float))
+
+    ax = axes[0]
+    bins = np.union1d(np.linspace(*xlim, 50), [e for e in edges if xlim[0] < e < xlim[1]])
+    for g in groups:
+        ax.hist(s.loc[s['color_group'] == g, 'color'], bins=bins, color=gcol[g], alpha=0.9)
+    ax.hist(allc['color'], bins=bins, histtype='step', color=cp._TEXT, lw=1)
+    for e in edges:
+        ax.axvline(e, color=cp._INK, lw=0.8, ls=':')
+    ax.set_xlim(xlim)
+    ax.set_xlabel(f'{name} (AB)', fontsize=9)
+    ax.set_ylabel('stars', fontsize=9)
+    ax.set_title('colour of the trend stars', fontsize=10)
+    cp._note(ax, '\n'.join(f'{g}: {int((s["color_group"] == g).sum())}' for g in groups)
+             + f'\nall with colour: {len(allc)}')
+
+    ax = axes[1]
+    ok = np.isfinite(allc[mcol]) if mcol in allc else np.zeros(len(allc), bool)
+    ax.scatter(allc.loc[ok, 'color'], allc.loc[ok, mcol], s=1, color=cp._TEXT, alpha=0.25,
+               linewidths=0, rasterized=True)
+    for g in groups:
+        m = s['color_group'] == g
+        ax.scatter(s.loc[m, 'color'], s.loc[m, mcol], s=3, color=gcol[g], alpha=0.8,
+                   linewidths=0, rasterized=True)
+    if ok.sum() > 10:
+        ax.set_ylim(np.nanpercentile(allc.loc[ok, mcol], 99.8) + 0.3,
+                    np.nanpercentile(allc.loc[ok, mcol], 0.1) - 0.3)
+    ax.set_xlim(xlim)
+    ax.set_xlabel(f'{name} (AB)', fontsize=9)
+    ax.set_ylabel(f'{mlab} (AB)', fontsize=9)
+    ax.set_title('colour-magnitude (grey: all stars with a colour)', fontsize=10)
+
+    ax = axes[2]
+    if color == 'gaia':
+        b, r = (mags[0], mags[-1]) if len(mags) >= 2 else (None, None)
+        pair = ((b, r), None) if b else None
+    else:
+        b, r = color
+        mids = [f for f in mags if f not in (b, r)]
+        mid = max(mids, key=lambda f: int(np.isfinite(s[f'mag_{f}']).sum())) if mids else None
+        pair = ((b, mid), (mid, r)) if mid else None
+    if pair and pair[1]:
+        (a1, a2), (b1, b2) = pair
+        x = s[f'mag_{a1}'] - s[f'mag_{a2}']
+        y = s[f'mag_{b1}'] - s[f'mag_{b2}']
+        xa = allc[f'mag_{a1}'] - allc[f'mag_{a2}']
+        ya = allc[f'mag_{b1}'] - allc[f'mag_{b2}']
+        ax.scatter(xa, ya, s=1, color=cp._TEXT, alpha=0.25, linewidths=0, rasterized=True)
+        for g in groups:
+            m = s['color_group'] == g
+            ax.scatter(x[m], y[m], s=3, color=gcol[g], alpha=0.8, linewidths=0,
+                       rasterized=True)
+        ax.set_xlim(cp._color_range(x.to_numpy(float)))
+        ax.set_ylim(cp._color_range(y.to_numpy(float)))
+        ax.set_xlabel(f'{a1.upper()} - {a2.upper()} (AB)', fontsize=9)
+        ax.set_ylabel(f'{b1.upper()} - {b2.upper()} (AB)', fontsize=9)
+        ax.set_title('colour-colour (stellar locus)', fontsize=10)
+    elif pair:
+        (a1, a2), _ = pair
+        x = s[f'mag_{a1}'] - s[f'mag_{a2}']
+        for g in groups:
+            m = s['color_group'] == g
+            ax.scatter(x[m], s.loc[m, 'color'], s=3, color=gcol[g], alpha=0.8, linewidths=0,
+                       rasterized=True)
+        ax.set_xlabel(f'{a1.upper()} - {a2.upper()} (AB)', fontsize=9)
+        ax.set_ylabel('G - RP (Gaia)', fontsize=9)
+        ax.set_title('Roman colour vs Gaia', fontsize=10)
+    else:
+        cp._note(ax, 'needs a third filter')
+        ax.set_title('colour-colour', fontsize=10)
+
+    ax = axes[3]
+    if 'gaia_g_rp' in s and color != 'gaia' and np.isfinite(s['gaia_g_rp']).sum() > 5:
+        m0 = np.isfinite(s['gaia_g_rp'])
+        for g in groups:
+            m = m0 & (s['color_group'] == g)
+            ax.scatter(s.loc[m, 'gaia_g_rp'], s.loc[m, 'color'], s=5, color=gcol[g],
+                       alpha=0.8, linewidths=0, rasterized=True)
+        gx = s.loc[m0, 'gaia_g_rp'].to_numpy(float)
+        cy = s.loc[m0, 'color'].to_numpy(float)
+        if len(gx) > 10:
+            beta, _, n_fit, sig = _robust_lsq(np.column_stack([np.ones(len(gx)), gx]), cy)
+            xx = np.array([np.nanpercentile(gx, 1), np.nanpercentile(gx, 99)])
+            ax.plot(xx, beta[0] + beta[1] * xx, color=cp._INK, lw=1)
+            cp._note(ax, f'{name} = {beta[0]:+.2f} + {beta[1]:.2f} (G-RP)\n'
+                         f'scatter {sig:.3f} mag, N={n_fit}')
+        ax.set_xlim(cp._color_range(gx))
+        ax.set_ylim(cp._color_range(cy))
+        ax.set_xlabel('G - RP (Gaia)', fontsize=9)
+        ax.set_ylabel(f'{name} (AB)', fontsize=9)
+        ax.set_title('trend stars matched to Gaia', fontsize=10)
+    else:
+        ax.set_title('Gaia', fontsize=10)
+        cp._note(ax, 'no Gaia colours' if color != 'gaia' else 'colour is Gaia G - RP')
+
+    ax = axes[4]
+    if mcol in s:
+        v = s[mcol].to_numpy(float)
+        v = v[np.isfinite(v)]
+        mb = np.arange(np.floor(v.min() * 4) / 4, v.max() + 0.25, 0.25) if len(v) else 10
+        for g in groups:
+            ax.hist(s.loc[s['color_group'] == g, mcol].dropna(), bins=mb, histtype='step',
+                    color=gcol[g], lw=1.5)
+        ax.set_xlabel(f'{mlab} (AB)', fontsize=9)
+    ax.set_ylabel('trend stars', fontsize=9)
+    ax.set_title('magnitudes of each group', fontsize=10)
+    meds = [f'{g}: median {np.nanmedian(s.loc[s["color_group"] == g, mcol]):.2f}'
+            for g in groups if mcol in s and (s['color_group'] == g).any()]
+    cp._note(ax, '\n'.join(meds))
+
+    ax = axes[5]
+    per = ids.groupby(['sca', 'color_group']).size().unstack(fill_value=0)
+    scas = list(per.index)
+    w = 0.8 / len(groups)
+    for i, g in enumerate(groups):
+        if g in per:
+            ax.bar(np.arange(len(scas)) + (i - (len(groups) - 1) / 2) * w, per[g], width=w,
+                   color=gcol[g])
+    ax.set_xticks(np.arange(len(scas)))
+    ax.set_xticklabels([str(v) for v in scas], fontsize=7)
+    ax.set_xlabel('SCA', fontsize=9)
+    ax.set_ylabel('trend stars', fontsize=9)
+    ax.set_title('stars per SCA', fontsize=10)
+
+    legend = cp._legend(plt, [(gcol[g], labels[g], 's', '') for g in groups])
+    return _done(fig, path, f'{title}: stars in the trend by colour ({name})', legend)
+
+
+def plot_trend_color(trc, path=None, *, title='', labels=None, tr_all=None, filters=None,
+                     value='pct', t0=None):
+    """Change vs time per filter, one line per colour group (whole field), with
+    all stars together (tr_all, sca 0) in white."""
+    import roman_catalog_plots as cp
+    import matplotlib.pyplot as plt
+    t = trc[(trc['sca'] == 0) & (trc['cell_x'] < 0)]
+    filters = filters or filter_order(t['filter'].unique())
+    groups = sorted(int(g) for g in t['color_group'].unique() if g > 0)
+    gcol = _group_colors(groups)
+    labels = labels or {g: f'group {g}' for g in groups}
+    val, err = ('pct', 'pct_err') if value == 'pct' else ('dmag_mmag', 'dmag_err_mmag')
+    if t0 is None:
+        t0 = np.nanmin(trc['mjd']) if trc['mjd'].notna().any() else np.nan
+    fig, axes = cp._grid(plt, len(filters), panel=(4.2, 3.2))
+    n = max(1, len(groups))
+    span = np.ptp(_time_x(t, t0)) if len(t) else 1.0
+    for ax, f in zip(axes, filters):
+        ax.set_title(f.upper(), fontsize=10)
+        tf = t[t['filter'] == f]
+        if tr_all is not None:
+            a = tr_all[(tr_all['filter'] == f) & (tr_all['sca'] == 0) & (tr_all['cell_x'] < 0)]
+            if len(a):
+                ax.plot(_time_x(a, t0), a[val], 's--', color=cp._INK, ms=4, lw=1.2, zorder=5)
+        for i, g in enumerate(groups):
+            gg = tf[tf['color_group'] == g]
+            if len(gg):
+                dx = (i - (n - 1) / 2) * 0.012 * (span or 1.0)     # small offsets: bars apart
+                ax.errorbar(_time_x(gg, t0) + dx, gg[val], gg[err], fmt='o-', color=gcol[g],
+                            ms=4, lw=1.3, capsize=2)
+        ax.axhline(0, color=cp._TEXT, lw=0.6)
+        ax.set_ylabel('flux change vs ref (%)' if value == 'pct' else 'Δmag vs ref (mmag)',
+                      fontsize=9)
+        _label_x(ax, tf, t0)
+    items = [(gcol[g], labels.get(g, str(g)), 'o', '-') for g in groups]
+    if tr_all is not None:
+        items.append((cp._INK, 'all stars', 's', '--'))
+    ref = trc['ref_epoch'].iloc[0] if len(trc) else ''
+    return _done(fig, path, f'{title}: median change vs {ref} by stellar colour '
+                            f'(+ = brighter)', cp._legend(plt, items))
+
+
+def plot_change_vs_color(chc, bins, slopes, path=None, *, title='', name='colour',
+                         filters=None):
+    """Each star's change vs its colour, per filter: binned medians at every
+    epoch (lines), the colour-only fit (dashed) and the stars of the last epoch
+    (grey dots). A flat line = the same change for every colour (grey)."""
+    import roman_catalog_plots as cp
+    import matplotlib.pyplot as plt
+    d = chc[(chc['color_group'] > 0) & (chc['epoch'] != chc['ref_epoch'])]
+    filters = filters or filter_order(d['filter'].unique())
+    colors = _epoch_colors(d['epoch_key'])
+    labels = dict(zip(d['epoch_key'], d['epoch']))
+    fig, axes = cp._grid(plt, len(filters), panel=(4.2, 3.4))
+    for ax, f in zip(axes, filters):
+        ax.set_title(f.upper(), fontsize=10)
+        df_f = d[d['filter'] == f]
+        if df_f.empty:
+            continue
+        last = df_f[df_f['epoch_key'] == df_f['epoch_key'].max()]
+        ax.scatter(last['color'], last['pct'], s=2, color=cp._TEXT, alpha=0.25, linewidths=0,
+                   rasterized=True)
+        bf = bins[bins['filter'] == f] if len(bins) else bins
+        lo, hi = [], []
+        for ek in sorted(df_f['epoch_key'].unique()):
+            b = bf[bf['epoch_key'] == ek]
+            if len(b):
+                ax.errorbar(b['color'], b['pct'], b['pct_err'], fmt='o-', color=colors[ek],
+                            ms=4, lw=1.3, capsize=2, zorder=4)
+                lo.append((b['pct'] - b['pct_err']).min())
+                hi.append((b['pct'] + b['pct_err']).max())
+            s = slopes[(slopes['filter'] == f) & (slopes['epoch_key'] == ek)
+                       & (slopes['sca'] == 0)] if len(slopes) else slopes
+            if len(s):
+                s = s.iloc[0]
+                xx = np.array([s['color_p10'], s['color_p90']])
+                ax.plot(xx, _PCT_PER_MMAG * (s['offset_mmag'] + s['slope_mmag']
+                                             * (xx - s['color0'])),
+                        '--', color=colors[ek], lw=1, zorder=3)
+        if lo:
+            pad = max(0.3, 0.25 * (max(hi) - min(lo)))
+            ax.set_ylim(min(min(lo), 0) - pad, max(max(hi), 0) + pad)
+        ax.set_xlim(cp._color_range(df_f['color'].to_numpy(float), lo=1, hi=99))
+        ax.axhline(0, color=cp._TEXT, lw=0.6)
+        ax.set_xlabel(f'{name} (AB)', fontsize=9)
+        ax.set_ylabel('flux change vs ref (%)', fontsize=9)
+        s = slopes[(slopes['filter'] == f) & (slopes['sca'] == 0)] if len(slopes) else slopes
+        if len(s):
+            s = s.loc[s['epoch_key'].idxmax()]
+            cp._note(ax, f'{s["epoch"]}: {s["slope_pct"]:+.2f} ± {s["slope_pct_err"]:.2f} '
+                         f'% per mag\n(with mag term {s["slope_magfit_pct"]:+.2f} ± '
+                         f'{s["slope_magfit_pct_err"]:.2f})', loc='lower left')
+    ref = d['ref_epoch'].iloc[0] if len(d) else ''
+    legend = cp._legend(plt, [(colors[k], labels[k], 'o', '-') for k in sorted(colors)][:10])
+    return _done(fig, path, f'{title}: change of each star vs its colour, vs {ref} '
+                            f'(binned medians; dashed = fit)', legend)
+
+
+def plot_change_color_mag(cm, path=None, *, title='', labels=None, filters=None):
+    """Change vs reference-epoch magnitude at each filter's last epoch, one line
+    per colour group: lines apart at the same magnitude = a colour effect;
+    lines that slope together = a magnitude effect."""
+    import roman_catalog_plots as cp
+    import matplotlib.pyplot as plt
+    filters = filters or filter_order(cm['filter'].unique())
+    groups = sorted(int(g) for g in cm['color_group'].unique())
+    gcol = _group_colors(groups)
+    labels = labels or {g: f'group {g}' for g in groups}
+    fig, axes = cp._grid(plt, len(filters), panel=(4.2, 3.2))
+    for ax, f in zip(axes, filters):
+        t = cm[cm['filter'] == f]
+        if t.empty:
+            ax.set_title(f.upper(), fontsize=10)
+            continue
+        t = t[t['epoch_key'] == t['epoch_key'].max()]
+        ax.set_title(f'{f.upper()}  {t["epoch"].iloc[0]}', fontsize=10)
+        for i, g in enumerate(groups):
+            gg = t[t['color_group'] == g]
+            if len(gg):
+                ax.errorbar(gg['mag'] + (i - (len(groups) - 1) / 2) * 0.04, gg['pct'],
+                            gg['pct_err'], fmt='o-', color=gcol[g], ms=4, lw=1.3, capsize=2)
+        ax.axhline(0, color=cp._TEXT, lw=0.6)
+        ax.set_xlabel(f'{f.upper()} in the reference epoch (AB)', fontsize=9)
+        ax.set_ylabel('flux change vs ref (%)', fontsize=9)
+    ref = cm['ref_epoch'].iloc[0] if len(cm) else ''
+    legend = cp._legend(plt, [(gcol[g], labels.get(g, str(g)), 'o', '-') for g in groups])
+    return _done(fig, path, f'{title}: change vs {ref} by magnitude and colour, last epoch',
+                 legend)
+
+
+def plot_color_slopes(slopes, path=None, *, title='', name='colour', filters=None, t0=None):
+    """Colour term (% flux change per mag of colour) vs time, per filter, from
+    the colour-only fit and the fit with a magnitude term. 0 = grey change.
+    t0 = time zero (MJD; the reference epoch's, e.g. the trend table's first
+    mjd; default the first fitted epoch)."""
+    import roman_catalog_plots as cp
+    import matplotlib.pyplot as plt
+    t = slopes[slopes['sca'] == 0]
+    filters = filters or filter_order(t['filter'].unique())
+    if t0 is None:
+        t0 = np.nanmin(t['mjd']) if t['mjd'].notna().any() else np.nan
+    fig, axes = cp._grid(plt, len(filters), panel=(4.2, 3.2))
+    span = np.ptp(_time_x(t, t0)) if len(t) else 1.0
+    for ax, f in zip(axes, filters):
+        ax.set_title(f.upper(), fontsize=10)
+        g = t[t['filter'] == f]
+        x = _time_x(g, t0)
+        ax.errorbar(x, g['slope_pct'], g['slope_pct_err'], fmt='o-', color=cp._STAR, ms=4,
+                    lw=1.3, capsize=2)
+        ax.errorbar(x + 0.015 * (span or 1.0), g['slope_magfit_pct'],
+                    g['slope_magfit_pct_err'], fmt='o--', color=cp._GALAXY, ms=4, lw=1,
+                    capsize=2, mfc='none')
+        ax.axhline(0, color=cp._TEXT, lw=0.6)
+        ax.set_ylabel(f'% change per mag of {name}', fontsize=9)
+        _label_x(ax, g, t0)
+    legend = cp._legend(plt, [(cp._STAR, 'colour only', 'o', '-'),
+                              (cp._GALAXY, 'colour + magnitude terms', 'o', '--')])
+    ref = t['ref_epoch'].iloc[0] if len(t) else ''
+    return _done(fig, path, f'{title}: colour term of the change vs {ref} '
+                            f'(+ = red stars got brighter than blue)', legend)
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -824,17 +1538,30 @@ def build_parser():
                     help='Stars in the trend need an epoch-mean mag error below this')
     ap.add_argument('--floor-err', type=float, default=0.01,
                     help='Repeatability floor from stars with visit-mean mag error below this')
-    ap.add_argument('--drop-exposures', default=None, metavar='N,...',
-                    help='Leave these exposure numbers (within each visit) out of the trend, '
-                         'e.g. 1')
+    ap.add_argument('--drop-exposures', default=None, metavar='SPEC,...',
+                    help='Leave these exposures out (repeatability and trend): N = exposure N '
+                         'of every visit, FILTER:N = exposure N of that filter (e.g. F062:1), '
+                         "FILTER:N:EPOCH (e.g. 'F062:1:EP3 P2'), a visit_id, or an exp_label")
+    ap.add_argument('--drop-list', default=None, metavar='FILE',
+                    help='Text file of more --drop-exposures specs, one per line (# comments)')
     ap.add_argument('--max-zp-offset', type=float, default=None, metavar='MMAG',
-                    help='Leave out of the trend every exposure whose zeropoint is more than '
-                         'this off the rest of its visit (iterative)')
+                    help='Also leave out every exposure whose zeropoint is more than this off '
+                         'the rest of its visit (iterative)')
     ap.add_argument('--cell', type=int, default=None,
                     help='Also trend per superpixel cell of this many pixels (on the 4096 '
                          'grid; 128 = one readout channel) and map the last epoch')
     ap.add_argument('--region', type=parse_region, default=None, metavar='SCA:X0:X1:Y0:Y1',
                     help='Trend only this box (science-array pixels, roman-phot x/y)')
+    ap.add_argument('--color', default='auto', metavar='SPEC',
+                    help="Stellar colour for the colour plots: 'auto' (bluest - reddest filter "
+                         "in the table), two filters such as F062-F158, 'gaia' (G - RP of the "
+                         "Gaia-matched stars), or 'none'")
+    ap.add_argument('--color-groups', type=int, default=3,
+                    help='Split the trend stars into this many colour groups of equal size')
+    ap.add_argument('--color-edges', default=None, metavar='C1,C2,...',
+                    help='Colour group edges instead of equal-size groups (e.g. 1.0,1.6)')
+    ap.add_argument('--max-color-err', type=float, default=0.05,
+                    help='Stars need a colour error below this for the colour plots')
     ap.add_argument('--min-stars', type=int, default=10,
                     help='Minimum stars per filter/epoch/region for a trend point')
     ap.add_argument('--out-dir', default=None,
@@ -842,6 +1569,86 @@ def build_parser():
     ap.add_argument('--name', default=None, help='File prefix (default: the catalog prefix)')
     ap.add_argument('--title', default=None, help='Plot title prefix (default: the prefix)')
     return ap
+
+
+def color_spec_on(spec):
+    return (spec or 'none').strip().lower() not in ('none', 'off', '')
+
+
+def trend_by_color(df, ch, tr, args, *, det_path, out, title, kinds, scas, dropped, zp_err):
+    """The colour part of main(): star colours, groups, population plots,
+    trend per colour group, change vs colour and the colour term."""
+    color = parse_color(args.color, table_filters(det_path) if args.color.lower() == 'auto'
+                        else df['filter'].unique())
+    if color is None:
+        _log('fewer than two filters: no colour plots (or give --color gaia)')
+        return
+    need = [] if color == 'gaia' else list(color)
+    dfc = df
+    if any(f not in set(df['filter']) for f in need):
+        dfc = load_detections(det_path, filters=need, kinds=kinds, scas=scas,
+                              epoch_by=args.epoch_by, quiet=True)
+        dfc = drop_exposures(dfc, labels=dropped, quiet=True)
+    name = color_name(color)
+    if color != 'gaia':
+        summ = exposure_summaries(det_path, dfc.loc[dfc['filter'].isin(need), 'exp_label']
+                                  .unique(), quiet=True)
+        if 'zp_ab' in summ and len(summ) and np.allclose(summ['zp_ab'], 27.5):
+            _log(f'{name}: every exposure has the 27.5 fallback zeropoint, so the colour is '
+                 f'off by a constant; the groups (equal numbers of stars) are not')
+    stars = star_colors(dfc, color, catalog=catalog_path(det_path),
+                        max_err=args.max_color_err)
+    edges = [float(v) for v in args.color_edges.split(',')] if args.color_edges else None
+    trend_ids = ch['roman_source_id'].unique()
+    have = stars.reindex(trend_ids)['color']
+    edges = color_edges(have, args.color_groups, edges)
+    _log(f'colour {name}: {int(np.isfinite(have).sum())} of {len(trend_ids)} trend stars have '
+         f'one (error < {args.max_color_err}); group edges '
+         f'{", ".join(f"{e:.3f}" for e in edges) or "none"}')
+    if not np.isfinite(have).any():
+        return
+    chc = add_colors(ch, stars, edges)
+    labels = color_group_labels(edges, name)
+    groups = color_group_table(stars, chc, edges, name)
+    groups.to_csv(out('color_groups.csv'), index=False, float_format='%.4f')
+    keep = [c for c in ('color', 'color_err', 'class', 'gaia_g', 'gaia_g_rp') if c in stars]
+    keep += [c for c in stars.columns if c.startswith(('mag_', 'err_'))]
+    st = stars.loc[stars.index.isin(trend_ids), keep].copy()
+    st['color_group'] = assign_color_groups(st['color'], edges)
+    st.reset_index().to_csv(out('star_colors.csv'), index=False, float_format='%.4f')
+    _log(f'wrote {out("color_groups.csv")}, {out("star_colors.csv")}')
+    print(groups.to_string(index=False, float_format=lambda v: f'{v:.2f}'))
+    plot_population(stars, chc, edges, color, out('population.png'), title=title)
+
+    trc = trend(chc[chc['color_group'] > 0], min_n=args.min_stars, zp_errors=zp_err,
+                by=['color_group'])
+    if trc.empty:
+        _log('no colour-group trend points (too few stars per group)')
+        return
+    trc.insert(2, 'color_label', trc['color_group'].map(labels))
+    trc.to_csv(out('trend_color.csv'), index=False, float_format='%.4f')
+    _log(f'wrote {out("trend_color.csv")}')
+    t0 = np.nanmin(tr['mjd']) if tr['mjd'].notna().any() else np.nan
+    plot_trend_color(trc, out('trend_color.png'), title=title, labels=labels, tr_all=tr, t0=t0)
+    slopes = color_slopes(chc, min_n=max(20, args.min_stars))
+    bins = change_vs_color_bins(chc, min_n=args.min_stars)
+    if slopes.empty:
+        _log('too few stars with a colour for the colour term')
+        return
+    slopes.insert(1, 'color', name)
+    slopes.to_csv(out('color_slope.csv'), index=False, float_format='%.4f')
+    _log(f'wrote {out("color_slope.csv")}')
+    plot_change_vs_color(chc, bins, slopes, out('trend_vs_color.png'), title=title, name=name)
+    cm = change_by_color_mag(chc, min_n=args.min_stars)
+    if len(cm):
+        cm.insert(5, 'color_label', cm['color_group'].map(labels))
+        cm.to_csv(out('trend_color_mag.csv'), index=False, float_format='%.4f')
+        _log(f'wrote {out("trend_color_mag.csv")}')
+        plot_change_color_mag(cm, out('trend_color_mag.png'), title=title, labels=labels)
+    plot_color_slopes(slopes, out('color_slope.png'), title=title, name=name, t0=t0)
+    w = slopes[slopes['sca'] == 0]
+    print(w[['filter', 'epoch', 'n_fit', 'slope_pct', 'slope_pct_err', 'slope_magfit_pct',
+             'slope_magfit_pct_err']].to_string(index=False, float_format=lambda v: f'{v:.3f}'))
 
 
 @roman_cmdlog.logged('roman-trend')
@@ -859,10 +1666,10 @@ def main(argv=None):
     if args.cell and (args.cell < 16 or _SCA_FULL % args.cell):
         raise SystemExit('[roman_trend] --cell must divide 4096 (e.g. 128, 256, 512, 1024)')
 
-    df = load_detections(det_path, exposures=exp_path,
-                         filters=args.filter.split(',') if args.filter else None,
-                         kinds=[k.strip() for k in args.kinds.split(',')],
-                         scas=[int(s) for s in args.scas.split(',')] if args.scas else None,
+    filters = args.filter.split(',') if args.filter else None
+    kinds = [k.strip() for k in args.kinds.split(',')]
+    scas = [int(s) for s in args.scas.split(',')] if args.scas else None
+    df = load_detections(det_path, exposures=exp_path, filters=filters, kinds=kinds, scas=scas,
                          epoch_by=args.epoch_by)
     if df.empty:
         _log('no detections left after the selection')
@@ -873,37 +1680,58 @@ def main(argv=None):
     ep = epochs_table(df)
     _log('epochs:\n' + ep.to_string(index=False))
 
-    rep = repeatability(df, floor_err=args.floor_err)
+    # Exposures to leave out: the user's specs, then (on what is left) the
+    # zeropoint outliers. They leave the repeatability statistics and the
+    # trend; the exposure zeropoint table and plot keep them, marked.
+    specs = [s for s in (args.drop_exposures or '').split(',') if s.strip()]
+    if args.drop_list:
+        specs += read_drop_list(args.drop_list)
+    dropped = {}
+    for sp in specs:
+        m = drop_spec_mask(df, sp)
+        if not m.any():
+            _log(f'exposure spec {sp!r} matches no detection')
+        for lab in df.loc[m, 'exp_label'].unique():
+            dropped.setdefault(lab, 'user')
+    rep_all = repeatability(df, floor_err=args.floor_err)
+    if args.max_zp_offset is not None and not rep_all['offsets'].empty:
+        rest = df[~df['exp_label'].isin(list(dropped))]
+        rex = repeatability(rest, floor_err=args.floor_err)['exposures'] if dropped \
+            else rep_all['exposures']
+        for lab in outlier_exposures(rex, args.max_zp_offset):
+            dropped.setdefault(lab, 'zp_offset')
+    if dropped:
+        df = drop_exposures(df, labels=list(dropped))
+        rep = repeatability(df, floor_err=args.floor_err)
+        if not rep_all['offsets'].empty:
+            _log('repeatability with every exposure (the tables below leave out the dropped '
+                 'ones):\n' + rep_all['filters'].to_string(
+                     index=False, float_format=lambda v: f'{v:.2f}'))
+    else:
+        rep = rep_all
     zp_err = None
     if rep['offsets'].empty:
         _log('no star seen twice in one visit: no repeatability')
     else:
-        summ = exposure_summaries(det_path, rep['exposures']['exp_label'].unique())
+        exps = rep_all['exposures'].copy()
+        exps['dropped'] = exps['exp_label'].map(dropped).fillna('')
+        summ = exposure_summaries(det_path, exps['exp_label'].unique())
         if len(summ):
             med = summ.drop(columns='sca').groupby('exp_label').median()
-            rep['exposures'] = rep['exposures'].join(med, on='exp_label')
-        for k in ('filters', 'mag', 'visits', 'exposures'):
-            rep[k].to_csv(out(f'repeat_{k}.csv'), index=False, float_format='%.4f')
+            exps = exps.join(med, on='exp_label')
+        tables = {'filters': rep['filters'], 'mag': rep['mag'], 'visits': rep['visits'],
+                  'exposures': exps}
+        for k, t in tables.items():
+            t.to_csv(out(f'repeat_{k}.csv'), index=False, float_format='%.4f')
             _log(f'wrote {out(f"repeat_{k}.csv")}')
         plot_repeat(rep, out('repeat.png'), title=title)
-        plot_repeat_exposures(rep, out('repeat_exposures.png'), title=title)
+        plot_repeat_exposures({'exposures': exps}, out('repeat_exposures.png'), title=title)
         print(rep['filters'].to_string(index=False, float_format=lambda v: f'{v:.2f}'))
         zp_err = epoch_zp_errors(rep['exposures'])
 
     if df['epoch_key'].nunique() < 2:
         _log('one epoch only: no trend')
         return 0
-    bad = []
-    if args.max_zp_offset is not None and zp_err is not None:
-        bad = outlier_exposures(rep['exposures'], args.max_zp_offset)
-    if bad or args.drop_exposures:
-        df = drop_exposures(df, labels=bad, numbers=args.drop_exposures.split(',')
-                            if args.drop_exposures else None)
-        rep2 = repeatability(df, floor_err=args.floor_err)
-        zp_err = epoch_zp_errors(rep2['exposures']) if not rep2['offsets'].empty else None
-        if zp_err is not None:
-            _log('repeatability of the exposures left:\n' + rep2['filters'].to_string(
-                index=False, float_format=lambda v: f'{v:.2f}'))
     ch = changes_vs_reference(epoch_fluxes(df), ref_epoch=args.ref_epoch,
                               max_err=args.max_mag_err)
     tr = trend(ch, cell=args.cell, region=args.region, min_n=args.min_stars, zp_errors=zp_err)
@@ -916,6 +1744,10 @@ def main(argv=None):
     whole = tr[(tr['cell_x'] < 0) & (tr['sca'] == (args.region[0] if args.region else 0))]
     print(whole[['filter', 'epoch', 'n_stars', 'dmag_mmag', 'dmag_err_mmag', 'pct',
                  'pct_err']].to_string(index=False, float_format=lambda v: f'{v:.2f}'))
+    if color_spec_on(args.color):
+        chr_ = ch[in_region(ch, args.region)] if args.region is not None else ch
+        trend_by_color(df, chr_, tr, args, det_path=det_path, out=out, title=title,
+                       kinds=kinds, scas=scas, dropped=list(dropped), zp_err=zp_err)
     if args.cell and args.region is None:
         last = tr[tr['cell_x'] >= 0].groupby('filter')['epoch_key'].max()
         for f, k in last.items():
