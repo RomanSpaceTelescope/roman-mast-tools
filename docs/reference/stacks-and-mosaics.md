@@ -946,3 +946,45 @@ The steps, also usable by hand without SLURM:
   bit-identical to running the tool by hand.
 
 Setup and sizing: [slurm/README.md](../../slurm/README.md#stacks-and-mosaics-one-task-per-group).
+
+## Does stacking reach the expected depth? (`roman-stack-depth`)
+
+Measures the noise in random empty-sky apertures the same way on single
+exposures and on a roman-mosaic, and compares the mosaic's noise at each
+coverage (NEXP) with σ₁/√N.
+
+```bash
+# 1. Single exposures: streams the L2 SCAs of 5 exposures (spread over the list) from MAST
+roman-stack-depth exposures $ROOT/01084/exposures --filter F158 --n-exp 5 --out-dir OUT
+# 2. The mosaic's full-res tiles (+ roman-phot --mosaic-dir output for the ePSF encircled energy)
+roman-stack-depth mosaic $ROOT/01084/mosaics/filter_F158_n91 \
+    --mosaic-phot-dir 01084/mosaic_phot/filter_F158_n91 --out-dir OUT
+# 3. Compare: depth_vs_nexp.csv / .png, depth_exposures.csv
+roman-stack-depth report --out-dir OUT
+```
+
+- Apertures: `--r-ap` arcsec (default 0.25"), `--n-apertures` per SCA or tile
+  (3000), only where a source mask (3x3-smoothed > 3 MAD over a 64-px block
+  sky, grown by r_ap + 3 px) leaves the whole aperture free. Local sky = masked
+  annulus mean at 3–5 r_ap. In the mosaic NEXP must be constant over the aperture.
+- Fluxes in µJy from the pixels themselves (L2: DN/s × `conversion_megajanskys`,
+  solid angle from the SIP WCS at each aperture; mosaic: MJy/sr × the TAN pixel
+  area). roman-phot's `zp_ab` is not used.
+- Noise = 1.4826 × MAD of the aperture fluxes: includes correlated noise from
+  resampling and faint undetected sources. Also reported: the noise the ERR
+  arrays predict for the same apertures, and the white-noise value
+  (pixel MAD × √npix).
+- Exposures of different depth: the report brackets the expectation between the
+  deepest and the shallowest measured exposure / √N, because the mix per mosaic
+  pixel is not known.
+- Point-source depth = aperture depth corrected by the encircled energy of the
+  roman-phot ePSFs in r_ap (measured within the 25-px ePSF box, so a bit high).
+- Per-unit samples in `OUT/parts/`; reruns skip finished units.
+
+1084 F158 (`filter_F158_n91`, 5 exposures × 18 SCAs vs 61 tiles, r_ap 0.25"):
+single exposures σ 0.0153 µJy (observation 002) and 0.0221 µJy (observation
+003), 5σ 26.7 / 26.3 in the aperture. The mosaic's noise falls as N^-0.41, not
+N^-0.5. Compared with all-shallow exposures / √N it is 1.07× too high at
+N ≈ 5–10 and 1.36× at N ≈ 70–90. At N = 91 the 5σ depth is 28.41 in the
+aperture and 27.95 for a point source. The ERR arrays under-predict the mosaic
+noise by 1.4–1.8× (single exposures: 1.24×).
