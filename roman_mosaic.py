@@ -68,9 +68,12 @@ resampling, one scalar inverse-variance weight. In addition:
 * ``--edge-trim N`` (default 7) drops the outer N rows and columns of every
   input SCA: the DQ flags miss a bright, noisy band along some SCA edges
   (SCA 1's top edge in 1084) that otherwise stitches in as lines;
-* ``--destripe`` (off by default) first subtracts the SCA's row stripes on
-  its own detector grid (`roman_destripe`; ``stripe_rms`` in
-  mosaic_inputs.csv, DN/s);
+* ``--destripe rows`` first subtracts the SCA's row stripes on its own
+  detector grid (`roman_destripe`; ``stripe_rms`` in mosaic_inputs.csv,
+  DN/s). The default, ``--destripe imdestripe``, instead fits one offset
+  per detector row of every input jointly, from where inputs overlap,
+  after accumulation (`roman_imdestripe`, a port of ImDestripe;
+  mosaic_stripes.fits); ``both`` does one then the other, ``none`` neither;
 * data and err are converted to MJy/sr with each SCA's PHOTMJSR, because
   detectors with different gains now land on the same pixel;
 * ``--sky match`` (default) subtracts each input SCA's sigma-clipped median
@@ -543,14 +546,16 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                      register=True, max_shift_reg=50.0, max_post=0.5,
                      sky='match', max_workers=3, retry_waits=(60, 180),
                      destripe=None, edge_trim=0, feather=0, start=0,
-                     ref_exp=None, n_total=None, store=None):
+                     ref_exp=None, n_total=None, store=None, stripes=None):
     """Resample every SCA of `exposures` onto `grid` and add it to `acc`.
     SCAs that fail to stream (MAST has 401/5xx spells lasting minutes) are
     tried again after each wait in `retry_waits` (seconds). `destripe`:
     None, or `roman_destripe.row_offsets` keyword arguments. `edge_trim`:
     outer rows/columns of each input SCA left out. `feather`: weight taper
     width (px) inside that edge. `store`: an `_OverlapStore` that keeps
-    every accumulated input for --sky overlap.
+    every accumulated input for --sky overlap. `stripes`: a
+    `roman_imdestripe.StripeStore` that keeps what the joint row destriping
+    needs (--destripe imdestripe).
 
     A split run (`run_split_stage`) passes one chunk of the group:
     `exposures` are members `start`, `start` + 1, ... of a group of
@@ -601,6 +606,7 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
             except ValueError as e:
                 _log(f"  SCA {inp.sca:02d}: {e}; skipped")
                 continue
+            inp.want_rows = stripes is not None
             win = _window_for(acc, inp, margin)
             res = None if win is None else _resample(win, inp)
             if res is None:
@@ -639,6 +645,8 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                 skies.append(level)
                 if store is not None:
                     store.add(res, inp.weight, row)
+                if stripes is not None:
+                    stripes.add(res, inp.weight, row)
             row.pop('out_sca', None)
             row.update(photmjsr=cal, sky=round(level, 6),
                        x0=res[1].start if res is not None else -1,
@@ -689,6 +697,8 @@ _OVERLAP_MIN_COVER = 0.3         # mean B over a block for it to count
 _OVERLAP_MIN_BLOCKS = 50         # common blocks for a pair to count
 _OVERLAP_BYTES_PER_PX = 8        # saved A + B (float32) per input pixel
 OVERLAPS_CSV = 'mosaic_overlaps.csv'
+DESTRIPE_METHODS = ('imdestripe', 'rows', 'both', 'none')
+STRIPES_FITS = 'mosaic_stripes.fits'    # = roman_imdestripe.STRIPES_FITS
 
 
 class _OverlapStore:
@@ -1341,7 +1351,7 @@ def _scratch_for(grid, label, scratch_dir=None, need_px=None,
 
 def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
                    weight='ivar', register=True, sky='match', destripe=None,
-                   edge_trim=0, tile=4096, bin_='auto', max_side=8192, png=True,
+                   imdestripe=None, edge_trim=0, tile=4096, bin_='auto', max_side=8192, png=True,
                    compress=False, display=None, tiles_mode='full',
                    zoom=None) -> dict:
     """Tiles, binned FITS, PNGs and CSVs of a filled grid, and with `zoom`
@@ -1366,6 +1376,8 @@ def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
         'MOSSKY': (sky, "'match': per-SCA sky set to SKYLEVEL"),
         'MOSDSTRP': ((destripe or {}).get('window', 0),
                      'Row destripe window (rows); 0 = off'),
+        'MOSDSMTH': (destripe_method(destripe, imdestripe),
+                     'Row destriping (roman-mosaic --destripe)'),
         'MOSEDGE': (int(edge_trim), 'Input SCA edge rows/cols dropped'),
         'SKYLEVEL': (round(sky0, 6), f'Common sky level [{units}]'),
         'MOSREF': (f'{exps[0].visit_id}_{exps[0].exposure:04d}',
@@ -1421,6 +1433,20 @@ def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
                 n_inputs=len(rows), n_left_out=n_out, zoom=zoomed)
 
 
+def _n_predicted(predicted, grid) -> int:
+    """Input SCAs predicted to land on the grid."""
+    return sum(1 for boxes in predicted.values() for a, b, c, d in
+               boxes.values() if b >= 0 and d >= 0 and a <= grid.nx - 1
+               and c <= grid.ny - 1)
+
+
+def destripe_method(destripe, imdestripe) -> str:
+    """'imdestripe', 'rows', 'both' or 'none' (header MOSDSMTH)."""
+    if imdestripe is not None:
+        return 'both' if destripe is not None else 'imdestripe'
+    return 'rows' if destripe is not None else 'none'
+
+
 def make_mosaic(exps, missions, out_dir, label, *, scas=None,
                 pixel_scale=DEFAULT_PIXEL_SCALE, north_up=False, near=None,
                 near_radius_arcmin=0.0, weight='ivar', register=True,
@@ -1428,8 +1454,11 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
                 max_side=8192, png=True, compress=False, workers=3,
                 max_mpix=1500.0, scratch_dir=None, display=None,
                 destripe=None, edge_trim=0, feather=0, grid_from=None,
-                tiles_mode='full', zoom=None):
-    """Plan, accumulate and write one mosaic. Returns a summary dict."""
+                tiles_mode='full', zoom=None, imdestripe=None):
+    """Plan, accumulate and write one mosaic. Returns a summary dict.
+    `destripe`: per-SCA row destriping (`roman_destripe`) keyword
+    arguments or None; `imdestripe`: joint row destriping
+    (`roman_imdestripe.options`) or None."""
     t0 = time.perf_counter()
     exps = list(exps)
     grid, predicted = plan_mosaic(
@@ -1440,29 +1469,49 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
     extra = 0
     if overlap:
         # Upper bound: every predicted input on the grid as a full SCA.
-        n_in = sum(1 for boxes in predicted.values() for a, b, c, d in
-                   boxes.values() if b >= 0 and d >= 0 and a <= grid.nx - 1
-                   and c <= grid.ny - 1) or 18 * len(exps)
+        n_in = _n_predicted(predicted, grid) or 18 * len(exps)
         extra = n_in * SCA_SIZE * SCA_SIZE * _OVERLAP_BYTES_PER_PX
         _log(f"--sky {sky}: up to {extra / 1e9:.0f} GB more scratch for "
              f"{n_in} saved input(s)")
+    if imdestripe is not None:
+        n_in = _n_predicted(predicted, grid) or 18 * len(exps)
+        more = n_in * SCA_SIZE * SCA_SIZE * (
+            1 + 24 / imdestripe.get('bin_x', 16))
+        extra += more
+        _log(f"--destripe {destripe_method(destripe, imdestripe)}: up to "
+             f"{more / 1e9:.1f} GB more scratch for {n_in} input(s)")
     scratch = _scratch_for(grid, label, scratch_dir,
                            covered_px(grid, predicted), extra)
     try:
         acc = _Accumulators(grid, scratch)
         store = _OverlapStore(scratch) if overlap else None
+        stripes = None
+        if imdestripe is not None:
+            from roman_imdestripe import StripeStore
+            stripes = StripeStore(scratch, imdestripe.get('bin_x', 16))
         members, rows, units, skies = accumulate_group(
             exps, missions, grid, acc, predicted=predicted, scas=scas,
             weight=weight, register=register, max_shift_reg=max_shift_reg,
             sky=sky, max_workers=workers, destripe=destripe,
-            edge_trim=edge_trim, feather=feather, store=store)
+            edge_trim=edge_trim, feather=feather, store=store,
+            stripes=stripes)
         if overlap:
             sky_overlap(store, acc, gain=sky == 'overlap-gain',
                         out_dir=out_dir, units=units or '')
+        if stripes is not None:
+            from roman_imdestripe import destripe_mosaic
+            # --sky overlap already corrected the mosaic: the fit sees
+            # each input as g·v − o.
+            corr = ([(it['row'].get('sky_gain', 1.0),
+                      it['row'].get('sky_offset', 0.0))
+                     for it in stripes.items] if overlap else None)
+            destripe_mosaic(stripes, acc, out_dir=out_dir,
+                            units=units or '', corrections=corr,
+                            **imdestripe)
         summary = write_products(
             acc, exps, out_dir, label, members, rows, units or 'DN/s',
             _sky0(skies, sky), weight=weight, register=register, sky=sky,
-            destripe=destripe, edge_trim=edge_trim, tile=tile, bin_=bin_,
+            destripe=destripe, imdestripe=imdestripe, edge_trim=edge_trim, tile=tile, bin_=bin_,
             max_side=max_side, png=png, compress=compress, display=display,
             tiles_mode=tiles_mode, zoom=zoom)
     finally:
@@ -1617,12 +1666,16 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
                     compress=False, workers=3, max_mpix=1500.0,
                     scratch_dir=None, display=None, destripe=None,
                     edge_trim=0, feather=0, grid_from=None, tiles_mode='full',
-                    zoom=None):
+                    zoom=None, imdestripe=None):
     """One stage of a split mosaic: 'ref', a part number (1, 2, ...) or
     'merge'. Every stage must get the same group and options."""
     if sky.startswith('overlap'):
         raise ValueError(f"--sky {sky} needs every input in one job; "
                          f"not available with --split-stage")
+    if imdestripe is not None:
+        raise ValueError("--destripe imdestripe fits every input at once; "
+                         "not available with --split-stage (use --destripe "
+                         "rows or none)")
     t0 = time.perf_counter()
     exps = list(exps)
     # Always a folder of our own: the ref stage empties it, merge removes it.
@@ -2347,16 +2400,36 @@ Examples:
                         'SCA (default 7): DQ misses a bright, noisy band '
                         'along some SCA edges that stitches in as lines. '
                         '0 = keep them.')
-    p.add_argument('--destripe', action='store_true',
-                   help="Subtract each input SCA's row stripes (offsets "
-                        "common to a whole detector row) before resampling. "
-                        "Measured per row from the clipped sky of the 32 "
-                        "readout channels, high-passed along y; rows where "
-                        "the channels disagree (crowded fields) are left "
-                        "mostly alone. Off by default.")
+    p.add_argument('--destripe', nargs='?', const='rows', default=None,
+                   choices=DESTRIPE_METHODS, metavar='METHOD',
+                   help="Row stripes (offsets common to a whole detector "
+                        "row). 'imdestripe' (default; 'none' with "
+                        "--split-stage): ImDestripe's joint fit, one offset "
+                        "per detector row of every input SCA so that inputs "
+                        "agree where they overlap (all inputs at once, after "
+                        "accumulation; no second download; "
+                        f"{STRIPES_FITS}). 'rows' (also bare --destripe, as "
+                        "before): each input SCA on its own, before "
+                        "resampling: per row the clipped sky of the 32 "
+                        "readout channels, high-passed along y. 'both': "
+                        "'rows', then the joint fit. 'none': off.")
     p.add_argument('--destripe-window', type=int, default=None, metavar='ROWS',
-                   help='--destripe: running-median length along y (rows, '
-                        'default 513). Slower structure is kept as sky.')
+                   help="--destripe rows/both: running-median length along y "
+                        "(rows, default 513). Slower structure is kept as sky.")
+    p.add_argument('--destripe-bin', type=int, default=None, metavar='PX',
+                   help="--destripe imdestripe/both: grid px along a row "
+                        "reduced to one value for the fit (default 16; 1 "
+                        "with --north-up, where rows cross the grid at an "
+                        "angle).")
+    p.add_argument('--destripe-iter', type=int, default=None, metavar='N',
+                   help="--destripe imdestripe/both: most conjugate-gradient "
+                        "iterations (default 100).")
+    p.add_argument('--destripe-ridge', type=float, default=None, metavar='R',
+                   help="--destripe imdestripe/both: damping of the fit, as "
+                        "a fraction of the median curvature (default 0.1; 0 "
+                        "= ImDestripe as published, which on same-roll "
+                        "dithers soaks up noise in rows the overlaps barely "
+                        "constrain).")
     p.add_argument('--no-register', action='store_true',
                    help='Trust the WCS (default: cross-correlate each input '
                         'SCA against what is already on the grid, fit an '
@@ -2584,6 +2657,19 @@ Examples:
         return
 
     from roman_destripe import destripe_kwargs
+    from roman_imdestripe import options as imdestripe_options
+    method = args.destripe
+    if method is None:
+        method = 'none' if args.split_stage else 'imdestripe'
+        if args.split_stage:
+            _log("--split-stage: the joint destriping (--destripe "
+                 "imdestripe) needs every input in one job; off")
+    destripe = destripe_kwargs(method in ('rows', 'both'),
+                               args.destripe_window)
+    imdestripe = imdestripe_options(
+        method in ('imdestripe', 'both'),
+        bin_x=args.destripe_bin or (1 if args.north_up else None),
+        maxiter=args.destripe_iter, ridge=args.destripe_ridge)
     if args.split_stage and len(groups) != 1:
         p.error(f'--split-stage makes one group; {len(groups)} selected '
                 f'(pick one with --groups)')
@@ -2617,7 +2703,7 @@ Examples:
                 compress=args.compress, workers=args.workers,
                 max_mpix=args.max_mpix, scratch_dir=args.scratch_dir,
                 display=display,
-                destripe=destripe_kwargs(args.destripe, args.destripe_window),
+                destripe=destripe, imdestripe=imdestripe,
                 edge_trim=args.edge_trim, feather=args.feather,
                 grid_from=args.grid_from,
                 tiles_mode='none' if not args.tile_size else args.tiles,

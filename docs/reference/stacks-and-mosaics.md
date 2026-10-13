@@ -323,8 +323,9 @@ roman-mosaic --program 1084 --pass 2 --filter F158 --list
 # One exposure per pointing: ~11 min, ~9 GB of scratch in TMPDIR
 roman-mosaic --program 1084 --pass 2 --filter F158 --exposures 1,4,7,10 --out-dir /tmp/mosaics
 
-# Every dither group of 1084 F158, with row destriping
-roman-mosaic --program 1084 --filter F158 --destripe
+# Every dither group of 1084 F158, with per-SCA row destriping instead of the
+# default joint (ImDestripe) fit
+roman-mosaic --program 1084 --filter F158 --destripe rows
 
 # A north-up crop around one position (only the SCAs that reach it are streamed)
 roman-mosaic --program 1084 --pass 2 --filter F158 --exposures 1,4 \
@@ -377,7 +378,9 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
 | `--weight ivar\|uniform` | One 1/median err² weight per input SCA (default), or plain mean |
 | `--sky match\|keep\|overlap\|overlap-gain` | Common sky level (default), as calibrated, one offset per SCA fitted on the overlaps, or an offset and a gain per SCA ([below](#sky-levels-on-structured-backgrounds---sky-overlap)) |
 | `--feather PX` | Taper each input SCA's weight from 0 at its (trimmed) edge to full at PX px in (default 0 = off) |
-| `--destripe`, `--destripe-window ROWS` | Row destriping, see [below](#row-destriping---stack-destripe---destripe) |
+| `--destripe imdestripe\|rows\|both\|none` | Row destriping: ImDestripe's joint fit over the overlaps (default), each SCA on its own (`rows`, also bare `--destripe`), both, or off; see [below](#row-destriping---stack-destripe---destripe) |
+| `--destripe-window ROWS` | `rows`/`both`: running-median length along y (default 513) |
+| `--destripe-bin PX`, `--destripe-iter N` | `imdestripe`/`both`: grid px along a row reduced to one value (default 16; 1 with `--north-up`), most CG iterations (default 100) |
 | `--no-register`, `--max-shift PX` | Trust the WCS; largest correction accepted (default 50) |
 | `--tile-size PX` | Full-resolution FITS tiles (default 4096; 0 = no tiles, binned products only) |
 | `--tiles full\|sci\|none` | What the tiles hold: SCI + ERR + NEXP (default), SCI only (enough for roman-zoom, roman-color, `--from-tiles`; ~2–3 bytes/px with `--compress`), or no tiles (`--zoom` still works) |
@@ -457,7 +460,10 @@ The exit code is 1 if any group failed, so batch jobs notice.
   `mosaic_inputs.csv` come after the PNGs; on small machines the
   exposures-per-pixel PNG has been killed for memory, and then the CSVs are
   missing too. `--no-png` avoids it (re-render later with `--from-tiles`).
-- `--destripe-window` does nothing without `--destripe`.
+- `--destripe-window` does nothing with `--destripe imdestripe` or `none`.
+- The default `--destripe imdestripe` needs every input in one job: with
+  `--split-stage` (roman-group-batch `--split`) the default is `none`, and
+  asking for it is an error.
 
 ### Sky levels on structured backgrounds (`--sky overlap`)
 
@@ -748,8 +754,15 @@ roman-zoom --rgb <F062 dir> <F184 dir> <F213 dir>
 
 WFI L2 rate images carry faint horizontal stripes, one offset per detector
 row. About 80 % of the pattern is the same in every exposure, so stacking
-does not average it away. The destriper removes it from each input SCA on
-its own detector grid, before stacking or resampling. Off by default.
+does not average it away. Two destripers exist:
+
+- **Joint fit (ImDestripe)**: `roman-mosaic` only, and its default. Uses
+  the places where inputs overlap. See [below](#joint-destriping-in-mosaics---destripe-imdestripe).
+- **Per SCA** (`roman-fits --stack-destripe`, `roman-mosaic --destripe
+  rows`): each input SCA on its own detector grid, before stacking or
+  resampling. Off by default in roman-fits.
+
+The rest of this section is the per-SCA destriper.
 
 ```bash
 # Same-pointing stack of SCA 1 with destriping
@@ -773,7 +786,7 @@ How a row offset is measured:
 
 | Option | What it means |
 | --- | --- |
-| `--stack-destripe` (roman-fits) / `--destripe` (roman-mosaic) | Turn it on |
+| `--stack-destripe` (roman-fits) / `--destripe rows` (roman-mosaic) | Turn it on |
 | `--stack-destripe-window` / `--destripe-window ROWS` | Running-median length along y (default 513); slower structure is kept |
 
 `stripe_rms` (DN/s, what was subtracted) goes to `stack_alignment.csv` /

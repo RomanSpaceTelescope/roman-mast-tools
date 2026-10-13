@@ -206,6 +206,7 @@ class _Input:
     center: tuple           # (ra, dec) of the SCA centre
     origin: tuple = (0, 0)  # (x0, y0) of data[0, 0] in SCA pixels (crops)
     stripes: Optional[dict] = None  # roman_destripe info when destriped
+    want_rows: bool = False  # _resample also returns the detector row map
 
 
 def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None):
@@ -424,7 +425,13 @@ def _crop_input(out: _Output, inp: _Input, margin: int) -> _Input:
                   weight=inp.weight, gwcs=inp.gwcs, header=None,
                   center=inp.center,
                   origin=(inp.origin[0] + x0, inp.origin[1] + y0),
-                  stripes=inp.stripes)
+                  stripes=inp.stripes, want_rows=inp.want_rows)
+
+
+class _Resampled(tuple):
+    """(ys, xs, A, B, C) plus `det_y`: the detector row (float32, SCA
+    pixels) each output pixel samples, for roman_imdestripe."""
+    det_y = None
 
 
 def _resample(out: _Output, inp: _Input, shift=None, identity=False):
@@ -434,7 +441,8 @@ def _resample(out: _Output, inp: _Input, shift=None, identity=False):
     docstring, already scaled by STACK_JUMP_WEIGHT where a tap is
     jump-flagged (A / B is unchanged by that). `shift` (a `_Shift`) samples
     the input at output (x, y) + shift(x, y). `identity` marks the reference
-    exposure's own SCA (no resampling).
+    exposure's own SCA (no resampling). With `inp.want_rows` the result is
+    a `_Resampled` whose `det_y` holds the detector row of every pixel.
     """
     from scipy.ndimage import map_coordinates
 
@@ -465,6 +473,7 @@ def _resample(out: _Output, inp: _Input, shift=None, identity=False):
     gy = yi[r0:r1 + 1, c0:c1 + 1] @ mx.T
     shape = (y1 - y0, x1 - x0)
     A, B, C, J = (np.empty(shape, np.float32) for _ in range(4))
+    Y = np.empty(shape, np.float32) if inp.want_rows else None
     dm, vm = inp.data * inp.mask, inp.var * inp.mask
     # In row bands: full-SCA float64 coordinates alone would be 0.5 GB.
     for a in range(0, shape[0], _BAND_ROWS):
@@ -475,6 +484,8 @@ def _resample(out: _Output, inp: _Input, shift=None, identity=False):
         for dst, arr in ((B, inp.mask), (A, dm), (C, vm), (J, inp.jump)):
             map_coordinates(arr, coords, output=dst[sl], order=1,
                             mode='constant', cval=0.0, prefilter=False)
+        if Y is not None:
+            Y[sl] = coords[0] + inp.origin[1]
     del dm, vm
     if not (B > 0).any():
         return None
@@ -483,7 +494,11 @@ def _resample(out: _Output, inp: _Input, shift=None, identity=False):
     A *= f
     B *= f
     C *= f
-    return slice(y0, y1), slice(x0, x1), A, B, C
+    if Y is None:
+        return slice(y0, y1), slice(x0, x1), A, B, C
+    res = _Resampled((slice(y0, y1), slice(x0, x1), A, B, C))
+    res.det_y = Y
+    return res
 
 
 def _phase_shift(ref, img, m, upsample=20):
