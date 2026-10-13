@@ -813,6 +813,70 @@ full-row correction exists.
 
 ---
 
+### Joint destriping in mosaics (`--destripe imdestripe`)
+
+The default for `roman-mosaic`. A port of ImDestripe (K. Laliotis,
+[kklaliotis/ImDestripe](https://github.com/kklaliotis/ImDestripe)). That
+repository is a research script, not a package you can install: it has
+hard-coded cluster paths, does its work at import time and needs the
+pyimcom C extension. So its model is re-implemented in
+`roman_imdestripe.py`, not imported.
+
+- **Model:** every input SCA has one unknown offset per detector row. The
+  offsets are chosen so that each input agrees with the mean of the
+  other inputs wherever they overlap: ImDestripe's cost, Σ (input −
+  offsets − mean of the others)², with bright objects masked.
+- **Solver:** conjugate gradients from zero offsets, as in ImDestripe,
+  with a Jacobi preconditioner and a weak ridge (`--destripe-ridge`,
+  default 0.1; 0 = as published).
+- **Where:** on the mosaic grid, after all inputs are accumulated. Each
+  input leaves ~1.6 bytes/px on the scratch disk; nothing is downloaded
+  twice. Rows are summed in 16-px runs along grid x (`--destripe-bin`; 1
+  with `--north-up`, where detector rows cross the grid at an angle).
+- **Output:** the fitted offsets go to `mosaic_stripes.fits` (one row per
+  input SCA, in `stripe_index` order of `mosaic_inputs.csv`). `stripe_rms`
+  and `stripe_rows` are added to `mosaic_inputs.csv`, and header
+  `MOSDSMTH` records the method.
+
+| Option | What it means |
+| --- | --- |
+| `--destripe imdestripe` | Joint fit only (default) |
+| `--destripe rows` (or bare `--destripe`) | Per-SCA destriper only (above) |
+| `--destripe both` | Per-SCA destriper first, then the joint fit |
+| `--destripe none` | Off; the same pixels as before this option existed |
+| `--destripe-bin PX` | Grid px per run along a row (default 16) |
+| `--destripe-iter N` | Most CG iterations (default 100) |
+| `--destripe-ridge R` | Damping as a fraction of the median curvature (default 0.1) |
+
+What it can and cannot do:
+
+- **Same-roll dithers hide part of the stripes.** If every input has the
+  same roll, a stripe pattern that depends only on the sky row looks
+  exactly like sky, so no overlap can measure it. The fit fixes what
+  differs between inputs: seams, rows covered by one input, and
+  SCA-to-SCA offsets. Different rolls, where rows cross, constrain
+  everything.
+- **The ridge matters.** Rows of near-same-roll inputs cross at a few
+  hundredths of a degree, and those barely constrained directions soak up
+  noise. On 1084 SCA 1 the published, undamped fit made the mosaic worse
+  in all three dither groups. In one group the offsets reached
+  0.04 MJy/sr, and the 64-px structure grew from 0.0045 to 0.037 MJy/sr.
+- **Results (1084 pass 2 F158, SCA 1, 3 dither groups of 3–5 exposures).**
+  Row-profile rms in 512-px segments, MJy/sr:
+
+  | Group | none | rows | imdestripe, ridge 0 | imdestripe, ridge 0.1 |
+  | --- | --- | --- | --- | --- |
+  | 1 | 0.00060 | 0.00037 | 0.00069 | 0.00052 |
+  | 2 | 0.00070 | 0.00042 | 0.00087 | 0.00063 |
+  | 3 | 0.00088 | 0.00055 | 0.00106 | 0.00081 |
+
+  The per-SCA destriper removes more of the stripes on this data. The
+  joint fit also moves whole inputs by ±0.002 MJy/sr: a detector-y
+  gradient of ~0.004 MJy/sr across each SCA, the same sign in every
+  input, like the focal-plane pattern `--sky overlap` sees.
+- Needs every input in one job: not with `--split-stage` (default `none`
+  there).
+
 ## Many groups on SLURM (`roman-group-batch`, `slurm/submit_groups.sh`)
 
 Both tools make their groups one after another in one process. On a SLURM
