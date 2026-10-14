@@ -517,15 +517,20 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     # the fallback zp so a broken zeropoint doesn't discard the whole SCA.
     # Only zp_ab is used below, so skip the PAM read and the array copies.
     with _stage(timer, 'zeropoint'):
-        try:
-            _, _, zp_ab, zp_info = apply_pam_and_get_zeropoint(
-                data, err, detector, filter_name, start_time,
-                pixel_area=pixel_area, apply_pam=apply_pam, need_arrays=False,
-            )
-        except Exception as _zp_exc:
-            warnings.warn(f"Zeropoint retrieval failed for {detector}/{filter_name}: {_zp_exc}")
-            zp_ab = float('nan')
-            zp_info = {'error': str(_zp_exc)}
+        if phot_kwargs.get('zp_ab_fixed') is not None:
+            # --mosaic-dir: MJy/sr on a known pixel area, nothing to look up.
+            zp_ab = float(phot_kwargs['zp_ab_fixed'])
+            zp_info = {'zp_ab': zp_ab, 'pixel_area_sr': pixel_area, 'source': 'mosaic'}
+        else:
+            try:
+                _, _, zp_ab, zp_info = apply_pam_and_get_zeropoint(
+                    data, err, detector, filter_name, start_time,
+                    pixel_area=pixel_area, apply_pam=apply_pam, need_arrays=False,
+                )
+            except Exception as _zp_exc:
+                warnings.warn(f"Zeropoint retrieval failed for {detector}/{filter_name}: {_zp_exc}")
+                zp_ab = float('nan')
+                zp_info = {'error': str(_zp_exc)}
     if not _np.isfinite(zp_ab):
         zp_ab = 27.5
     diag['zeropoint'] = zp_info
@@ -655,10 +660,22 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
         # Patch the name photometer_points actually resolves: roman_pointext_demo
         # imported make_aperture_correction by value, so patching roman_photometry
         # alone left --no-stpsf silently computing the full STPSF grid.
-        if not apply_stpsf:
+        _patch_ap_corr = not apply_stpsf or phot_kwargs.get('zp_ab_fixed') is not None
+        if _patch_ap_corr:
             _orig_ap_corr = _rpd.make_aperture_correction
+        if not apply_stpsf:
             _rpd.make_aperture_correction = lambda *a, **kw: (lambda x, y: _np.ones_like(
                 _np.atleast_1d(x), dtype=float))
+        elif _patch_ap_corr:
+            # --mosaic-dir: tile pixels aren't detector pixels (STPSF refuses
+            # > 4095), and the mosaic mixes every SCA position anyway. Use
+            # one correction, the stand-in detector's centre value.
+            def _mosaic_ap_corr(filter_name, detector_name, r_ap, **kw):
+                kw['image_shape'] = (4088, 4088)
+                f = _orig_ap_corr(filter_name, detector_name, r_ap, **kw)
+                c = float(f(2043.5, 2043.5)[0])
+                return lambda x, y: _np.full(_np.shape(_np.atleast_1d(x)), c)
+            _rpd.make_aperture_correction = _mosaic_ap_corr
         try:
             with _stage(timer, 'phot_points'):
                 pts_phot = photometer_points(
@@ -671,7 +688,7 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
                     segm_p, detector, filter_name, zp_ab,
                 )
         finally:
-            if not apply_stpsf:
+            if _patch_ap_corr:
                 _rpd.make_aperture_correction = _orig_ap_corr
     finally:
         undo_params()
@@ -857,6 +874,68 @@ _ARTIFACT_COLS = ('label', 'x_centroid', 'y_centroid', 'detected_in', 'class',
                   'concentration', 'ext_score', 'win_big', 'win_big_excess')
 
 
+def _maybe_crowdphot(data_dn, err_dn, dq, detector, sca_num, filter_name, start_time,
+                     photmjsr, pixel_area, wcs_hdr, phot_kwargs, quiet, timer, record):
+    """--crowdphot: crowding check, then CrowdPhot.jl on a crowded SCA.
+
+    Returns ((point_table, ext_table, diag) or None, crowd_info). None = run
+    roman-phot's own pipeline (not crowded, or CrowdPhot failed: recorded as
+    a 'crowdphot' stage error). crowd_info goes into the summary either way.
+    """
+    import roman_crowdphot as rcp
+    mode = phot_kwargs.get('crowdphot', 'off')
+    opts = phot_kwargs.get('crowdphot_opts') or {}
+    info = {'phot_method': 'roman-phot'}
+    with _stage(timer, 'crowd_check'):
+        try:
+            m = rcp.crowding_metrics(data_dn, dq, wcs_hdr)
+            crowded, why = rcp.is_crowded(m, opts)
+        except Exception as exc:
+            record('crowd_check', exc, 'crowding check')
+            m, crowded, why = {}, False, f'check failed: {exc}'
+    info.update(crowd_density_median=m.get('density_median', float('nan')),
+                crowd_density_p90=m.get('density_p90', float('nan')),
+                crowd_density_max=m.get('density_max', float('nan')),
+                crowd_box_frac=m.get('crowd_box_frac', float('nan')),
+                glat=m.get('glat', float('nan')))
+    use = mode == 'on' or crowded
+    if not quiet:
+        print(f'[roman_phot] SCA {sca_num:02d}: crowding: {why} -> '
+              f'{"CrowdPhot" if use else "roman-phot pipeline"}'
+              f'{" (--crowdphot on)" if mode == "on" and not crowded else ""}',
+              file=sys.stderr)
+    if not use:
+        return None, info
+    with _stage(timer, 'crowdphot'):
+        try:
+            pts, run = rcp.run_sca(
+                data_dn, err_dn, dq, detector=detector, filter_name=filter_name,
+                start_time=start_time, photmjsr=photmjsr, pixel_area=pixel_area,
+                opts=opts, quiet=quiet, sca_tag=f'sca{sca_num:02d}')
+        except Exception as exc:
+            record('crowdphot', exc, 'CrowdPhot (falling back to the roman-phot pipeline)')
+            info['phot_method'] = 'roman-phot (crowdphot failed)'
+            return None, info
+    from astropy.table import Table
+    conv = photmjsr if photmjsr else float('nan')
+    diag = {
+        'detector': detector, 'filter': filter_name,
+        # CrowdPhot fits stars on its own background map (per-star bkg = 0);
+        # the background-map median replaces this when --bkg-mosaic runs.
+        'bkg_level': float('nan'),
+        # Residual (data - all fitted stars - background) spread, MJy/sr.
+        'bkg_rms_median': 1.4826 * float(run.get('residual_mad', float('nan'))) * conv,
+        'n_sources': len(pts), 'n_point_final': len(pts), 'n_extended_final': 0,
+        'zp_ab_used': float(pts.meta.get('zp_ab', float('nan'))),
+        'crowdphot_passes': run.get('n_passes', 0),
+        'crowdphot_failed_fits': run.get('n_failed', 0),
+        'crowdphot_epsf': run.get('epsf_ref', ''),
+        'crowdphot_t_fit': run.get('t_fit', float('nan')),
+    }
+    info['phot_method'] = 'crowdphot'
+    return (pts, Table(), diag), info
+
+
 def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                    image_mosaic, quiet, conversion_megajanskys, use_mjy,
                    filter_name, start_time, pixel_area, wcs_hdr, timer):
@@ -870,6 +949,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
     the result's 'stage_errors' list (written to errors.json by the caller).
     """
     data_dn = data  # keep DN/s copy for background maps
+    err_dn = err    # and of err, for --crowdphot
     if use_mjy and conversion_megajanskys is not None:
         data = data * conversion_megajanskys
     if phot_kwargs.get('synth_err'):
@@ -914,7 +994,17 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
     art_phot = None
     bs_phot = None
     phot_failed = False
-    if _is_spectroscopic or _bkg_only:
+    # --crowdphot auto|on: crowded SCAs go to CrowdPhot.jl instead of the
+    # pipeline below (roman_crowdphot). If it fails the pipeline runs.
+    crowd_res, crowd_info = None, {}
+    if (phot_kwargs.get('crowdphot', 'off') != 'off' and not _is_spectroscopic
+            and not _bkg_only and not phot_kwargs.get('use_legacy')):
+        crowd_res, crowd_info = _maybe_crowdphot(data_dn, err_dn, dq, detector, sca_num, filter_name,
+                                     start_time, conversion_megajanskys, pixel_area,
+                                     wcs_hdr, phot_kwargs, quiet, timer, _record)
+    if crowd_res is not None:
+        pts_phot, ext_phot, diag = crowd_res
+    elif _is_spectroscopic or _bkg_only:
         pts_phot, ext_phot, diag = _no_phot()
     else:
         try:
@@ -939,6 +1029,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
             _record('photometry', exc, 'photometry')
             phot_failed = True
             pts_phot, ext_phot, diag = _no_phot()
+    diag.update(crowd_info)
 
     for tbl in (pts_phot, ext_phot, art_phot, bs_phot):
         if tbl is not None and len(tbl) > 0:
@@ -1007,6 +1098,12 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                     )
                 except Exception as exc:
                     _record('bkg_map_fine', exc, 'full background map')
+        if crowd_res is not None and bkg_map_fit is not None:
+            # The map is fitted on the DN/s image: convert like the data.
+            finite = bkg_map_fit[np.isfinite(bkg_map_fit)]
+            scale = (conversion_megajanskys
+                     if use_mjy and conversion_megajanskys is not None else 1.0)
+            diag['bkg_level'] = float(np.median(finite)) * scale if len(finite) else float('nan')
         if (_bkg_only or phot_failed) and bkg_map_fit is not None:
             finite = bkg_map_fit[np.isfinite(bkg_map_fit)]
             diag['bkg_level'] = float(np.median(finite)) if len(finite) > 0 else float('nan')
@@ -1602,18 +1699,20 @@ def _rbt_summary(results, info):
 
 
 def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
-                                 pitch=None, roll=None, exp_label=None, zodi=None,
-                                 rbt=None, quiet=False):
+                                 pitch=None, roll=None, pa_v3=None, exp_label=None,
+                                 zodi=None, rbt=None, footprint=None, quiet=False):
     """Write a small per-exposure metadata CSV: RA/DEC, ecliptic, galactic, time,
-    pitch, roll and the focal-plane zodi and rbt predictions (`zodi`, `rbt`,
-    see _zodi_summary / _rbt_summary)."""
+    pitch, roll, PA_V3, the focal-plane zodi and rbt predictions (`zodi`, `rbt`,
+    see _zodi_summary / _rbt_summary) and the sources' sky footprint
+    (`footprint`, roman_sky.footprint_metadata: roman-sky reads it instead of
+    the source tables)."""
     import csv
     row = {'exp_label': exp_label,
            'exp_start': str(exp_start).split('.')[0] if exp_start is not None else '',
            'ra_deg': ra, 'dec_deg': dec,
            'ecl_lon_deg': None, 'ecl_lat_deg': None,
            'gal_l_deg': None, 'gal_b_deg': None,
-           'pitch_deg': pitch, 'roll_deg': roll,
+           'pitch_deg': pitch, 'roll_deg': roll, 'pa_v3_deg': pa_v3,
            # Always present so the batch run index keeps one schema.
            'zodi_exp_mjysr': None, 'bkg_over_zodi_exp': None, 'zodi_filter': None,
            'zodi_model': None, 'zodi_extrap_frac': None,
@@ -1622,6 +1721,7 @@ def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
            'rbt_day': None}
     row.update(zodi or {})
     row.update(rbt or {})
+    row.update(footprint or {})
     if ra is not None and dec is not None:
         try:
             from astropy.coordinates import SkyCoord
@@ -3242,6 +3342,182 @@ def load_stack_dir(stack_dir):
     return out
 
 
+# --mosaic-dir: a roman-mosaic folder. Each full-res tile is measured like an
+# SCA, padded with its neighbours' pixels so sources on a tile edge are seen
+# whole; a source is kept only by the tile its centre falls in.
+_MOSAIC_TILE_RE = re.compile(r'_x(\d+)y(\d+)\.fits$')
+# The mosaic has no detector. The aperture-correction model and the ePSF
+# library are looked up per detector, so a central SCA stands in.
+MOSAIC_DETECTOR = 'WFI10'
+
+
+def mosaic_tiles(mosaic_dir):
+    """[(tile_name, path, header)] for a roman-mosaic folder or its tiles/."""
+    import glob
+    from astropy.io import fits as _fits
+    tdir = os.path.join(mosaic_dir, 'tiles')
+    if not os.path.isdir(tdir):
+        tdir = mosaic_dir
+    out = []
+    for path in sorted(glob.glob(os.path.join(tdir, '*.fits'))):
+        m = _MOSAIC_TILE_RE.search(os.path.basename(path))
+        if not m:
+            continue
+        hdr = _fits.getheader(path, 0)
+        if 'MOSX0' not in hdr:
+            continue
+        out.append((f'x{m.group(1)}y{m.group(2)}', path, hdr))
+    return out
+
+
+def _mosaic_dir_header(mosaic_dir):
+    tiles = mosaic_tiles(mosaic_dir)
+    if not tiles:
+        return {'n_tiles': 0}
+    hdr = tiles[0][2]
+    return {'label': hdr.get('MOSLABEL'), 'filter': hdr.get('FILTER'),
+            'program': hdr.get('PROGRAM'), 'n_exp': hdr.get('NCOMBINE'),
+            'n_tiles': len(tiles)}
+
+
+def _mosaic_pixel_area(hdr):
+    from astropy.wcs import WCS
+    from astropy.wcs.utils import proj_plane_pixel_area
+    return float(proj_plane_pixel_area(WCS(hdr))) * (np.pi / 180.0) ** 2
+
+
+def mosaic_zp_ab(pixel_area_sr):
+    """AB zeropoint of a sum of MJy/sr pixels: 1 MJy/sr x Ω = 1e6 Ω Jy."""
+    return -2.5 * np.log10(1e6 * pixel_area_sr) + 8.90
+
+
+def load_mosaic_tile(tiles, index, pad):
+    """One tile + `pad` px of its neighbours: (data, err, dq, nexp, header).
+
+    Pixels no exposure covers (NEXP = 0, or outside the mosaic) get
+    DO_NOT_USE in dq, data 0 and the tile's median err.
+    """
+    from astropy.io import fits as _fits
+    name, path, hdr = tiles[index]
+    x0, y0 = int(hdr['MOSX0']), int(hdr['MOSY0'])
+    ny, nx = int(hdr['NAXIS2']), int(hdr['NAXIS1'])
+    bx0, by0 = x0 - pad, y0 - pad
+    shape = (ny + 2 * pad, nx + 2 * pad)
+    data = np.full(shape, np.nan, np.float32)
+    err = np.full(shape, np.nan, np.float32)
+    nexp = np.zeros(shape, np.int16)
+    for _, p, h in tiles:
+        tx0, ty0 = int(h['MOSX0']), int(h['MOSY0'])
+        tnx, tny = int(h['NAXIS1']), int(h['NAXIS2'])
+        # Overlap of this tile with the padded box, in mosaic pixels.
+        ox0, ox1 = max(bx0, tx0), min(bx0 + shape[1], tx0 + tnx)
+        oy0, oy1 = max(by0, ty0), min(by0 + shape[0], ty0 + tny)
+        if ox0 >= ox1 or oy0 >= oy1:
+            continue
+        src = (slice(oy0 - ty0, oy1 - ty0), slice(ox0 - tx0, ox1 - tx0))
+        dst = (slice(oy0 - by0, oy1 - by0), slice(ox0 - bx0, ox1 - bx0))
+        with _fits.open(p, memmap=True) as hdul:
+            data[dst] = hdul[0].section[src]
+            if 'ERR' in hdul:
+                err[dst] = hdul['ERR'].section[src]
+            if 'NEXP' in hdul:
+                nexp[dst] = hdul['NEXP'].section[src]
+    bad = (nexp <= 0) | ~np.isfinite(data) | ~np.isfinite(err)
+    dq = np.where(bad, 1, 0).astype(np.uint32)   # 1 = DO_NOT_USE
+    good_err = err[~bad]
+    data[bad] = 0.0
+    err[bad] = np.median(good_err) if good_err.size else 1.0
+    wcs_hdr = _fits.Header()
+    for key in ('WCSAXES', 'CRPIX1', 'CRPIX2', 'PC1_1', 'PC1_2', 'PC2_1', 'PC2_2',
+                'CDELT1', 'CDELT2', 'CUNIT1', 'CUNIT2', 'CTYPE1', 'CTYPE2',
+                'CRVAL1', 'CRVAL2', 'LONPOLE', 'LATPOLE', 'RADESYS'):
+        if key in hdr:
+            wcs_hdr[key] = hdr[key]
+    wcs_hdr['CRPIX1'] = hdr['CRPIX1'] + pad
+    wcs_hdr['CRPIX2'] = hdr['CRPIX2'] + pad
+    wcs_hdr['NAXIS1'], wcs_hdr['NAXIS2'] = shape[1], shape[0]
+    return data, err, dq, nexp, wcs_hdr
+
+
+def _crop_to_tile(tbl, pad, nx, ny, x0, y0, tile, nexp):
+    """Keep the rows centred inside the unpadded tile; add mosaic x/y + NEXP."""
+    if tbl is None or len(tbl) == 0:
+        return tbl
+    xcol = next((c for c in ('x', 'x_centroid', 'x_center') if c in tbl.colnames), None)
+    ycol = next((c for c in ('y', 'y_centroid', 'y_center') if c in tbl.colnames), None)
+    if xcol is None or ycol is None:
+        return tbl
+    x = np.asarray(tbl[xcol], float)
+    y = np.asarray(tbl[ycol], float)
+    # Pixel centres at integers: the tile owns [pad - 0.5, pad + n - 0.5).
+    keep = ((x >= pad - 0.5) & (x < pad + nx - 0.5)
+            & (y >= pad - 0.5) & (y < pad + ny - 0.5))
+    tbl = tbl[keep]
+    x, y = x[keep], y[keep]
+    tbl['tile'] = tile
+    tbl['x_mosaic'] = x - pad + x0
+    tbl['y_mosaic'] = y - pad + y0
+    ix = np.clip(np.round(x).astype(int), 0, nexp.shape[1] - 1)
+    iy = np.clip(np.round(y).astype(int), 0, nexp.shape[0] - 1)
+    tbl['nexp'] = nexp[iy, ix]
+    return tbl
+
+
+def phot_one_mosaic_tile(tiles, index, sca_num, *, pad, phot_kwargs, quiet=False,
+                         profile_path=None):
+    """Worker: load one padded mosaic tile, photometer it, crop to the tile."""
+    name, _, hdr = tiles[index]
+    with _quiet_fds(quiet), _maybe_cprofile(profile_path):
+        timer = StageTimer(f'tile_{name}', echo=_sca_logger(quiet, f'tile {name}'))
+        with timer.stage('load'):
+            data, err, dq, nexp, wcs_hdr = load_mosaic_tile(tiles, index, pad)
+        pixel_area = _mosaic_pixel_area(wcs_hdr)
+        kw = dict(phot_kwargs, zp_ab_fixed=mosaic_zp_ab(pixel_area))
+        res = _phot_sca_core(
+            data, dq, err, MOSAIC_DETECTOR, sca_num,
+            phot_kwargs=kw, bkg_kwargs=None, image_mosaic=False, quiet=quiet,
+            # Already MJy/sr: no conversion.
+            conversion_megajanskys=None, use_mjy=True,
+            filter_name=str(hdr.get('FILTER') or 'UNKNOWN').strip().upper(),
+            start_time=str(hdr.get('DATE-BEG') or '2027-01-01T00:00:00'),
+            pixel_area=pixel_area, wcs_hdr=wcs_hdr, timer=timer,
+        )
+        nx, ny = int(hdr['NAXIS1']), int(hdr['NAXIS2'])
+        x0, y0 = int(hdr['MOSX0']), int(hdr['MOSY0'])
+        for key in ('point_table', 'ext_table', 'artifact_table', 'bright_star_table'):
+            res[key] = _crop_to_tile(res[key], pad, nx, ny, x0, y0, name, nexp)
+        res['tile'] = name
+        res['diag']['tile'] = name
+        res['diag']['n_point_final'] = len(res['point_table'] or [])
+        res['diag']['n_extended_final'] = len(res['ext_table'] or [])
+        return _finish_timing(res, timer, sca_num)
+
+
+def phot_mosaic_dir(mosaic_dir, *, phot_kwargs=None, pad=128, tiles_wanted=None,
+                    out_dir=None, max_workers=8, quiet=False, exp_label=None,
+                    pool=None, profile_dir=None, **_ignored):
+    """Run photometry on every tile of a roman-mosaic folder (one task per tile).
+
+    Tiles are numbered 1..N in name order; that number fills the `sca` column
+    and the sca{NN} file names, the `tile` column holds the tile name.
+    """
+    tiles = mosaic_tiles(mosaic_dir)
+    tasks = []
+    for i, (name, path, _) in enumerate(tiles):
+        if tiles_wanted and name not in tiles_wanted and str(i + 1) not in tiles_wanted:
+            continue
+        tasks.append((i + 1, os.path.basename(path), phot_one_mosaic_tile,
+                      (tiles, i, i + 1), dict(
+            pad=pad, phot_kwargs=phot_kwargs or {}, quiet=quiet,
+            profile_path=_profile_path(profile_dir, exp_label, i + 1))))
+    if not tasks:
+        _write_failures_json([], out_dir, exp_label=exp_label, quiet=quiet)
+        return []
+    with _TemporaryPool(pool, len(tasks), max_workers) as _pool:
+        return _run_sca_tasks(_pool, tasks, out_dir=out_dir, exp_label=exp_label,
+                              quiet=quiet, pre_fail=[], stage_name='phot_one_mosaic_tile')
+
+
 def phot_exposure_stack(stack_arrays, *, phot_kwargs=None, bkg_kwargs=None,
                         out_dir=None, max_workers=8, image_mosaic=False, quiet=False,
                         exp_label=None, use_mjy=True, pool=None, profile_dir=None):
@@ -3293,11 +3569,16 @@ def load_uri_file(path):
 # Summary table builder
 # ---------------------------------------------------------------------------
 
+_CROWD_KEYS = ('crowd_density_median', 'crowd_density_p90', 'crowd_density_max',
+               'crowd_box_frac', 'glat', 'crowdphot_t_fit')
+
+
 def build_summary(results, sca_maps_full_fit=None):
     """Build an astropy Table with one row per SCA."""
     from astropy.table import Table
 
     rows = []
+    with_crowd = any('phot_method' in (r.get('diag') or {}) for r in results)
     for r in results:
         sca = r['sca']
         det = r['detector']
@@ -3391,6 +3672,11 @@ def build_summary(results, sca_maps_full_fit=None):
                 'n_psf_trend_bins': int(diag.get('n_psf_trend_bins', 0)),
                 **{f'n_ext_screen_{k}': int(diag.get(f'n_ext_screen_{k}', 0))
                    for k in _EXT_SCREEN_REASONS},
+                # --crowdphot: which photometry ran and the crowding check
+                # behind it (stars/arcmin^2 per 256 px box, |b|).
+                **({'phot_method': str(diag.get('phot_method', '')),
+                    **{k: float(diag.get(k, float('nan'))) for k in _CROWD_KEYS}}
+                   if with_crowd else {}),
             })
         else:
             # Legacy structure (old photometry.run_aperture_photometry path)
@@ -3669,7 +3955,7 @@ def _render_sca_overlay(thumb, pt, ext, out_path, *, art=None, bs=None, gaia=Non
 
 def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                       ra=None, dec=None, exp_start=None, pitch=None, roll=None,
-                      program_dir=None, unit='MJy/sr', pool=None, timer=None):
+                      pa_v3=None, program_dir=None, unit='MJy/sr', pool=None, timer=None):
     """Write CSV/PNG outputs from a completed photometry results list.
 
     Shared by both the MAST and URI-file code paths so the output logic
@@ -3719,6 +4005,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                             print(f'[roman_phot] wrote {path}', file=sys.stderr)
 
         pt_combined = None
+        ext_combined = None
         combined = None
         if _new_style:
             pt_tables  = [r['point_table'] for r in results
@@ -3837,10 +4124,16 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                 print(f'[roman_phot] summary ({len(summary)} SCAs) -> {p(f"{exp_label}_summary.csv")}',
                       file=sys.stderr)
 
+        # Footprint of the sources, from the catalogs just written (point,
+        # combined, extended: the order roman-sky reads them in).
+        from roman_sky import footprint_metadata
+        footprint = footprint_metadata([('point_sources', pt_combined), ('sources', combined),
+                                        ('extended_sources', ext_combined)])
         _write_exposure_metadata_csv(
             p(f'{exp_label}_metadata.csv'),
-            ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll,
-            exp_label=exp_label, zodi=zodi_meta, rbt=rbt_meta, quiet=args.quiet,
+            ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll, pa_v3=pa_v3,
+            exp_label=exp_label, zodi=zodi_meta, rbt=rbt_meta, footprint=footprint,
+            quiet=args.quiet,
         )
 
     # Per-SCA source overlay PNGs (always written when image_mosaic is enabled)
@@ -4234,6 +4527,22 @@ def build_parser():
              'query flags.',
     )
     ap.add_argument(
+        '--mosaic-dir', metavar='PATH',
+        help='A roman-mosaic output folder (or its tiles/ folder). Each '
+             'full-res tile is measured like an SCA, padded with '
+             '--mosaic-pad px of its neighbours; a source belongs to the tile '
+             'its centre is in. NEXP = 0 pixels are masked, the zeropoint '
+             'comes from the MJy/sr pixel area. Writes to '
+             '<root>/<program>/mosaic_phot/<label>/; image/background '
+             'mosaics and sky models are off. Mutually exclusive with the '
+             'other inputs.',
+    )
+    ap.add_argument('--mosaic-pad', type=int, default=128, metavar='PX',
+                    help='--mosaic-dir: neighbour pixels around each tile (default 128)')
+    ap.add_argument('--mosaic-tiles', metavar='LIST',
+                    help='--mosaic-dir: comma-separated tile names (x03y04) or '
+                         '1-based tile numbers to run (default: all)')
+    ap.add_argument(
         '--per-sca', action='store_true',
         help='Also write sca{NN}.csv for each SCA inside the output directory',
     )
@@ -4307,6 +4616,36 @@ def build_parser():
                          'width for all SNRs, even when the PSF stars are only the brightest '
                          '(then ordinary stars come out too_sharp artifacts). Sparse fields '
                          'are the same either way.')
+    cp = ap.add_argument_group(
+        'CrowdPhot.jl (crowded fields; needs Julia, see docs/reference/crowdphot.md)')
+    cp.add_argument('--crowdphot', choices=('off', 'auto', 'on'), default='off',
+                    help='auto: check each SCA for crowding (star-peak density, '
+                         '--crowd-max-glat) and photometer crowded ones with CrowdPhot.jl '
+                         '(simultaneous ePSF fit of every star, CRDS ePSF) instead of the '
+                         'roman-phot pipeline; on: every SCA. Point sources only (no '
+                         'extended/bright-star/artifact tables on those SCAs). '
+                         '(default: %(default)s)')
+    cp.add_argument('--crowd-density', type=float, default=1500.0, metavar='N',
+                    help='auto: a 256 px box is crowded above N stars per arcmin^2 '
+                         '(5-sigma peaks; default: %(default)s)')
+    cp.add_argument('--crowd-min-frac', type=float, default=0.2, metavar='F',
+                    help='auto: the SCA is crowded when crowded boxes cover this share '
+                         'of it (default: %(default)s)')
+    cp.add_argument('--crowd-max-glat', type=float, default=0.0, metavar='DEG',
+                    help='auto: also crowded when the SCA centre is within DEG of the '
+                         'galactic plane (default: %(default)s = off)')
+    cp.add_argument('--crowdphot-fit', choices=('simultaneous', 'sequential'),
+                    default='simultaneous',
+                    help='CrowdPhot fitter (default: %(default)s)')
+    cp.add_argument('--crowdphot-fit-rad', type=float, default=5.0, metavar='PX',
+                    help='CrowdPhot fitting box half-width (default: %(default)s)')
+    cp.add_argument('--crowdphot-sigma', type=float, default=5.0, metavar='N',
+                    help='CrowdPhot detection threshold (default: %(default)s)')
+    cp.add_argument('--crowdphot-max-iter', type=int, default=3, metavar='N',
+                    help='CrowdPhot detect/fit passes at most (default: %(default)s)')
+    cp.add_argument('--crowdphot-keep', default=None, metavar='DIR',
+                    help='keep each SCA\'s CrowdPhot job folder (inputs, catalog.csv, '
+                         'residual.f32) under DIR, for debugging')
     ap.add_argument('--no-psf-phot', action='store_true',
                     help='Measure point sources and bright stars with aperture photometry '
                          '(the pre-2026-09-29 fluxes) instead of the ePSF fit. Bright-star '
@@ -4464,6 +4803,7 @@ class ExposureJob:
     exp: Any = None
     pairs: Optional[list] = None
     stack_dir: Optional[str] = None
+    mosaic_dir: Optional[str] = None
 
 
 def _resolve_output_root(args):
@@ -4507,6 +4847,17 @@ def _exposure_names(job):
                      f'{meta.get("filter") or "?"}')
         program = (visit_id[:5] if visit_id and visit_id != 'stack' else 'stack')
         return exp_label, exp_title, program
+    if job.mosaic_dir is not None:
+        meta = _mosaic_dir_header(job.mosaic_dir)
+        d = os.path.normpath(job.mosaic_dir)
+        if os.path.basename(d) == 'tiles':
+            d = os.path.dirname(d)
+        exp_label = meta.get('label') or os.path.basename(d)
+        exp_title = (f'Mosaic {exp_label}  {meta.get("filter") or "?"}  '
+                     f'({meta.get("n_exp") or "?"} exp, {meta.get("n_tiles", 0)} tiles)')
+        prog = str(meta.get('program') or '').strip()
+        program = f'{int(prog):05d}' if prog.isdigit() else 'mosaic'
+        return exp_label, exp_title, program
     first = parse_filename(job.pairs[0][1])
     # Filenames start with 'r'; MAST's visit_id (and the MAST-mode layout)
     # doesn't.
@@ -4519,9 +4870,15 @@ def _exposure_names(job):
     return exp_label, exp_title, visit_id[:5]
 
 
+def _job_subdir(job):
+    # Mosaic catalogs stay out of exposures/, which the program-level tools
+    # (roman-catalog, roman-trend, ...) read as single exposures.
+    return 'mosaic_phot' if job.mosaic_dir is not None else 'exposures'
+
+
 def exposure_output_dir(job, output_root):
     exp_label, _, program = _exposure_names(job)
-    return os.path.join(output_root, program, 'exposures', exp_label), exp_label
+    return os.path.join(output_root, program, _job_subdir(job), exp_label), exp_label
 
 
 def phot_kwargs_from_args(args):
@@ -4558,6 +4915,13 @@ def phot_kwargs_from_args(args):
         conc_ext_nsigma=args.conc_ext_nsigma,
         psf_ext_nsigma=args.psf_ext_nsigma,
         crowded=not (args.no_crowded or args.legacy_classify),
+        crowdphot=getattr(args, 'crowdphot', 'off'),
+        crowdphot_opts=dict(
+            crowd_density=args.crowd_density, crowd_min_frac=args.crowd_min_frac,
+            crowd_max_glat=args.crowd_max_glat, fit_type=args.crowdphot_fit,
+            fit_rad=args.crowdphot_fit_rad, detect_sigma=args.crowdphot_sigma,
+            max_iter=args.crowdphot_max_iter,
+            keep=(os.path.abspath(args.crowdphot_keep) if args.crowdphot_keep else None)),
     )
 
 
@@ -4641,7 +5005,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
     """
     exp_label, exp_title, program = _exposure_names(job)
     program_dir = os.path.join(output_root, program)
-    out_dir = os.path.join(program_dir, 'exposures', exp_label)
+    out_dir = os.path.join(program_dir, _job_subdir(job), exp_label)
     os.makedirs(out_dir, exist_ok=True)
     if not args.quiet:
         print(f'[roman_phot] output directory: {out_dir}/', file=sys.stderr)
@@ -4657,7 +5021,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                   max_workers=n_workers, image_mosaic=args.image_mosaic,
                   quiet=args.quiet, exp_label=exp_label, use_mjy=use_mjy,
                   pool=pool, profile_dir=profile_dir)
-    ra = dec = exp_start = pitch_deg = roll_deg = None
+    ra = dec = exp_start = pitch_deg = roll_deg = pa_v3 = None
     stream_timings = None
 
     with _maybe_cprofile(main_prof):
@@ -4697,7 +5061,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                     if not args.quiet:
                         print(f'[roman_phot] WARNING: could not compute pitch/roll: {e}',
                               file=sys.stderr)
-            ra, dec = exp.ra_v1, exp.dec_v1
+            ra, dec, pa_v3 = exp.ra_v1, exp.dec_v1, exp.pa_v3
             exp_start = str(exp.exposure_start_time) if exp.exposure_start_time else None
         elif job.stack_dir is not None:
             # Stacked-FITS path: load arrays from sca_NN.fits, dispatch
@@ -4720,6 +5084,13 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                 if a.get('start_time'):
                     exp_start = str(a['start_time'])
                     break
+        elif job.mosaic_dir is not None:
+            # Tiles load in the workers (each with its neighbours' edges).
+            wanted = getattr(args, 'mosaic_tiles', None)
+            with timer.stage('photometry'):
+                results = phot_mosaic_dir(
+                    job.mosaic_dir, pad=args.mosaic_pad,
+                    tiles_wanted=set(wanted.split(',')) if wanted else None, **common)
         else:
             # URI-file path doesn't have exposure metadata, so all values are None
             with timer.stage('photometry'):
@@ -4730,7 +5101,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
             exp_label=exp_label, exp_title=exp_title,
             out_dir=out_dir, p=p,
             ra=ra, dec=dec, exp_start=exp_start, pitch=pitch_deg, roll=roll_deg,
-            program_dir=program_dir,
+            pa_v3=pa_v3, program_dir=program_dir,
             unit='DN/s' if args.DN else 'MJy/sr',
             pool=pool, timer=timer,
         )
@@ -4954,19 +5325,50 @@ def main(argv=None):
         _remake_mosaics(args)
         return
 
+    if args.crowdphot != 'off' and not (args.list or getattr(args, 'list_kinds', False)):
+        import roman_crowdphot
+        try:
+            roman_crowdphot.check_install(quiet=args.quiet)
+        except RuntimeError as exc:
+            sys.exit(f'[roman_phot] ERROR: {exc}')
+
     # ---------------------------------------------------------------------------
     # Determine input mode: MAST query, local URI file, or stacked FITS dir
     # ---------------------------------------------------------------------------
     stack_dir = getattr(args, 'stack_dir', None)
-    use_mast = has_mast_filter(args) and not args.uri_file and not stack_dir
+    mosaic_dir = getattr(args, 'mosaic_dir', None)
+    use_mast = (has_mast_filter(args) and not args.uri_file and not stack_dir
+                and not mosaic_dir)
 
     if stack_dir and (args.uri_file or has_mast_filter(args)):
         sys.exit('[roman_phot] ERROR: --stack-dir is mutually exclusive with '
                  '--uri-file and the MAST query flags')
+    if mosaic_dir and (stack_dir or args.uri_file or has_mast_filter(args)):
+        sys.exit('[roman_phot] ERROR: --mosaic-dir is mutually exclusive with '
+                 '--stack-dir, --uri-file and the MAST query flags')
+
+    if mosaic_dir:
+        if not mosaic_tiles(mosaic_dir):
+            sys.exit(f'[roman_phot] ERROR: no roman-mosaic tiles (*_xNNyNN.fits '
+                     f'with MOSX0) in {mosaic_dir}')
+        # The focal-plane mosaics and sky models assume 18 SCAs of one exposure.
+        args.image_mosaic = False
+        args.bkg_mosaic = False
+        args.no_zodi = args.no_rbt = True
+        if args.crowdphot != 'off' or args.epsf_lib_add:
+            sys.exit('[roman_phot] ERROR: --crowdphot / --epsf-lib-add need a real '
+                     'detector; not with --mosaic-dir')
+        if not args.quiet:
+            print(f'[roman_phot] mosaic dir {mosaic_dir}: '
+                  f'{len(mosaic_tiles(mosaic_dir))} tile(s)', file=sys.stderr)
+        failed = run_exposures(args, [ExposureJob(mosaic_dir=mosaic_dir)])
+        if failed:
+            sys.exit(f'[roman_phot] ERROR: {", ".join(failed)} failed')
+        return
 
     if not use_mast and not args.uri_file and not stack_dir:
         sys.exit(
-            '[roman_phot] ERROR: supply --stack-dir, --uri-file, --l2-dir OR MAST '
+            '[roman_phot] ERROR: supply --stack-dir, --mosaic-dir, --uri-file, --l2-dir OR MAST '
             'query flags (--program / --visit-id / --pass / etc.) unless '
             '--remake-mosaics is used'
         )

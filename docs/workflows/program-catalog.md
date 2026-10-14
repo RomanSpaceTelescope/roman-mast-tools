@@ -118,3 +118,27 @@ these select exposure folders on disk and don't query MAST.
 **Fluxes need `crds`.** Here every SCA used the fallback `zp_ab` = 27.5, so
 the µJy values are not calibrated and can't be compared between filters.
 Install `crds` (see [INSTALL.md](../../INSTALL.md)) before trusting colours.
+
+## 5. Fill the gaps with forced photometry
+
+A source has a flux only in the exposures where `roman-phot` detected it.
+`roman-catalog-force` streams every covering SCA once more and measures
+every catalog source in every exposure that covers it:
+
+```bash
+roman-catalog-force /data/phot/01062 --plan            # 216 SCA files for 12 exposures x 18 SCAs
+roman-catalog-force /data/phot/01062 --workers 2       # -> catalog/forced/01062_catalog_forced.csv
+```
+
+On SCAs 9 and 10 of 1062 EP1 pass 1 (12 exposures, F106/F129/F158/F184),
+stars with a flux in all four filters went from 41 % to 99 %. The new
+fluxes are real sources below the detection threshold (median SNR 9–15);
+at blank positions only ~1 % read above SNR 5. In the filled catalog:
+
+- `f184_<visit>_<exp>_flux`: the blind flux, or the forced one where
+  there was none (`01062_forced.csv` says which).
+- `f184_forced_flux`, `f184_forced_mag`: the mean of the forced fluxes
+  over every covering exposure, detected or not. Use these for colours.
+- `f184_flux`, `f184_mag`: the blind means, as before.
+
+Details: [reference/program-tools.md](../reference/program-tools.md#roman-catalog-force-fill-the-catalogs-gaps-with-forced-photometry).

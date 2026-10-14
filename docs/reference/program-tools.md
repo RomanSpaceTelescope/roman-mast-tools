@@ -1,4 +1,4 @@
-# Program-level tools: `roman-catalog`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-phot-batch`
+# Program-level tools: `roman-catalog`, `roman-catalog-force`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-phot-batch`
 
 `roman-phot` works one exposure at a time. These tools run it over many
 exposures, or read what it wrote for many exposures and combine them:
@@ -6,6 +6,7 @@ exposures, or read what it wrote for many exposures and combine them:
 | Tool | What it does |
 | --- | --- |
 | [`roman-catalog`](#roman-catalog-one-catalog-per-program) | One source catalog per program: cross-matched on the sky, Roman source IDs, Gaia DR3 names, fluxes per exposure and per filter |
+| [`roman-catalog-force`](#roman-catalog-force-fill-the-catalogs-gaps-with-forced-photometry) | After `roman-catalog`: re-streams each covering SCA once and measures every catalog source (aperture + ePSF) in every exposure that covers it, detected there or not |
 | [`roman-catalog-plots`](#roman-catalog-plots-diagnostic-plots-for-a-program-catalog) | Standard plots and a per-filter summary of that catalog: Hess and color-color diagrams, counts, depth, repeatability, a Gaia zeropoint check |
 | [`roman-trend`](#roman-trend-photometry-trends-over-epochs) | For fields that are revisited (the 1043 ice monitor): how well back-to-back exposures repeat, and how each filter's flux changes from epoch to epoch |
 | [`roman-sky`](#roman-sky-where-every-program-points-on-the-sky) | All programs in an output folder on one all-sky map |
@@ -16,8 +17,9 @@ exposures, or read what it wrote for many exposures and combine them:
 
 Most of them take the **program folder** that `roman-phot` wrote,
 `<output_root>/<PPPPP>` (e.g. `/data/phot/01062`); `roman-sky` takes the
-output root itself. Only `roman-zoo-force` and `roman-phot-batch` (MAST) and
-the Gaia step of `roman-catalog` need the network.
+output root itself. Only `roman-zoo-force`, `roman-catalog-force` and
+`roman-phot-batch` (MAST) and the Gaia step of `roman-catalog` need the
+network.
 
 Walk-throughs on real data:
 [workflows/program-catalog.md](../workflows/program-catalog.md) and
@@ -30,6 +32,7 @@ Walk-throughs on real data:
     <PPPPP>/
         exposures/<exp_label>/...    roman-phot (one folder per exposure)
         catalog/                     roman-catalog
+        catalog/forced/              roman-catalog-force (parts/ = one file per SCA file)
         analysis/catalog_plots/      roman-catalog-plots
         analysis/trend/              roman-trend
         analysis/ext_vet/            roman-ext-vet
@@ -141,6 +144,132 @@ To look at the result, run [`roman-catalog-plots`](#roman-catalog-plots-diagnost
 
 ---
 
+## `roman-catalog-force`: fill the catalog's gaps with forced photometry
+
+`roman-catalog` only has a flux where `roman-phot` detected the source. A
+star seen in F106 and F158 often has no F184 flux, and sources near the
+threshold drop in and out between repeats. `roman-catalog-force` runs once
+the whole program is processed and merged. It re-streams every SCA that
+covers a catalog source (one more download of each), and measures **every
+catalog source at its catalog position in every exposure that covers it**,
+detected there or not. The gaps in the per-exposure columns are filled, and
+per-filter forced means are added.
+
+```bash
+roman-catalog /data/phot/01062 --max-sources 0         # first: the blind catalog
+roman-catalog-force /data/phot/01062 --plan            # which SCA files would be streamed
+roman-catalog-force /data/phot/01062 --workers 2       # stream, measure, merge -> catalog/forced/
+roman-catalog-force /data/phot/01062 --scas 9,10       # a test on two SCAs
+roman-catalog-force /data/phot/01062 --merge --star-flux aper   # re-merge only, aperture fluxes for stars
+
+# SLURM: one array task per SCA file (or fewer tasks, round robin), then the merge
+roman-catalog-force /data/phot/01062 --plan            # last line: --array=0-N
+sbatch --array=0-N slurm/run_tool.sbatch roman-catalog-force /data/phot/01062 --slurm-array
+sbatch --dependency=afterany:JOBID slurm/run_tool.sbatch roman-catalog-force /data/phot/01062 --merge
+```
+
+Each SCA file is one unit with its own output file in `forced/parts/`, so
+tasks share nothing and a rerun skips finished units (`--redo` measures
+them again). It needs the roman-phot exposure folders (point catalogs,
+summaries, `{exp}_sca{NN}_epsf.fits`) and the `roman-catalog` outputs
+(catalog, detections and exposures tables).
+
+### How it works
+
+1. **Plan.** For each exposure, a cubic sky→pixel map per SCA from its own
+   point sources (as `roman-ext-vet`) says which SCA covers each catalog
+   source. Only those SCA files are streamed.
+2. **Same image as roman-phot.** The SCA is converted to MJy/sr and goes
+   through `roman-phot`'s own bad-pixel mask, background, saturation and
+   hot-pixel masks.
+3. **Position.** The catalog position (mean over detections) through the
+   file's WCS, moved by the median offset to this SCA's blind point
+   detections of the same sources (a few hundredths of a pixel on 1062).
+4. **Aperture.** `roman-phot`'s point-source aperture (2.5 × FWHM), sky
+   annulus (10–15 × FWHM, sources masked) and aperture correction
+   (interpolated from the point catalog's `ap_corr`).
+5. **ePSF.** A flux-only fit of the exposure's ePSF at the fixed position,
+   neighbours' pixels left out, times `roman-phot`'s `psf_flux_scale`.
+   A fixed position reads a little low (the true position differs by
+   ~0.03 px), so the forced ePSF fluxes are then tied to the blind ePSF
+   fluxes of the same stars in the same file (median ratio, SNR ≥ 50).
+6. **Choose.** Stars and ambiguous sources: the ePSF flux, the aperture
+   where the fit fails (`--star-flux aper` reverses this). Galaxies: the
+   aperture flux × the source's own Kron/aperture ratio (`kron_ratio`,
+   median over the exposures where `roman-phot` gave it a Kron flux), so
+   it is on the scale of the blind Kron fluxes. Rows on the edge or with
+   more than `--max-bad` of the aperture masked are not used.
+7. **Merge.** Per-exposure columns: the blind flux where there is one, the
+   forced flux where not. Per filter: a forced inverse-variance mean over
+   every covering exposure, detected or not.
+
+### Options
+
+| Option | Default | What it means |
+| --- | --- | --- |
+| `PROGRAM_DIR` | | `roman-phot` program folder |
+| `--catalog-dir` | `PROGRAM_DIR/catalog` | Where `roman-catalog` wrote its tables |
+| `--name` | the only `*_catalog.csv` there | Catalog prefix |
+| `--out-dir` | `CATALOG_DIR/forced` | Output folder |
+| `--filter`, `--scas` | all | Only these filters / SCAs (`9,10`, `1-6`) |
+| `--max-bad` | 0.1 | Aperture fluxes with more of the aperture masked are not used |
+| `--star-flux` | `psf` | `psf` or `aper`: which forced flux stars get |
+| `--epsf-lib DIR` | | For exposures `roman-phot` ran with `--epsf-lib`: fit with the library (else the middle-zone ePSF file) |
+| `--plan` | | Print the SCA files and how many sources (and gaps) each has, then stop |
+| `--merge` | | Only merge the finished units |
+| `--redo` | | Measure finished units again |
+| `--workers` | 2 | SCA files in parallel (threads; ~1.5 GB each) |
+| `--task K --ntasks N`, `--slurm-array` | | Only units K, K+N, … (no merge) |
+| `--server` | | MAST server, as `roman-phot` |
+| `--l2-dir DIR` | | Read the `*_cal.asdf` files from this folder instead of MAST (untested) |
+| `--format` | csv | Format of the filled catalog: `csv`, `fits`, `parquet` |
+
+### Outputs (`catalog/forced/`)
+
+| File | One row per | Contents |
+| --- | --- | --- |
+| `{prefix}_catalog_forced.*` | source | The `roman-catalog` table with the per-exposure gaps filled, plus `n_filled`, `kron_ratio`, `n_filters_forced` and per filter `{f}_forced_flux`, `_flux_err`, `_mag`, `_mag_err`, `_nobs`, `_chi2nu`, `{f}_nfilled`. `{f}_flux` etc. stay the blind means |
+| `{prefix}_forced.csv` | source × covering exposure | `detected` (any blind detection there), `det_kind`, `x`/`y`, `edge`, `bad_frac`, `flux_aper`, `flux_psf` (+ errors, µJy, ePSF already tied), `psf_chi2r`, `psf_masked`, `kron_ratio`, the chosen `flux`, `flux_err`, `snr`, `mag_ab`, `flux_method` (`psf`, `aper`, `aper_kron`), `in_mean` |
+| `{prefix}_forced_scas.csv` | SCA file | WCS shift, forced/blind ratios and scatter for the same stars (`aper_ratio_med`, `psf_ratio_med`), the ePSF tie `psf_cal`, timing |
+
+### Real example (1062 EP1 pass 1, SCAs 9 and 10, 12 exposures, 2026-10-10)
+
+- 24 SCA files, 72,930 source × exposure pairs, 17,548 of them not
+  detected. ~25 s and 1.5 GB per SCA file (15 s stream, 9 s background),
+  5 min with 2 threads.
+- Same stars, same file, SNR ≥ 50: forced/blind aperture flux 1.0000
+  (scatter 0.02 %); fixed-position ePSF 0.995–0.999 before the tie. With
+  the position left free the ePSF fit gives the blind flux exactly, so the
+  difference is the position alone. It grows to 1–2 % at SNR 5–20.
+- Blank sky (2,836 random positions > 2″ from any source): aperture SNR
+  has a robust σ of 0.93, ePSF 1.25 (ePSF errors ~25 % too small, as in
+  `roman-phot`); ~1 % are above SNR 5.
+- Stars with a flux in all four filters: 41 % → 99 %; F184 alone 47 % →
+  99 %. Galaxies in all four: 54 % → 99 %.
+- Gap fills have a median SNR of 9–15: real sources below `roman-phot`'s
+  detection threshold. 1,388 were detections `roman-phot` put in its
+  artifact table in that exposure.
+
+### Things to know
+
+- One more download of every covering SCA (~130 MB each), the price of
+  measuring after the whole program is in.
+- The positions are the catalog's mean positions; proper motions are not
+  applied.
+- For bright stars a fixed position adds ~0.5 % scatter, so their forced
+  means repeat worse (median χ²/ν 9–13 vs 6 blind at 16–20 mag in F106/F158). The
+  per-exposure columns keep the blind flux wherever there is one.
+- Galaxy forced fluxes rest on one Kron/aperture ratio per source (median
+  1.36 on 1062, 16–84 % range 1.09–2.20). That ratio is a colour-free
+  assumption.
+- A gap can also be a source that `roman-phot` deblended differently or
+  called an artifact in that exposure; the forced flux is then the light
+  at that position, which can overlap the neighbour's catalog entry.
+- `detected` means any blind detection of the source in that exposure,
+  whatever its kind; only `detected = False` rows fill gaps.
+
+---
+
 ## `roman-catalog-plots`: diagnostic plots for a program catalog
 
 Summarizes a `roman-catalog` catalog in a few standard plots and one table.
@@ -177,6 +306,23 @@ roman-catalog-plots /data/phot/01062/catalog/01062_catalog.csv --out-dir plots -
 | `{prefix}_sky.png` | Source density and number of filters across the footprint |
 | `{prefix}_summary.csv` | Per filter: sources, stars, galaxies, area, count peak, 5σ / 10σ magnitudes (also with errors rescaled to the observed repeat scatter), repeat floor (mmag, one detection about the mean), faint-star error scale, Gaia RP offset and scatter |
 | `{prefix}_repeat_exposures.csv` | Per exposure: median offset and scatter of its bright stars from their means (an exposure-to-exposure zeropoint check) |
+
+### Stellar colour
+
+A filter's median change mixes stars of every colour. If a loss depends on
+wavelength inside the band (ice absorbs more at some wavelengths than
+others), red and blue stars change by different amounts and the median
+depends on the field's mix. Each star's colour comes from its mean
+magnitude in two filters over all its detections (every epoch, exposure and
+SCA), or from Gaia G − RP. The trend stars are split into groups of equal
+size. The colour term is the slope of a straight-line fit of each star's
+change against its colour, with clipping at 3σ, so `+` means red stars got
+brighter than blue ones. A grey change, and the epoch's zeropoint error,
+move only the line's offset, so the colour term is free of both. The second
+fit adds a magnitude term: when the change also depends on magnitude and
+colour and magnitude are correlated in the field, the colour-only slope
+picks that up. If the two fits disagree, check the magnitude dependence
+before calling it colour.
 
 ### Real example
 
@@ -223,6 +369,9 @@ roman-trend /data/phot/01043 --max-zp-offset 20 --cell 512     # outlier exposur
 roman-trend /data/phot/01043 --region 10:1024:2048:1024:2048   # one box on SCA 10
 roman-trend /data/phot/01043 --ref-epoch "EP3 P2"              # change vs another epoch
 roman-trend /data/phot/01043 --filter F158,F213 --kinds point,bright_star   # add saturated stars
+roman-trend /data/phot/01043 --drop-exposures F062:1           # without exposure 1 of every F062 visit
+roman-trend /data/phot/01043 --color F087-F158 --color-groups 4   # colour groups from another pair
+roman-trend /data/phot/01043 --color gaia                      # colour groups by Gaia G - RP
 ```
 
 | Option | Default | What it means |
@@ -234,13 +383,33 @@ roman-trend /data/phot/01043 --filter F158,F213 --kinds point,bright_star   # ad
 | `--ref-epoch` | `first` | Reference epoch: `first`, `mean` (each star's mean over all epochs) or a label such as `"EP3 P2"` |
 | `--max-mag-err` | 0.02 | Stars in the trend need an epoch-mean mag error below this |
 | `--floor-err` | 0.01 | The repeatability floor uses stars with a visit-mean mag error below this |
-| `--max-zp-offset MMAG` | off | Per visit, drop the exposure furthest from the others while it is more than MMAG off (repeat). Trend only |
-| `--drop-exposures N,...` | | Leave these exposure numbers (within each visit) out of the trend |
+| `--drop-exposures SPEC,...` | | Leave these exposures out (see the table below) |
+| `--drop-list FILE` | | More drop specs from a text file, one per line, `#` comments |
+| `--max-zp-offset MMAG` | off | Then, per visit, drop the exposure furthest from the others while it is more than MMAG off (repeat) |
 | `--cell N` | off | Also trend per N×N-pixel cell on the 4096-pixel detector grid (128 = one readout channel), and map the last epoch |
 | `--region SCA:X0:X1:Y0:Y1` | | Trend only this box (`roman-phot` x/y pixels) |
+| `--color` | `auto` | Stellar colour for the colour plots: `auto` (bluest − reddest filter in the table), two filters such as `F062-F158`, `gaia` (G − RP of the Gaia-matched stars) or `none` |
+| `--color-groups` | 3 | Colour groups with equal numbers of trend stars |
+| `--color-edges C1,C2,...` | | Group edges instead (in the colour's AB scale) |
+| `--max-color-err` | 0.05 | Stars need a colour error below this for the colour plots |
 | `--min-stars` | 10 | Fewest stars per filter, epoch and region for a trend point |
 | `--out-dir` | `PROGRAM/analysis/trend` | Output folder |
 | `--name`, `--title` | catalog prefix | File prefix, plot title prefix |
+
+Drop specs (`--drop-exposures`, `--drop-list`):
+
+| Spec | What it means |
+| --- | --- |
+| `1` | Exposure 1 of every visit, every filter |
+| `F062:1` | Exposure 1 of every F062 visit (on 1043 the first visit after the slew, broad and faint) |
+| `F062:1:EP3 P2` | Exposure 1 of the F062 visit of that epoch only |
+| `0104303002001001001` | Every exposure of that visit |
+| `0104303002001001001_0001_f062` | That one exposure |
+
+Dropped exposures leave the repeatability statistics, the epoch zeropoint
+errors and the trend. The exposure zeropoint table and plot still list them
+(`dropped` = `user` or `zp_offset`, hollow markers), so you can see why;
+the repeatability with every exposure is printed to the log.
 
 ### Outputs
 
@@ -253,11 +422,35 @@ roman-trend /data/phot/01043 --filter F158,F213 --kinds point,bright_star   # ad
 | `{prefix}_repeat_exposures.csv`, `.png` | Each exposure's zeropoint vs its visit (median of its stars with error < 20 mmag), by exposure number, with `roman-phot`'s PSF width (`epsf_ee50`, `epsf_ee80`), PSF flux scale and background for that exposure |
 | `{prefix}_trend.csv`, `.png` | Median flux change of stars vs the reference epoch, per filter and epoch: whole field (`sca` 0), per SCA, per cell (`cell_x`, `cell_y` with `--cell`) |
 | `{prefix}_trend_cells_{filter}.png` | Focal-plane map of each cell's change at the last epoch minus the whole field's (needs `--cell`) |
+| `{prefix}_population.png` | The trend stars by colour group: colour histogram, colour-magnitude, colour-colour (stellar locus), Roman colour vs Gaia G − RP with a line fit, magnitudes of each group, stars per SCA |
+| `{prefix}_color_groups.csv` | Per colour group: colour range and median, trend stars and their median magnitude per filter, Gaia G − RP median, star fraction |
+| `{prefix}_star_colors.csv` | Per trend star: colour, error, group, mean magnitude per filter, Gaia G and G − RP |
+| `{prefix}_trend_color.csv`, `.png` | The trend per colour group (`color_group`, `color_label`): whole field (`sca` 0) and per SCA; the plot shows the whole field with all stars dashed |
+| `{prefix}_trend_vs_color.png` | Each star's change vs its colour, per filter: medians in 8 equal-size colour bins per epoch, the straight-line fit dashed, the last epoch's stars as dots |
+| `{prefix}_trend_color_mag.csv`, `.png` | Change per colour group and 0.5-mag bin of the reference-epoch magnitude; the plot shows each filter's last epoch. Groups apart at the same magnitude = colour; groups that slope together = magnitude |
+| `{prefix}_color_slope.csv`, `.png` | The colour term: slope of change vs colour (% and mmag per mag of colour) per filter and epoch, whole field and per SCA, from a colour-only fit and a fit with a magnitude term (`mag_slope_mmag`) |
 
 Changes are in % of flux, positive = brighter, so ice shows up as a growing
 negative %. Trend errors combine the stars' scatter with the epoch's
 zeropoint error from its exposure-to-exposure scatter; that part does not
 average down with more stars.
+
+### Stellar colour
+
+A filter's median change mixes stars of every colour. If a loss depends on
+wavelength inside the band (ice absorbs more at some wavelengths than
+others), red and blue stars change by different amounts and the median
+depends on the field's mix. Each star's colour comes from its mean
+magnitude in two filters over all its detections (every epoch, exposure and
+SCA), or from Gaia G − RP. The trend stars are split into groups of equal
+size. The colour term is the slope of a straight-line fit of each star's
+change against its colour, with clipping at 3σ, so `+` means red stars got
+brighter than blue ones. A grey change, and the epoch's zeropoint error,
+move only the line's offset, so the colour term is free of both. The second
+fit adds a magnitude term: when the change also depends on magnitude and
+colour and magnitude are correlated in the field, the colour-only slope
+picks that up. If the two fits disagree, check the magnitude dependence
+before calling it colour.
 
 ### Real example
 
@@ -275,12 +468,32 @@ with the default 10,000-source cap.
 - Trend vs P1 at P3 (+1.5 d): F158 −0.05 ± 0.06 %, F184 −0.33 ± 0.03 %,
   F213 −0.37 ± 0.06 %. F062 reads +0.88 % but depends on magnitude,
   which points at PSF width rather than throughput.
+- With pass 4 of F158/F184/F213 added (2026-10-11, 64 exposures,
+  `--drop-exposures F062:1`, 6 s): P4 (+5.2 d) F158 +0.22 ± 0.05 %, F184
+  −1.04 ± 0.03 %, F213 −0.99 ± 0.03 %. By colour (F062 − F213 thirds) the
+  F184/F213 losses agree within 0.1 % (colour term −0.04 ± 0.02 and
+  −0.03 ± 0.02 % per mag): grey. F062 is not: at the same magnitude the red
+  third gained ~1 % more than the blue and middle thirds, which fits a PSF
+  that narrowed after P1 (red stars have the broader F062 PSF).
 
 ### Things to know
 
-- An exposure far off the rest of its visit moves its epoch's mean. Only the
-  trend drops exposures (`--max-zp-offset`, `--drop-exposures`); the
-  repeatability tables always use every exposure.
+- An exposure far off the rest of its visit moves its epoch's mean. Drop it
+  (`--drop-exposures`, `--max-zp-offset`): it then leaves the repeatability
+  tables and the trend, and stays marked in the exposure zeropoint table.
+  Drop the same exposure number in every epoch (e.g. `F062:1`), including
+  the reference, or the trend compares different parts of the visit.
+- With the 27.5 fallback zeropoint, Roman colours are off by a constant per
+  filter pair. Equal-size groups and the colour term don't care; the axis
+  values and `--color-edges` are in that shifted scale. The Gaia panel of
+  the population plot shows the offset.
+- Use a wide colour baseline. F158 − F213 spans only ~0.2 mag for stars, so
+  its colour term is noisy (± 0.2 % per mag on 1043) and set by the faint
+  stars with the largest colour errors.
+- The colour needs both filters: red stars are faint in F062, so `auto`
+  (F062 − F213 on 1043) leaves out red stars faint in F062 (about a third
+  of the trend stars on 1043). `--color F158-F213` keeps nearly all, but the
+  near-infrared colour range of stars is small.
 - Fluxes are `roman-phot`'s PSF fluxes scaled to a fixed aperture, so a
   change in PSF width shows up as a flux change. Check `epsf_ee80` in the
   exposures table before reading a trend as throughput.
