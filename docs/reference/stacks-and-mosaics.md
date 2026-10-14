@@ -1044,9 +1044,30 @@ roman-stack-depth report --out-dir OUT
   resampling and faint undetected sources. Also reported: the noise the ERR
   arrays predict for the same apertures, and the white-noise value
   (pixel MAD × √npix).
-- Exposures of different depth: the report brackets the expectation between the
-  deepest and the shallowest measured exposure / √N, because the mix per mosaic
-  pixel is not known.
+- Exposures of different depth (1084 F158: 67 × 294 s, 24 × 601 s): σ₁/√N is
+  only a rough reference, bracketed by the deepest and the shallowest measured
+  exposure / √N, because each NEXP value has its own mix. The tiles carry only
+  SCI/ERR/NEXP, so `report` rebuilds the mix: with the mosaic folder's
+  `mosaic_inputs.csv`, `mosaic_members.csv`, `mosaic_footprint.csv` and `tiles/`
+  (`--mosaic-dir`, default the parent of `--out-dir`) it places every input
+  SCA's outline on the grid (first exposure's outline, rotated by the member's
+  roll, at the input's position) and predicts each aperture's noise from the
+  inputs that cover it, σ = √(Σ w²σᵢ²) / Σ w, with σᵢ from each input's mosaic
+  weight via a power law fitted to the measured single-exposure SCAs.
+  Apertures where the outlines don't reproduce NEXP are left out.
+
+  | `depth_vs_nexp.csv` column | what it means |
+  |---|---|
+  | `sigma_cov_ujy` | expected noise from the covering exposures (median over apertures) |
+  | `meas_over_cov` | robust scatter of flux / own expected noise (1 = perfect √N) |
+  | `shortfall_cov_mag` | 2.5 log₁₀ of that: depth lost vs expected |
+  | `depth_ps_cov` | expected 5σ point-source depth |
+  | `long_frac` | mean fraction of covering inputs longer than the median exposure time |
+  | `median_z` | median flux / expected noise (< 0: the annulus sky reads high) |
+  | `frac_hi3`, `frac_lo3` | apertures > 3σ above / below (Gaussian: 0.13 % each) |
+
+  `depth_money.png` = measured vs expected point-source depth per NEXP (single
+  panel); `depth_vs_nexp.png` gets the same reference as green diamonds.
 - Point-source depth = aperture depth corrected by the encircled energy of the
   roman-phot ePSFs in r_ap (measured within the 25-px ePSF box, so a bit high).
 - Per-unit samples in `OUT/parts/`; reruns skip finished units.
@@ -1064,3 +1085,19 @@ fixed pattern (≈ 0.47 σ₁, the same in all exposures at one pointing) that
 averages down only as √(pointings): 0.47/√24 ≈ 0.10 σ₁, the measured floor.
 The aperture-flux distributions are symmetric, so it is not faint sources.
 The fix is [`--selfcal`](#fixed-detector-pattern---selfcal).
+
+With `--selfcal` (`mosaics_selfcal/filter_F158_n91`, 25 exposures × 18 SCAs):
+the single-exposure spread (0.20 mag) is exposure time (601 s 0.38 mag deeper)
+and SCA; the weights predict each SCA's noise to 4 %, and the depth repeats to
+0.02 mag once both are removed. Against the covering exposures, the outlines
+reproduce NEXP for 92 % of apertures and measured/expected is 0.94–1.01 at
+N = 5–10, 1.11 at N = 50 and 1.20 at N = 76–91 (slope −0.43 vs −0.52
+expected): 28.35 AB point-source at N = 91, 0.19 mag short. (σ₁/√N showed
+only 1.12×: its low-N points at 0.8–0.9 were areas built from 601 s
+exposures.) The excess no longer depends on the number of distinct pointings
+at fixed N (1.16 for 10–12, 13–15 and 16–29 pointings at N ≥ 60), so the
+pattern is gone; it now looks like faint sources below the mask threshold:
+the > 3σ tail is one-sided and grows with depth (high 0.5 % → 2.3 %, low
+≈ 0.2–0.7 %), `median_z` drifts to −0.15 (sources in the annulus), and the
+most-masked quarter of the tiles is 1.20× vs 1.09× for the least. Not yet
+confirmed with a half-mosaic difference (sky cancels) or a stricter mask.

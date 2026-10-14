@@ -24,8 +24,17 @@ correlated noise from resampling and faint undetected sources are included.
 exposure noise, and with the noise the ERR arrays predict for the same
 apertures (measured/predicted > 1 = errors too small).
 
+sigma_1/sqrt(N) is only a rough reference when exposures differ in depth
+(1084 F158: 294 s and 601 s), since each NEXP value has its own mix. With the
+mosaic folder's CSVs (`--mosaic-dir`, default the parent of OUT) report also
+predicts every aperture's noise from the input SCAs that actually cover it
+(sigma_i from each input's mosaic weight, calibrated on the measured single
+exposures) and gives meas_over_cov = scatter of flux / that prediction, plus
+the >3-sigma tail fractions (a positive tail growing with N = faint sources).
+
 Per-unit samples land in OUT/parts/ (reruns skip finished units); report
-writes depth_vs_nexp.csv, depth_exposures.csv and depth_vs_nexp.png.
+writes depth_vs_nexp.csv, depth_exposures.csv, depth_vs_nexp.png and (with
+the coverage prediction) depth_money.png.
 """
 
 import argparse
@@ -380,6 +389,71 @@ def _depth(sig_ujy, ee=1.0):
     return AB_UJY - 2.5 * np.log10(5 * sig_ujy / ee)
 
 
+def coverage_prediction(M, exp_rows, mosaic_dir):
+    """Noise each mosaic aperture should have from the inputs that cover it.
+
+    Places every used input SCA of mosaic_inputs.csv on the grid: the first
+    exposure's outline (mosaic_footprint.csv) rotated by the member's dpa_deg
+    about its centre, moved so its bounding box starts at the input's x0, y0.
+    Each input's sigma_i comes from its mosaic weight, via a power law fitted
+    to the measured single-exposure SCAs (weight ~ 1/sigma^2 up to the
+    exposure-to-exposure correlated part). sigma = sqrt(sum w^2 sigma_i^2) /
+    sum w, as the mosaic combines inputs with one scalar weight per SCA.
+    Adds n_cover (inputs over the aperture centre), n_long (inputs with more
+    than the median exposure time) and sigma_cov_ujy to M; apertures where
+    n_cover != nexp (outline approximate) get NaN. Returns (M, fit) or
+    (M, None) when the mosaic CSVs are missing.
+    """
+    import pandas as pd
+    from matplotlib.path import Path
+    paths = {k: os.path.join(mosaic_dir, f'mosaic_{k}.csv')
+             for k in ('inputs', 'members', 'footprint')}
+    tiles = sorted(glob.glob(os.path.join(mosaic_dir, 'tiles', '*.fits')))
+    if not all(os.path.exists(p) for p in paths.values()) or not tiles:
+        return M, None
+    from astropy.io import fits
+    tsize = fits.getheader(tiles[0])['NAXIS1']     # tiles x{i}y{j} start at i, j x tsize
+    I = pd.read_csv(paths['inputs'], dtype={'visit_id': str})
+    I = I[I.used.astype(bool)]
+    mem = pd.read_csv(paths['members'], dtype={'visit_id': str})
+    I = I.merge(mem[['visit_id', 'exposure', 'exptime', 'dpa_deg']],
+                on=['visit_id', 'exposure'])
+    F = pd.read_csv(paths['footprint'])
+    X = exp_rows.assign(visit_id=exp_rows.label.str[:19],
+                        exposure=exp_rows.label.str[20:24].astype(int))
+    X = X.merge(I.rename(columns={'in_sca': 'sca'})[['visit_id', 'exposure', 'sca', 'weight']],
+                on=['visit_id', 'exposure', 'sca'])
+    if len(X) < 3:
+        return M, None
+    b = np.polyfit(np.log(X.weight), np.log(X.sigma_ujy), 1)
+    resid = np.log(X.sigma_ujy) - np.polyval(b, np.log(X.weight))
+    I['sig'] = np.exp(np.polyval(b, np.log(I.weight)))
+    t_long = I.exptime > I.exptime.median()
+
+    ij = M.tile.str.extract(r'x(\d+)y(\d+)\.fits$').astype(float)
+    pts = np.c_[M.x + tsize * ij[0], M.y + tsize * ij[1]]
+    w_sum, w2s2, n, n_long = (np.zeros(len(M)) for _ in range(4))
+    for r, lng in zip(I.itertuples(), t_long):
+        p = F.loc[F.sca == r.in_sca, ['x', 'y']].to_numpy(float)
+        if not len(p):
+            continue
+        a, c = np.radians(r.dpa_deg), p.mean(0)
+        p = (p - c) @ np.array([[np.cos(a), np.sin(a)], [-np.sin(a), np.cos(a)]]) + c
+        p = p - np.floor(p.min(0)) + [r.x0, r.y0]
+        inside = Path(p).contains_points(pts)
+        w_sum[inside] += r.weight
+        w2s2[inside] += r.weight ** 2 * r.sig ** 2
+        n[inside] += 1
+        n_long[inside] += lng
+    M = M.copy()
+    M['n_cover'], M['n_long'] = n.astype(int), n_long.astype(int)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        M['sigma_cov_ujy'] = np.where(n == M.nexp, np.sqrt(w2s2) / w_sum, np.nan)
+    fit = dict(slope=b[0], scatter=float(np.std(resid)), n_sca=len(X),
+               match=float(np.mean(n == M.nexp)))
+    return M, fit
+
+
 def cmd_report(args):
     import pandas as pd
     parts = os.path.join(args.out_dir, 'parts')
@@ -407,6 +481,8 @@ def cmd_report(args):
     per_exp = exp_rows.groupby('label').sigma_ujy.median()
     s_lo, s_hi = float(per_exp.min()), float(per_exp.max())
     ee1 = float(np.nanmedian(exp_rows.ee))
+    mosaic_dir = args.mosaic_dir or os.path.dirname(os.path.abspath(args.out_dir))
+    M, cov = coverage_prediction(M, exp_rows, mosaic_dir)
 
     rows = []
     for n_, g in M.groupby('nexp'):
@@ -416,12 +492,24 @@ def cmd_report(args):
         # bootstrap error of the robust sigma
         rng = np.random.default_rng(0)
         bs = [_rsig(rng.choice(g.flux_ujy.values, len(g))) for _ in range(100)]
-        rows.append(dict(nexp=int(n_), n_ap=len(g), sigma_ujy=s, sigma_ujy_err=np.std(bs),
-                         sigma_pred_ujy=float(np.median(g.err_pred_ujy)),
-                         sigma_white_ujy=float(np.median(g.pix_sigma_ujy * np.sqrt(g.npix))),
-                         sigma_expected_ujy=s1 / np.sqrt(n_),
-                         sigma_expected_deep_ujy=s_lo / np.sqrt(n_),
-                         sigma_expected_shallow_ujy=s_hi / np.sqrt(n_)))
+        row = dict(nexp=int(n_), n_ap=len(g), sigma_ujy=s, sigma_ujy_err=np.std(bs),
+                   sigma_pred_ujy=float(np.median(g.err_pred_ujy)),
+                   sigma_white_ujy=float(np.median(g.pix_sigma_ujy * np.sqrt(g.npix))),
+                   sigma_expected_ujy=s1 / np.sqrt(n_),
+                   sigma_expected_deep_ujy=s_lo / np.sqrt(n_),
+                   sigma_expected_shallow_ujy=s_hi / np.sqrt(n_))
+        if cov is not None:
+            c = g[np.isfinite(g.sigma_cov_ujy)]
+            if len(c) >= args.min_apertures:
+                # flux in units of each aperture's own expected noise: removes
+                # the mix of exposure times / SCAs behind each NEXP value
+                z = c.flux_ujy / c.sigma_cov_ujy
+                zs = (z - np.median(z)) / _rsig(z)
+                row.update(n_ap_cov=len(c), sigma_cov_ujy=float(np.median(c.sigma_cov_ujy)),
+                           meas_over_cov=_rsig(z), long_frac=float((c.n_long / c.nexp).mean()),
+                           median_z=float(np.median(z)), frac_hi3=float((zs > 3).mean()),
+                           frac_lo3=float((zs < -3).mean()))
+        rows.append(row)
     T = pd.DataFrame(rows)
     eem = float(np.nanmedian(M.ee))
     T['meas_over_expected'] = T.sigma_ujy / T.sigma_expected_ujy
@@ -432,6 +520,11 @@ def cmd_report(args):
     T['depth_ps_expected'] = _depth(T.sigma_expected_ujy, ee1)
     T['gain_mag'] = T.depth_ap - _depth(s1)
     T['gain_expected_mag'] = 1.25 * np.log10(T.nexp)
+    ee_ps = eem if np.isfinite(eem) else ee1     # mosaic EE needs --mosaic-phot-dir
+    if 'sigma_cov_ujy' in T:
+        T['depth_ps_cov'] = _depth(T.sigma_cov_ujy, ee_ps)
+        # measured depth on the same apertures, from the normalised scatter
+        T['shortfall_cov_mag'] = 2.5 * np.log10(T.meas_over_cov)
     T.to_csv(os.path.join(args.out_dir, 'depth_vs_nexp.csv'), index=False)
 
     # slope of log sigma vs log N (weighted by apertures), N >= 2
@@ -451,6 +544,20 @@ def cmd_report(args):
     print(T[['nexp', 'n_ap', 'sigma_ujy', 'sigma_expected_ujy', 'meas_over_expected',
              'meas_over_pred', 'depth_ap', 'depth_ap_expected', 'depth_ps',
              'gain_mag', 'gain_expected_mag']].round(3).to_string(index=False))
+    if cov is None:
+        print(f'[stack_depth] no mosaic_inputs/members/footprint CSVs + tiles in {mosaic_dir}: '
+              'skipping the per-aperture coverage prediction (--mosaic-dir)')
+    else:
+        t2 = T[(T.nexp >= 2) & np.isfinite(T.sigma_cov_ujy)]
+        slope_cov = np.polyfit(np.log10(t2.nexp), np.log10(t2.sigma_cov_ujy), 1,
+                               w=np.sqrt(t2.n_ap_cov))[0] if len(t2) >= 3 else np.nan
+        print(f'\ncoverage prediction ({mosaic_dir}): sigma_i ~ weight^{cov["slope"]:.2f} '
+              f'from {cov["n_sca"]} SCAs (scatter {100 * cov["scatter"]:.1f} %), '
+              f'outlines reproduce NEXP for {100 * cov["match"]:.0f} % of apertures; '
+              f'predicted slope {slope_cov:.3f}')
+        print(T[['nexp', 'n_ap_cov', 'sigma_cov_ujy', 'meas_over_cov', 'shortfall_cov_mag',
+                 'long_frac', 'median_z', 'frac_hi3', 'frac_lo3']].round(4).to_string(index=False))
+        _plot_money(T, exp_rows, ee_ps,os.path.join(args.out_dir, 'depth_money.png'))
     _plot(T, exp_rows, s1, (s_lo, s_hi), slope, os.path.join(args.out_dir, 'depth_vs_nexp.png'))
 
 
@@ -491,12 +598,50 @@ def _plot(T, X, s1, s_range, slope, path):
            label='measured / (σ₁/√N)')
     a.plot(T.nexp, T.meas_over_pred, 's', mfc='none', ms=5, color=c_pred,
            label='measured / ERR-predicted')
+    if 'meas_over_cov' in T:
+        a.plot(T.nexp, T.meas_over_cov, 'D', ms=4, color='#1b9e77',
+               label='measured / covering exposures')
+        ax[0].plot(T.nexp, T.sigma_cov_ujy, 'D', mfc='none', ms=4, color='#1b9e77',
+                   label='mosaic, from covering exposures')
+        ax[0].legend(fontsize=8)
     a.axhline(1, color=c_exp, lw=1)
     a.set(xscale='log', xlabel='NEXP', ylabel='noise ratio', title='Shortfall')
     a.legend(fontsize=8)
     for a in ax:
         a.grid(alpha=.25, which='both')
     fig.savefig(path, dpi=130)
+    plt.close(fig)
+    print(f'[stack_depth] plot -> {path}')
+
+
+def _plot_money(T, X, ee, path):
+    """One panel: 5-sigma point-source depth vs NEXP, measured against what
+    the exposures covering each aperture predict (sigma_i / sqrt-N with the
+    actual mix of exposure times and SCAs)."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    t = T[np.isfinite(T.get('meas_over_cov', np.nan))]
+    meas = t.depth_ps_cov - t.shortfall_cov_mag
+    fig, a = plt.subplots(figsize=(6.5, 4.5), constrained_layout=True)
+    a.plot(np.ones(len(X)), _depth(X.sigma_ujy, ee), '.', color='#7aa6e0', alpha=.5,
+           label='single exposures (each SCA)')
+    a.plot(t.nexp, t.depth_ps_cov, 'o', mfc='none', ms=6, color='#555555',
+           label='expected from the covering exposures (√N)')
+    a.plot(t.nexp, meas, 'o', ms=5, color='#1f5fbf', label='mosaic, measured')
+    i = int(np.argmax(t.nexp.values))
+    a.annotate(f'{t.nexp.iloc[i]} exposures: {meas.iloc[i]:.2f} AB\n'
+               f'({-t.shortfall_cov_mag.iloc[i]:+.2f} mag vs expected)',
+               (t.nexp.iloc[i], meas.iloc[i]), (0.35, 0.9), textcoords='axes fraction',
+               fontsize=9, arrowprops=dict(arrowstyle='-', color='0.5'))
+    a.set(xscale='log', xlabel='exposures covering the aperture (NEXP)',
+          ylabel=f'5σ point-source depth (AB, EE {ee:.2f})',
+          title='Stacking depth: measured vs √N from the actual exposures')
+    a.grid(alpha=.3, lw=.5)
+    a.legend(fontsize=8, loc='lower right', frameon=False)
+    for s in ('top', 'right'):
+        a.spines[s].set_visible(False)
+    fig.savefig(path, dpi=150)
     plt.close(fig)
     print(f'[stack_depth] plot -> {path}')
 
@@ -535,6 +680,10 @@ def main(argv=None):
     p.add_argument('--r-ap', type=float, default=0.25, help='for the printout only')
     p.add_argument('--min-apertures', type=int, default=200,
                    help='skip NEXP values with fewer apertures')
+    p.add_argument('--mosaic-dir',
+                   help='roman-mosaic folder (mosaic_inputs/members/footprint.csv + tiles/) '
+                        'for the per-aperture prediction from the covering exposures '
+                        '(default: the parent of --out-dir)')
     args = ap.parse_args(argv)
     os.makedirs(args.out_dir, exist_ok=True)
     {'exposures': cmd_exposures, 'mosaic': cmd_mosaic, 'report': cmd_report}[args.cmd](args)
