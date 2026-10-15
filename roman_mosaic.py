@@ -1966,12 +1966,13 @@ class MosaicProducts:
 
     # -- pixels ------------------------------------------------------------
 
-    def load(self, b: int = 1, box=None):
+    def load(self, b: int = 1, box=None, quiet=False):
         """(sci, wcs) of the grid region `box` (default all) block-averaged
         by `b` (mean of the covered pixels in each block, NaN where none;
         partial blocks at the far edges dropped). Reads only the tiles that
         overlap, one at a time; the whole grid at a bin roman-mosaic already
-        wrote comes from that binned FITS."""
+        wrote comes from that binned FITS. `quiet`: no log line (many small
+        reads, as roman-hips)."""
         x0, x1, y0, y1 = box or self.whole()
         nxb, nyb = (x1 - x0) // b, (y1 - y0) // b
         if nxb < 1 or nyb < 1:
@@ -2026,7 +2027,8 @@ class MosaicProducts:
         else:
             with np.errstate(divide='ignore', invalid='ignore'):
                 sci = np.where(n > 0, s / n, np.nan).astype(np.float32)
-        _log(f"{self.label}: {nxb}x{nyb} px (bin {b}) from {n_read} tile(s)")
+        if not quiet:
+            _log(f"{self.label}: {nxb}x{nyb} px (bin {b}) from {n_read} tile(s)")
         return sci, wb
 
     # -- labels ------------------------------------------------------------
