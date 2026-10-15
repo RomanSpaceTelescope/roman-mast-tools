@@ -34,4 +34,5 @@ roman-phot_error_7780.txt
 tree.txt
 .claude/settings.json
 *.out
+s3-east2
 julia/crowdphot/Manifest.toml

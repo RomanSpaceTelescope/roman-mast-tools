@@ -1,8 +1,9 @@
-# Finding and streaming data: `roman-mast`, `roman-fits`, `roman-metadata`, `roman-view-sca`
+# Finding and streaming data: `roman-mast`, `roman-fits`, `roman-asdf`, `roman-metadata`, `roman-view-sca`
 
-These four tools find Roman WFI exposures on MAST and stream them into
+These tools find Roman WFI exposures on MAST and stream them into
 memory, FITS files, DS9 or a metadata CSV. No bulk download: each SCA file
-is read straight from MAST's storage while the tool runs. Every other
+is read straight from MAST's storage while the tool runs. The exception is
+`roman-asdf`, which saves the ASDF files themselves to disk. Every other
 science tool (`roman-phot`, `roman-color`, `roman-mosaic`,
 `roman-zoo-force`) uses the same search and streaming code, so the
 selection flags below work there too. `roman-fits` also reads MAST's L3
@@ -511,6 +512,78 @@ plenty for DS9 mosaics and aperture photometry. For exact astrometry use
 the gwcs in the ASDF file (`dm.meta.wcs`, see the
 [Python API](#python-api)). L3 coadd tiles don't need this: their grid is an
 exact TAN projection.
+
+---
+
+## `roman-asdf`: download the ASDF files as they are
+
+Same selection as `roman-fits` (the search flags, then `--exposures` and
+`--scas`), but no FITS conversion: each file is saved byte for byte under
+its MAST name. Use it for an ASDF viewer (Pixel Clarity), for romancal or
+`roman_datamodels` work, or to run the other tools offline with
+`--l2-dir`.
+
+```bash
+# What would be downloaded (nothing is fetched)
+roman-asdf --visit-id 0106201001001005001 --list
+
+# Two SCAs of exposure 1 into /data/roman/01062/l2/
+roman-asdf --visit-id 0106201001001005001 --exposures 1 --scas 1,10 \
+    --output-root /data/roman
+
+# Every F158 L2 file of program 1062, plus the per-SCA catalogs
+roman-asdf --program 1062 --filter F158 --kinds cal,cat_sca
+
+# Read them back without MAST
+roman-fits --l2-dir /data/roman/01062/l2 --list
+```
+
+Files go to `<output-root>/<program>/<level>/<MAST file name>`, with the
+5-digit program folder that `roman-phot` and `roman-l1-batch` use:
+
+| `--kinds` | Folder |
+| --- | --- |
+| `cal` (default), `wcs`, `gw`, `segm_sca`, `cat_sca` | `<program>/l2/` |
+| `uncal` (L1 ramps) | `<program>/l1/` |
+| `coadd`, `segm`, `cat` (L3 skycell tiles) | `<program>/l3/` |
+
+`--output-root` (alias `--out-dir`) defaults to `$ROMAN_PHOT_OUTPUT_ROOT`,
+else the current folder. `roman-l1-batch` writes its own L2 into the same
+`<program>/l2/`, one subfolder per exposure; it only makes files MAST has
+no L2 for, so the two don't collide, and `--l2-dir` searches the folder
+recursively.
+
+| Option | What it means |
+| --- | --- |
+| `--exposures N` | Exposures by filename number (`_NNNN_`): `1`, `1,3`, `1-4`. Default all |
+| `--scas N` | SCAs: `4`, `1-6`, `1,3,5`. Default all |
+| `--kinds K[,K]` | Which files per SCA (see `roman-mast --list-kinds`). Default `cal` |
+| `--workers N` | Concurrent downloads (default 4) |
+| `--overwrite` | Download files that are already on disk again |
+| `--list` | Show the exposures and the file names (marked `[on disk]` when already there), then stop |
+
+Each file goes to a `.part` file first and is renamed when complete, so an
+interrupted run leaves no half file under the final name, and a rerun only
+fetches what is missing. A file MAST doesn't have (HTTP 404, e.g. the `_gw.asdf`
+of 1062 exposure 1 SCA 1) is reported as "not on MAST" and is not an
+error; other failures are retried 3 times, then make the exit code 1.
+
+On 1062 (2026-10-12, this container): one `_cal.asdf` is 215 MB and took
+11–29 s (two at once, ~15 MB/s total). The pixels (`data`, `dq`, `err`) are
+identical to the streamed file. Exposure 1, SCA 1 with
+`--kinds cal,cat_sca,segm_sca,wcs,gw` gave `_cat.parquet` 1 MB,
+`_segm.asdf` 68 MB, `_wcs.asdf` 50 kB, and no `_gw.asdf` (404).
+
+Things to know:
+
+- `--l2-dir` reads `_cal.asdf` only; the other kinds are just files on
+  disk (a tool that wants a catalog finds the `_cat.parquet` next to its
+  `_cal.asdf`).
+- The command log (`roman_commands.log`, see `roman-cmdlog`) is written
+  into the folder too, like every roman-* output folder.
+- L3 coadds: a pass can have well over a thousand skycell tiles (1043
+  pass 1: 1583). `--exposures`/`--scas` don't apply to them; narrow the
+  search instead (`--filter`, `--observation`), and `--list` first.
 
 ---
 
