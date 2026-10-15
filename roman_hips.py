@@ -481,7 +481,6 @@ def write_index(root, props):
 
 def _base_properties(*, title, did, order, width, formats, ra, dec, fov,
                      ntiles, extra=None):
-    hp_order = order
     p = {
         'creator_did': did,
         'obs_title': title,
@@ -491,7 +490,7 @@ def _base_properties(*, title, did, order, width, formats, ra, dec, fov,
         'hips_release_date': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%MZ'),
         'hips_status': 'private master unclonable',
         'hips_frame': 'equatorial',
-        'hips_order': hp_order,
+        'hips_order': order,
         'hips_order_min': 0,
         'hips_tile_width': width,
         'hips_tile_format': ' '.join(FORMAT_NAMES[f] for f in formats),

@@ -448,6 +448,27 @@ of tiles (~10000 files).
 
 ---
 
+## `roman-hips` — Mosaics as HiPS (Aladin, Pixel Clarity)
+
+HiPS is the tiled all-sky format of Aladin (Desktop and Lite) and other sky
+viewers, and what Pixel Clarity is to read. `roman-hips` resamples a
+roman-mosaic folder onto HEALPix tiles: float32 FITS tiles in MJy/sr, PNG
+previews, a coverage map, `properties` and an Aladin Lite page. All HiPS share
+one sky grid, so filters line up pixel for pixel; `--rgb` makes a colour HiPS
+from three mosaics on any grids.
+
+```bash
+roman-hips <out-dir>/<label>                          # → <label>/<label>_hips/
+roman-hips <F062 dir> <F129 dir> <F213 dir> --format fits
+roman-hips --rgb <F062 dir> <F129 dir> <F213 dir>     # colour HiPS (blue, green, red)
+cd <out-dir>/<label>/<label>_hips && python -m http.server   # Aladin Lite at http://localhost:8000/
+```
+
+A 512 Mpx mosaic takes ~80 s and 0.35 GB of RAM (~3000 tiles, 3.6 GB with FITS
+and PNG). Details: [docs/reference/stacks-and-mosaics.md](docs/reference/stacks-and-mosaics.md#roman-hips-mosaics-as-hips-aladin-pixel-clarity).
+
+---
+
 ## `roman-l1-batch` — L1 → L2 with romancal, on SLURM
 
 For programs MAST has only as L1 ramps (e.g. 1024). Lists the L1 SCA files
