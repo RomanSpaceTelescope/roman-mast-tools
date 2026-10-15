@@ -449,8 +449,10 @@ def coverage_prediction(M, exp_rows, mosaic_dir):
     M['n_cover'], M['n_long'] = n.astype(int), n_long.astype(int)
     with np.errstate(invalid='ignore', divide='ignore'):
         M['sigma_cov_ujy'] = np.where(n == M.nexp, np.sqrt(w2s2) / w_sum, np.nan)
+    exptime = (mem.assign(label=mem.visit_id + '_' + mem.exposure.map('{:04d}'.format))
+               .set_index('label').exptime)
     fit = dict(slope=b[0], scatter=float(np.std(resid)), n_sca=len(X),
-               match=float(np.mean(n == M.nexp)))
+               match=float(np.mean(n == M.nexp)), exptime=exptime)
     return M, fit
 
 
@@ -557,7 +559,8 @@ def cmd_report(args):
               f'predicted slope {slope_cov:.3f}')
         print(T[['nexp', 'n_ap_cov', 'sigma_cov_ujy', 'meas_over_cov', 'shortfall_cov_mag',
                  'long_frac', 'median_z', 'frac_hi3', 'frac_lo3']].round(4).to_string(index=False))
-        _plot_money(T, exp_rows, ee_ps,os.path.join(args.out_dir, 'depth_money.png'))
+        _plot_money(T, exp_rows, ee_ps, os.path.join(args.out_dir, 'depth_money.png'),
+                    exptime=cov['exptime'])
     _plot(T, exp_rows, s1, (s_lo, s_hi), slope, os.path.join(args.out_dir, 'depth_vs_nexp.png'))
 
 
@@ -614,18 +617,28 @@ def _plot(T, X, s1, s_range, slope, path):
     print(f'[stack_depth] plot -> {path}')
 
 
-def _plot_money(T, X, ee, path):
+def _plot_money(T, X, ee, path, exptime=None):
     """One panel: 5-sigma point-source depth vs NEXP, measured against what
     the exposures covering each aperture predict (sigma_i / sqrt-N with the
-    actual mix of exposure times and SCAs)."""
+    actual mix of exposure times and SCAs). Single-exposure SCAs are coloured
+    by exposure time when `exptime` (label -> s) is given."""
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     t = T[np.isfinite(T.get('meas_over_cov', np.nan))]
     meas = t.depth_ps_cov - t.shortfall_cov_mag
     fig, a = plt.subplots(figsize=(6.5, 4.5), constrained_layout=True)
-    a.plot(np.ones(len(X)), _depth(X.sigma_ujy, ee), '.', color='#7aa6e0', alpha=.5,
-           label='single exposures (each SCA)')
+    d1 = _depth(X.sigma_ujy, ee)
+    texp = X.label.str[:24].map(exptime).round() if exptime is not None else None
+    if texp is None or texp.isna().all():
+        a.plot(np.ones(len(X)), d1, '.', color='#7aa6e0', alpha=.5,
+               label='single exposures (each SCA)')
+    else:
+        colors = ['#d9822b', '#7b3294', '#1b9e77', '#555555']
+        for k, (tt, g) in enumerate(d1.groupby(texp)):
+            nx, ns = X.label[g.index].nunique(), X.sca[g.index].nunique()
+            a.plot(np.ones(len(g)), g, '.', color=colors[min(k, 3)], alpha=.6,
+                   label=f'single exposures, {tt:.0f} s ({nx} exp. × {ns} SCAs)')
     a.plot(t.nexp, t.depth_ps_cov, 'o', mfc='none', ms=6, color='#555555',
            label='expected from the covering exposures (√N)')
     a.plot(t.nexp, meas, 'o', ms=5, color='#1f5fbf', label='mosaic, measured')

@@ -688,6 +688,7 @@ the `roman-ext-vet` CSV:
 roman-zoo-force /data/phot/01062 --plan                     # targets and the SCA files it would stream
 roman-zoo-force /data/phot/01062 --n-objects 100            # -> 01062/analysis/forced/
 roman-zoo-force /data/phot/01062 --verdicts transient       # look at what ext-vet flagged
+roman-zoo-force /data/phot/01062 --verdicts transient --lightcurves   # + forced flux vs time per target
 roman-zoo-force /data/phot/01062 --target-filter F062 --filter F062,F158   # F062 targets, F062+F158 cutouts
 ```
 
@@ -709,6 +710,7 @@ roman-zoo-force /data/phot/01062 --target-filter F062 --filter F062,F158   # F06
 | `--out-dir` | `PROGRAM_DIR/analysis/forced` | Output folder |
 | `--rows-per-page` | 25 | Targets per zoo page |
 | `--no-plot`, `--no-diff` | | Skip the zoo pages / the difference zoos |
+| `--lightcurves` | off | Also plot forced flux vs time, one panel per target, most variable first |
 | `--field-split-deg` | 0.35° | Exposures whose pointings differ by more than this are separate fields |
 | `--diff-tile` | 64 px | Difference-zoo tile size |
 | `--register` | `sca` | Difference zoos: remove the leftover offset per SCA pair, per tile, or not at all (`none`); as `roman-zoo-align` |
@@ -717,11 +719,35 @@ roman-zoo-force /data/phot/01062 --target-filter F062 --filter F062,F158   # F06
 
 ```
 {prog}_forced.csv                                   one row per target × covering exposure
-{prog}_forced_targets.csv                           one row per target
+{prog}_forced_targets.csv                           one row per target (+ var_* columns, below)
 fieldNN/{prog}_fieldNN_forced_zoo_pNN.png           rows = targets, columns = exposures by filter
+fieldNN/{prog}_fieldNN_lightcurves_pNN.png          forced flux vs time (--lightcurves)
 fieldNN/{exp_label}_forced_stamps.fits              per exposure, in the roman-phot zoo-stamps layout
 fieldNN/diff/{filter}_{later}_minus_{earliest}.png  same-filter difference zoos
 ```
+
+**Is it variable?** `{prog}_forced_targets.csv` ranks change between
+exposures. For each target it takes every pair of *clean* exposures in the
+same filter (status `ok`, no `JUMP_DET` pixel in the aperture) and keeps the
+largest flux rise in units of the combined error:
+
+| Column | What it means |
+| --- | --- |
+| `var_sigma` | Largest same-filter change, (F_hi − F_lo) / √(σ_lo² + σ_hi²); NaN when no filter has two clean exposures |
+| `var_dflux` | That change, MJy/sr · pix |
+| `var_filter`, `var_exp_lo`, `var_exp_hi` | The filter and the fainter / brighter exposure |
+| `n_clean` | Clean exposures of this target |
+
+A real transient shows about zero flux in one exposure and a clear detection
+in another (`var_sigma` ≳ 5). A galaxy, or a halo the deblender split
+differently, has the same flux in both (`var_sigma` ≈ 0–2). Errors are the
+aperture photometry errors alone, so registration and PSF changes add some
+scatter on bright sources: check the stamps before believing a candidate.
+The light curves (`--lightcurves`) show the same thing over time: filled =
+in that exposure's catalog, hollow = forced only, `J` = cosmic ray in the
+aperture (left out of `var_sigma`), grey x = not `ok`. With a few
+exposures over hours, as in 01062, they add little to the strip and
+difference zoos; they are for programs with many epochs over weeks.
 
 - `{prog}_forced.csv` holds `status` (`ok`, `edge`, `masked` = more than
   half the aperture bad, `off` = outside the SCA, or `stream_failed`), the

@@ -74,7 +74,8 @@ warnings.filterwarnings(
 )
 
 import matplotlib
-matplotlib.use('Agg')
+if 'ipykernel' not in sys.modules:   # keep a notebook's inline backend
+    matplotlib.use('Agg')
 
 import numpy as np
 
@@ -1082,6 +1083,10 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                     area = (pixel_area if pixel_area and np.isfinite(pixel_area)
                             else (ROMAN_PIXEL_SCALE_ARCSEC / 206265.0) ** 2)
                     kw = dict(kw, zp_ab_mjysr=mosaic_zp_ab(area))
+                if crowd_info.get('phot_method') == 'roman-phot (crowdphot failed)':
+                    # Crowded SCA back on the pipeline: its stars are blends,
+                    # keep them out of the ePSF library.
+                    kw = dict(kw, epsf_lib_add=False)
                 pts_phot, ext_phot, diag = _run_pointext_photometry(
                     data, err, dq, detector, filter_name, start_time, pixel_area,
                     kw, timer=timer,
