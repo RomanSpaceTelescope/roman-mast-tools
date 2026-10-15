@@ -504,6 +504,17 @@ def _base_properties(*, title, did, order, width, formats, ra, dec, fov,
     return p
 
 
+def _mjd(iso):
+    """MJD of an ISO time string (None if empty or unreadable)."""
+    if not iso:
+        return None
+    try:
+        from astropy.time import Time
+        return f'{Time(iso, scale="utc").mjd:.6f}'
+    except ValueError:
+        return None
+
+
 def _did_part(s) -> str:
     return ''.join(c if c.isalnum() or c in '-_.' else '_' for c in str(s))
 
@@ -637,7 +648,7 @@ def export_mosaic(path, *, out_dir=None, name=None, order=None,
             'obs_collection': 'Roman WFI mosaics (roman-mosaic)',
             'obs_regime': 'Infrared' if mp.filter.upper() != 'F062' else 'Optical',
             'prov_progenitor': 'roman-mosaic ' + mp.label,
-            't_min_iso': start, 't_max_iso': end,
+            't_min': _mjd(start), 't_max': _mjd(end),
             'hips_pixel_bitpix': -32 if 'fits' in formats else None,
             'hips_pixel_cut': f'{lo:.6g} {hi:.6g}',
             'hips_data_range': (f'{writer.vmin:.6g} {writer.vmax:.6g}'
@@ -665,7 +676,7 @@ def export_mosaic(path, *, out_dir=None, name=None, order=None,
 # RGB from three HiPS folders
 # ---------------------------------------------------------------------------
 
-def _channel_stats(root, order, max_tiles=64):
+def _channel_stats(root, order, width=TILE_WIDTH, max_tiles=64):
     """Sigma-clipped (median, std) of the deepest-order FITS tiles (up to
     `max_tiles` spread over the coverage)."""
     from astropy.stats import sigma_clipped_stats
@@ -674,7 +685,7 @@ def _channel_stats(root, order, max_tiles=64):
         raise ValueError(f"{root}: no order-{order} FITS tiles (make it with "
                          f"roman-hips --format fits,...)")
     pick = tiles[::max(1, len(tiles) // max_tiles)]
-    step = max(1, int(math.sqrt(len(pick) * TILE_WIDTH ** 2 / 2_000_000)))
+    step = max(1, int(math.sqrt(len(pick) * width ** 2 / 2_000_000)))
     vals = []
     for n in pick:
         d = fits.getdata(tile_path(root, order, n, 'fits'))[::step, ::step]
@@ -722,7 +733,7 @@ def export_rgb(blue, green, red, *, out_dir=None, name=None, fmt='png',
     order, width = orders.pop(), widths.pop()
     limits = {}
     for ch in ('blue', 'green', 'red'):
-        med, std = _channel_stats(roots[ch], order)
+        med, std = _channel_stats(roots[ch], order, width)
         limits[ch] = _channel_limits(ch, med, std, tag='hips ')
     if name is None:
         name = rgb_name(props)
@@ -772,7 +783,7 @@ def export_rgb(blue, green, red, *, out_dir=None, name=None, fmt='png',
             deepest = [t for t, _ in res]
         _log(f"rgb: order {o}: {len(res)} tiles")
     if not deepest:
-        raise ValueError("rgb: the three HiPS have no tile in common")
+        raise ValueError("the three HiPS have no tile in common")
     write_moc(os.path.join(root, 'Moc.fits'), order, deepest)
     b = props['blue']
     title = (f"{name.replace('_', ' ')} (R {props['red'].get('roman_filter')}, "
