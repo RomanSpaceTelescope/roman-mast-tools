@@ -1,4 +1,4 @@
-# Stacks, mosaics and browser zooms: `roman-fits --stack`, `roman-mosaic`, `roman-zoom`, `roman-group-batch`
+# Stacks, mosaics and browser zooms: `roman-fits --stack`, `roman-mosaic`, `roman-zoom`, `roman-hips`, `roman-group-batch`
 
 These tools combine several exposures into one image. All of them stream the
 L2 `cal` files from MAST one exposure at a time, so memory does not grow with
@@ -13,6 +13,7 @@ the number of exposures. They also read local L2 files with `--l2-dir`
 | The whole field on one sky grid, chip gaps filled | `roman-mosaic` |
 | A different look for a finished mosaic, without MAST | `roman-mosaic --from-tiles` |
 | To pan and zoom a huge mosaic or image in a web browser | `roman-zoom`, or `roman-mosaic --zoom` |
+| A mosaic in Aladin, Pixel Clarity or any other HiPS viewer, filters on one sky grid | `roman-hips` |
 | Many groups (a whole program) on a SLURM cluster | `slurm/submit_groups.sh` (`roman-group-batch`) |
 
 ---
@@ -741,6 +742,100 @@ roman-zoom --rgb <F062 dir> <F184 dir> <F213 dir>
 - Pixels missing in any channel are background.
 - The offset between filters is measured once, on 2048 px at the first
   exposure's centre, and applied in whole pixels.
+
+---
+
+## `roman-hips`: mosaics as HiPS (Aladin, Pixel Clarity)
+
+HiPS (Hierarchical Progressive Survey, IVOA HiPS 1.0) is the tiled sky
+format of Aladin Desktop, Aladin Lite and ESASky, and the format Pixel
+Clarity is to read for big mosaics. `roman-hips` converts a roman-mosaic
+folder (its full-resolution FITS tiles) into one. Unlike `roman-zoom`, which
+cuts the mosaic's own pixel grid, a HiPS resamples onto HEALPix, a grid of
+the whole sky. So every HiPS shares the same pixels: mosaics of different
+filters, programs or epochs line up pixel for pixel without
+`--write-grid`/`--grid-from`.
+
+```bash
+# One mosaic: FITS tiles (MJy/sr) + PNG previews → <label>/<label>_hips/
+roman-hips <out-dir>/<label>
+
+# FITS tiles only (Pixel Clarity, your own display), several mosaics
+roman-hips <F062 dir> <F129 dir> <F213 dir> --format fits
+
+# A colour HiPS (blue, green, red); each mosaic's HiPS is made first
+# unless <mosaic>/<label>_hips already exists
+roman-hips --rgb <F062 dir> <F129 dir> <F213 dir>
+
+# Look at it: Aladin Lite in the browser (tiles need http, not file://)
+cd <out-dir>/<label>/<label>_hips && python -m http.server   # → http://localhost:8000/
+```
+
+What is in a HiPS folder:
+
+| File | What it is |
+| --- | --- |
+| `properties` | Metadata Aladin reads: order, tile size and formats, frame, initial position and field of view, `hips_pixel_cut` (the preview limits, used for the FITS tiles too), plus `roman_*` keys (program, filter, mosaic, exposures, units, sky mode) |
+| `Norder{k}/Dir{D}/Npix{N}.fits` | Float32 tile, 512 × 512, in the mosaic's units (MJy/sr), NaN where there is no data. The header has the tile's HPX WCS (DS9 and astropy read it), `BUNIT`, `FILTER`, `PROGRAM` |
+| `Norder{k}/Dir{D}/Npix{N}.png` (or `.jpg`) | The same tile, 8-bit, stretched like roman-mosaic's PNG; transparent (PNG) or black (JPEG) where there is no data |
+| `Moc.fits` | Coverage map (which tiles have data), MOC 1.1 |
+| `index.html` | Aladin Lite page: the HiPS over 2MASS, layers menu to switch survey or format |
+
+| Option | What it means |
+| --- | --- |
+| `PATH ...` | roman-mosaic folder(s) (with `tiles/`) |
+| `--format FMT[,FMT]` | `fits`, `png`, `jpg` (default `fits,png`). Aladin shows the image format first; FITS keeps the numbers |
+| `--order K` | Deepest order (default: the first whose pixels are no larger than the mosaic's: 0.11″ → 12, 0.1006″ pixels). One order less halves the resolution |
+| `--tile-width PX` | Tile size, a power of 2 (default 512, the HiPS standard) |
+| `--out-dir DIR`, `--name NAME` | HiPS folder / product name (one PATH; default `<mosaic>/<label>_hips`) |
+| `--workers N` | Threads (default 4) |
+| display flags | Preview tiles only, as [above](#display-flags); limits from full-resolution pixels of the mosaic |
+| `--rgb` | The three PATHs are blue, green, red: mosaic folders (any grids) or roman-hips folders with FITS tiles of one order |
+| `--red-limits LO HI` (and green, blue) | `--rgb` stretch limits in MJy/sr (`auto` keeps one side), as roman-color |
+| `--rebuild` | `--rgb` with mosaic folders: remake their HiPS even if they exist |
+
+How the pixels are made: each HiPS pixel is one HEALPix cell. Its value is
+a normalized bilinear interpolation of the full-resolution mosaic at the
+cell centre (surface brightness, so no flux rescaling; NaN neighbours are
+left out, NaN when less than half the weight is left). Each coarser order
+is the 2×2 mean of the one below, NaN ignored, down to order 0. `--rgb`
+stretches the three FITS tiles of every order with roman-color's
+per-channel asinh limits (sky − 1 rms to sky + 30/25/20 rms for
+blue/green/red, measured on the deepest tiles); pixels missing in any
+channel are left out (transparent).
+
+### Results (PR #142)
+
+- **1084 pass 2 F158, 12 exposures, 28323 × 18070 px (512 Mpx):** 2104
+  tiles at order 12, 2913 in all, 3.6 GB (FITS + PNG), 82 s, 0.35 GB peak
+  RAM. Every finite mosaic pixel falls in a written tile; area 0.99997 and
+  total flux 1.0004 of the mosaic's.
+- **1043 F062/F129/F213 (8692 × 13980 px each):** 30 s and 0.35 GB per
+  filter, 790 tiles / 0.98 GB each; the colour HiPS 11 s, 417 MB. Stars
+  show no colour fringes, though the three mosaics are on different grids.
+- Same values as astropy reproject's own HiPS writer (its tile headers and
+  `reproject_interp`): median difference 5e-9 MJy/sr.
+- In Aladin Lite 3.8.2, stars land 0.01–0.05″ from where their mosaic RA/Dec
+  says, with the PNG and with the FITS tiles.
+
+### Things to know
+
+- Tiles are plain files: ~1 MB per FITS tile, ~0.2 MB per PNG; a full field
+  is ~3000 tiles per format.
+- Aladin Lite can't read tiles from `file://`: serve the folder over http
+  (`python -m http.server`) or copy it to a web server. Aladin Desktop
+  opens the folder directly.
+- No `Norder3/Allsky` file is written (optional in the standard). Aladin
+  asks for it and for the empty order-0 tiles and gets a harmless 404.
+- Coarser orders are for looking: next to a NaN pixel (saturated star
+  cores) a 2×2 block with one finite pixel carries that value over 4× the
+  area, so the total flux at order 11 is 1.8 % above order 12 on 1084.
+  Measure on the deepest order.
+- `--rgb` does not correct WCS offsets between filters (roman-zoom
+  `--rgb` measures a whole-pixel shift); the mosaics' own WCS decides.
+- The deepest-order pixels (0.1006″) are a little smaller than the mosaic's
+  (0.11″), so their noise is ~20 % lower than per-pixel mosaic noise
+  (bilinear smoothing); the `--rgb` limits are measured on these pixels.
 
 ---
 
