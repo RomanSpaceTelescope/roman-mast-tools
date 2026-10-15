@@ -345,6 +345,24 @@ _COADD_FILESET_RE = re.compile(
     r'r(?P<program>\d{5})_p_v(?P<visit14>\d{14})_(?P<skycell>[^_]+)_(?P<filter>\w+)'
 )
 
+
+
+def _visit_excluded(vid, patterns):
+    """True if visit_id `vid` matches one of the comma-separated wildcards in `patterns`."""
+    import fnmatch
+    return bool(vid) and any(fnmatch.fnmatch(vid, p.strip().lstrip('r'))
+                             for p in str(patterns).split(',') if p.strip())
+
+
+def _row_visit_id(row):
+    """visit_id of a MAST row; coadd rows leave it empty, so rebuild it from fileSetName."""
+    vid = str(row['visit_id']) if 'visit_id' in row.colnames else ''
+    if vid.isdigit() and len(vid) == 19:
+        return vid
+    m = _COADD_FILESET_RE.match(str(row['fileSetName'])) if 'fileSetName' in row.colnames else None
+    return m.group('program') + m.group('visit14') if m else vid
+
+
 # Roman visit_id = PPPPPCCAAASSSOOOVVV (19 digits)
 #   PPPPP program (5)   CC execution plan (2)   AAA pass (3)
 #   SSS segment (3)     OOO observation (3)     VVV visit (3)
@@ -1031,6 +1049,22 @@ _MAST_ROW_CAP = 5000
 
 # Order matters: split on the coarsest component the user hasn't already pinned.
 _SPLIT_KEYS = ('pass', 'segment', 'observation', 'visit')
+_SPLIT_EMPTY_RUN = 3
+
+
+def _split_values(table, key):
+    """Distinct integer values of `key` in a MAST result (empty if the column is missing)."""
+    if key not in table.colnames:
+        return []
+    out = set()
+    for v in table[key]:
+        if v is None or str(v) in ('', '--'):
+            continue
+        try:
+            out.add(int(v))
+        except (TypeError, ValueError):
+            pass
+    return sorted(out)
 
 
 def _query_criteria_paginated(missions, search, *, select_cols, _depth=0):
@@ -1064,25 +1098,24 @@ def _query_criteria_paginated(missions, search, *, select_cols, _depth=0):
     _log(f"query hit {_MAST_ROW_CAP}-row cap; splitting on {split_key!r} "
          f"(depth {_depth})")
 
-    # Probe the range of the split key on the capped result. If the column
-    # isn't present, fall back to a numeric sweep 1..N (Roman visit_id
-    # components are bounded small ints).
-    values = None
-    if split_key in results.colnames:
+    # The capped result is only the first 5000 rows, so its split-key values
+    # can miss whole observations (1055: obs 3-7 seen, 8-13 dropped). Add the
+    # values from a probe pinned to one detector (1/18 of the rows), then keep
+    # querying past the highest value until _SPLIT_EMPTY_RUN in a row are empty.
+    values = set(_split_values(results, split_key))
+    if 'detector' not in search:
         try:
-            import numpy as _np
-            col = results[split_key]
-            values = sorted({int(v) for v in col if v is not None
-                             and str(v) not in ('', '--')})
-        except Exception:
-            values = None
+            probe = missions.query_criteria(**search, detector='WFI01', select_cols=[split_key])
+            values |= set(_split_values(probe, split_key))
+        except Exception as e:      # astroquery errors vary
+            _log(f"split probe on {split_key!r} failed ({e!r}); using the capped rows only")
     if not values:
-        # Conservative fallback: pass/segment/observation/visit are all
-        # 3-digit fields in the visit_id (max 999).
-        values = list(range(1, 1000))
+        # pass/segment/observation/visit are all 3-digit fields in the visit_id.
+        values = set(range(1, 1000))
 
     pieces = []
-    for v in values:
+
+    def run(v):
         sub_search = dict(search)
         sub_search[split_key] = v
         sub = _query_criteria_paginated(
@@ -1090,6 +1123,18 @@ def _query_criteria_paginated(missions, search, *, select_cols, _depth=0):
         )
         if len(sub) > 0:
             pieces.append(sub)
+        return len(sub)
+
+    for v in sorted(values):
+        run(v)
+    v, empty = max(values), 0
+    while empty < _SPLIT_EMPTY_RUN and v < 999:
+        v += 1
+        if run(v):
+            _log(f"split on {split_key!r}: {v} found beyond the probed values")
+            empty = 0
+        else:
+            empty += 1
 
     if not pieces:
         return results  # nothing came back from splits — return the capped set
@@ -1125,6 +1170,7 @@ def list_data(
     days=None,
     start_date=None,
     l2_dir=None,
+    exclude_visit_id=None,
 ):
     """Query MAST for Roman WFI data matching the given filters.
 
@@ -1181,6 +1227,8 @@ def list_data(
         recursively, `cal_files.txt` lists or files; e.g. roman-l1-batch's
         `<root>/<program>/l2`). The filters are applied to the local files;
         see `list_local`.
+    exclude_visit_id : str, optional
+        Comma-separated visit_id wildcards to drop, client-side.
 
     Returns
     -------
@@ -1195,7 +1243,8 @@ def list_data(
             pass_=pass_, segment=segment, observation=observation,
             visit=visit, detector=detector, visit_id=visit_id,
             exposure=exposure, optical_element=optical_element,
-            exposure_type=exposure_type, days=days, start_date=start_date)
+            exposure_type=exposure_type, days=days, start_date=start_date,
+            exclude_visit_id=exclude_visit_id)
 
     if missions is None:
         with _timed("Authenticating with MAST"):
@@ -1297,6 +1346,11 @@ def list_data(
         n_before = len(results)
         results = results[keep]
         _log(f"visit14 client-side filter: kept {len(results)} of {n_before} rows")
+    if exclude_visit_id and len(results) > 0:
+        n_before = len(results)
+        results = results[[not _visit_excluded(_row_visit_id(r), exclude_visit_id)
+                           for r in results]]
+        _log(f"--exclude-visit-id {exclude_visit_id!r}: kept {len(results)} of {n_before} rows")
     _log(f"query_criteria returned {len(results)} rows")
 
     if len(results) == 0:
@@ -1506,7 +1560,8 @@ def _local_meta(path):
 def list_local(paths, *, program=None, execution_plan=None, pass_=None,
                segment=None, observation=None, visit=None, detector=None,
                visit_id=None, exposure=None, optical_element=None,
-               exposure_type=None, days=None, start_date=None, max_workers=8):
+               exposure_type=None, days=None, start_date=None, max_workers=8,
+               exclude_visit_id=None):
     """`list_data` for local L2 `_cal.asdf` files: a DataResults whose
     `missions` is a `LocalMissions`, so streaming reads the local files.
 
@@ -1538,6 +1593,8 @@ def list_local(paths, *, program=None, execution_plan=None, pass_=None,
         if any(v is not None and parts[k] != int(v) for k, v in want.items()):
             continue
         if visit_id is not None and not fnmatch.fnmatch(vid, str(visit_id).lstrip('r')):
+            continue
+        if exclude_visit_id and _visit_excluded(vid, exclude_visit_id):
             continue
         if exposure is not None and int(m.group('exposure')) != int(exposure):
             continue
@@ -2222,6 +2279,11 @@ def add_list_data_args(parser):
                         help="Detector — 'WFI04', 'wfi04', or 4")
     parser.add_argument('--visit-id',        default=None,
                         help='Full 19-digit visit ID or wildcard, e.g. 01062010010010*')
+    parser.add_argument('--exclude-visit-id', dest='exclude_visit_id', default=None,
+                        metavar='PATTERNS',
+                        help='Drop exposures whose visit ID matches any of these '
+                             'comma-separated wildcards (client-side, after the MAST '
+                             "query), e.g. '0105501001001003*'")
     parser.add_argument('--exposure',        type=int, default=None,
                         help='Exposure number (last 4 digits of observation_id)')
     parser.add_argument('--optical-element', '--filter', dest='optical_element',
@@ -2326,6 +2388,7 @@ def list_data_from_args(args):
         days=getattr(args, 'days', None),
         start_date=getattr(args, 'start_date', None),
         l2_dir=getattr(args, 'l2_dir', None),
+        exclude_visit_id=getattr(args, 'exclude_visit_id', None),
     )
 
 
