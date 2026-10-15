@@ -23,7 +23,11 @@ Usage
     # Outputs (prefix = 5-digit program; exposures split by pointing cluster
     # as in roman-zoo-align — control with --field-split-deg):
     #   {prefix}_forced.csv                       one row per target x covering exposure
-    #   {prefix}_forced_targets.csv               one row per target
+    #   {prefix}_forced_targets.csv               one row per target; var_sigma =
+    #                                             largest same-filter flux change
+    #                                             between clean exposures / error
+    #   fieldNN/{prefix}_fieldNN_lightcurves_pNN.png
+    #                                             forced flux vs time (--lightcurves)
     #   fieldNN/{prefix}_fieldNN_forced_zoo_pNN.png
     #                                             rows = targets, columns = exposures
     #   fieldNN/{exp_label}_forced_stamps.fits    per exposure, roman-zoo-stamps layout
@@ -401,6 +405,131 @@ _SURFACE = '#1a1a19'
 _TEXT = '#c3c2b7'
 
 
+def _mjd(starts):
+    from astropy.time import Time
+    out = np.full(len(starts), np.nan)
+    for k, s in enumerate(starts):
+        try:
+            out[k] = Time(s).mjd
+        except (ValueError, TypeError):
+            pass
+    return out
+
+
+def _clean(tab):
+    """Rows usable for variability: on the SCA, mostly unflagged, no
+    cosmic-ray jump in the aperture."""
+    return ((np.asarray(tab['status']) == 'ok')
+            & (np.nan_to_num(np.asarray(tab['frac_jump_det'], float), nan=1.0) == 0)
+            & np.isfinite(np.asarray(tab['flux'], float))
+            & (np.asarray(tab['flux_err'], float) > 0))
+
+
+def variability(tab, target_ids):
+    """Per target, the largest same-filter forced-flux change between two
+    clean exposures, in units of the combined error. A real transient has
+    ~0 flux in one exposure and significant flux in another; a deblending
+    split or a galaxy has the same flux in both (sigma ~ 0)."""
+    flux = np.asarray(tab['flux'], float)
+    err = np.asarray(tab['flux_err'], float)
+    tid = np.asarray(tab['target_id'])
+    filt = np.asarray(tab['filter']).astype(str)
+    lab = np.asarray(tab['exp_label']).astype(str)
+    good = _clean(tab)
+    out = {k: [] for k in ('var_sigma', 'var_dflux', 'var_filter', 'var_exp_lo',
+                           'var_exp_hi', 'n_clean')}
+    for t in target_ids:
+        m = good & (tid == t)
+        best = (-np.inf, np.nan, '', '', '')
+        for f in np.unique(filt[m]):
+            j = np.flatnonzero(m & (filt == f))
+            if len(j) < 2:
+                continue
+            a, b = np.meshgrid(j, j, indexing='ij')
+            k = (a != b).ravel() & (flux[b.ravel()] >= flux[a.ravel()])
+            a, b = a.ravel()[k], b.ravel()[k]
+            sig = (flux[b] - flux[a]) / np.hypot(err[a], err[b])
+            w = int(np.argmax(sig))
+            if sig[w] > best[0]:
+                best = (float(sig[w]), float(flux[b[w]] - flux[a[w]]), f,
+                        lab[a[w]], lab[b[w]])
+        out['var_sigma'].append(best[0] if best[2] else np.nan)
+        out['var_dflux'].append(best[1])
+        out['var_filter'].append(best[2])
+        out['var_exp_lo'].append(best[3])
+        out['var_exp_hi'].append(best[4])
+        out['n_clean'].append(int(m.sum()))
+    return out
+
+
+def plot_lightcurves(tab, tt, out_prefix, *, per_page=20, ncols=5):
+    """One panel per target (most variable first): forced flux vs time, one
+    colour per filter. Filled = in that exposure's catalog, hollow = forced
+    only; 'J' = cosmic-ray jump in the aperture (left out of var_sigma),
+    grey x = status not ok."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+
+    mjd = _mjd(np.asarray(tab['exp_start']))
+    if not np.isfinite(mjd).any():
+        return []
+    t0 = np.floor(np.nanmin(mjd))
+    flux = np.asarray(tab['flux'], float)
+    err = np.asarray(tab['flux_err'], float)
+    tid = np.asarray(tab['target_id'])
+    filt = np.asarray(tab['filter']).astype(str)
+    det = np.asarray(tab['detected'], bool)
+    ok = np.asarray(tab['status']) == 'ok'
+    jump = np.nan_to_num(np.asarray(tab['frac_jump_det'], float)) > 0
+    filters = sorted(set(filt))
+    colors = dict(zip(filters, plt.rcParams['axes.prop_cycle'].by_key()['color'] * 4))
+    sig = np.nan_to_num(np.asarray(tt['var_sigma'], float), nan=-1)
+    order = np.argsort(-sig, kind='stable')
+    paths = []
+    for p0 in range(0, len(order), per_page):
+        rows = order[p0:p0 + per_page]
+        nrows = -(-len(rows) // ncols)
+        fig, axes = plt.subplots(nrows, ncols, figsize=(3.2 * ncols, 2.4 * nrows),
+                                 squeeze=False)
+        for ax in axes.ravel()[len(rows):]:
+            ax.set_visible(False)
+        for ax, r in zip(axes.ravel(), rows):
+            t = int(tt['target_id'][r])
+            m = tid == t
+            for f in filters:
+                for sel, face in ((m & (filt == f) & ok & det, colors[f]),
+                                  (m & (filt == f) & ok & ~det, 'none')):
+                    if sel.any():
+                        ax.errorbar(mjd[sel] - t0, flux[sel], err[sel], fmt='o', ms=4,
+                                    color=colors[f], mfc=face, lw=0.8, capsize=0)
+            bad = m & ~ok & np.isfinite(flux)
+            if bad.any():
+                ax.plot(mjd[bad] - t0, flux[bad], 'x', color='0.6', ms=4)
+            for k in np.flatnonzero(m & jump):
+                ax.annotate('J', (mjd[k] - t0, flux[k]), fontsize=7, color='r',
+                            xytext=(3, 3), textcoords='offset points')
+            ax.axhline(0, color='0.7', lw=0.5)
+            s = tt['var_sigma'][r]
+            ax.set_title(f'#{t}  {tt["vet_verdicts"][r]}  '
+                         f'{"Δ=%.1fσ" % s if np.isfinite(s) else "no pair"}', fontsize=8)
+            ax.tick_params(labelsize=7)
+        for f in filters:
+            axes[0, 0].plot([], [], 'o', color=colors[f], label=f)
+        axes[0, 0].legend(fontsize=7, loc='best')
+        fig.supxlabel(f'MJD − {t0:.0f}', fontsize=9)
+        for ax in axes[:, 0]:
+            ax.set_ylabel('forced flux (MJy/sr · pix)', fontsize=8)
+        fig.suptitle('Forced light curves (filled: in catalog, hollow: forced only, '
+                     'J: cosmic-ray jump, x: not ok)', fontsize=9)
+        fig.tight_layout()
+        path = f'{out_prefix}_lightcurves_p{p0 // per_page + 1:02d}.png'
+        fig.savefig(path, dpi=110)
+        plt.close(fig)
+        paths.append(path)
+    return paths
+
+
 def plot_strips(tab, targets, exps, results, tasks, out_prefix, *, rows_per_page=25,
                 tile_px=48):
     """Rows = targets, columns = exposures (by filter, then time). One linear
@@ -655,6 +784,9 @@ def build_parser():
                    help='Default: PROGRAM_DIR/analysis/forced')
     o.add_argument('--rows-per-page', type=int, default=25)
     o.add_argument('--no-plot', action='store_true')
+    o.add_argument('--lightcurves', action='store_true',
+                   help='Also plot forced flux vs time per target, most variable '
+                        '(var_sigma) first: fieldNN/{prefix}_fieldNN_lightcurves_pNN.png')
     o.add_argument('--no-diff', action='store_true',
                    help='Skip difference zoos of forced stamps.')
     o.add_argument('--field-split-deg', type=float, default=0.35,
@@ -761,6 +893,8 @@ def main(argv=None):
     tt['n_forced_snr5'] = np.bincount(
         tid, ok & ~det & (np.nan_to_num(np.asarray(tab['snr'], float)) >= 5),
         minlength=len(tt) + 1)[1:].astype(int)
+    for k, v in variability(tab, np.asarray(tt['target_id'])).items():
+        tt[k] = v
     tt.write(os.path.join(out_dir, f'{name}_forced_targets.csv'), format='ascii.csv',
              overwrite=True)
     # Split exposures (and hence tasks) by pointing cluster, same policy as
@@ -798,6 +932,11 @@ def main(argv=None):
             for p in plot_strips(f_tab, sub_targets, exps, results, f_tasks_local,
                                  os.path.join(field_dir, f'{name}_{field_tag}'),
                                  rows_per_page=args.rows_per_page):
+                _log(f'wrote {p}')
+        if args.lightcurves:
+            f_tab = tab[np.isin(np.asarray(tab['target_id']), np.asarray(sub_targets['id']))]
+            f_tt = tt[np.isin(np.asarray(tt['target_id']), np.asarray(sub_targets['id']))]
+            for p in plot_lightcurves(f_tab, f_tt, os.path.join(field_dir, f'{name}_{field_tag}')):
                 _log(f'wrote {p}')
         if not args.no_diff:
             diff_dir = os.path.join(field_dir, 'diff')

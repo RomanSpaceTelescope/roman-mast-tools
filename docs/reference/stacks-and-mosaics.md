@@ -379,6 +379,7 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
 | `--sky match\|keep\|overlap\|overlap-gain` | Common sky level (default), as calibrated, one offset per SCA fitted on the overlaps, or an offset and a gain per SCA ([below](#sky-levels-on-structured-backgrounds---sky-overlap)) |
 | `--feather PX` | Taper each input SCA's weight from 0 at its (trimmed) edge to full at PX px in (default 0 = off) |
 | `--destripe`, `--destripe-window ROWS` | Row destriping, see [below](#row-destriping---stack-destripe---destripe) |
+| `--selfcal`, `--selfcal-save DIR`, `--selfcal-from DIR`, `--selfcal-min-pointings N` | Measure and subtract the fixed detector pattern, see [below](#fixed-detector-pattern---selfcal) |
 | `--no-register`, `--max-shift PX` | Trust the WCS; largest correction accepted (default 50) |
 | `--tile-size PX` | Full-resolution FITS tiles (default 4096; 0 = no tiles, binned products only) |
 | `--tiles full\|sci\|none` | What the tiles hold: SCI + ERR + NEXP (default), SCI only (enough for roman-zoom, roman-color, `--from-tiles`; ~2–3 bytes/px with `--compress`), or no tiles (`--zoom` still works) |
@@ -407,6 +408,7 @@ label plus the number of exposures, e.g.
 | `mosaic_members.csv` | Exposures, pointing offsets, `missing_scas` (never streamed) |
 | `mosaic_inputs.csv` | One row per input SCA: PHOTMJSR, sky subtracted, weight, registration shift, `stripe_rms`, used or left out, seconds; with `--sky overlap`: `sky_offset` (MJy/sr, subtracted), `sky_gain`, `n_overlaps` |
 | `mosaic_overlaps.csv` | `--sky overlap` only: one row per overlapping pair of input SCAs: blocks used, measured difference ± error, scatter, used in the solve, residual after it |
+| `mosaic_selfcal.csv` | `--selfcal` only: one row per SCA: files, pointings, pattern rms (DN/s), fraction of pixels measured and masked as sources, minutes |
 | `mosaic_footprint.csv` | The first exposure's SCA outlines on the grid (written first, so it survives a crash); used by `--clip-to-scas`, `roman-color --sca` and the zoom overlay |
 | `<label>_zoom/` | With `--zoom`, built straight from the accumulators (no tiles read back) |
 
@@ -895,6 +897,74 @@ full-row correction exists.
 
 ---
 
+## Fixed detector pattern (`--selfcal`)
+
+Exposures repeated at the same pointing share a pattern tied to the
+detector, not the sky: flat-field or dark residuals, warm pixels the DQ
+doesn't flag. Stacking averages it only over *distinct* pointings, so a
+mosaic built mostly from repeats stops getting deeper as √N. In 1084 F158
+(91 exposures at ~24 pointings) three exposures at one pointing share a
+component ≈ 0.47 × the single-exposure noise, and the mosaic noise falls as
+N^-0.41 ([roman-stack-depth](#does-stacking-reach-the-expected-depth-roman-stack-depth)).
+`--sky match` can't remove it: it subtracts one number per input SCA.
+
+`roman-mosaic --selfcal` measures the pattern from the group's own inputs
+and subtracts it from every input SCA on its detector grid (DN/s, before
+`--destripe` and before resampling). Per SCA:
+
+1. Each input minus its clipped sky, bad and jump-flagged pixels dropped.
+2. Inputs at the same pointing (within 1") averaged, so 11 repeats count once.
+3. Median over pointings: sources move between pointings, the pattern does not.
+4. Sources found on each pointing average minus that median (so warm
+   pixels are not taken for stars), grown by 2 px and masked; median again.
+5. The pattern is shifted to median 0, so the sky level is untouched.
+   Pixels (or whole SCAs) with fewer than `--selfcal-min-pointings`
+   (default 5) measured pointings are not corrected.
+
+```bash
+# One group, pattern kept for reuse
+roman-mosaic --program 1084 --filter F158 --group-by filter --destripe \
+    --selfcal --selfcal-save patterns_F158
+# Split SLURM runs can't measure it (inputs spread over tasks): reuse a saved one
+slurm/submit_groups.sh --split 10 roman-mosaic --program 1084 --filter F158 \
+    --group-by filter --selfcal-from patterns_F158
+```
+
+| Option | What it means |
+| --- | --- |
+| `--selfcal` | Measure the pattern from this group's inputs, then mosaic |
+| `--selfcal-save DIR` | Also write `DIR/pattern_scaNN.fits` (pattern in DN/s + `NUSE`, pointings per pixel); one group |
+| `--selfcal-from DIR` | Subtract a saved pattern instead; works with `--split-stage` |
+| `--selfcal-min-pointings N` | Distinct pointings needed per SCA and per pixel (default 5) |
+
+`mosaic_selfcal.csv` has one row per SCA; header `MOSSELF` says which
+pattern was used (`off` without).
+
+Synthetic test (512² SCA, 24 pointings of 3 or 7 exposures, a 0.47σ pattern
++ 200 warm pixels, moving stars): pattern recovered to 0.12σ rms (noise
+limit 0.114σ), offset 0.0005σ; the floor that only averages over pointings
+drops from 0.106σ to 0.025σ.
+
+Things to know:
+
+- **Every input is streamed twice** (pattern pass, then the mosaic):
+  1084 F158 is ~1640 extra SCA files.
+- Scratch: pointings × 4088² × 5 bytes per SCA (~2 GB at 24 pointings),
+  freed SCA by SCA, plus the usual accumulators. The 18 patterns stay in
+  memory while the mosaic is built (~1.2 GB).
+- Needs every input in one job: not with `--split-stage` (use
+  `--selfcal-from`). Also not for roman-fits `--stack`.
+- Only subtractive. Within one filter the sky is about the same in every
+  exposure, so a flat-field residual and a dark residual look the same; a
+  multiplicative model would need groups with different sky levels.
+- The pattern carries its own noise (~1.25 σ₁/√N per pixel), the same in
+  every input, so it adds a small fixed term back; with 24 pointings it is
+  well below what it removes.
+- Dither even by a few pixels in future visits: then the pattern averages
+  down without any of this.
+
+---
+
 ## Many groups on SLURM (`roman-group-batch`, `slurm/submit_groups.sh`)
 
 Both tools make their groups one after another in one process. On a SLURM
@@ -946,3 +1016,88 @@ The steps, also usable by hand without SLURM:
   bit-identical to running the tool by hand.
 
 Setup and sizing: [slurm/README.md](../../slurm/README.md#stacks-and-mosaics-one-task-per-group).
+
+## Does stacking reach the expected depth? (`roman-stack-depth`)
+
+Measures the noise in random empty-sky apertures the same way on single
+exposures and on a roman-mosaic, and compares the mosaic's noise at each
+coverage (NEXP) with σ₁/√N.
+
+```bash
+# 1. Single exposures: streams the L2 SCAs of 5 exposures (spread over the list) from MAST
+roman-stack-depth exposures $ROOT/01084/exposures --filter F158 --n-exp 5 --out-dir OUT
+# 2. The mosaic's full-res tiles (+ roman-phot --mosaic-dir output for the ePSF encircled energy)
+roman-stack-depth mosaic $ROOT/01084/mosaics/filter_F158_n91 \
+    --mosaic-phot-dir 01084/mosaic_phot/filter_F158_n91 --out-dir OUT
+# 3. Compare: depth_vs_nexp.csv / .png, depth_exposures.csv
+roman-stack-depth report --out-dir OUT
+```
+
+- Apertures: `--r-ap` arcsec (default 0.25"), `--n-apertures` per SCA or tile
+  (3000), only where a source mask (3x3-smoothed > 3 MAD over a 64-px block
+  sky, grown by r_ap + 3 px) leaves the whole aperture free. Local sky = masked
+  annulus mean at 3–5 r_ap. In the mosaic NEXP must be constant over the aperture.
+- Fluxes in µJy from the pixels themselves (L2: DN/s × `conversion_megajanskys`,
+  solid angle from the SIP WCS at each aperture; mosaic: MJy/sr × the TAN pixel
+  area). roman-phot's `zp_ab` is not used.
+- Noise = 1.4826 × MAD of the aperture fluxes: includes correlated noise from
+  resampling and faint undetected sources. Also reported: the noise the ERR
+  arrays predict for the same apertures, and the white-noise value
+  (pixel MAD × √npix).
+- Exposures of different depth (1084 F158: 67 × 294 s, 24 × 601 s): σ₁/√N is
+  only a rough reference, bracketed by the deepest and the shallowest measured
+  exposure / √N, because each NEXP value has its own mix. The tiles carry only
+  SCI/ERR/NEXP, so `report` rebuilds the mix: with the mosaic folder's
+  `mosaic_inputs.csv`, `mosaic_members.csv`, `mosaic_footprint.csv` and `tiles/`
+  (`--mosaic-dir`, default the parent of `--out-dir`) it places every input
+  SCA's outline on the grid (first exposure's outline, rotated by the member's
+  roll, at the input's position) and predicts each aperture's noise from the
+  inputs that cover it, σ = √(Σ w²σᵢ²) / Σ w, with σᵢ from each input's mosaic
+  weight via a power law fitted to the measured single-exposure SCAs.
+  Apertures where the outlines don't reproduce NEXP are left out.
+
+  | `depth_vs_nexp.csv` column | what it means |
+  |---|---|
+  | `sigma_cov_ujy` | expected noise from the covering exposures (median over apertures) |
+  | `meas_over_cov` | robust scatter of flux / own expected noise (1 = perfect √N) |
+  | `shortfall_cov_mag` | 2.5 log₁₀ of that: depth lost vs expected |
+  | `depth_ps_cov` | expected 5σ point-source depth |
+  | `long_frac` | mean fraction of covering inputs longer than the median exposure time |
+  | `median_z` | median flux / expected noise (< 0: the annulus sky reads high) |
+  | `frac_hi3`, `frac_lo3` | apertures > 3σ above / below (Gaussian: 0.13 % each) |
+
+  `depth_money.png` = measured vs expected point-source depth per NEXP (single
+  panel); `depth_vs_nexp.png` gets the same reference as green diamonds.
+- Point-source depth = aperture depth corrected by the encircled energy of the
+  roman-phot ePSFs in r_ap (measured within the 25-px ePSF box, so a bit high).
+- Per-unit samples in `OUT/parts/`; reruns skip finished units.
+
+1084 F158 (`filter_F158_n91`, 5 exposures × 18 SCAs vs 61 tiles, r_ap 0.25"):
+single exposures σ 0.0153 µJy (observation 002) and 0.0221 µJy (observation
+003), 5σ 26.7 / 26.3 in the aperture. The mosaic's noise falls as N^-0.41, not
+N^-0.5. Compared with all-shallow exposures / √N it is 1.07× too high at
+N ≈ 5–10 and 1.36× at N ≈ 70–90. At N = 91 the 5σ depth is 28.41 in the
+aperture and 27.95 for a point source. The ERR arrays under-predict the mosaic
+noise by 1.4–1.8× (single exposures: 1.24×).
+
+Why: the 91 exposures sit at only ~24 pointings, and each SCA carries a
+fixed pattern (≈ 0.47 σ₁, the same in all exposures at one pointing) that
+averages down only as √(pointings): 0.47/√24 ≈ 0.10 σ₁, the measured floor.
+The aperture-flux distributions are symmetric, so it is not faint sources.
+The fix is [`--selfcal`](#fixed-detector-pattern---selfcal).
+
+With `--selfcal` (`mosaics_selfcal/filter_F158_n91`, 25 exposures × 18 SCAs):
+the single-exposure spread (0.20 mag) is exposure time (601 s 0.38 mag deeper)
+and SCA; the weights predict each SCA's noise to 4 %, and the depth repeats to
+0.02 mag once both are removed. Against the covering exposures, the outlines
+reproduce NEXP for 92 % of apertures and measured/expected is 0.94–1.01 at
+N = 5–10, 1.11 at N = 50 and 1.20 at N = 76–91 (slope −0.43 vs −0.52
+expected): 28.35 AB point-source at N = 91, 0.19 mag short. (σ₁/√N showed
+only 1.12×: its low-N points at 0.8–0.9 were areas built from 601 s
+exposures.) The excess no longer depends on the number of distinct pointings
+at fixed N (1.16 for 10–12, 13–15 and 16–29 pointings at N ≥ 60), so the
+pattern is gone; it now looks like faint sources below the mask threshold:
+the > 3σ tail is one-sided and grows with depth (high 0.5 % → 2.3 %, low
+≈ 0.2–0.7 %), `median_z` drifts to −0.15 (sources in the annulus), and the
+most-masked quarter of the tiles is 1.20× vs 1.09× for the least. Not yet
+confirmed with a half-mosaic difference (sky cancels) or a stricter mask.

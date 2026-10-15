@@ -69,6 +69,7 @@ and `roman-color` take these. `roman-view-sca` has its own, shorter set
 | Flag | What it means |
 | --- | --- |
 | `--visit-id ID` | Full 19-digit visit ID, or a wildcard such as `01062010010010*` (pass 1 of 1062). The most reliable way to pin a visit. |
+| `--exclude-visit-id PATTERNS` | Drop exposures whose visit ID matches any of these comma-separated wildcards, e.g. `'0105501001001003*'` (observation 3 of 1055). Applied after the MAST query, so it works with `--detector`, and with `--l2-dir`. |
 | `--program N` | APT program |
 | `--execution-plan`, `--pass`, `--segment`, `--observation`, `--visit` | The visit-ID fields one at a time |
 | `--exposure N` | Exposure number inside the visit (MAST filters on it) |

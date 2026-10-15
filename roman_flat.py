@@ -30,8 +30,10 @@ Masked pixels: not finite, a gain that is not finite or <= 0, or any DQ bit
 of roman_fits.STACK_BAD_BITS (DO_NOT_USE, DEAD, HOT, WARM, NONLINEAR,
 NO_GAIN_VALUE, ...). SATURATED and JUMP_DET pixels are counted but kept: the
 ramp fit uses their unsaturated resultants (fully saturated pixels carry
-DO_NOT_USE). The dark level of each SCA (mean of the darks' medians) is
-subtracted from the flats in the `lamp_*` columns.
+DO_NOT_USE). No dark is subtracted anywhere: `--calibrate-darks` runs romancal
+without its dark step, and the flats' levels are reported as measured (the
+dark level of each SCA, mean of the darks' medians, is listed alongside in
+`dark_*`).
 """
 
 import argparse
@@ -212,8 +214,8 @@ def calibrate_darks(args, scas):
             plan += [flag, str(val)]
     if scas:
         plan += ['--scas', ','.join(map(str, sorted(scas)))]
-    if args.l1_skip:
-        plan += ['--skip', args.l1_skip]
+    skip = [s for s in args.l1_skip.split(',') if s.strip()]
+    plan += ['--skip', ','.join(dict.fromkeys(skip + ['dark_current']))]
     _log('darks: ' + ' '.join(plan[2:]))
     out = subprocess.run(plan, stdout=subprocess.PIPE, text=True)
     if out.returncode != 0:
@@ -419,12 +421,12 @@ def measure(files, workers=4, chunk=16):
 
 
 # ---------------------------------------------------------------------------
-# Dark subtraction and per-exposure table
+# Dark levels and per-exposure table
 # ---------------------------------------------------------------------------
 
 def add_dark_levels(rows):
-    """Per SCA, the mean of the darks' medians; flats get `lamp_*` = their
-    median minus that. Returns {sca: (dark DN/s, dark e/s, n darks)}."""
+    """Per SCA, the mean of the darks' medians, listed on every row (not
+    subtracted). Returns {sca: (dark DN/s, dark e/s, n darks)}."""
     dark = {}
     for r in rows:
         if r['kind'] == 'dark' and r['state'] == 'ok':
@@ -436,8 +438,6 @@ def add_dark_levels(rows):
         if r['state'] != 'ok' or lv is None:
             continue
         r['dark_dn_s'], r['dark_e_s'], r['n_darks'] = lv
-        r['lamp_dn_s'] = r['median_dn_s'] - lv[0]
-        r['lamp_e_s'] = r['median_e_s'] - lv[1]
     return levels
 
 
@@ -470,8 +470,6 @@ def exposure_rows(rows):
             'min_sca': min(ok, key=lambda r: r['median_e_s'])['sca'] if ok else '',
             'max_sca': max(ok, key=lambda r: r['median_e_s'])['sca'] if ok else '',
             'mean_median_dn_s': _mean([r['median_dn_s'] for r in ok]),
-            'mean_lamp_e_s': _mean([r.get('lamp_e_s') for r in ok]),
-            'mean_lamp_dn_s': _mean([r.get('lamp_dn_s') for r in ok]),
             'mean_gain': _mean([r['gain_median'] for r in ok]),
             'mean_rms_pct': _mean([r['rms_pct'] for r in ok]),
             'n_masked': sum(r['n_masked'] for r in ok),
@@ -492,8 +490,7 @@ SCA_COLS = [
     'start', 'exptime', 'ma_table', 'n_resultants', 'rcs_active', 'led', 'bank',
     'rcs_counts', 'rcs_electronics', 'median_dn_s', 'median_e_s', 'mean_dn_s',
     'mean_e_s', 'std_dn_s', 'std_e_s', 'rms_pct', 'p01_e_s', 'p05_e_s',
-    'p95_e_s', 'p99_e_s', 'dark_dn_s', 'dark_e_s', 'n_darks', 'lamp_dn_s',
-    'lamp_e_s', 'gain_median', 'n_pix', 'n_good', 'n_masked', 'frac_masked',
+    'p95_e_s', 'p99_e_s', 'dark_dn_s', 'dark_e_s', 'n_darks', 'gain_median', 'n_pix', 'n_good', 'n_masked', 'frac_masked',
     'n_nonfinite', 'n_bad_gain', 'n_dq_bad'] + [f'n_{k}' for k in DQ_COUNT] + [
     'mast_image_median', 'gain_ref', 'l2_gain_ref', 'cal_sw', 'step_refpix',
     'step_dark', 'step_linearity', 'step_flat_field', 'source', 'file',
@@ -602,12 +599,10 @@ def plot_levels(path, exps, sca_rows):
 
 def _summary(exps, levels):
     for e in exps:
-        lamp = e['mean_lamp_e_s']
         _log(f"  {e['exp_label']}  {e['kind']:<4} LED {e['led'] or '-'} bank "
              f"{e['bank'] or '-'}  {e['exptime']:6.1f}s  {e['n_scas']:2d} SCA  "
              f"mean median {e['mean_median_e_s']:10.3f} e/s "
              f"({e['mean_median_dn_s']:9.3f} DN/s)"
-             + (f", lamp {lamp:10.3f} e/s" if np.isfinite(lamp) else '')
              + f", masked {100 * e['mean_frac_masked']:.2f} %")
     if levels:
         _log('dark level per SCA (e/s): ' + ', '.join(
@@ -632,7 +627,7 @@ def main(argv=None):
     ap.add_argument('--observation', type=int, default=None)
     ap.add_argument('--scas', default=None, help='e.g. 1-18 (default) or 1,4.')
     ap.add_argument('--no-darks', action='store_true',
-                    help='Flats only (no WFI_IM_DARK, no dark subtraction).')
+                    help='Flats only (no WFI_IM_DARK).')
     ap.add_argument('--no-mast', action='store_true',
                     help='Local files only, even with --program.')
     ap.add_argument('--calibrate-darks', action='store_true',
@@ -643,7 +638,8 @@ def main(argv=None):
                     help='Root for --calibrate-darks and the default dark folder '
                          '(default: $ROMAN_PHOT_OUTPUT_ROOT).')
     ap.add_argument('--l1-skip', default='', metavar='STEP[,STEP]',
-                    help='romancal steps --calibrate-darks skips (e.g. refpix).')
+                    help='More romancal steps --calibrate-darks skips (e.g. refpix; '
+                         'dark_current is always skipped).')
     ap.add_argument('--scratch', default=None,
                     help='Where --calibrate-darks downloads the ramps (default $TMPDIR).')
     ap.add_argument('--out-dir', default='flat_stats', help='Output folder.')
@@ -680,7 +676,7 @@ def main(argv=None):
     _log(f'{len(files)} SCA file(s): {n_flat} flat exposure(s), {n_dark} dark '
          f'exposure(s) ({len(mast)} on MAST, {len(local)} local)')
     if not args.no_darks and not n_dark:
-        _log('no darks found: no dark subtraction (calibrate them with '
+        _log('no darks found (calibrate them with '
              '--calibrate-darks, or roman-l1-batch, and point at their L2 folder)')
     if args.list or not files:
         for f in files:

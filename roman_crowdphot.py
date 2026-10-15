@@ -349,6 +349,62 @@ def run_sca(data, err, dq, *, detector, filter_name, start_time, photmjsr, pixel
     return to_point_table(cat, photmjsr, pixel_area), run
 
 
+def run_psf_job(data, err, bad, psf_stamp, oversampling, *, sources=None, area='',
+                fit=None, jobdir=None, write_residual=False, timeout=7200.0):
+    """CrowdPhot with a given PSF stamp (pixel-integrated, `oversampling` samples per
+    image pixel) instead of the CRDS ePSF, optionally starting from `sources`
+    (x, y 0-based, flux). `fit` = fitter keywords (FIT_KEYS in the runner, plus
+    fit_type, fit_rad); `fit=dict(max_step=0, detect_sigma=1e9, prune=False,
+    max_iter=1)` with `sources` is forced photometry at fixed positions.
+
+    Returns (catalog Table with x, y 0-based, run dict). `jobdir` keeps the job
+    folder (residual included when `write_residual`).
+    """
+    from astropy.table import Table
+    julia = find_julia()
+    if julia is None:
+        raise RuntimeError('no julia found; see docs/reference/crowdphot.md')
+    t0 = time.time()
+    tmp = jobdir is None
+    jobdir = Path(tempfile.mkdtemp(prefix='crowdphot_') if tmp else jobdir)
+    jobdir.mkdir(parents=True, exist_ok=True)
+    try:
+        ny, nx = data.shape
+        np.ascontiguousarray(data, dtype=np.float32).tofile(jobdir / 'data.f32')
+        np.ascontiguousarray(err, dtype=np.float32).tofile(jobdir / 'err.f32')
+        np.ascontiguousarray(bad, dtype=np.uint8).tofile(jobdir / 'bad.u8')
+        stamp = np.ascontiguousarray(psf_stamp, dtype=np.float32)
+        stamp.tofile(jobdir / 'psf.f32')
+        job = dict(ny=ny, nx=nx, area=area or '', psf_file='psf.f32', psf_ny=stamp.shape[0],
+                   psf_nx=stamp.shape[1], psf_oversampling=int(oversampling),
+                   write_residual=bool(write_residual), **(fit or {}))
+        if sources is not None:
+            with open(jobdir / 'sources.csv', 'w') as f:
+                f.write('y,x,flux\n')
+                for x, y, fl in zip(sources['x'], sources['y'], sources['flux']):
+                    f.write(f'{y + 1:.6f},{x + 1:.6f},{fl:.6g}\n')
+            job['sources_file'] = 'sources.csv'
+        with open(jobdir / 'job.toml', 'w') as f:
+            for k, v in job.items():
+                f.write(f'{k} = {json.dumps(v)}\n')
+        proc = subprocess.run([julia, f'--project={project_dir()}', '--startup-file=no',
+                               str(project_dir() / RUNNER), str(jobdir)],
+                              capture_output=True, text=True, timeout=timeout)
+        if proc.returncode != 0:
+            tail = '\n'.join((proc.stderr or proc.stdout).strip().splitlines()[-15:])
+            raise RuntimeError(f'CrowdPhot failed (exit {proc.returncode}):\n{tail}')
+        run = _read_run_toml(jobdir / 'run.toml')
+        cat = Table.read(jobdir / 'catalog.csv', format='ascii.csv')
+    finally:
+        if tmp:
+            shutil.rmtree(jobdir, ignore_errors=True)
+    if len(cat) and 'x' in cat.colnames:
+        cat['x'] = np.asarray(cat['x'], float) - 1.0
+        cat['y'] = np.asarray(cat['y'], float) - 1.0
+    run['t_wall'] = time.time() - t0
+    return cat, run
+
+
 def to_point_table(cat, photmjsr, pixel_area):
     """CrowdPhot's to_table CSV -> roman-phot point-source rows."""
     from astropy.table import Table

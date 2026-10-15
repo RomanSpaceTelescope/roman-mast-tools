@@ -208,11 +208,13 @@ class _Input:
     stripes: Optional[dict] = None  # roman_destripe info when destriped
 
 
-def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None):
+def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None,
+               pattern=None):
     """Pull data / mask / variance / gwcs / header out of a streamed SCA.
     `destripe`: None, or keyword arguments for `roman_destripe.row_offsets`
     (row stripes are measured and subtracted on the detector grid, before
-    any resampling)."""
+    any resampling). `pattern`: None, or a detector-grid array (DN/s, NaN =
+    unknown) subtracted first (roman-mosaic --selfcal)."""
     from roman_fits import _sca_header_from_sip, get_sip_wcs, stack_dq_classes
 
     data = np.asarray(dm.data[...], dtype=np.float32)
@@ -230,6 +232,12 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None):
     # spikes in a 5-exposure stack. JUMP_DET pixels stay in the data and
     # down-weight the output pixels they touch (`_resample`).
     bad, jump = stack_dq_classes(dq, data)
+    if pattern is not None:
+        if pattern.shape == data.shape:
+            data -= np.where(np.isfinite(pattern), pattern, 0.0).astype(np.float32)
+        else:
+            _log(f"  {exp.visit_id}/{exp.exposure} SCA {sca:02d}: pattern "
+                 f"{pattern.shape} vs data {data.shape}; not subtracted")
     stripes = None
     if destripe is not None:
         from roman_destripe import log_stripes, row_offsets
@@ -261,14 +269,16 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None):
 
 
 def _iter_inputs(exp, missions, *, scas, weight_mode, sip_degree,
-                 max_workers, want=None, keep=None, destripe=None):
+                 max_workers, want=None, keep=None, destripe=None,
+                 pattern=None):
     """Stream an exposure's SCAs and yield `_Input`s as they arrive.
 
     At most `max_workers` SCAs are downloading or waiting to be consumed, so
     peak RAM stays at a few SCAs no matter how slow the resampling is.
     `want(sca)` → False skips an SCA before streaming it; `keep(dm)` →
     False drops it after opening, before its arrays are downloaded.
-    `destripe`: see `_reduce_dm`.
+    `destripe`: see `_reduce_dm`. `pattern`: None or {sca: array}, see
+    `_reduce_dm`.
     """
     from roman_fits import _stream_one_sca
 
@@ -281,7 +291,8 @@ def _iter_inputs(exp, missions, *, scas, weight_mode, sip_degree,
             return None
         try:
             return _reduce_dm(dm, exp, sca, weight_mode, sip_degree,
-                              destripe=destripe)
+                              destripe=destripe,
+                              pattern=(pattern or {}).get(sca))
         except Exception as e:
             _log(f"  SCA {sca:02d} of {exp.visit_id}/{exp.exposure}: "
                  f"could not read ({type(e).__name__}: {e}); skipped")

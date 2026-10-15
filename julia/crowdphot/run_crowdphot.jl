@@ -8,7 +8,10 @@
 #
 # JOBDIR/job.toml   ny, nx, epsf (CRDS ePSF path), psf_subtype (psf or
 #                   psf_noipc), area (CRDS pixel area map path or ""), fit
-#                   keywords (see FIT_KEYS), write_residual
+#                   keywords (see FIT_KEYS), write_residual; optional psf_file
+#                   (float32 stamp, psf_ny x psf_nx, psf_oversampling, pixel-
+#                   integrated, replaces epsf) and sources_file (CSV y,x,flux,
+#                   1-based: starting catalog; max_step = 0 holds positions)
 # JOBDIR/data.f32   science array, DN/s, C order (ny, nx), float32
 # JOBDIR/err.f32    total error, same units/layout
 # JOBDIR/bad.u8     1 = leave the pixel out (DQ-flagged), uint8
@@ -20,6 +23,7 @@
 
 using CrowdPhot
 using CrowdPhot: Roman
+using CrowdPhot.PSF: ImagePSF
 using LinearAlgebra: BLAS
 using Printf: @sprintf
 using Statistics: median
@@ -32,7 +36,8 @@ const FIT_KEYS = Dict(
     "kernel_rad" => Int, "detect_sigma" => Float64, "bkg_box_size" => Int,
     "blend_threshold" => Float64, "blend_threshold_initial" => Float64,
     "blend_passes" => Int, "max_iter" => Int, "min_iter" => Int,
-    "few_sources" => Int, "λ_init" => Float64, "max_step" => Float64)
+    "few_sources" => Int, "λ_init" => Float64, "max_step" => Float64,
+    "prune" => Bool, "prune_snr_min" => Float64, "min_separation" => Float64)
 
 # Python writes C order (row = y), Julia reads column major: read (nx, ny) and
 # transpose to CrowdPhot's (y, x).
@@ -52,6 +57,15 @@ function write_csv(path, tbl)
         end
     end
 end
+# Starting catalog: CSV with header y,x,flux (1-based Julia pixel centres).
+function read_sources(path)
+    lines = readlines(path)
+    cols = Dict(strip(n) => i for (i, n) in enumerate(split(lines[1], ',')))
+    rows = [parse.(Float64, split(l, ',')) for l in lines[2:end] if !isempty(strip(l))]
+    get_col(n) = [r[cols[n]] for r in rows]
+    return (y = get_col("y"), x = get_col("x"), flux = get_col("flux"))
+end
+
 _fmt(v::Integer) = string(v)
 _fmt(v::Real) = isfinite(v) ? @sprintf("%.7g", v) : "nan"
 _fmt(v) = string(v)
@@ -66,8 +80,13 @@ function run_job(jobdir)
     t_load = time() - t0
 
     t1 = time()
-    psf = Roman.crds_gridded_epsf(job["epsf"]; psf_subtype = get(job, "psf_subtype", "psf"),
-                                   defocus = get(job, "defocus", 0))
+    psf = if haskey(job, "psf_file")
+        stamp = read_raw(joinpath(jobdir, job["psf_file"]), Float32, job["psf_ny"], job["psf_nx"])
+        ImagePSF(Float64.(stamp); oversampling = Int(job["psf_oversampling"]))
+    else
+        Roman.crds_gridded_epsf(job["epsf"]; psf_subtype = get(job, "psf_subtype", "psf"),
+                                defocus = get(job, "defocus", 0))
+    end
     # Roman L2 is surface brightness: put the pixel area back before summing
     # flux (the CrowdPhot example does the same).
     if !isempty(get(job, "area", ""))
@@ -95,7 +114,8 @@ function run_job(jobdir)
              error("fit_type must be simultaneous or sequential, got $fit_type")
 
     t2 = time()
-    mp = fitter(data, psf, fit_rad; inv_var, coverage_mask, show_trace, kws...)
+    sources = haskey(job, "sources_file") ? read_sources(joinpath(jobdir, job["sources_file"])) : nothing
+    mp = fitter(data, psf, sources, fit_rad; inv_var, coverage_mask, show_trace, kws...)
     t_fit = time() - t2
     n = length(mp.phot.y)
     println(stderr, "[crowdphot] $(basename(jobdir)): $n sources, fit $(round(t_fit; digits = 1)) s")
