@@ -627,6 +627,8 @@ def export_mosaic(path, *, out_dir=None, name=None, order=None,
             writer.done(*r)
         level[o] = len(res)
         tiles = np.array([n for n, _ in res])
+        _log(f"{mp.label}: order {o}: {len(res)} tiles "
+             f"({time.perf_counter() - t1:.0f} s)")
     _log(f"{mp.label}: orders {order - 1}-0: "
          f"{', '.join(str(level[o]) for o in sorted(level, reverse=True))} tiles")
     if writer.float_root != root:
