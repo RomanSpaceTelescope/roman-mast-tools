@@ -121,13 +121,27 @@ To look at the result, run [`roman-catalog-plots`](#roman-catalog-plots-diagnost
    number of detections, and reduced χ² (a variability / outlier flag). Bright
    stars count only with an ePSF flux; their aperture flux is lost under the
    saturation mask.
+7. **Four stellar fluxes.** When `roman-phot` also measured `data + dumo`
+   (the uniform-weight ramp fit, its `*_dumo` columns; see
+   [roman-phot.md](roman-phot.md#the-uniform-weight-ramp-fit-data--dumo)),
+   each of the four measurements gets its own per-filter mean, from point
+   sources and bright stars only:
+
+   | Variant | What it means |
+   | --- | --- |
+   | `aper` | Aperture on `data` (`flux_aper`); bright stars left out |
+   | `psf` | ePSF on `data` (rows where the fit worked) |
+   | `aper_dumo` | Aperture on `data + dumo`; bright stars left out |
+   | `psf_dumo` | ePSF on `data + dumo` |
+
+   Without `*_dumo` columns in the inputs, none of these are written.
 
 ### Outputs (`catalog/`, prefix = 5-digit program or `--name`)
 
 | File | One row per | Contents |
 | --- | --- | --- |
-| `{prefix}_catalog.{csv,fits,parquet}` | source | `roman_source_id` (e.g. `ROMAN J035453.43-495300.1`), `ra`, `dec`, `pos_rms_arcsec`, `class`, `star_frac`, `n_det`, `n_filters`, `n_point` / `n_bright_star` / `n_extended`, `gaia_source_id`, `gaia_name`, `gaia_sep_arcsec`, `gaia_g_mag`, `gaia_rp_mag`. Per filter (lower case, e.g. `f158_`): `_flux`, `_flux_err`, `_mag`, `_mag_err`, `_nobs`, `_chi2nu`. Per exposure: `{filter}_{visit_id}_{exp}_flux` and `_flux_err` |
-| `{prefix}_detections.*` | detection | `roman_source_id`, `exp_label`, `filter`, `sca`, `kind`, `catalog_id`, `x`/`y`, `ra`/`dec`, `sep_arcsec` from the mean, `flux` (µJy), `mag_ab`, `flux_method`, `in_mean` |
+| `{prefix}_catalog.{csv,fits,parquet}` | source | `roman_source_id` (e.g. `ROMAN J035453.43-495300.1`), `ra`, `dec`, `pos_rms_arcsec`, `class`, `star_frac`, `n_det`, `n_filters`, `n_point` / `n_bright_star` / `n_extended`, `gaia_source_id`, `gaia_name`, `gaia_sep_arcsec`, `gaia_g_mag`, `gaia_rp_mag`. Per filter (lower case, e.g. `f158_`): `_flux`, `_flux_err`, `_mag`, `_mag_err`, `_nobs`, `_chi2nu`. Per exposure: `{filter}_{visit_id}_{exp}_flux` and `_flux_err`. With `data + dumo` inputs, per filter and variant: `{f}_{aper,psf,aper_dumo,psf_dumo}_flux`, `_flux_err`, `_mag`, `_mag_err`, `_nobs`, `_chi2nu` |
+| `{prefix}_detections.*` | detection | `roman_source_id`, `exp_label`, `filter`, `sca`, `kind`, `catalog_id`, `x`/`y`, `ra`/`dec`, `sep_arcsec` from the mean, `flux` (µJy), `mag_ab`, `flux_method`, `in_mean`. With `data + dumo` inputs: `flux_{aper,psf,aper_dumo,psf_dumo}` and `_err` (µJy, NaN for galaxies) |
 | `{prefix}_exposures.csv` | exposure | Detection counts by kind, median offset vs merged positions and vs Gaia (mas), `n_gaia_covered`, `gaia_recovered_frac` (share of Gaia stars 14 < G < 20 in its coverage that it detected) |
 
 ### Things to know
@@ -202,6 +216,14 @@ summaries, `{exp}_sca{NN}_epsf.fits`) and the `roman-catalog` outputs
 7. **Merge.** Per-exposure columns: the blind flux where there is one, the
    forced flux where not. Per filter: a forced inverse-variance mean over
    every covering exposure, detected or not.
+8. **data + dumo.** Steps 4 and 5 are repeated on `data + dumo`, the
+   uniform-weight ramp fit, with the same position, background, aperture
+   correction and ePSF tie. Cosmic rays on `JUMP_DET` pixels are handled as in
+   `roman-phot` (`--dumo-jumps`). Each of the four measurements
+   (`aper`, `psf`, `aper_dumo`, `psf_dumo`) gets its own per-filter mean
+   over every covering exposure, for every source. These aperture fluxes
+   are not Kron-scaled. `--no-dumo` skips this step and does not download
+   the `dumo` array.
 
 ### Options
 
@@ -215,6 +237,8 @@ summaries, `{exp}_sca{NN}_epsf.fits`) and the `roman-catalog` outputs
 | `--max-bad` | 0.1 | Aperture fluxes with more of the aperture masked are not used |
 | `--star-flux` | `psf` | `psf` or `aper`: which forced flux stars get |
 | `--epsf-lib DIR` | | For exposures `roman-phot` ran with `--epsf-lib`: fit with the library (else the middle-zone ePSF file) |
+| `--no-dumo` | | Don't measure `data + dumo` (no `*_dumo` columns) |
+| `--dumo-jumps`, `--dumo-cr-nsigma`, `--dumo-cr-frac` | `clip`, 5, 0.05 | Cosmic rays in `data + dumo`, as `roman-phot` |
 | `--plan` | | Print the SCA files and how many sources (and gaps) each has, then stop |
 | `--merge` | | Only merge the finished units |
 | `--redo` | | Measure finished units again |
@@ -228,9 +252,9 @@ summaries, `{exp}_sca{NN}_epsf.fits`) and the `roman-catalog` outputs
 
 | File | One row per | Contents |
 | --- | --- | --- |
-| `{prefix}_catalog_forced.*` | source | The `roman-catalog` table with the per-exposure gaps filled, plus `n_filled`, `kron_ratio`, `n_filters_forced` and per filter `{f}_forced_flux`, `_flux_err`, `_mag`, `_mag_err`, `_nobs`, `_chi2nu`, `{f}_nfilled`. `{f}_flux` etc. stay the blind means |
-| `{prefix}_forced.csv` | source × covering exposure | `detected` (any blind detection there), `det_kind`, `x`/`y`, `edge`, `bad_frac`, `flux_aper`, `flux_psf` (+ errors, µJy, ePSF already tied), `psf_chi2r`, `psf_masked`, `kron_ratio`, the chosen `flux`, `flux_err`, `snr`, `mag_ab`, `flux_method` (`psf`, `aper`, `aper_kron`), `in_mean` |
-| `{prefix}_forced_scas.csv` | SCA file | WCS shift, forced/blind ratios and scatter for the same stars (`aper_ratio_med`, `psf_ratio_med`), the ePSF tie `psf_cal`, timing |
+| `{prefix}_catalog_forced.*` | source | The `roman-catalog` table with the per-exposure gaps filled, plus `n_filled`, `kron_ratio`, `n_filters_forced` and per filter `{f}_forced_flux`, `_flux_err`, `_mag`, `_mag_err`, `_nobs`, `_chi2nu`, `{f}_nfilled`. `{f}_flux` etc. stay the blind means. With `data + dumo`: `{f}_forced_{aper,psf,aper_dumo,psf_dumo}_flux`, `_flux_err`, `_mag`, `_mag_err`, `_nobs` |
+| `{prefix}_forced.csv` | source × covering exposure | `detected` (any blind detection there), `det_kind`, `x`/`y`, `edge`, `bad_frac`, `flux_aper`, `flux_psf` (+ errors, µJy, ePSF already tied), `psf_chi2r`, `psf_masked`, `kron_ratio`, the chosen `flux`, `flux_err`, `snr`, `mag_ab`, `flux_method` (`psf`, `aper`, `aper_kron`), `in_mean`. With `data + dumo`: `flux_aper_dumo`, `flux_psf_dumo` (+ errors; ePSF NaN where either fit failed) |
+| `{prefix}_forced_scas.csv` | SCA file | WCS shift, forced/blind ratios and scatter for the same stars (`aper_ratio_med`, `psf_ratio_med`), the ePSF tie `psf_cal`, timing. With `data + dumo`: `aper_dumo_ratio_med`, `psf_dumo_ratio_med` (data + dumo / data, same stars) and the `dumo_n_jump`, `dumo_n_replaced` pixel counts |
 
 ### Real example (1062 EP1 pass 1, SCAs 9 and 10, 12 exposures, 2026-10-10)
 

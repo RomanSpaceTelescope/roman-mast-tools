@@ -426,7 +426,21 @@ DEFAULT_PHOT_PARAMS = dict(
     # as a function of SNR when there are more PSF stars than the sample cap.
     # Inert on sparse fields.
     crowded=True,
+    # Aperture and ePSF photometry repeated on data + dumo, the uniform-weight
+    # ramp fit in every L2 file (roman_dumo): *_dumo columns. dumo_jumps says
+    # what happens on JUMP_DET pixels, where data + dumo keeps the cosmic ray.
+    dumo=True,
+    dumo_jumps='clip',
+    dumo_cr_nsigma=5.0,
+    dumo_cr_frac=0.05,
 )
+
+
+def _want_dumo(phot_kwargs):
+    """Fetch the L2 dumo array for this run (the *_dumo columns)?"""
+    pk = phot_kwargs or {}
+    return (bool(pk.get('dumo', DEFAULT_PHOT_PARAMS['dumo'])) and not pk.get('bkg_only')
+            and not pk.get('use_legacy') and pk.get('zp_ab_fixed') is None)
 
 
 def _apply_pointext_params(phot_kwargs, point_kernel=None):
@@ -470,13 +484,16 @@ def _apply_pointext_params(phot_kwargs, point_kernel=None):
 
 
 def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
-                              pixel_area, phot_kwargs, timer=None):
+                              pixel_area, phot_kwargs, timer=None, dumo=None):
     """Run the two-pass point+extended photometry pipeline on one SCA.
 
     Returns (point_table, ext_table, diag_dict) where tables are astropy Tables
     (may be empty) and diag contains background/detection diagnostics.
     diag['bkg_model'] carries the fitted background (same units as `data`)
     for --share-bkg; callers must pop it before sending diag across processes.
+    `dumo` (the L2 uniform-minus-optimal array, in `data`'s units): point
+    sources and bright stars are measured again on data + dumo (*_dumo
+    columns; detection, background and ePSF all stay on `data`).
     """
     import warnings
     from roman_photometry import apply_pam_and_get_zeropoint
@@ -687,6 +704,16 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
                     bs_tbl, bkgd['data_sub'], err, bkgd,
                     segm_p, detector, filter_name, zp_ab,
                 )
+            # data + dumo: the same apertures and sky annuli, on the same
+            # background model (the two fits agree on sky pixels). Done here,
+            # while --aper/--annulus-* are in force and before the SNR cut.
+            u_sub = None
+            if dumo is not None:
+                with _stage(timer, 'phot_dumo_aper'):
+                    u_sub = _dumo_image_and_aperture(
+                        data, dumo, dq, err, bkgd, segm_p, zp_ab, (pts_phot, bs_phot),
+                        phot_kwargs, diag)
+                del dumo
         finally:
             if _patch_ap_corr:
                 _rpd.make_aperture_correction = _orig_ap_corr
@@ -710,7 +737,10 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
         with _stage(timer, 'phot_psf'):
             _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p,
                                   epsf_arr, epsf_info.get('oversampling'), zp_ab, diag,
-                                  grid=epsf_grid)
+                                  grid=epsf_grid, u_sub=u_sub)
+    if u_sub is not None:
+        _dumo_ratios(pts_phot, diag)
+    del u_sub
 
     # Kron photometry on extended sources
     with _stage(timer, 'phot_extended'):
@@ -735,8 +765,76 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     return pts_phot, ext_phot, diag
 
 
+def _dumo_image_and_aperture(data, dumo, dq, err, bkgd, segm, zp_ab, tables, phot_kwargs,
+                             diag):
+    """Background-subtracted data + dumo, and its aperture photometry, in place.
+
+    Each table (photometer_points output) gets flux_aper_dumo(_err) and
+    mag_aper_dumo(_err), on the scale of the aperture flux_corrected (same
+    ap_corr), plus dumo_n_jump / dumo_n_replaced: JUMP_DET pixels in the
+    aperture, and those set back to the optimal value (roman_dumo). Returns
+    the image for the ePSF fit.
+    """
+    import roman_dumo
+    import roman_pointext_demo as _rpd
+    from roman_photometry import aperture_photometry_robust
+    d = DEFAULT_PHOT_PARAMS
+    delta, jump, replaced = roman_dumo.uniform_delta(
+        data, dumo, dq, err, jumps=phot_kwargs.get('dumo_jumps', d['dumo_jumps']),
+        nsigma=float(phot_kwargs.get('dumo_cr_nsigma', d['dumo_cr_nsigma'])),
+        frac=float(phot_kwargs.get('dumo_cr_frac', d['dumo_cr_frac'])), signal=bkgd['data_sub'])
+    diag.update(roman_dumo.summary(data, delta, jump, replaced, good=~bkgd['full_bad']))
+    u_sub = bkgd['data_sub'] + delta
+    del delta
+    r_ap = _rpd.AP_RADIUS_FWHM * _rpd.FWHM_POINT_PIX
+    global_src = None
+    for t in tables:
+        if t is None or len(t) == 0 or 'x' not in t.colnames:
+            continue
+        if global_src is None:
+            global_src = _rpd.build_global_source_mask(segm, dilate=3)
+        x, y = np.asarray(t['x'], float), np.asarray(t['y'], float)
+        ph = aperture_photometry_robust(
+            u_sub, err, np.column_stack([x, y]), np.asarray(t['source_id'], int),
+            r_aperture=r_ap, r_annulus_in=_rpd.ANN_INNER_FWHM * _rpd.FWHM_POINT_PIX,
+            r_annulus_out=_rpd.ANN_OUTER_FWHM * _rpd.FWHM_POINT_PIX,
+            bad_mask=bkgd['full_bad'], global_source_mask=global_src, segm=segm)
+        apc = np.asarray(t['ap_corr'], float)
+        flux = np.asarray(ph['flux_bkgsub'], float) * apc
+        flux_err = np.asarray(ph['flux_err'], float) * apc
+        with np.errstate(invalid='ignore', divide='ignore'):
+            safe = np.where(flux > 0, flux, np.nan)
+            t['flux_aper_dumo'] = flux
+            t['flux_aper_dumo_err'] = flux_err
+            t['mag_aper_dumo'] = -2.5 * np.log10(safe) + zp_ab
+            t['mag_aper_dumo_err'] = 1.0857 * flux_err / safe
+        t['dumo_n_jump'] = roman_dumo.count_in_apertures(jump, x, y, r_ap)
+        t['dumo_n_replaced'] = roman_dumo.count_in_apertures(replaced, x, y, r_ap)
+    return u_sub
+
+
+def _dumo_ratios(pts, diag, snr_min=50.0):
+    """Median data+dumo / data flux of the clean SNR >= snr_min point sources."""
+    for name, a, b in (('aper', 'flux_aper_dumo', 'flux_aper'),
+                       ('psf', 'flux_psf_dumo', 'flux_psf')):
+        diag[f'dumo_{name}_ratio'] = float('nan')
+        diag[f'n_dumo_{name}_ratio'] = 0
+        if pts is None or len(pts) == 0 or a not in pts.colnames:
+            continue
+        ref = pts[b] if b in pts.colnames else pts['flux_corrected']
+        snr = pts['snr_apcorr'] if 'snr_apcorr' in pts.colnames else pts['snr']
+        with np.errstate(invalid='ignore', divide='ignore'):
+            q = np.asarray(pts[a], float) / np.asarray(ref, float)
+            ok = np.isfinite(q) & (np.asarray(snr, float) >= snr_min) & (np.asarray(ref, float) > 0)
+        if name == 'psf' and 'flux_method' in pts.colnames:
+            ok &= np.asarray(pts['flux_method']) == 'psf'
+        if ok.any():
+            diag[f'dumo_{name}_ratio'] = float(np.median(q[ok]))
+            diag[f'n_dumo_{name}_ratio'] = int(ok.sum())
+
+
 def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
-                          oversampling, zp_ab, diag, grid=None):
+                          oversampling, zp_ab, diag, grid=None, u_sub=None):
     """Replace the aperture fluxes of both point tables with ePSF fluxes, in place.
 
     flux_corrected / mag_ab / mag_err become the ePSF flux scaled to the
@@ -749,6 +847,11 @@ def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
     library ePSF interpolated to its position instead of epsf_arr. Either
     way, diag['psf_fit_rows'] gets the fit quality per SCA zone
     (roman_epsf_lib.fit_quality_rows; {exp}_psf_fit.csv).
+
+    mag_psf / mag_psf_err are the ePSF-only magnitudes (NaN where the fit
+    failed). With `u_sub` (background-subtracted data + dumo) the same model
+    is fitted there at the positions found on the data (flux only):
+    flux_psf_dumo(_err) like flux_psf, mag_psf_dumo(_err) like mag_psf.
     """
     import roman_epsf
     import roman_epsf_lib
@@ -819,6 +922,27 @@ def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
             t['mag_err'] = 1.0857 * flux_err / safe
             t['snr_psf'] = np.where(ok, r['flux'] / r['flux_err'], np.nan)
         t['flux_method'] = np.where(ok, 'psf', 'aper')
+        with np.errstate(invalid='ignore', divide='ignore'):
+            safe = np.where(ok, scale * r['flux'], np.nan)
+            t['mag_psf'] = -2.5 * np.log10(safe) + zp_ab
+            t['mag_psf_err'] = 1.0857 * scale * r['flux_err'] / safe
+        if u_sub is not None:
+            # Flux-only fit at the data fit's position: a free fit would let
+            # a cosmic ray left in data + dumo pull the centroid.
+            fx = np.where(ok, r['x'], np.asarray(t['x'], float))
+            fy = np.where(ok, r['y'], np.asarray(t['y'], float))
+            ru = roman_epsf.psf_photometry(
+                fx, fy, u_sub, err, mask, epsf_arr, oversampling,
+                labels=t['source_id'] if 'source_id' in t.colnames else None, segm=segm_p,
+                saturated=saturated, psf_for=psf_for, fixed=True)
+            uok = ok & ru['ok'] & (ru['flux'] > 0)
+            t['flux_psf_dumo'] = np.where(uok, ru['flux'], np.nan)
+            t['flux_psf_dumo_err'] = np.where(uok, ru['flux_err'], np.nan)
+            t['psf_chi2r_dumo'] = np.where(uok, ru['chi2r'], np.nan)
+            with np.errstate(invalid='ignore', divide='ignore'):
+                safe = np.where(uok, scale * ru['flux'], np.nan)
+                t['mag_psf_dumo'] = -2.5 * np.log10(safe) + zp_ab
+                t['mag_psf_dumo_err'] = 1.0857 * scale * ru['flux_err'] / safe
         extrap = ok & (r['masked'] > roman_epsf.PSF_EXTRAP_MASKED)
         t['psf_fit_flag'] = np.where(~ok, 'failed', np.where(extrap, 'extrapolated', ''))
         diag['n_psf_extrapolated'] += int(extrap.sum())
@@ -830,6 +954,9 @@ def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
 _EXT_SCREEN_REASONS = ('size_locus', 'pair', 'star_fan', 'streak', 'masked_border', 'no_core',
                        'edge', 'multi', 'star_blend', 'masked',
                        'spike_ray', 'on_spike', 'fragment')
+
+_DUMO_COUNT_KEYS = ('dumo_n_jump', 'dumo_n_replaced', 'n_dumo_aper_ratio', 'n_dumo_psf_ratio')
+_DUMO_FLOAT_KEYS = ('dumo_median_clean', 'dumo_aper_ratio', 'dumo_psf_ratio')
 
 # Columns written to the artifact table (not photometered).
 def _add_watermark(fig, dark=True):
@@ -938,7 +1065,7 @@ def _maybe_crowdphot(data_dn, err_dn, dq, detector, sca_num, filter_name, start_
 
 def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                    image_mosaic, quiet, conversion_megajanskys, use_mjy,
-                   filter_name, start_time, pixel_area, wcs_hdr, timer):
+                   filter_name, start_time, pixel_area, wcs_hdr, timer, dumo=None):
     """Photometry + background maps on one SCA's arrays (any input path).
 
     Shared by the S3/local, pre-fetched-array and in-worker MAST paths so they
@@ -952,6 +1079,8 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
     err_dn = err    # and of err, for --crowdphot
     if use_mjy and conversion_megajanskys is not None:
         data = data * conversion_megajanskys
+        if dumo is not None:
+            dumo = dumo * conversion_megajanskys
     if phot_kwargs.get('synth_err'):
         err = None
     elif err is not None and use_mjy and conversion_megajanskys is not None:
@@ -1014,7 +1143,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
             else:
                 pts_phot, ext_phot, diag = _run_pointext_photometry(
                     data, err, dq, detector, filter_name, start_time, pixel_area,
-                    phot_kwargs, timer=timer,
+                    phot_kwargs, timer=timer, dumo=dumo,
                 )
                 bkg_model = diag.pop('bkg_model', None)
                 diag.pop('intermediates', None)
@@ -1186,14 +1315,14 @@ def phot_one_sca(uri, filename, *, phot_kwargs, bkg_kwargs=None, png_path=None,
         try:
             with timer.stage('stream'):
                 data, detector, _wcs_hdr, dq, err, conversion_megajanskys, meta = stream_sca(
-                    uri, filename, return_meta=True)
+                    uri, filename, return_meta=True, dumo=_want_dumo(phot_kwargs))
         except Exception as exc:
             print(f'[roman_phot] WARNING: failed to stream {filename}: {exc}', file=sys.stderr)
             return None
 
         parsed = parse_filename(filename)
         res = _phot_sca_core(
-            data, dq, err, detector, sca_num,
+            data, dq, err, detector, sca_num, dumo=meta.get('dumo'),
             phot_kwargs=phot_kwargs, bkg_kwargs=bkg_kwargs,
             image_mosaic=image_mosaic, quiet=quiet,
             conversion_megajanskys=conversion_megajanskys, use_mjy=use_mjy,
@@ -1210,7 +1339,7 @@ def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
                               png_path=None, image_mosaic=False, quiet=False,
                               conversion_megajanskys=None, use_mjy=True,
                               filter_name='UNKNOWN', start_time='2027-01-01T00:00:00',
-                              pixel_area=None, wcs_hdr=None, err=None,
+                              pixel_area=None, wcs_hdr=None, err=None, dumo=None,
                               profile_path=None):
     """Subprocess worker: run photometry on pre-loaded arrays (MAST --prefetch path).
 
@@ -1220,7 +1349,7 @@ def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
     with _quiet_fds(quiet), _maybe_cprofile(profile_path):
         timer = StageTimer(f'sca{sca_num:02d}', echo=_sca_logger(quiet, f'SCA{sca_num:02d}'))
         res = _phot_sca_core(
-            data, dq, err, detector, sca_num,
+            data, dq, err, detector, sca_num, dumo=dumo,
             phot_kwargs=phot_kwargs, bkg_kwargs=bkg_kwargs,
             image_mosaic=image_mosaic, quiet=quiet,
             conversion_megajanskys=conversion_megajanskys, use_mjy=use_mjy,
@@ -1230,9 +1359,14 @@ def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
         return _finish_timing(res, timer, sca_num)
 
 
-def _arrays_from_dm(dm, sca_num):
-    """Pull the arrays + metadata photometry needs off a materialized DataModel."""
+def _arrays_from_dm(dm, sca_num, dumo=False):
+    """Pull the arrays + metadata photometry needs off a materialized DataModel.
+
+    `dumo`: also the uniform-minus-optimal ramp-fit array (float32; None when
+    the file has none). Stream it with extra_attrs=('dumo',) so it is
+    already in memory."""
     out = {'data': np.asarray(dm.data[...]).astype(np.float32), 'dq': None, 'err': None,
+           'dumo': None,
            'detector': f'WFI{sca_num:02d}', 'photcal': None, 'filter_name': 'UNKNOWN',
            'start_time': '2027-01-01T00:00:00', 'pixel_area': None, 'wcs_hdr': None}
     try:
@@ -1243,6 +1377,11 @@ def _arrays_from_dm(dm, sca_num):
         out['err'] = np.asarray(dm.err[...]).astype(np.float32)
     except (AttributeError, KeyError, TypeError):
         pass
+    if dumo:
+        try:
+            out['dumo'] = np.asarray(dm.dumo[...]).astype(np.float32)
+        except (AttributeError, KeyError, TypeError):
+            pass
     try:
         out['detector'] = str(dm.meta.instrument.detector)
     except AttributeError:
@@ -1319,7 +1458,9 @@ def phot_one_sca_mast(sca_num, filename, *, phot_kwargs, bkg_kwargs=None,
                         missions = None
                 if missions is not None:
                     sub = {}
-                    _, dm = roman_fits._stream_one_sca(sca_num, filename, missions, sub)
+                    _, dm = roman_fits._stream_one_sca(
+                        sca_num, filename, missions, sub,
+                        extra_attrs=('dumo',) if _want_dumo(phot_kwargs) else ())
                     for k, v in sub.items():
                         timer.add(f'stream.{k}', v)
                     if dm is not None:
@@ -1331,12 +1472,12 @@ def phot_one_sca_mast(sca_num, filename, *, phot_kwargs, bkg_kwargs=None,
                   f'after {retries + 1} attempt(s)', file=sys.stderr)
             return None
         try:
-            a = _arrays_from_dm(dm, sca_num)
+            a = _arrays_from_dm(dm, sca_num, dumo=_want_dumo(phot_kwargs))
         finally:
             close_streams({sca_num: dm})
             del dm
         res = _phot_sca_core(
-            a['data'], a['dq'], a['err'], a['detector'], sca_num,
+            a['data'], a['dq'], a['err'], a['detector'], sca_num, dumo=a['dumo'],
             phot_kwargs=phot_kwargs, bkg_kwargs=bkg_kwargs,
             image_mosaic=image_mosaic, quiet=quiet,
             conversion_megajanskys=a['photcal'], use_mjy=use_mjy,
@@ -3201,7 +3342,7 @@ def phot_exposure_mast(dm_dict, *, phot_kwargs=None, bkg_kwargs=None,
                   file=sys.stderr)
             continue
         try:
-            a = _arrays_from_dm(dm, sca_num)
+            a = _arrays_from_dm(dm, sca_num, dumo=_want_dumo(phot_kwargs))
         except Exception as exc:
             pre_fail.append({'sca': sca_num, 'stage': 'stream_read',
                              'error': f'{type(exc).__name__}: {exc}'})
@@ -3215,6 +3356,7 @@ def phot_exposure_mast(dm_dict, *, phot_kwargs=None, bkg_kwargs=None,
             conversion_megajanskys=a['photcal'], use_mjy=use_mjy,
             filter_name=a['filter_name'], start_time=a['start_time'],
             pixel_area=a['pixel_area'], wcs_hdr=a['wcs_hdr'], err=a['err'],
+            dumo=a.get('dumo'),
             profile_path=_profile_path(profile_dir, exp_label, sca_num))))
 
     if not tasks:
@@ -3537,6 +3679,7 @@ def phot_exposure_stack(stack_arrays, *, phot_kwargs=None, bkg_kwargs=None,
             conversion_megajanskys=a['photcal'], use_mjy=use_mjy,
             filter_name=a['filter_name'], start_time=a['start_time'],
             pixel_area=a['pixel_area'], wcs_hdr=a['wcs_hdr'], err=a['err'],
+            dumo=a.get('dumo'),
             profile_path=_profile_path(profile_dir, exp_label, sca_num))))
     if not tasks:
         _write_failures_json([], out_dir, exp_label=exp_label, quiet=quiet)
@@ -3579,6 +3722,7 @@ def build_summary(results, sca_maps_full_fit=None):
 
     rows = []
     with_crowd = any('phot_method' in (r.get('diag') or {}) for r in results)
+    with_dumo = any('dumo_n_jump' in (r.get('diag') or {}) for r in results)
     for r in results:
         sca = r['sca']
         det = r['detector']
@@ -3677,6 +3821,12 @@ def build_summary(results, sca_maps_full_fit=None):
                 **({'phot_method': str(diag.get('phot_method', '')),
                     **{k: float(diag.get(k, float('nan'))) for k in _CROWD_KEYS}}
                    if with_crowd else {}),
+                # data + dumo (roman_dumo): JUMP_DET pixels, those set back to
+                # the optimal value, and the median data+dumo / data flux of
+                # the SNR >= 50 point sources.
+                **({k: int(diag.get(k, 0)) for k in _DUMO_COUNT_KEYS}
+                   | {k: float(diag.get(k, float('nan'))) for k in _DUMO_FLOAT_KEYS}
+                   if with_dumo else {}),
             })
         else:
             # Legacy structure (old photometry.run_aperture_photometry path)
@@ -4651,6 +4801,23 @@ def build_parser():
                          '(the pre-2026-09-29 fluxes) instead of the ePSF fit. Bright-star '
                          'aperture fluxes are unreliable: their cores sit under the saturation '
                          'mask.')
+    ap.add_argument('--no-dumo', action='store_true',
+                    help='Skip the second aperture + ePSF measurement on data + dumo (the '
+                         'uniform-weight ramp fit in every L2 file; *_dumo columns). Saves '
+                         'downloading the dumo array (~33 MB per SCA) and ~10-20 %% of the '
+                         'photometry time.')
+    ap.add_argument('--dumo-jumps', choices=['clip', 'keep', 'data'],
+                    default=DEFAULT_PHOT_PARAMS['dumo_jumps'],
+                    help='JUMP_DET pixels in data + dumo, which still carry the cosmic ray: '
+                         "'clip' takes the optimal (data) value where |dumo| is large "
+                         "(--dumo-cr-nsigma, --dumo-cr-frac), 'keep' keeps every one, "
+                         "'data' replaces every one (default: %(default)s)")
+    ap.add_argument('--dumo-cr-nsigma', type=float, default=DEFAULT_PHOT_PARAMS['dumo_cr_nsigma'],
+                    metavar='N', help="--dumo-jumps clip: use data where |dumo| > N x "
+                                      "sqrt(err^2 + (FRAC x signal)^2) (default: %(default)s)")
+    ap.add_argument('--dumo-cr-frac', type=float, default=DEFAULT_PHOT_PARAMS['dumo_cr_frac'],
+                    metavar='FRAC', help="--dumo-jumps clip: FRAC above; star cores differ by "
+                                         "a few %% between the two fits (default: %(default)s)")
     ap.add_argument('--zoo-all', action='store_true',
                     help="Extended-source zoo: also show rows with ext_flag 'edge', "
                          "'multi', 'fragment' or 'on_spike' (hidden by default).")
@@ -4909,6 +5076,10 @@ def phot_kwargs_from_args(args):
                          or args.legacy_classify),
         epsf=not args.no_epsf,
         psf_phot=not (args.no_psf_phot or args.no_epsf),
+        dumo=not args.no_dumo,
+        dumo_jumps=args.dumo_jumps,
+        dumo_cr_nsigma=args.dumo_cr_nsigma,
+        dumo_cr_frac=args.dumo_cr_frac,
         epsf_lib=args.epsf_lib,
         epsf_lib_detect=not args.no_epsf_lib_detect,
         epsf_lib_add=bool(args.epsf_lib_add),
@@ -5039,6 +5210,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                     dm_dict = stream_materialized(
                         exp, missions, scas=scas, max_workers=args.stream_threads,
                         timings=stream_timings,
+                        extra_attrs=('dumo',) if _want_dumo(phot_kwargs) else (),
                     )
                 try:
                     with timer.stage('photometry'):

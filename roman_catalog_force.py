@@ -22,6 +22,13 @@ they were detected, so both land on the scale of the blind catalog. The gaps
 in the per-exposure columns are filled with these, and per-filter forced
 means (every covering exposure, detected or not) are added.
 
+Both measurements are also made on data + dumo, the uniform-weight ramp fit
+in every L2 file (roman_dumo; cosmic rays on JUMP_DET pixels handled as in
+roman-phot, `--dumo-jumps`). The filled catalog then has the four means
+{filter}_forced_{aper,psf,aper_dumo,psf_dumo}_flux (every source, aperture
+not Kron-scaled), and the long table flux_aper_dumo / flux_psf_dumo.
+`--no-dumo` skips it (one array fewer to download).
+
 Each SCA file is one unit with its own output file, so units run in
 parallel threads (`--workers`) or spread over a SLURM array (`--task`,
 `--slurm-array`), with no shared state; `--merge` then builds the tables.
@@ -282,8 +289,9 @@ def _missions(server, fresh=False):
         return roman_phot._worker_missions(server, fresh=fresh)
 
 
-def stream_sca(filename, sca, *, server=None, missions=None, retries=2):
-    """roman_phot._arrays_from_dm of one SCA file (MAST, or `missions` = LocalMissions)."""
+def stream_sca(filename, sca, *, server=None, missions=None, retries=2, dumo=False):
+    """roman_phot._arrays_from_dm of one SCA file (MAST, or `missions` = LocalMissions);
+    `dumo` fetches the dumo array too."""
     import roman_fits
     import roman_phot
     from roman_mast import close_streams
@@ -291,7 +299,8 @@ def stream_sca(filename, sca, *, server=None, missions=None, retries=2):
     for attempt in range(retries + 1):
         try:
             m = missions or _missions(server, fresh=(attempt > 0 and attempt == retries))
-            _, dm = roman_fits._stream_one_sca(sca, filename, m, {})
+            _, dm = roman_fits._stream_one_sca(sca, filename, m, {},
+                                               extra_attrs=('dumo',) if dumo else ())
         except Exception as exc:
             _log(f'{filename}: {type(exc).__name__}: {exc}')
             dm = None
@@ -302,7 +311,7 @@ def stream_sca(filename, sca, *, server=None, missions=None, retries=2):
     if dm is None:
         return None
     try:
-        return roman_phot._arrays_from_dm(dm, sca)
+        return roman_phot._arrays_from_dm(dm, sca, dumo=dumo)
     finally:
         close_streams({sca: dm})
         del dm
@@ -333,7 +342,7 @@ def _disk_fraction(mask, x, y, r):
 
 
 def measure_sca(a, ra, dec, *, blind, ap_corr_tab, epsf, psf_scale, zp, grid=None,
-                fwhm=FWHM_PIX):
+                fwhm=FWHM_PIX, dumo_opts=None):
     """Forced aperture + ePSF fluxes at (ra, dec) on one SCA's arrays.
 
     `blind` (dict of arrays, one per unit source; NaN where not detected
@@ -341,6 +350,8 @@ def measure_sca(a, ra, dec, *, blind, ap_corr_tab, epsf, psf_scale, zp, grid=Non
     flux (uJy), used for the per-SCA position shift and the checks.
     `ap_corr_tab` (x, y, ap_corr) from the point catalog. `epsf` (array,
     oversampling) or None. Fluxes come out in uJy. Returns (columns, info).
+    With `dumo_opts` (roman_dumo.uniform_delta keywords) and a['dumo'], the
+    same two measurements on data + dumo: flux_aper_dumo, flux_psf_dumo.
     """
     from astropy.wcs import WCS
     from scipy import ndimage
@@ -361,6 +372,13 @@ def measure_sca(a, ra, dec, *, blind, ap_corr_tab, epsf, psf_scale, zp, grid=Non
            'filter': a['filter_name'], 'start_time': a['start_time'],
            'pixel_area': a['pixel_area']}
     bkgd = build_masks_and_background(img, sat_dilate=8, hot_pixels=True, crowded=True)
+    delta = dumo_info = None
+    if dumo_opts is not None and a.get('dumo') is not None:
+        import roman_dumo
+        delta, jump, replaced = roman_dumo.uniform_delta(data, a['dumo'] * conv, a['dq'], err,
+                                                         signal=bkgd['data_sub'], **dumo_opts)
+        dumo_info = roman_dumo.summary(data, delta, jump, replaced, good=~bkgd['full_bad'])
+        del jump, replaced
     del data, img
     data_sub = bkgd['data_sub']
     ny, nx = data_sub.shape
@@ -385,6 +403,8 @@ def measure_sca(a, ra, dec, *, blind, ap_corr_tab, epsf, psf_scale, zp, grid=Non
     cols = {k: np.full(n, np.nan) for k in ('x', 'y', 'bad_frac', 'flux_aper', 'flux_aper_err',
                                             'ap_corr', 'flux_psf', 'flux_psf_err', 'psf_chi2r',
                                             'psf_masked')}
+    if delta is not None:
+        cols.update({k: np.full(n, np.nan) for k in _PART_DUMO})
     cols['on'] = on
     cols['edge'] = edge
     cols['psf_ok'] = np.zeros(n, bool)
@@ -411,26 +431,47 @@ def measure_sca(a, ra, dec, *, blind, ap_corr_tab, epsf, psf_scale, zp, grid=Non
         cols['flux_aper'][m] = np.asarray(ph['flux_bkgsub'], float) * apc * to_ujy
         cols['flux_aper_err'][m] = np.asarray(ph['flux_err'], float) * apc * to_ujy
         cols['bad_frac'][m] = _disk_fraction(bkgd['full_bad'], x[m], y[m], r_ap)
+        u_sub = data_sub + delta if delta is not None else None
+        del delta
+        if u_sub is not None:
+            ph = aperture_photometry_robust(
+                u_sub, err, pos, np.zeros(len(m), int), r_aperture=r_ap,
+                r_annulus_in=ANN_INNER_FWHM * fwhm, r_annulus_out=ANN_OUTER_FWHM * fwhm,
+                bad_mask=bkgd['full_bad'], global_source_mask=src_mask)
+            cols['flux_aper_dumo'][m] = np.asarray(ph['flux_bkgsub'], float) * apc * to_ujy
+            cols['flux_aper_dumo_err'][m] = np.asarray(ph['flux_err'], float) * apc * to_ujy
         if (epsf is not None or grid is not None) and np.isfinite(psf_scale):
             bad = bkgd['bad_mask'] if bkgd.get('hot_mask') is None else (
                 bkgd['bad_mask'] | bkgd['hot_mask'])
             mask, saturated = roman_epsf.psf_fit_mask(a['dq'], bad)
             xi = np.clip(np.round(x[m]).astype(int), 0, nx - 1)
             yi = np.clip(np.round(y[m]).astype(int), 0, ny - 1)
-            r = roman_epsf.psf_photometry(
-                x[m], y[m], data_sub, err, mask, None if epsf is None else epsf[0],
-                None if epsf is None else epsf[1], labels=segm[yi, xi], segm=segm,
-                saturated=saturated, fixed=True, psf_for=None if grid is None else grid.at)
-            cols['flux_psf'][m] = psf_scale * r['flux'] * to_ujy
-            cols['flux_psf_err'][m] = psf_scale * r['flux_err'] * to_ujy
-            cols['psf_chi2r'][m] = r['chi2r']
-            cols['psf_masked'][m] = r['masked']
-            cols['psf_ok'][m] = r['ok']
+            for img_, suffix in ((data_sub, ''), (u_sub, '_dumo')):
+                if img_ is None:
+                    continue
+                r = roman_epsf.psf_photometry(
+                    x[m], y[m], img_, err, mask, None if epsf is None else epsf[0],
+                    None if epsf is None else epsf[1], labels=segm[yi, xi], segm=segm,
+                    saturated=saturated, fixed=True,
+                    psf_for=None if grid is None else grid.at)
+                # data: as before (psf_ok says whether to use it); data +
+                # dumo: NaN unless both fits worked.
+                ok = (np.ones(len(m), bool) if not suffix
+                      else r['ok'] & cols['psf_ok'][m])
+                cols[f'flux_psf{suffix}'][m] = np.where(ok, psf_scale * r['flux'] * to_ujy,
+                                                        np.nan)
+                cols[f'flux_psf{suffix}_err'][m] = np.where(
+                    ok, psf_scale * r['flux_err'] * to_ujy, np.nan)
+                if not suffix:
+                    cols['psf_chi2r'][m] = r['chi2r']
+                    cols['psf_masked'][m] = r['masked']
+                    cols['psf_ok'][m] = r['ok']
+        del u_sub
 
     # Checks against the blind fluxes of the same stars in the same file.
     info = dict(shift_x=shift[0], shift_y=shift[1], n_shift_pairs=int(pair.sum()),
                 n_sources=int(n), n_on=int(on.sum()), t_background=round(t_bkg, 2),
-                psf_scale=psf_scale, zp_ab=zp)
+                psf_scale=psf_scale, zp_ab=zp, **(dumo_info or {}))
     with np.errstate(invalid='ignore', divide='ignore'):
         clean = pair & ~edge & (cols['bad_frac'] == 0) & (blind['snr'] >= CHECK_SNR_MIN)
         for name, forced, ref in (('aper', cols['flux_aper'], blind['flux_aper']),
@@ -441,6 +482,13 @@ def measure_sca(a, ra, dec, *, blind, ap_corr_tab, epsf, psf_scale, zp, grid=Non
             info[f'{name}_ratio_med'] = float(np.median(q)) if len(q) else np.nan
             info[f'{name}_ratio_rms'] = (float(1.4826 * np.median(np.abs(q - np.median(q))))
                                          if len(q) else np.nan)
+        # data + dumo vs data, same stars, both forced.
+        if 'flux_aper_dumo' in cols:
+            for name in ('aper', 'psf'):
+                ref = cols[f'flux_{name}']
+                q = cols[f'flux_{name}_dumo'] / ref
+                q = q[clean & np.isfinite(q) & (ref > 0)]
+                info[f'{name}_dumo_ratio_med'] = float(np.median(q)) if len(q) else np.nan
     return cols, info
 
 
@@ -495,14 +543,16 @@ def _blind_for_unit(inp, u, pts):
     return out
 
 
-def run_unit(inp, u, parts_dir, *, server=None, missions=None, grid_lib=None):
-    """Stream one SCA file, measure its sources, write its part files. Returns info."""
+def run_unit(inp, u, parts_dir, *, server=None, missions=None, grid_lib=None, dumo_opts=None):
+    """Stream one SCA file, measure its sources, write its part files. Returns info.
+    `dumo_opts` (roman_dumo.uniform_delta keywords, or None to skip): measure
+    data + dumo too."""
     from astropy.table import Table
     e = inp.exps[u.exp]
     name = u.name(inp.exps)
     fn = cal_filename(e.label, u.sca)
     t0 = time.time()
-    a = stream_sca(fn, u.sca, server=server, missions=missions)
+    a = stream_sca(fn, u.sca, server=server, missions=missions, dumo=dumo_opts is not None)
     if a is None or a['wcs_hdr'] is None:
         _log(f'{name}: could not stream {fn}')
         return None
@@ -521,7 +571,7 @@ def run_unit(inp, u, parts_dir, *, server=None, missions=None, grid_lib=None):
     cols, info = measure_sca(a, inp.ra[u.idx], inp.dec[u.idx], blind=blind,
                              ap_corr_tab=(pts['x'], pts['y'], pts['ap_corr']), epsf=epsf,
                              psf_scale=inp.psf_scale.get((u.exp, u.sca), np.nan),
-                             zp=e.zp.get(u.sca, np.nan), grid=grid)
+                             zp=e.zp.get(u.sca, np.nan), grid=grid, dumo_opts=dumo_opts)
     del a
     det = inp.det
     m = det['exp'] == u.exp
@@ -532,7 +582,8 @@ def run_unit(inp, u, parts_dir, *, server=None, missions=None, grid_lib=None):
     on = cols['on']
     tab = Table({k: (np.asarray(cols[k])[on].astype(np.int8) if k in ('detected', 'edge',
                                                                           'psf_ok')
-                     else np.asarray(cols[k])[on]) for k in _PART_COLS})
+                     else np.asarray(cols[k])[on]) for k in _PART_COLS + _PART_DUMO
+                 if k in cols})
     info.update(exp_label=e.label, filter=e.filter, sca=u.sca,
                 n_gaps=int((~cols['detected'] & on).sum()),
                 epsf=('library' if grid is not None else 'exposure' if epsf is not None
@@ -601,6 +652,8 @@ def _peak_gb():
 _PART_FLOATS = ('x', 'y', 'bad_frac', 'ap_corr', 'flux_aper', 'flux_aper_err', 'flux_psf',
                 'flux_psf_err', 'psf_chi2r', 'psf_masked')
 _PART_COLS = _PART_FLOATS + ('src', 'detected', 'edge', 'psf_ok', 'det_kind')
+# data + dumo (roman_dumo), in parts measured with it.
+_PART_DUMO = ('flux_aper_dumo', 'flux_aper_dumo_err', 'flux_psf_dumo', 'flux_psf_dumo_err')
 
 
 def read_parts(inp, parts_dir):
@@ -613,6 +666,7 @@ def read_parts(inp, parts_dir):
     labels = {e.label: i for i, e in enumerate(inp.exps)}
     kinds = {'': 0}
     infos, parts = [], []
+    has_dumo = False
     for jp in sorted(glob.glob(os.path.join(parts_dir, '*.json'))):
         cp = jp[:-5] + '.csv'
         if not os.path.exists(cp):
@@ -621,9 +675,12 @@ def read_parts(inp, parts_dir):
             info = json.load(f)
         if info['exp_label'] not in labels:
             continue
-        t = _read(cp, _PART_COLS)
+        t = _read(cp, _PART_COLS + _PART_DUMO)
         n = len(t)
         part = {k: _arr(t, k) for k in _PART_FLOATS}
+        if 'flux_aper_dumo' in t.colnames:
+            has_dumo = True
+            part.update({k: _arr(t, k) for k in _PART_DUMO})
         part['src'] = _arr(t, 'src', np.int64, -1).astype(np.int32)
         for k in ('detected', 'edge', 'psf_ok'):
             part[k] = _arr(t, k, int, 0).astype(bool)
@@ -639,12 +696,17 @@ def read_parts(inp, parts_dir):
         cal = (1.0 / ratio if np.isfinite(ratio) and ratio > 0
                and info.get('n_check_psf', 0) >= MIN_PSF_CAL_STARS else 1.0)
         info['psf_cal'] = cal
-        for k in ('flux_psf', 'flux_psf_err'):
-            part[k] = part[k] * cal
+        for k in ('flux_psf', 'flux_psf_err', 'flux_psf_dumo', 'flux_psf_dumo_err'):
+            if k in part:
+                part[k] = part[k] * cal
         infos.append(info)
         parts.append(part)
     if not parts:
         return None, infos
+    if has_dumo:                    # parts measured without it: NaN
+        for p in parts:
+            for k in _PART_DUMO:
+                p.setdefault(k, np.full(len(p['src']), np.nan))
     tab = {}
     for k in list(parts[0]):
         tab[k] = np.concatenate([p.pop(k) for p in parts])
@@ -772,6 +834,29 @@ def merge(inp, parts_dir, out_dir, *, max_bad=0.1, star_flux='psf', fmt='csv', q
         cat[f'{f}_nfilled'] = filt_fill.get(f, np.zeros(n_src, int))
         n_filt += nobs > 0
     cat['n_filters_forced'] = n_filt
+    # The four measurements on their own (data / data + dumo, aperture /
+    # ePSF), every covering exposure, every source (aperture not Kron-scaled).
+    if 'flux_aper_dumo' in tab:
+        import roman_epsf
+        from roman_catalog import _ivar_mean
+        aper_ok = (tab['bad_frac'] <= max_bad) & ~tab['edge']
+        psf_ok = (tab['psf_ok'] & (tab['psf_masked'] <= roman_epsf.PSF_EXTRAP_MASKED)
+                  & ~tab['edge'])
+        for fi, f in enumerate(filters):
+            in_f = exp_filt[exp] == fi
+            for v, good in (('aper', aper_ok), ('psf', psf_ok), ('aper_dumo', aper_ok),
+                            ('psf_dumo', psf_ok)):
+                fl, fe = tab[f'flux_{v}'], tab[f'flux_{v}_err']
+                with np.errstate(invalid='ignore'):
+                    m = in_f & good & np.isfinite(fl) & np.isfinite(fe) & (fe > 0)
+                mean, merr, nobs, chi2nu = _ivar_mean(src, n_src, m, fl, fe)
+                mag, mag_err = _mag(mean, merr)
+                cat[f'{f}_forced_{v}_flux'] = mean
+                cat[f'{f}_forced_{v}_flux_err'] = merr
+                cat[f'{f}_forced_{v}_flux'].unit = cat[f'{f}_forced_{v}_flux_err'].unit = 'uJy'
+                cat[f'{f}_forced_{v}_mag'] = mag
+                cat[f'{f}_forced_{v}_mag_err'] = mag_err
+                cat[f'{f}_forced_{v}_nobs'] = nobs
     cat['kron_ratio'] = kron
 
     os.makedirs(out_dir, exist_ok=True)
@@ -788,7 +873,7 @@ def merge(inp, parts_dir, out_dir, *, max_bad=0.1, star_flux='psf', fmt='csv', q
             'sca': (tab['sca'], None)}
     for k in ('x', 'y', 'detected', 'det_kind', 'edge', 'bad_frac', 'ap_corr', 'flux_aper',
               'flux_aper_err', 'flux_psf', 'flux_psf_err', 'psf_ok', 'psf_chi2r', 'psf_masked',
-              'kron_ratio'):
+              'kron_ratio') + (_PART_DUMO if 'flux_aper_dumo' in tab else ()):
         cols[k] = (tab[k], tab['det_kinds'] if k == 'det_kind' else None)
     cols.update(flux=(flux, None), flux_err=(err, None), snr=(snr, None),
                 mag_ab=(mag, None), mag_err=(mag_err, None),
@@ -820,6 +905,12 @@ def merge(inp, parts_dir, out_dir, *, max_bad=0.1, star_flux='psf', fmt='csv', q
                 _log(f'forced/blind {name} flux, same stars (SNR >= {CHECK_SNR_MIN:.0f}): '
                      f'median {np.median(r):.4f} (SCA files {r.min():.4f}-{r.max():.4f})'
                      + ('; forced ePSF fluxes divided by it' if name == 'psf' else ''))
+        for name in ('aper', 'psf'):
+            r = np.array([d.get(f'{name}_dumo_ratio_med', np.nan) for d in infos], float)
+            r = r[np.isfinite(r)]
+            if len(r):
+                _log(f'data+dumo / data {name} flux, same stars: median {np.median(r):.4f} '
+                     f'(SCA files {r.min():.4f}-{r.max():.4f})')
     return cat, forced_path, infos
 
 
@@ -851,6 +942,15 @@ def build_parser():
                      help='Forced flux of stars: the ePSF fit at the fixed position, tied '
                           'per SCA file to the blind ePSF fluxes (aperture where it fails), '
                           'or the aperture flux (ePSF where the aperture is masked)')
+    sel.add_argument('--no-dumo', action='store_true',
+                     help='Skip the second measurement on data + dumo (the uniform-weight '
+                          'ramp fit in every L2 file; one array fewer to download)')
+    sel.add_argument('--dumo-jumps', choices=['clip', 'keep', 'data'], default='clip',
+                     help="JUMP_DET pixels in data + dumo, as roman-phot's --dumo-jumps")
+    sel.add_argument('--dumo-cr-nsigma', type=float, default=5.0, metavar='N',
+                     help="--dumo-jumps clip threshold, as roman-phot's")
+    sel.add_argument('--dumo-cr-frac', type=float, default=0.05, metavar='FRAC',
+                     help="--dumo-jumps clip signal fraction, as roman-phot's")
     sel.add_argument('--epsf-lib', default=None, metavar='DIR',
                      help='ePSF library, for exposures roman-phot ran with --epsf-lib '
                           '(default: their {exp}_sca{NN}_epsf.fits, the middle zone)')
@@ -940,8 +1040,12 @@ def main(argv=None):
             if missions is None:
                 _missions(args.server)
             with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+                dumo_opts = (None if args.no_dumo else
+                             dict(jumps=args.dumo_jumps, nsigma=args.dumo_cr_nsigma,
+                                  frac=args.dumo_cr_frac))
                 futs = {pool.submit(run_unit, inp, u, parts_dir, server=args.server,
-                                    missions=missions, grid_lib=args.epsf_lib): u
+                                    missions=missions, grid_lib=args.epsf_lib,
+                                    dumo_opts=dumo_opts): u
                         for u in todo}
                 for n, f in enumerate(as_completed(futs), 1):
                     u = futs[f]

@@ -11,6 +11,8 @@ in every exposure (NaN where it was not detected or not covered):
     gaia_source_id, gaia_name, gaia_sep_arcsec, gaia_g_mag, ...
     {filter}_flux, {filter}_flux_err, {filter}_mag, ...    per-filter mean
     {filter}_{visit_id}_{exp}_flux, ..._flux_err             per exposure
+    {filter}_{aper|psf|aper_dumo|psf_dumo}_flux, ...         per-filter mean of
+        one measurement (with roman-phot's *_dumo columns, see below)
 
 Fluxes are in microjansky (each exposure/SCA through its own AB zeropoint,
 from {exp_label}_summary.csv), so exposures and filters compare directly.
@@ -32,6 +34,12 @@ Usage
 
 Only merge exposures whose WCS is good: offsets larger than the match
 radius split one source into several. The exposures table shows this.
+
+When roman-phot also measured data + dumo (the uniform-weight ramp fit; its
+*_dumo columns), the catalog and the detections table carry four stellar
+fluxes side by side: aperture and ePSF on the L2 data, aperture and ePSF on
+data + dumo (`PHOT_VARIANTS`). `{filter}_flux` stays the usual mix (ePSF for
+stars, Kron for galaxies).
 """
 
 import argparse
@@ -61,6 +69,11 @@ _CATALOGS = (
      'x_centroid', 'y_centroid'),
 )
 KINDS = tuple(c[1] for c in _CATALOGS)
+# Stellar flux measurements carried separately when roman-phot measured
+# data + dumo: aperture / ePSF on the L2 data, the same on data + dumo.
+PHOT_VARIANTS = ('aper', 'psf', 'aper_dumo', 'psf_dumo')
+_VARIANT_COLS = ('flux_aper', 'flux_aper_err', 'flux_aper_dumo', 'flux_aper_dumo_err',
+                 'flux_psf_dumo', 'flux_psf_dumo_err')
 _STAR_KINDS = (KINDS.index('point'), KINDS.index('bright_star'))
 
 
@@ -81,6 +94,7 @@ class ExposureCatalogs:
     filter: str
     start: str = None
     zp: dict = field(default_factory=dict)      # sca -> zp_ab
+    psf_scale: dict = field(default_factory=dict)   # sca -> psf_flux_scale
 
     @property
     def key(self):
@@ -136,9 +150,12 @@ def find_exposures(paths, *, filters=None, execution_plan=None, pass_=None, segm
             continue
         e = ExposureCatalogs(label=label, path=d, visit_id=m['visit_id'],
                              exposure=int(m['exposure']), filter=m['filter'])
-        s = _read_csv(summary, ['sca', 'zp_ab'])
+        s = _read_csv(summary, ['sca', 'zp_ab', 'psf_flux_scale'])
         if 'zp_ab' in s.colnames:
             e.zp = {int(a): float(b) for a, b in zip(s['sca'], s['zp_ab'])}
+        if 'psf_flux_scale' in s.colnames:
+            e.psf_scale = {int(a): float(np.ma.filled(b, np.nan))
+                           for a, b in zip(s['sca'], s['psf_flux_scale'])}
         meta = os.path.join(d, f'{label}_metadata.csv')
         if os.path.exists(meta):
             t = _read_csv(meta, ['exp_start'])
@@ -157,16 +174,23 @@ def load_detections(exps, quiet=False):
 
     Fluxes go to microjansky through the zeropoint roman-phot used for that
     SCA: mag_ab = -2.5 log10(flux) + zp_ab, so flux_uJy = flux * 10**((23.9 - zp)/2.5).
+
+    If any catalog has roman-phot's data + dumo columns, every detection also
+    gets flux_{v} / flux_{v}_err for v in PHOT_VARIANTS (NaN where the
+    measurement doesn't exist, e.g. galaxies) and usable_{v}.
     """
     cols = {k: [] for k in ('exp', 'kind', 'sca', 'id', 'x', 'y', 'ra', 'dec',
                             'flux', 'flux_err', 'method')}
+    var = {k: [] for v in PHOT_VARIANTS for k in (f'flux_{v}', f'flux_{v}_err')}
+    has_dumo = False
     for i, e in enumerate(exps):
         n_exp = 0
         for suffix, kind, fcol, ecol, idcol, xcol, ycol in _CATALOGS:
             path = os.path.join(e.path, f'{e.label}_{suffix}.csv')
             if not os.path.exists(path):
                 continue
-            t = _read_csv(path, ['ra', 'dec', 'sca', fcol, ecol, idcol, xcol, ycol, 'flux_method'])
+            t = _read_csv(path, ['ra', 'dec', 'sca', fcol, ecol, idcol, xcol, ycol, 'flux_method',
+                                 *_VARIANT_COLS])
             if len(t) == 0 or 'ra' not in t.colnames:
                 continue
             ra = np.asarray(t['ra'], float)
@@ -196,6 +220,10 @@ def load_detections(exps, quiet=False):
             cols['flux_err'].append(_col(ecol) * to_ujy)
             cols['method'].append(_col('flux_method', 'U4', '') if kind != 'extended'
                                   else np.full(n, 'kron', 'U4'))
+            has_dumo |= 'flux_aper_dumo' in t.colnames
+            for v, (f, fe) in _variant_fluxes(t, kind, _col, e, sca).items():
+                var[f'flux_{v}'].append(f * to_ujy)
+                var[f'flux_{v}_err'].append(fe * to_ujy)
             n_exp += n
         if not quiet:
             _log(f'{e.label}: {n_exp} detections')
@@ -210,10 +238,41 @@ def load_detections(exps, quiet=False):
     det = {k: (np.concatenate(v) if v else np.array([])) for k, v in cols.items()}
     # Flux used in the per-filter means. A bright star's aperture flux is
     # lost under the saturation mask, so only its ePSF flux counts.
+    bright = det['kind'] == KINDS.index('bright_star')
     det['usable'] = (np.isfinite(det['flux']) & np.isfinite(det['flux_err'])
-                     & (det['flux_err'] > 0)
-                     & ~((det['kind'] == KINDS.index('bright_star')) & (det['method'] != 'psf')))
+                     & (det['flux_err'] > 0) & ~(bright & (det['method'] != 'psf')))
+    if has_dumo:
+        for v in PHOT_VARIANTS:
+            f, fe = (np.concatenate(var[k]) for k in (f'flux_{v}', f'flux_{v}_err'))
+            det[f'flux_{v}'], det[f'flux_{v}_err'] = f, fe
+            det[f'usable_{v}'] = (np.isfinite(f) & np.isfinite(fe) & (fe > 0)
+                                  & ~(bright & v.startswith('aper')))
     return det
+
+
+def _variant_fluxes(t, kind, col, e, sca):
+    """{variant: (flux, err)} in roman-phot's units for one catalog.
+
+    aper: flux_aper (roman-phot keeps the aperture flux there when the ePSF
+    replaced flux_corrected), else flux_corrected on non-ePSF rows. psf:
+    flux_corrected on ePSF rows. aper_dumo / psf_dumo: the same on data +
+    dumo; flux_psf_dumo is in ePSF units, times the SCA's psf_flux_scale.
+    Galaxies (Kron fluxes) get NaN."""
+    n = len(t)
+    nan = np.full(n, np.nan)
+    if kind == 'extended':
+        return {v: (nan, nan) for v in PHOT_VARIANTS}
+    method = col('flux_method', 'U4', '')
+    fc, fce = col('flux_corrected'), col('flux_corrected_err')
+    psf = method == 'psf'
+    fa, fae = col('flux_aper'), col('flux_aper_err')
+    no_aper = ~np.isfinite(fa) & ~psf
+    fa, fae = np.where(no_aper, fc, fa), np.where(no_aper, fce, fae)
+    scale = np.array([e.psf_scale.get(int(s), np.nan) for s in sca])
+    return {'aper': (fa, fae),
+            'psf': (np.where(psf, fc, np.nan), np.where(psf, fce, np.nan)),
+            'aper_dumo': (col('flux_aper_dumo'), col('flux_aper_dumo_err')),
+            'psf_dumo': (col('flux_psf_dumo') * scale, col('flux_psf_dumo_err') * scale)}
 
 
 # ---------------------------------------------------------------------------
@@ -384,6 +443,22 @@ def match_gaia(src_xyz, gra, gdec, radius_arcsec):
 # Building the catalog
 # ---------------------------------------------------------------------------
 
+def _ivar_mean(src, n_src, m, flux, flux_err):
+    """Per-source inverse-variance mean of the detections in `m`:
+    (flux, err, nobs, chi2 per degree of freedom)."""
+    w = np.where(m, 1.0 / np.where(m, flux_err, 1.0) ** 2, 0.0)
+    sw = np.bincount(src, w, minlength=n_src)
+    swf = np.bincount(src, w * np.where(m, flux, 0.0), minlength=n_src)
+    nobs = np.bincount(src, m.astype(float), minlength=n_src).astype(int)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        mean = np.where(sw > 0, swf / sw, np.nan)
+        err = np.where(sw > 0, 1.0 / np.sqrt(sw), np.nan)
+        chi2 = np.bincount(src, np.where(m, w * (flux - mean[src]) ** 2, 0.0),
+                           minlength=n_src)
+        chi2nu = np.where(nobs > 1, chi2 / np.maximum(nobs - 1, 1), np.nan)
+    return mean, err, nobs, chi2nu
+
+
 def _mag(flux, err):
     with np.errstate(invalid='ignore', divide='ignore'):
         safe = np.where(flux > 0, flux, np.nan)
@@ -518,18 +593,10 @@ def build_catalog(exps, det, *, match_radius=0.25, gaia=True, gaia_radius=0.3,
     exp_filter = np.array([e.filter for e in exps])
     det_filter = exp_filter[det['exp']]
     use = det['usable']
+    variants = [v for v in PHOT_VARIANTS if f'flux_{v}' in det]
     for f in dict.fromkeys(exp_filter):
-        m = use & (det_filter == f)
-        w = np.where(m, 1.0 / np.where(m, det['flux_err'], 1.0) ** 2, 0.0)
-        sw = np.bincount(src, w, minlength=n_src)
-        swf = np.bincount(src, w * np.where(m, det['flux'], 0.0), minlength=n_src)
-        nobs = np.bincount(src, m.astype(float), minlength=n_src).astype(int)
-        with np.errstate(invalid='ignore', divide='ignore'):
-            flux = np.where(sw > 0, swf / sw, np.nan)
-            err = np.where(sw > 0, 1.0 / np.sqrt(sw), np.nan)
-            chi2 = np.bincount(src, np.where(m, w * (det['flux'] - flux[src]) ** 2, 0.0),
-                               minlength=n_src)
-            chi2nu = np.where(nobs > 1, chi2 / np.maximum(nobs - 1, 1), np.nan)
+        flux, err, nobs, chi2nu = _ivar_mean(src, n_src, use & (det_filter == f),
+                                             det['flux'], det['flux_err'])
         mag, mag_err = _mag(flux, err)
         cat[f'{f}_flux'] = flux
         cat[f'{f}_flux_err'] = err
@@ -538,6 +605,19 @@ def build_catalog(exps, det, *, match_radius=0.25, gaia=True, gaia_radius=0.3,
         cat[f'{f}_nobs'] = nobs
         cat[f'{f}_chi2nu'] = chi2nu
         cat['n_filters'] += nobs > 0
+    # The four stellar measurements (data / data + dumo, aperture / ePSF).
+    for f in dict.fromkeys(exp_filter):
+        for v in variants:
+            flux, err, nobs, chi2nu = _ivar_mean(
+                src, n_src, det[f'usable_{v}'] & (det_filter == f),
+                det[f'flux_{v}'], det[f'flux_{v}_err'])
+            mag, mag_err = _mag(flux, err)
+            cat[f'{f}_{v}_flux'] = flux
+            cat[f'{f}_{v}_flux_err'] = err
+            cat[f'{f}_{v}_mag'] = mag
+            cat[f'{f}_{v}_mag_err'] = mag_err
+            cat[f'{f}_{v}_nobs'] = nobs
+            cat[f'{f}_{v}_chi2nu'] = chi2nu
 
     # Cap catalog size: keep the brightest N sources (by peak per-filter flux).
     # This dominates memory when the per-exposure flux columns are allocated.
@@ -596,6 +676,9 @@ def build_catalog(exps, det, *, match_radius=0.25, gaia=True, gaia_radius=0.3,
     dets['mag_err'] = dmag_err
     dets['flux_method'] = det['method']
     dets['in_mean'] = use
+    for v in variants:
+        dets[f'flux_{v}'] = det[f'flux_{v}']
+        dets[f'flux_{v}_err'] = det[f'flux_{v}_err']
 
     # Per-exposure astrometry vs merged positions (before we drop det['ra']/dec).
     n_e = len(exps)
