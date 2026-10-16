@@ -9,6 +9,7 @@
 #
 # Usage:
 #   sbatch slurm/run_tool.sbatch roman-phot    <args...>
+#   sbatch slurm/run_tool.sbatch --partition=PART roman-phot <args...>
 #   sbatch --array=0-N slurm/run_tool.sbatch roman-lolo run <args...> --slurm-array
 #   sbatch slurm/run_tool.sbatch roman-mosaic  <args...>
 #   sbatch slurm/run_tool.sbatch roman-color   <args...>
@@ -30,8 +31,14 @@ set -euo pipefail
 source "$ROMAN_PHOT_ENV"
 
 if [[ $# -lt 1 ]]; then
-    echo "usage: sbatch $0 <roman-phot|roman-mosaic|roman-color|roman-fits|roman-flat|roman-hips|roman-lolo|roman-catalog-force> [args...]" >&2
+    echo "usage: sbatch $0 [--partition=PART] <roman-phot|roman-mosaic|roman-color|roman-fits|roman-flat|roman-hips|roman-lolo|roman-catalog-force> [args...]" >&2
     exit 2
+fi
+
+PARTITION=""
+if [[ "$1" == --partition=* ]]; then
+    PARTITION="${1#--partition=}"
+    shift
 fi
 
 TOOL="$1"
@@ -44,4 +51,9 @@ esac
 
 echo "[$(date -u +%FT%TZ)] job ${SLURM_JOB_ID} on $(hostname): ${SLURM_CPUS_PER_TASK} CPUs"
 echo "[$(date -u +%FT%TZ)] running: $TOOL $*"
-exec "$TOOL" "$@"
+
+if [[ -n "$PARTITION" ]]; then
+    exec srun --partition="$PARTITION" "$TOOL" "$@"
+else
+    exec "$TOOL" "$@"
+fi
