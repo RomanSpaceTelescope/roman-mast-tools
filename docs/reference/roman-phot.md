@@ -110,7 +110,7 @@ Every file in the folder starts with `{exp_label}_`:
 | `bright_stars.csv` | always | Saturated stars, measured on their wings (ePSF) |
 | `artifacts.csv` | always | Rows screened out as not real (`psf_flag` / `bs_flag` say why) |
 | `sources.csv` | always | Point + extended, the columns they share |
-| `summary.csv` | always | One row per SCA: counts, background, sky models, `zp_ab`, PSF width, ePSF stats, screen counts |
+| `summary.csv` | always | One row per SCA: counts, background, sky models, `zp_ab`, PSF width, ePSF stats, 5σ depth, screen counts |
 | `metadata.csv` | always | Exposure: V1 pointing, ecliptic and galactic coordinates, start time, pitch/roll (needs `roman_opup_tools`), focal-plane sky-model medians |
 | `psf_fit.csv` | when the PSF fit ran | How well the ePSF fits this exposure's stars, per SCA zone ([epsf-library.md](epsf-library.md#fit-quality-in-every-run)) |
 | `timing.json` | unless `--no-timing` | Wall time, CPU and peak memory per stage, per SCA and for the exposure; `render_errors`. Written last: it marks the exposure as done |
@@ -186,7 +186,9 @@ does not redraw the zodi or rbt maps.
    CRDS server, every SCA gets `zp_ab` = 27.5. Only a Python warning says
    so, and `--quiet` hides even that. `roman-catalog` then warns that the
    fluxes are not calibrated. Check `zp_ab` in `summary.csv`.
-8. **Background maps and sky models** (unless `--no-bkg-mosaic`): a fine
+8. **Depth.** The 5σ point-source depth on empty sky, in aperture and in
+   ePSF photometry (below; `--no-depth` skips it).
+9. **Background maps and sky models** (unless `--no-bkg-mosaic`): a fine
    source-masked background map per SCA, compared with zodipy and rbt
    predictions on the same grid (sections below).
 
@@ -256,6 +258,42 @@ of stars.
 For crowded-field *photometry*, `--crowdphot auto` sends crowded SCAs to
 CrowdPhot.jl (Julia) instead: [crowdphot.md](crowdphot.md).
 
+### Depth (5σ, per SCA)
+
+How faint a point source each SCA can measure at SNR 5, in AB magnitudes,
+for both flux methods. It is measured, not predicted: roman-phot puts
+3000 measurements (`--depth-apertures`) on random empty patches of sky and
+takes the robust scatter (1.4826 × MAD) of the fluxes they give. The method
+is the one of the `roman-stack-depth` work, with roman-phot's own
+photometry, so the numbers describe its catalogs:
+
+| Column | What it means |
+| --- | --- |
+| `depth_ap` | Aperture photometry: roman-phot's aperture, local sky annulus and masks, times the aperture correction (as `mag_aper` of a point source) |
+| `depth_psf` | ePSF photometry: the SCA's ePSF fitted at a fixed position in the 7x7 box, times `psf_flux_scale` (as `mag_ab` of a point source) |
+| `depth_ap_pred`, `depth_psf_pred` | The same, from the median error the catalog quotes for those positions instead of the measured scatter |
+| `depth_ap_err_ratio`, `depth_psf_err_ratio` | Measured scatter / quoted error. Above 1: the catalog's errors are too small (correlated noise, faint sources); below 1: too large |
+| `depth_ap_sigma_ujy`, `depth_psf_sigma_ujy` | The measured 1σ in µJy (needs a real `zp_ab`) |
+| `depth_n_ap`, `depth_n_psf` | Measurements used |
+| `depth_free_frac` | Share of the SCA where a measurement fits: the whole aperture (and PSF box) clear of bad pixels and of every detected source grown by 3 px |
+| `depth_flag` | Empty, or: `crowded` (Fix H `crowd_frac` > 0.1: values kept, but confusion sets them), `few_apertures` (< 200 clear positions: NaN), `no_psf` / `no_psf_scale` (no ePSF or no `psf_flux_scale`: aperture only), `failed` |
+
+Things to know:
+
+- The depth is `zp_ab` − 2.5 log10(5σ), so it inherits the zeropoint. With
+  the 27.5 fallback (no `crds`) it is meaningless as an absolute number;
+  differences between SCAs and exposures of one filter still hold.
+- Without `stpsf` the aperture correction is 1, so `depth_ap` is the depth
+  of the uncorrected aperture flux (fainter by the aperture loss), while
+  `depth_psf` is still put on that same scale by `psf_flux_scale`.
+- Empty sky is where nothing was detected. Faint sources below the detection
+  threshold stay in, as they do under real sources; this is what makes the
+  scatter larger than the error array predicts.
+- In crowded fields (globular clusters, the LMC) little sky is empty, and
+  what there is sits between stars: the depth there is set by confusion and
+  is flagged, or not measured. `--crowdphot` SCAs get no depth.
+- Cost: under 1 s per SCA (0.5–0.6 s on 1043, 3000 positions).
+
 ### Columns worth knowing
 
 - **Point sources and bright stars.** `flux_corrected`,
@@ -304,6 +342,9 @@ CrowdPhot.jl (Julia) instead: [crowdphot.md](crowdphot.md).
   - `psf_fit_chi2r`, `psf_fit_resid`, `psf_fit_n_flagged`: whole-SCA fit
     quality ([epsf-library.md](epsf-library.md#fit-quality-in-every-run)).
   - `crowd_frac`, `n_psf_trend_bins`: Fix H.
+  - `depth_ap`, `depth_psf` (+ `_pred`, `_err_ratio`, `_sigma_ujy`),
+    `depth_n_ap`, `depth_n_psf`, `depth_free_frac`, `depth_flag`: 5σ depth
+    ([above](#depth-5σ-per-sca)).
   - `n_ext_screen_*`: how many rows each Fix F/G screen changed.
 
 ## ePSF library
@@ -337,6 +378,8 @@ Options, outputs, results and the SLURM build: [epsf-library.md](epsf-library.md
 | `--no-psf-phot` | | Aperture fluxes instead of the ePSF fit (bright stars then unreliable) |
 | `--no-epsf` | | Skip the ePSF (≈3–5 s per SCA); implies aperture fluxes |
 | `--no-stpsf` | | No STPSF aperture correction (factor 1.0) |
+| `--no-depth` | | Skip the 5σ depth (`depth_*` summary columns NaN) |
+| `--depth-apertures N` | 3000 | Empty-sky measurements per SCA for the depth |
 | `--no-pam` | | Has no effect at present: `roman-phot` never applies the pixel-area map, it only reads the zeropoint from CRDS |
 | `--DN` | | Keep DN/s instead of converting to MJy/sr |
 | `--synth-err` | | Ignore the L2 `err` array and use √(data + rms²) |
