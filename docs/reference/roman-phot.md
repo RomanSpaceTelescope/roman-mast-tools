@@ -232,10 +232,11 @@ and bright stars on it a second time, so each star has four fluxes:
 | `data + dumo` (uniform weights) | `mag_aper_dumo` | `mag_psf_dumo` |
 
 Everything except the image stays the same: detection, classification,
-background model and ePSF come from `data`. The aperture and sky annulus
-are the same, and so is the aperture correction. The ePSF fit is flux-only,
-at the position the `data` fit found, and uses the same `psf_flux_scale`.
-So any difference between the two comes from the ramp fit alone.
+background model and ePSF come from `data`. The aperture, sky annulus and
+aperture correction are the same. The ePSF fit is the same fit (same
+starting position and box), with the same `psf_flux_scale`. So any
+difference between the two comes from the ramp fit alone: with `dumo` set
+to zero, both reproduce the `data` fluxes bit for bit.
 
 **Cosmic rays.** romancal fits the uniform slope ignoring every resultant
 flag:
@@ -253,7 +254,7 @@ sets what happens on `JUMP_DET` pixels:
 
 | `--dumo-jumps` | What it means |
 | --- | --- |
-| `clip` (default) | Keep `data + dumo` unless \|dumo\| > N × √(`err`² + (F × signal)²), with N = `--dumo-cr-nsigma` (5), F = `--dumo-cr-frac` (0.05) and signal = the background-subtracted data; there, use the `data` value. A cosmic ray on faint pixels (dumo > 0) or a part-saturated ramp (dumo < 0) moves the uniform fit by many σ. On star cores the two fits differ by a few % of the signal, which the F term allows for. |
+| `clip` (default) | Keep `data + dumo` unless \|dumo\| > N × √(`err`² + (F × signal)²), with N = `--dumo-cr-nsigma` (5), F = `--dumo-cr-frac` (0.2) and signal = the background-subtracted data; there, use the `data` value. A cosmic ray on faint pixels (dumo > 0) moves the uniform fit by many σ. On star cores the two fits differ by several % of the signal, which the F term allows for; only a jump that more than doubles a core pixel is taken out. |
 | `keep` | Keep every `JUMP_DET` pixel as it is, cosmic rays included |
 | `data` | Use `data` on every `JUMP_DET` pixel. Since the two fits agree elsewhere, this reproduces the `data` fluxes (a check) |
 
@@ -395,7 +396,7 @@ Options, outputs, results and the SLURM build: [epsf-library.md](epsf-library.md
 | `--no-dumo` | | Skip the second measurement on `data + dumo` (no `*_dumo` columns, `dumo` not downloaded) |
 | `--dumo-jumps MODE` | `clip` | `JUMP_DET` pixels in `data + dumo`: `clip`, `keep` or `data` (see above) |
 | `--dumo-cr-nsigma N` | 5 | `clip` threshold N (see above) |
-| `--dumo-cr-frac F` | 0.05 | `clip` signal fraction F (0 = `err` only) |
+| `--dumo-cr-frac F` | 0.2 | `clip` signal fraction F (0 = `err` only) |
 | `--no-stpsf` | | No STPSF aperture correction (factor 1.0) |
 | `--no-pam` | | Has no effect at present: `roman-phot` never applies the pixel-area map, it only reads the zeropoint from CRDS |
 | `--DN` | | Keep DN/s instead of converting to MJy/sr |

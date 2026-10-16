@@ -238,7 +238,7 @@ summaries, `{exp}_sca{NN}_epsf.fits`) and the `roman-catalog` outputs
 | `--star-flux` | `psf` | `psf` or `aper`: which forced flux stars get |
 | `--epsf-lib DIR` | | For exposures `roman-phot` ran with `--epsf-lib`: fit with the library (else the middle-zone ePSF file) |
 | `--no-dumo` | | Don't measure `data + dumo` (no `*_dumo` columns) |
-| `--dumo-jumps`, `--dumo-cr-nsigma`, `--dumo-cr-frac` | `clip`, 5, 0.05 | Cosmic rays in `data + dumo`, as `roman-phot` |
+| `--dumo-jumps`, `--dumo-cr-nsigma`, `--dumo-cr-frac` | `clip`, 5, 0.2 | Cosmic rays in `data + dumo`, as `roman-phot` |
 | `--plan` | | Print the SCA files and how many sources (and gaps) each has, then stop |
 | `--merge` | | Only merge the finished units |
 | `--redo` | | Measure finished units again |

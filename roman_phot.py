@@ -432,7 +432,7 @@ DEFAULT_PHOT_PARAMS = dict(
     dumo=True,
     dumo_jumps='clip',
     dumo_cr_nsigma=5.0,
-    dumo_cr_frac=0.05,
+    dumo_cr_frac=0.2,
 )
 
 
@@ -849,9 +849,9 @@ def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
     (roman_epsf_lib.fit_quality_rows; {exp}_psf_fit.csv).
 
     mag_psf / mag_psf_err are the ePSF-only magnitudes (NaN where the fit
-    failed). With `u_sub` (background-subtracted data + dumo) the same model
-    is fitted there at the positions found on the data (flux only):
-    flux_psf_dumo(_err) like flux_psf, mag_psf_dumo(_err) like mag_psf.
+    failed). With `u_sub` (background-subtracted data + dumo) the same fit
+    runs there: flux_psf_dumo(_err) like flux_psf, mag_psf_dumo(_err) like
+    mag_psf (NaN unless both fits worked).
     """
     import roman_epsf
     import roman_epsf_lib
@@ -927,14 +927,14 @@ def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
             t['mag_psf'] = -2.5 * np.log10(safe) + zp_ab
             t['mag_psf_err'] = 1.0857 * scale * r['flux_err'] / safe
         if u_sub is not None:
-            # Flux-only fit at the data fit's position: a free fit would let
-            # a cosmic ray left in data + dumo pull the centroid.
-            fx = np.where(ok, r['x'], np.asarray(t['x'], float))
-            fy = np.where(ok, r['y'], np.asarray(t['y'], float))
+            # Exactly the fit above, on data + dumo (same start, box and
+            # recentring), so dumo = 0 gives the data fluxes bit for bit. A
+            # flux-only fit at the fitted position does not: the fit box is
+            # centred on the rounded start position.
             ru = roman_epsf.psf_photometry(
-                fx, fy, u_sub, err, mask, epsf_arr, oversampling,
+                t['x'], t['y'], u_sub, err, mask, epsf_arr, oversampling,
                 labels=t['source_id'] if 'source_id' in t.colnames else None, segm=segm_p,
-                saturated=saturated, psf_for=psf_for, fixed=True)
+                saturated=saturated, recenter=(name == 'bright_star'), psf_for=psf_for)
             uok = ok & ru['ok'] & (ru['flux'] > 0)
             t['flux_psf_dumo'] = np.where(uok, ru['flux'], np.nan)
             t['flux_psf_dumo_err'] = np.where(uok, ru['flux_err'], np.nan)
@@ -4804,8 +4804,7 @@ def build_parser():
     ap.add_argument('--no-dumo', action='store_true',
                     help='Skip the second aperture + ePSF measurement on data + dumo (the '
                          'uniform-weight ramp fit in every L2 file; *_dumo columns). Saves '
-                         'downloading the dumo array (~33 MB per SCA) and ~10-20 %% of the '
-                         'photometry time.')
+                         'downloading the dumo array (~33 MB per SCA) and ~1 s per SCA.')
     ap.add_argument('--dumo-jumps', choices=['clip', 'keep', 'data'],
                     default=DEFAULT_PHOT_PARAMS['dumo_jumps'],
                     help='JUMP_DET pixels in data + dumo, which still carry the cosmic ray: '

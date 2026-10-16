@@ -949,7 +949,7 @@ def build_parser():
                      help="JUMP_DET pixels in data + dumo, as roman-phot's --dumo-jumps")
     sel.add_argument('--dumo-cr-nsigma', type=float, default=5.0, metavar='N',
                      help="--dumo-jumps clip threshold, as roman-phot's")
-    sel.add_argument('--dumo-cr-frac', type=float, default=0.05, metavar='FRAC',
+    sel.add_argument('--dumo-cr-frac', type=float, default=0.2, metavar='FRAC',
                      help="--dumo-jumps clip signal fraction, as roman-phot's")
     sel.add_argument('--epsf-lib', default=None, metavar='DIR',
                      help='ePSF library, for exposures roman-phot ran with --epsf-lib '

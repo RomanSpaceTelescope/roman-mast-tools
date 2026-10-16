@@ -19,17 +19,19 @@ unless |dumo| > nsigma x sqrt(err^2 + (frac x signal)^2), signal = the
 background-subtracted data; those pixels take the optimal value from
 `data`. On star cores the two fits differ by a few percent of the signal
 (1043 F062 SNR >= 50 stars: |dumo| / err 16-84 % = -4.3 .. +5.3), so err
-alone would replace a third of them; with frac = 0.05 it is 1.6 %. A cosmic
-ray on faint sky (dumo > 0, median 10 err) or a part-saturated ramp
-(dumo < 0) is caught either way (62 % of isolated sky jump pixels; the rest
-move the fit by < 5 err).
+alone would replace a third of them; with frac = 0.2 it is 1.2 %. A cosmic
+ray on faint sky (dumo > 0, median 10 err) is caught either way (61 % of
+isolated sky jump pixels; the rest move the fit by < 5 err). On 1043 F062
+repeats (exposures 2-4) frac = 0.2 gave the best repeatability of the
+values tried (0, 0.05, 0.2, 0.5, keep): no more 5-sigma outliers than
+`data` for faint stars, and the brightest stars as with 'keep'.
 """
 
 import numpy as np
 
 DQ_JUMP_DET = 1 << 2
 DUMO_CR_NSIGMA = 5.0        # |dumo| above this x noise on a JUMP_DET pixel -> use data
-DUMO_CR_FRAC = 0.05         # noise = err (+) this x the pixel's signal
+DUMO_CR_FRAC = 0.2          # noise = err (+) this x the pixel's signal
 JUMP_MODES = ('clip', 'keep', 'data')
 
 
