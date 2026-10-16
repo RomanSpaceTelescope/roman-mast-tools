@@ -488,6 +488,40 @@ Details (sizing, CRDS, retries): [slurm/README.md](slurm/README.md#l1--l2-with-r
 
 ---
 
+## `roman-catalog` + `roman-catalog-force` — Program Catalog on SLURM
+
+After roman-phot has run on a program, rebuild its merged source catalog and
+the forced photometry as three chained jobs: catalog → forced array → merge.
+Example: 1043, execution plan 3, written to `catalog_ep3/` so the existing
+`catalog/` is kept.
+
+```bash
+export ROMAN_PHOT_ENV=$HOME/env.sh
+P=$ROMAN_PHOT_OUTPUT_ROOT/01043; OUT=$P/catalog_ep3; mkdir -p $OUT/logs
+
+# Check the selection first (one line per exposure)
+roman-catalog $P --execution-plan 3 --list
+
+# 1. Catalog (run_tool.sbatch doesn't take roman-catalog, so --wrap); reuse the Gaia cache
+J1=$(sbatch --parsable --job-name=catalog --partition=cpun-2xlg --cpus-per-task=8 --mem=28G \
+  --time=04:00:00 -o $OUT/logs/catalog-%j.out \
+  --wrap "source $ROMAN_PHOT_ENV; roman-catalog $P --execution-plan 3 --out-dir $OUT --gaia-cache-dir $P/catalog/gaia_cache")
+
+# 2. Forced photometry: 32 tasks share the SCA files round robin (any array size works)
+J2=$(sbatch --parsable --dependency=afterok:$J1 --array=0-31 -o $OUT/logs/forced-%A_%a.out \
+  slurm/run_tool.sbatch roman-catalog-force $P --catalog-dir $OUT --slurm-array)
+
+# 3. Merge the part files into $OUT/forced/ (runs even if some tasks failed)
+sbatch --dependency=afterany:$J2 -o $OUT/logs/merge-%j.out \
+  slurm/run_tool.sbatch roman-catalog-force $P --catalog-dir $OUT --merge
+```
+
+The other selections (`--pass`, `--filter`, `--after`, ...) work the same way.
+If forced tasks fail, submit the array again: finished units are skipped
+(`--redo` measures them again), then merge again.
+
+---
+
 ## `roman-view-sca` — Stream and Visualize a Single SCA
 
 Thin wrapper around `roman_mast` + `roman_fits` for interactive single-SCA
@@ -1910,7 +1944,6 @@ See [Installation](#installation) above.
 
 `roman-phot` (and any tool that writes per-exposure folders) reads an
 optional `config.ini` to set the output root:
->>>>>>> issue-116
 
 ```ini
 [paths]
