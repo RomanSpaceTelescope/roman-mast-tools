@@ -426,6 +426,10 @@ DEFAULT_PHOT_PARAMS = dict(
     # as a function of SNR when there are more PSF stars than the sample cap.
     # Inert on sparse fields.
     crowded=True,
+    # 5-sigma point-source depth per SCA from random empty-sky apertures and
+    # fixed-position ePSF fits (roman_depth; depth_* summary columns).
+    depth=True,
+    depth_n=3000,                  # empty-sky positions per SCA
 )
 
 
@@ -687,6 +691,23 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
                     bs_tbl, bkgd['data_sub'], err, bkgd,
                     segm_p, detector, filter_name, zp_ab,
                 )
+            # Depth (roman_depth) uses the same aperture, annulus and
+            # aperture correction: read them while the overrides and the
+            # ap_corr patch are in place (the correction is cached).
+            depth_cfg = None
+            if phot_kwargs.get('depth', d['depth']):
+                r_ap = _rpd.AP_RADIUS_FWHM * _rpd.FWHM_POINT_PIX
+                depth_cfg = dict(r_ap=r_ap, r_in=_rpd.ANN_INNER_FWHM * _rpd.FWHM_POINT_PIX,
+                                 r_out=_rpd.ANN_OUTER_FWHM * _rpd.FWHM_POINT_PIX)
+                try:
+                    depth_cfg['ap_corr'] = _rpd.make_aperture_correction(
+                        filter_name, detector, r_ap, grid_size=3,
+                        image_shape=bkgd['data_sub'].shape)
+                except Exception as exc:
+                    print(f'[roman_phot] WARNING: {detector}: no aperture correction for the '
+                          f'depth: {type(exc).__name__}: {exc}', file=sys.stderr)
+                    depth_cfg = None
+                    diag['depth_flag'] = 'failed'
         finally:
             if _patch_ap_corr:
                 _rpd.make_aperture_correction = _orig_ap_corr
@@ -712,6 +733,14 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
                                   epsf_arr, epsf_info.get('oversampling'), zp_ab, diag,
                                   grid=epsf_grid)
 
+    # 5-sigma depth on empty sky, aperture and ePSF (roman_depth).
+    if depth_cfg is not None:
+        with _stage(timer, 'depth'):
+            diag.update(_sca_depth(bkgd, err, dq, segm_p, segm_e, zp_ab, depth_cfg, diag,
+                                   epsf_arr if phot_kwargs.get('psf_phot', d['psf_phot']) else None,
+                                   epsf_info.get('oversampling'), epsf_grid, detector,
+                                   int(phot_kwargs.get('depth_n', d['depth_n']))))
+
     # Kron photometry on extended sources
     with _stage(timer, 'phot_extended'):
         ext_phot = photometer_extended(
@@ -733,6 +762,34 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     diag['bright_star_table'] = bs_phot
 
     return pts_phot, ext_phot, diag
+
+
+def _sca_depth(bkgd, err, dq, segm_p, segm_e, zp_ab, cfg, diag, epsf_arr, oversampling,
+               grid, detector, n):
+    """roman_depth.sca_depth with this SCA's masks, aperture setup and ePSF
+    fit (the same mask and model as _apply_psf_photometry). Never fatal: a
+    failure gives NaN depths with depth_flag 'failed'."""
+    import roman_depth
+    import roman_epsf
+    try:
+        psf = None
+        if epsf_arr is not None or grid is not None:
+            bad = bkgd['bad_mask'] if bkgd.get('hot_mask') is None else (
+                bkgd['bad_mask'] | bkgd['hot_mask'])
+            mask, _ = roman_epsf.psf_fit_mask(dq, bad)
+            psf = dict(mask=mask, epsf=epsf_arr, oversampling=oversampling,
+                       psf_for=grid.at if grid is not None else None,
+                       scale=diag.get('psf_flux_scale', float('nan')))
+        digits = ''.join(c for c in str(detector) if c.isdigit())
+        return roman_depth.sca_depth(
+            bkgd['data_sub'], err, bkgd['full_bad'], (segm_p, segm_e), zp_ab=zp_ab,
+            r_ap=cfg['r_ap'], r_in=cfg['r_in'], r_out=cfg['r_out'], ap_corr=cfg['ap_corr'],
+            psf=psf, crowd_frac=diag.get('crowd_frac', float('nan')), n=n,
+            seed=int(digits or 0))
+    except Exception as exc:
+        print(f'[roman_phot] WARNING: {detector}: depth failed: {type(exc).__name__}: {exc}',
+              file=sys.stderr)
+        return roman_depth.empty_result('failed')
 
 
 def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
@@ -1047,7 +1104,9 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
             f'[roman_phot] SCA {sca_num:02d} ({detector}): '
             f'bkg={diag["bkg_level"]:.3g}  rms={diag["bkg_rms_median"]:.3g}  '
             f'point={diag["n_point_final"]}  extended={diag["n_extended_final"]}  '
-            f'bright_star={_nbs}',
+            f'bright_star={_nbs}'
+            + (f'  depth5={diag["depth_ap"]:.2f}(ap)/{diag.get("depth_psf", float("nan")):.2f}(psf)'
+               if 'depth_ap' in diag else ''),
             file=sys.stderr,
         )
 
@@ -3573,6 +3632,11 @@ _CROWD_KEYS = ('crowd_density_median', 'crowd_density_p90', 'crowd_density_max',
                'crowd_box_frac', 'glat', 'crowdphot_t_fit')
 
 
+def _depth_defaults():
+    import roman_depth
+    return roman_depth.empty_result()
+
+
 def build_summary(results, sca_maps_full_fit=None):
     """Build an astropy Table with one row per SCA."""
     from astropy.table import Table
@@ -3670,6 +3734,10 @@ def build_summary(results, sca_maps_full_fit=None):
                 # SNR bins of the PSF-width trend (0 = one width).
                 'crowd_frac': float(diag.get('crowd_frac', float('nan'))),
                 'n_psf_trend_bins': int(diag.get('n_psf_trend_bins', 0)),
+                # 5-sigma point-source depth on empty sky (roman_depth): AB
+                # mag in aperture and ePSF photometry, measured and from the
+                # catalogue's own errors.
+                **{k: diag.get(k, v) for k, v in _depth_defaults().items()},
                 **{f'n_ext_screen_{k}': int(diag.get(f'n_ext_screen_{k}', 0))
                    for k in _EXT_SCREEN_REASONS},
                 # --crowdphot: which photometry ran and the crowding check
@@ -4123,6 +4191,14 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
             if not args.quiet:
                 print(f'[roman_phot] summary ({len(summary)} SCAs) -> {p(f"{exp_label}_summary.csv")}',
                       file=sys.stderr)
+                _d = {k: np.asarray(summary[k], float) for k in ('depth_ap', 'depth_psf')
+                      if k in summary.colnames}
+                if any(np.isfinite(v).any() for v in _d.values()):
+                    print('[roman_phot] 5-sigma point-source depth (AB, median over SCAs): '
+                          + ', '.join(f'{k[6:]} {np.nanmedian(v):.2f} '
+                                      f'({np.nanmin(v):.2f}-{np.nanmax(v):.2f})'
+                                      for k, v in _d.items() if np.isfinite(v).any()),
+                          file=sys.stderr)
 
         # Footprint of the sources, from the catalogs just written (point,
         # combined, extended: the order roman-sky reads them in).
@@ -4651,6 +4727,12 @@ def build_parser():
                          '(the pre-2026-09-29 fluxes) instead of the ePSF fit. Bright-star '
                          'aperture fluxes are unreliable: their cores sit under the saturation '
                          'mask.')
+    ap.add_argument('--no-depth', action='store_true',
+                    help='Skip the 5-sigma depth per SCA (random empty-sky apertures and '
+                         'ePSF fits; depth_* columns in the summary stay NaN).')
+    ap.add_argument('--depth-apertures', type=int, default=DEFAULT_PHOT_PARAMS['depth_n'],
+                    metavar='N', help='Empty-sky positions per SCA for the depth '
+                                      '(default: %(default)s)')
     ap.add_argument('--zoo-all', action='store_true',
                     help="Extended-source zoo: also show rows with ext_flag 'edge', "
                          "'multi', 'fragment' or 'on_spike' (hidden by default).")
@@ -4909,6 +4991,8 @@ def phot_kwargs_from_args(args):
                          or args.legacy_classify),
         epsf=not args.no_epsf,
         psf_phot=not (args.no_psf_phot or args.no_epsf),
+        depth=not args.no_depth,
+        depth_n=args.depth_apertures,
         epsf_lib=args.epsf_lib,
         epsf_lib_detect=not args.no_epsf_lib_detect,
         epsf_lib_add=bool(args.epsf_lib_add),
