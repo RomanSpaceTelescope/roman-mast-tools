@@ -259,7 +259,33 @@ sets what happens on `JUMP_DET` pixels:
 | `data` | Use `data` on every `JUMP_DET` pixel. Since the two fits agree elsewhere, this reproduces the `data` fluxes (a check) |
 
 `--no-dumo` skips all of this: the `dumo` array is not downloaded (~33 MB
-per SCA) and no `*_dumo` columns are written.
+per SCA) and no `*_dumo` columns are written. Otherwise it costs ~1 s and
+~80 MB per SCA.
+
+Results (2026-10-16, 1043 EP3 pass 1 F062, exposures 2–4, WFI01–02):
+
+- **Repeatability.** Each star's magnitude difference between two
+  exposures of the same pointing, over three exposure pairs. Robust σ in
+  mmag:
+
+  | SNR | aperture, `data` | aperture, `data + dumo` | ePSF, `data` | ePSF, `data + dumo` |
+  | --- | --- | --- | --- | --- |
+  | 5–20 | 104 | 101 | 66 | 69 |
+  | 20–50 | 41 | 42 | 34 | 35 |
+  | 50–200 | 30 | 14 | 24 | 19 |
+  | > 200 | 27 | 6 | 26 | 13 |
+  | bright stars (saturated core) | 34 | 5 | 28 | 14 |
+
+  Bright stars repeat 2–5 times better on `data + dumo`. Faint stars are
+  the same, and have as few > 5σ outliers as on `data`.
+- **The `clip` threshold.** It was chosen on these exposures. `keep`
+  matches `clip` for the brightest stars, but faint stars get 5–6 times as
+  many > 5σ outliers (cosmic rays). `--dumo-cr-frac 0` (an `err`-only
+  test) loses most of the bright-star gain.
+- **Flux.** `data + dumo` reads brighter than `data` for stars with
+  `JUMP_DET` pixels in the core: aperture flux +0.8 % at SNR ~150 and
+  +1.4–1.6 % at SNR 250–350, 0 below SNR ~100. The ePSF reads +0.5–1 %.
+  The summary's `dumo_aper_ratio` (all SNR ≥ 50 stars) is 1.001–1.002.
 
 ### Crowded fields (Fix H)
 
