@@ -243,7 +243,7 @@ def _parse_dq_flags_spec(spec: str) -> list:
 _MATERIALIZE_ATTRS = ('data', 'dq', 'err')
 
 
-def _materialize_dm(dm) -> None:
+def _materialize_dm(dm, extra_attrs=()) -> None:
     """Force-load a datamodel's big array attributes into in-memory ndarrays.
 
     Roman AsdfFiles stream lazily via fsspec + a MAST-issued pre-signed S3
@@ -254,9 +254,10 @@ def _materialize_dm(dm) -> None:
     URL is still fresh — makes the dm self-contained; sinks never re-hit S3.
 
     Writes materialized ndarrays back onto the dm in place when the model
-    accepts it, so `dm.data` etc. keep working transparently.
+    accepts it, so `dm.data` etc. keep working transparently. `extra_attrs`
+    (e.g. ('dumo',) for roman-phot) are read too, for callers that need them.
     """
-    for attr in _MATERIALIZE_ATTRS:
+    for attr in tuple(_MATERIALIZE_ATTRS) + tuple(extra_attrs):
         try:
             arr = getattr(dm, attr, None)
         except (AttributeError, KeyError):
@@ -278,7 +279,7 @@ def _materialize_dm(dm) -> None:
 
 
 def _stream_one_sca(sca: int, filename: str, missions, timings=None,
-                    retries: int = 3, keep=None):
+                    retries: int = 3, keep=None, extra_attrs=()):
     """Worker: open one SCA, wrap it, materialize its arrays. Thread-safe.
 
     Returns (sca, dm) on success, (sca, None) on failure. Failures are
@@ -292,6 +293,7 @@ def _stream_one_sca(sca: int, filename: str, missions, timings=None,
 
     `keep(dm)`, if given, is called on the opened (not yet downloaded) dm;
     False closes it and returns (sca, None) without fetching the arrays.
+    `extra_attrs` are materialized on top of _MATERIALIZE_ATTRS.
     """
     import time
     t = {} if timings is None else timings
@@ -305,7 +307,7 @@ def _stream_one_sca(sca: int, filename: str, missions, timings=None,
         if keep is not None and not keep(dm):
             close_streams({sca: dm})
             return None
-        _materialize_dm(dm)
+        _materialize_dm(dm, extra_attrs)
         t3 = time.perf_counter()
         t.update(read_product=t1 - t0, open=t2 - t1, materialize=t3 - t2)
         # Compute SIP WCS while the ASDF file is still open — gwcs.to_fits_sip
@@ -347,7 +349,7 @@ def _stream_one_sca(sca: int, filename: str, missions, timings=None,
 
 def stream_materialized(exposure: Exposure, missions, *, scas=None,
                         show_progress=True, max_workers: int = 8,
-                        timings: Optional[dict] = None) -> dict:
+                        timings: Optional[dict] = None, extra_attrs=()) -> dict:
     """Stream every SCA of `exposure` in parallel and pre-load arrays inline.
 
     Like `roman_mast.stream_exposure`, but (a) interleaves the S3 open with
@@ -414,13 +416,15 @@ def stream_materialized(exposure: Exposure, missions, *, scas=None,
         # debug when a machine misbehaves under threading.
         iterator = tqdm(pairs, desc="Streaming SCAs", disable=not show_progress)
         for sca, filename in iterator:
-            _, dm = _stream_one_sca(sca, filename, missions, _t(sca))
+            _, dm = _stream_one_sca(sca, filename, missions, _t(sca),
+                                    extra_attrs=extra_attrs)
             dm_dict[sca] = dm
         return dm_dict
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [
-            pool.submit(_stream_one_sca, sca, filename, missions, _t(sca))
+            pool.submit(_stream_one_sca, sca, filename, missions, _t(sca),
+                        extra_attrs=extra_attrs)
             for sca, filename in pairs
         ]
         iterator = tqdm(

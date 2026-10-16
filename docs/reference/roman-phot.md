@@ -226,6 +226,75 @@ magnitude histogram broke where the bright-star table took over.
 Without an ePSF (`--no-epsf`, or too few stars) or with `--no-psf-phot`,
 the aperture fluxes are kept.
 
+### The uniform-weight ramp fit (data + dumo)
+
+Every L2 file has a `dumo` array next to `data`: the slope fitted with
+uniform weights over all resultants, minus the optimally weighted slope in
+`data` ("difference uniform minus optimal", romancal's ramp_fit step). So
+`data + dumo` is the uniform-weight slope. roman-phot measures point sources
+and bright stars on it a second time, so each star has four fluxes:
+
+| | aperture | ePSF |
+| --- | --- | --- |
+| `data` (optimal weights) | `mag_aper` | `mag_psf` |
+| `data + dumo` (uniform weights) | `mag_aper_dumo` | `mag_psf_dumo` |
+
+Everything except the image stays the same: detection, classification,
+background model and ePSF come from `data`. The aperture, sky annulus and
+aperture correction are the same. The ePSF fit is the same fit (same
+starting position and box), with the same `psf_flux_scale`. So any
+difference between the two comes from the ramp fit alone: with `dumo` set
+to zero, both reproduce the `data` fluxes bit for bit.
+
+**Cosmic rays.** romancal fits the uniform slope ignoring every resultant
+flag:
+
+- **Jumps stay in.** Where the optimal fit split a ramp at a cosmic ray
+  (DQ `JUMP_DET`), `data + dumo` still has the cosmic ray in it.
+- **Saturated resultants are used.** A ramp that saturates part-way reads
+  low. The pixel's `SATURATED` flag is only set when every resultant
+  saturated, so nothing marks these.
+
+Off `JUMP_DET` pixels the two fits agree to a few hundredths of `err`.
+But `JUMP_DET` also flags most bright-star cores, where the jump is often
+not real, so masking all of them would erase the stars. `--dumo-jumps`
+sets what happens on `JUMP_DET` pixels:
+
+| `--dumo-jumps` | What it means |
+| --- | --- |
+| `clip` (default) | Keep `data + dumo` unless \|dumo\| > N × √(`err`² + (F × signal)²), with N = `--dumo-cr-nsigma` (5), F = `--dumo-cr-frac` (0.2) and signal = the background-subtracted data; there, use the `data` value. A cosmic ray on faint pixels (dumo > 0) moves the uniform fit by many σ. On star cores the two fits differ by several % of the signal, which the F term allows for; only a jump that more than doubles a core pixel is taken out. |
+| `keep` | Keep every `JUMP_DET` pixel as it is, cosmic rays included |
+| `data` | Use `data` on every `JUMP_DET` pixel. Since the two fits agree elsewhere, this reproduces the `data` fluxes (a check) |
+
+`--no-dumo` skips all of this: the `dumo` array is not downloaded (~33 MB
+per SCA) and no `*_dumo` columns are written. Otherwise it costs ~1 s and
+~80 MB per SCA.
+
+Results (2026-10-16, 1043 EP3 pass 1 F062, exposures 2–4, WFI01–02):
+
+- **Repeatability.** Each star's magnitude difference between two
+  exposures of the same pointing, over three exposure pairs. Robust σ in
+  mmag:
+
+  | SNR | aperture, `data` | aperture, `data + dumo` | ePSF, `data` | ePSF, `data + dumo` |
+  | --- | --- | --- | --- | --- |
+  | 5–20 | 104 | 101 | 66 | 69 |
+  | 20–50 | 41 | 42 | 34 | 35 |
+  | 50–200 | 30 | 14 | 24 | 19 |
+  | > 200 | 27 | 6 | 26 | 13 |
+  | bright stars (saturated core) | 34 | 5 | 28 | 14 |
+
+  Bright stars repeat 2–5 times better on `data + dumo`. Faint stars are
+  the same, and have as few > 5σ outliers as on `data`.
+- **The `clip` threshold.** It was chosen on these exposures. `keep`
+  matches `clip` for the brightest stars, but faint stars get 5–6 times as
+  many > 5σ outliers (cosmic rays). `--dumo-cr-frac 0` (an `err`-only
+  test) loses most of the bright-star gain.
+- **Flux.** `data + dumo` reads brighter than `data` for stars with
+  `JUMP_DET` pixels in the core: aperture flux +0.8 % at SNR ~150 and
+  +1.4–1.6 % at SNR 250–350, 0 below SNR ~100. The ePSF reads +0.5–1 %.
+  The summary's `dumo_aper_ratio` (all SNR ≥ 50 stars) is 1.001–1.002.
+
 ### Crowded fields (Fix H)
 
 On a globular cluster the normal background (smooth over hundreds of pixels)
@@ -314,6 +383,15 @@ Things to know:
   - `psf_fit_flag`: `extrapolated` when more than 90 % of the flux was
     masked (about 0.15 mag too faint on 1043 F158), `failed` when the fit
     failed.
+  - `mag_psf`, `mag_psf_err`: the ePSF magnitude alone (NaN where the fit
+    failed; `mag_ab` falls back to the aperture there).
+  - On `data + dumo` (see above):
+    - `flux_aper_dumo*`, `mag_aper_dumo*`: like `flux_aper*` / `mag_aper*`.
+    - `flux_psf_dumo*`: like `flux_psf*` (raw ePSF units).
+    - `mag_psf_dumo*`: like `mag_psf*`.
+    - `psf_chi2r_dumo`: like `psf_chi2r`.
+    - `dumo_n_jump`: `JUMP_DET` pixels in the aperture.
+    - `dumo_n_replaced`: how many of those took the `data` value.
 - **Extended sources.** `ext_flag` marks extended rows kept but doubtful:
 
   | `ext_flag` | What it means |
@@ -351,6 +429,11 @@ Things to know:
   - `depth_ap`, `depth_psf` (+ `_pred`, `_err_ratio`, `_sigma_ujy`),
     `depth_n_ap`, `depth_n_psf`, `depth_free_frac`, `depth_flag`: 5σ depth
     ([above](#depth-5σ-per-sca)).
+  - `dumo_n_jump`, `dumo_n_replaced`: `JUMP_DET` pixels on the SCA, and how
+    many took the `data` value. `dumo_median_clean`: median `dumo` off them
+    (≈ 0). `dumo_aper_ratio`, `dumo_psf_ratio`: median `data + dumo` /
+    `data` flux of the SNR ≥ 50 point sources (`n_dumo_*_ratio` stars).
+    Only in runs that used `dumo`.
   - `n_ext_screen_*`: how many rows each Fix F/G screen changed.
 
 ## ePSF library
@@ -383,6 +466,10 @@ Options, outputs, results and the SLURM build: [epsf-library.md](epsf-library.md
 | `--sat-dilate PX` | 8 | Growth around saturated pixels before masking |
 | `--no-psf-phot` | | Aperture fluxes instead of the ePSF fit (bright stars then unreliable) |
 | `--no-epsf` | | Skip the ePSF (≈3–5 s per SCA); implies aperture fluxes |
+| `--no-dumo` | | Skip the second measurement on `data + dumo` (no `*_dumo` columns, `dumo` not downloaded) |
+| `--dumo-jumps MODE` | `clip` | `JUMP_DET` pixels in `data + dumo`: `clip`, `keep` or `data` (see above) |
+| `--dumo-cr-nsigma N` | 5 | `clip` threshold N (see above) |
+| `--dumo-cr-frac F` | 0.2 | `clip` signal fraction F (0 = `err` only) |
 | `--no-stpsf` | | No STPSF aperture correction (factor 1.0) |
 | `--no-depth` | | Skip the 5σ depth (`depth_*` summary columns NaN) |
 | `--depth-apertures N` | 3000 | Empty-sky measurements per SCA for the depth |
