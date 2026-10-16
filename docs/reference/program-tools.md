@@ -1,4 +1,4 @@
-# Program-level tools: `roman-catalog`, `roman-catalog-force`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-phot-batch`
+# Program-level tools: `roman-catalog`, `roman-catalog-force`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-phot-batch`
 
 `roman-phot` works one exposure at a time. These tools run it over many
 exposures, or read what it wrote for many exposures and combine them:
@@ -13,6 +13,7 @@ exposures, or read what it wrote for many exposures and combine them:
 | [`roman-ext-vet`](#roman-ext-vet-flag-extended-source-artifacts-across-exposures) | Flags extended sources that are detector features, persistence, transients or deblending artifacts, using the other exposures |
 | [`roman-zoo-force`](#roman-zoo-force-forced-cutouts-wherever-a-source-is-covered) | Cutouts and forced fluxes at chosen positions in every exposure that covers them |
 | [`roman-zoo-align`](#roman-zoo-align-the-same-objects-in-the-same-tiles-every-exposure) | The same objects in the same grid slot in every exposure, plus difference zoos |
+| [`roman-zoo-label`](#roman-zoo-label-mark-galaxies-in-the-zoo-and-feed-it-back) | Mark zoo stamps as galaxy / star / artifact in a web page, and feed the marks back to `roman-phot` |
 | [`roman-phot-batch`](#roman-phot-batch-many-exposures-on-slurm) | `roman-phot` over many exposures as a SLURM job array |
 
 Most of them take the **program folder** that `roman-phot` wrote,
@@ -31,6 +32,7 @@ Walk-throughs on real data:
     _runs/                           roman-phot-batch run folders (slurm/submit.sh)
     <PPPPP>/
         exposures/<exp_label>/...    roman-phot (one folder per exposure)
+        exposures/<exp_label>/zoo/   zoo PNGs, the labelling page and its labels CSV
         catalog/                     roman-catalog
         catalog/forced/              roman-catalog-force (parts/ = one file per SCA file)
         analysis/catalog_plots/      roman-catalog-plots
@@ -825,6 +827,154 @@ source's core, so a cosmic ray in the stamp can dim a tile here but not
 there.
 
 ---
+
+## `roman-zoo-label`: mark galaxies in the zoo and feed it back
+
+`roman-phot` decides star, galaxy or artifact from a handful of numbers
+(width against the PSF, concentration against the stellar locus, and the
+Fix F/G screens). When it gets one wrong, you see it in the zoo. This tool
+lets you say so with a click, and makes `roman-phot` use what you said.
+
+```
+roman-phot              writes zoo/{exp}_zoo.html (every run with the zoo on)
+  └─ you click stamps   -> {exp}_zoo_labels.csv   (Download, or saved by `serve`)
+       ├─ roman-phot --zoo-labels LABELS          these objects, in every later exposure
+       └─ roman-zoo-label train LABELS -o M.json  a model of what you called a galaxy
+            └─ roman-phot --class-model M.json    flags extended rows it doubts
+```
+
+```bash
+# Look at an exposure and label it; labels are saved next to each page as you click
+roman-zoo-label serve /data/phot --port 8144      # open the printed http://127.0.0.1:8144/... link
+# (or open zoo/{exp}_zoo.html straight from disk and use "Download labels")
+
+roman-zoo-label collect /data/phot/01062 -o 01062_labels.csv     # all label files below, newest label wins
+roman-zoo-label train /data/phot/01062 -o 01062_f158.json --threshold 0.3   # fit + report
+roman-phot --visit-id ... --zoo-labels 01062_labels.csv --class-model 01062_f158.json
+```
+
+### The page
+
+One HTML file per exposure, with the stamps inside (8–10 MB for ~1550
+stamps), so it can be copied anywhere and opened without a server.
+Three tabs: **Extended** (the zoo: what to clean up), **Screened out**
+(what the screens removed or hid, and what `--class-model` / `--zoo-labels`
+removed: what to rescue) and **Borderline points** (Fix F's `size_locus` /
+`pair` demotions, then the points closest to the extended cut: missed
+galaxies). Each tab starts in the sensible click mode (artifact on
+Extended, galaxy on the other two); keys 1–4 switch to artifact, star,
+galaxy or unsure, 0 erases. Hover a stamp for its position, flags and
+the classifier's numbers.
+
+Labels live in the browser (localStorage, per exposure) until saved.
+**Download labels** writes `{exp_label}_zoo_labels.csv`; **Load labels…**
+merges one back in. Under `roman-zoo-label serve` every click is written
+to `zoo/{exp_label}_zoo_labels.csv` next to the page (the status line says
+where). `serve` listens on 127.0.0.1 only; to label from a laptop, tunnel
+the port (`ssh -L 8144:localhost:8144 …`).
+
+Each label row holds the object's exposure, SCA, pixel and sky position,
+magnitude, `snr_est`, class and flags, the label and its time, and the
+classifier's numbers, so training needs nothing else.
+
+### `--zoo-labels`: the labelled objects themselves
+
+Every detection within 0.3" of a labelled position takes the label's class
+before the photometry runs, so it is measured as what it is: galaxy →
+extended (Kron flux), star → point (aperture + ePSF), artifact → artifact
+table (`psf_flag` `user_label`). `unsure` changes nothing. This works in
+any exposure of the same field, not only the one that was labelled, and
+does not depend on the model. It needs a WCS good to ~0.3" between
+exposures (not true of some early commissioning exposures).
+
+### `train` and `--class-model`: a model of your labels
+
+`train` fits a logistic regression (galaxy against not galaxy) to the
+classifier's numbers: `ext_score`, `ext_sig_size`, `ext_sig_conc`,
+`concentration`, `ellipticity`, `compactness`, `top2_frac`,
+`win_big_excess`. It learns only from labels on **extended** rows, the
+rows `--class-model` acts on, and needs at least 10 galaxies and 10
+non-galaxies among them. Labels on points and artifacts still count in the
+"as run" line and the cut sweep.
+
+```
+145 labels: {'galaxy': 95, 'star': 16, 'artifact': 34} from 1 exposure(s), filters F158
+  roman-phot as run (extended = galaxy), all labels: galaxies kept 93%, non-galaxies removed 68%, balanced accuracy 80%
+  model on the 104 labelled extended sources (88 galaxies, 16 not), the rows --class-model acts on:
+    5-fold cross-validated: galaxies kept 91%, non-galaxies removed 88%, balanced accuracy 89%
+    on its own training labels: galaxies kept 91%, non-galaxies removed 100%, balanced accuracy 95%
+    acts only on rows with snr_est >= 20.3 (the faintest labelled one)
+    --threshold   galaxies kept   non-galaxies removed  (cross-validated)
+          0.1            100%                    50%
+          0.2             98%                    69%
+          0.3             95%                    88%
+          0.5             91%                    88%
+          0.7             82%                   100%
+  weights (standardized features; + = more galaxy-like):
+    compactness     +1.82
+    ...
+```
+
+Pick `--threshold` from the table: the share of real galaxies you can
+afford to lose against the share of junk removed. `roman-phot
+--class-model` then gives every row `p_galaxy` and flags extended rows below
+the threshold with `ext_flag` `model_doubt`: they stay in the catalog, and
+the Screened tab of the next zoo page shows them, so the next round of
+labels can correct the model. `--class-model-action remove` moves them to
+the artifact table instead (`psf_flag` `class_model`). The model never
+touches rows fainter (lower `snr_est`) than the faintest labelled one, and
+warns when used on a filter it was not trained on.
+
+The report also sweeps `--psf-ext-nsigma` and `--conc-ext-nsigma`, the two
+existing knobs of the star/galaxy split, over the labelled stars and
+galaxies they decide (rows a later screen changed are left out), and prints
+the best pair next to the current 2 and 3.
+
+| `train` option | Default | What it means |
+| --- | --- | --- |
+| `-o JSON` | required | The model; next to it `_report.txt/.json/.png` and `_labels.csv` (every training label with its in-sample and cross-validated `p_galaxy`) |
+| `--threshold P` | 0.5 | P(galaxy) below which `--class-model` flags or removes a row |
+| `--lam L` | 1 | L2 regularization |
+
+### Real example (1062 F158, exposure 1 of visit 0106201001001005001, WFI01 + WFI10, 2026-10-16)
+
+The page held 1000 extended stamps, 148 screened and 400 borderline
+points. 145 stamps were labelled by eye (by Claude, to test the code; not
+science labels): 95 galaxy, 16 star, 34 artifact.
+
+- `--zoo-labels`: all 145 labelled objects came out in the labelled class
+  (95 extended, 16 point, 34 artifact). 7 of the galaxies had been point
+  sources with `psf_flag` `unmeasured`.
+- The **Borderline points** tab is where the misses are: on these two SCAs
+  186 point sources carry `psf_flag` `unmeasured` (the width fit failed and
+  the concentration test was not trusted), and many of the elongated ones
+  are plainly galaxies at mag 24–26.
+- A first label set with no non-galaxies on the Extended tab (stars and
+  artifacts labelled only on the other tabs) taught the model "bright =
+  galaxy": it removed 2375 of 4670 extended rows, mostly real faint
+  galaxies. That is why `train` now learns from extended rows only and
+  stops at the faintest labelled SNR.
+- With 16 non-galaxy labels on the Extended tab (diffuse, noisy patches)
+  and `--threshold 0.3`, the model flagged 605 of the 3531 extended rows it
+  may act on, mostly mag 24–26. By eye the brightest of them are diffuse,
+  low-surface-brightness galaxies: the "patches" labelled as artifacts were
+  probably galaxies too. The model learned the labels faithfully. Only
+  labels from someone who knows what these are will make it useful.
+
+### Things to know
+
+- **Look before trusting the model.** It reproduces the labels, including
+  their mistakes and their selection (which tab, which magnitudes). Check
+  the Screened tab of the next page before `--class-model-action remove`.
+- **One model per filter** (and probably per program type): concentration
+  and the PSF-relative numbers shift with the PSF.
+- The labelling page costs ~2.4 s and ~40 MB in the main process and 8–10
+  MB on disk per exposure (at most 1000 + 400 + 400 stamps, so about the
+  same for 18 SCAs); `--no-zoo-html` turns it off. It follows the zoo: no
+  page with `--no-zoo` or `--no-image-mosaic`.
+- A label is tied to a sky position: if a source moves into another class
+  for a good reason later (deeper data), the label still wins. Erase it
+  on the page and save again.
 
 ## `roman-phot-batch`: many exposures on SLURM
 

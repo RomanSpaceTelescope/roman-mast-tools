@@ -67,6 +67,7 @@ roman-zodi = "roman_zodi:main"
 roman-rbt = "roman_rbt:main"
 roman-ext-vet = "roman_ext_vet:main"
 roman-zoo-force = "roman_zoo_force:main"
+roman-zoo-label = "roman_zoo_label:main"
 roman-epsf-lib = "roman_epsf_lib:main"
 roman-epsf-lib-batch = "roman_epsf_lib_batch:main"
 roman-mosaic = "roman_mosaic:main"
@@ -83,4 +84,4 @@ roman-asdf = "roman_asdf:main"
 
 
 [tool.setuptools]
-py-modules = ["roman_mast", "roman_fits", "roman_metadata", "roman_view_sca", "roman_phot", "roman_telem", "roman_telem_plot", "roman_telem_mast", "roman_telem_cars", "roman_telem_ice", "photometry", "roman_color", "roman_photometry", "roman_pointext_demo", "roman_phot_batch", "roman_group_batch", "roman_l1_batch", "roman_epsf", "roman_zoo_stamps", "roman_zoo_align", "roman_catalog", "roman_catalog_plots", "roman_catalog_force", "roman_zodi", "roman_rbt", "roman_ext_vet", "roman_zoo_force", "roman_stack", "roman_logo", "roman_mosaic", "roman_sky", "roman_epsf_lib", "roman_epsf_lib_batch", "roman_destripe", "roman_drizzle", "roman_trend", "roman_zoom", "roman_hips", "roman_s3", "roman_cmdlog", "roman_lolo_fit", "roman_crowdphot", "roman_flat", "roman_asdf"]
+py-modules = ["roman_mast", "roman_fits", "roman_metadata", "roman_view_sca", "roman_phot", "roman_telem", "roman_telem_plot", "roman_telem_mast", "roman_telem_cars", "roman_telem_ice", "photometry", "roman_color", "roman_photometry", "roman_pointext_demo", "roman_phot_batch", "roman_group_batch", "roman_l1_batch", "roman_epsf", "roman_zoo_stamps", "roman_zoo_align", "roman_catalog", "roman_catalog_plots", "roman_catalog_force", "roman_zodi", "roman_rbt", "roman_ext_vet", "roman_zoo_force", "roman_stack", "roman_logo", "roman_mosaic", "roman_sky", "roman_epsf_lib", "roman_epsf_lib_batch", "roman_destripe", "roman_drizzle", "roman_trend", "roman_zoom", "roman_hips", "roman_s3", "roman_cmdlog", "roman_lolo_fit", "roman_crowdphot", "roman_flat", "roman_asdf", "roman_zoo_label"]

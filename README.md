@@ -1105,6 +1105,26 @@ targets are spread over the focal plane, so 30 targets in 8 exposures meant 84
 files. With `--workers 4`, 36 files took about 3 minutes. A worker killed for
 memory makes it rebuild the pool one worker smaller and retry what was left.
 
+## `roman-zoo-label` — Mark Galaxies in the Zoo and Feed It Back
+
+`roman-phot` also writes `zoo/{exp_label}_zoo.html`: the zoo as one web page
+(stamps inside), plus a tab of what the screens took out and a tab of
+borderline point sources. Click stamps to mark them artifact, star, galaxy or
+unsure; save with "Download labels" or run the page under `roman-zoo-label
+serve`, which saves every click next to the page.
+
+```bash
+roman-zoo-label serve /data/phot                       # label in the browser, saved as you click
+roman-zoo-label train /data/phot/01062 -o f158.json --threshold 0.3   # model + cross-validated report
+roman-phot ... --zoo-labels /data/phot/01062           # labelled objects keep their label in every exposure
+roman-phot ... --class-model f158.json                 # extended rows the model doubts: ext_flag model_doubt
+```
+
+The model learns only from labels on extended rows and reproduces them,
+mistakes included: check what it flags on the next page's Screened tab before
+using `--class-model-action remove`.
+→ [program-tools.md](docs/reference/program-tools.md#roman-zoo-label-mark-galaxies-in-the-zoo-and-feed-it-back)
+
 ---
 
 ## `roman-metadata` — Export ASDF Metadata to CSV
@@ -2011,6 +2031,8 @@ roman-ext-vet /data/phot/01062                                      # verdicts f
 roman-zoo-force /data/phot/01062 --n-objects 20 --workers 4         # same positions in every exposure (49 s)
 roman-zoo-force /data/phot/01062 --verdicts transient --n-objects 6 # look at what was flagged
 roman-zoo-align --program 1062 --nexus-dir /data/phot --n-objects 60   # aligned + difference zoos
+roman-zoo-label serve /data/phot                                    # click stamps: galaxy / star / artifact
+roman-phot ... --zoo-labels /data/phot/01062                        # use those labels in later runs
 ```
 
 On 1062 F158, 80 % of the extended detections were seen again on other

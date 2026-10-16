@@ -14,7 +14,7 @@ tool on master.
 | [look-at-an-exposure.md](workflows/look-at-an-exposure.md) | find what was observed, get FITS, see it in DS9 or as a PNG, read the headers |
 | [photometry.md](workflows/photometry.md) | run `roman-phot` on an exposure and judge the result |
 | [program-catalog.md](workflows/program-catalog.md) | merge many exposures into one source catalog with Gaia names |
-| [zoo-artifacts.md](workflows/zoo-artifacts.md) | decide which extended sources are real (ext-vet → zoo-force → zoo-align) |
+| [zoo-artifacts.md](workflows/zoo-artifacts.md) | decide which extended sources are real (ext-vet → zoo-force → zoo-align), and label them for roman-phot (zoo-label) |
 | [trending.md](workflows/trending.md) | measure repeatability and throughput trends in a revisited field (1043) |
 | [mosaics.md](workflows/mosaics.md) | put dithered exposures on one sky grid and pan around it in a browser (1084) |
 | [ramps-to-l2.md](workflows/ramps-to-l2.md) | make L2 from L1 ramps on SLURM, use local L2, fit non-linearity (1024) |
@@ -29,7 +29,7 @@ tool on master.
 | [roman-color.md](reference/roman-color.md) | `roman-color` (RGB and grayscale; single SCA, focal plane, stacks, mosaic folders) |
 | [roman-phot.md](reference/roman-phot.md) | `roman-phot`, `roman-zodi`, `roman-rbt`, grism/prism sky |
 | [epsf-library.md](reference/epsf-library.md) | `roman-epsf-lib`, `roman-epsf-lib-batch`, `roman-phot --epsf-lib` |
-| [program-tools.md](reference/program-tools.md) | `roman-catalog`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-phot-batch` |
+| [program-tools.md](reference/program-tools.md) | `roman-catalog`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-phot-batch` |
 | [calibration-and-ops.md](reference/calibration-and-ops.md) | `roman-l1-batch`, `roman-lolo`, `roman-flat`, `roman-cmdlog`, `roman-s3-check` |
 | [telemetry.md](reference/telemetry.md) | `roman-telem`, `roman_telem_plot`, CAR bands, `--ice-monitor` |
 | [internals.md](reference/internals.md) | modules, streaming, settings and environment variables, dependencies, other scripts, notebooks, tips, FAQ |

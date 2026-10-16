@@ -470,7 +470,7 @@ def _apply_pointext_params(phot_kwargs, point_kernel=None):
 
 
 def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
-                              pixel_area, phot_kwargs, timer=None):
+                              pixel_area, phot_kwargs, timer=None, wcs_hdr=None):
     """Run the two-pass point+extended photometry pipeline on one SCA.
 
     Returns (point_table, ext_table, diag_dict) where tables are astropy Tables
@@ -591,6 +591,20 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
             diag[k] = res[k]
         for k, v in res['ext_screen'].items():
             diag[f'n_ext_screen_{k}'] = int(v)
+        # Feedback from the zoo pages (roman_zoo_label): labelled objects and
+        # the trained model re-class rows before the tables are split, so a
+        # row moved to 'extended' gets Kron photometry and one moved to
+        # 'point' the aperture/ePSF fluxes.
+        if phot_kwargs.get('zoo_labels') or phot_kwargs.get('class_model'):
+            import roman_zoo_label
+            with _stage(timer, 'zoo_feedback'):
+                fb = roman_zoo_label.apply_feedback(
+                    merged, wcs_hdr, label_paths=tuple(phot_kwargs.get('zoo_labels') or ()),
+                    model_path=phot_kwargs.get('class_model'),
+                    model_action=phot_kwargs.get('class_model_action', 'flag'),
+                    filter_name=filter_name)
+            for k, v in fb.items():
+                diag[f'n_feedback_{k}'] = int(v)
         # Notebooks (notebooks/nb_common.run_sca) look at the classified table
         # and the maps behind it. Large: _phot_sca_core drops it.
         if phot_kwargs.get('keep_intermediates'):
@@ -871,7 +885,10 @@ def _add_mosaic_logo(fig, ax):
 _ARTIFACT_COLS = ('label', 'x_centroid', 'y_centroid', 'detected_in', 'class',
                   'bs_flag', 'bright_star_id', 'psf_flag', 'fwhm_fit', 'fwhm_fit_err',
                   'fwhm_win_pix', 'flux', 'snr_est', 'ellipticity', 'compactness',
-                  'concentration', 'ext_score', 'win_big', 'win_big_excess')
+                  'concentration', 'ext_score', 'win_big', 'win_big_excess',
+                  # zoo labelling (roman_zoo_label): the rest of the classifier's
+                  # numbers, and what --zoo-labels / --class-model did
+                  'ext_sig_size', 'ext_sig_conc', 'top2_frac', 'class_source', 'p_galaxy')
 
 
 def _maybe_crowdphot(data_dn, err_dn, dq, detector, sca_num, filter_name, start_time,
@@ -1014,7 +1031,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
             else:
                 pts_phot, ext_phot, diag = _run_pointext_photometry(
                     data, err, dq, detector, filter_name, start_time, pixel_area,
-                    phot_kwargs, timer=timer,
+                    phot_kwargs, timer=timer, wcs_hdr=wcs_hdr,
                 )
                 bkg_model = diag.pop('bkg_model', None)
                 diag.pop('intermediates', None)
@@ -2173,6 +2190,39 @@ def _draw_extended_ellipses(ax, tbl, color, label, *, decimation, ny_full,
 _ZOO_TILE = 64      # px per zoo tile after resampling
 
 
+def zoo_cut(img, x, y, a_pix, *, tile=_ZOO_TILE):
+    """One zoo stamp: half-size 3 x the 1-sigma semimajor axis `a_pix` (8-48
+    px; 3 px when unknown), resampled to `tile` px. Returns (tile image,
+    scale tile/native, stretch peak measured on the native stamp), or None
+    when the stamp misses the image."""
+    from scipy.ndimage import zoom
+    from roman_zoo_stamps import stretch_peak
+    ny, nx = img.shape
+    half = int(np.clip(np.ceil(3 * (a_pix if np.isfinite(a_pix) else 3)), 8, 48))
+    xi, yi = int(round(x)), int(round(y))
+    st = np.full((2 * half + 1, 2 * half + 1), np.nan, np.float32)
+    y0, y1, x0, x1 = max(yi - half, 0), min(yi + half + 1, ny), max(xi - half, 0), min(xi + half + 1, nx)
+    if y1 <= y0 or x1 <= x0:
+        return None
+    st[y0 - (yi - half):y1 - (yi - half), x0 - (xi - half):x1 - (xi - half)] = img[y0:y1, x0:x1]
+    s = tile / st.shape[0]
+    return (zoom(np.nan_to_num(st, nan=np.nanmedian(st)), s, order=1)[:tile, :tile],
+            s, stretch_peak(st))
+
+
+def zoo_stretch(im, peak=np.nan):
+    """A zoo tile's display values in 0-1: asinh, sky and noise from the
+    3-px border, top at the native stamp's `peak` (else the 99.7th
+    percentile)."""
+    im = im.astype(np.float32)
+    border = np.concatenate([im[:3].ravel(), im[-3:].ravel(), im[:, :3].ravel(), im[:, -3:].ravel()])
+    sky = np.nanmedian(border)
+    noise = 1.4826 * np.nanmedian(np.abs(border - sky)) or 1e-6
+    hi = peak - sky if np.isfinite(peak) else np.nanpercentile(im - sky, 99.7)
+    v = (im - sky) / max(hi, 5 * noise)
+    return np.arcsinh(10 * np.clip(v, -0.05, 1.0)) / np.arcsinh(10)
+
+
 def extended_zoo_stamps(results, *, max_objects=None, tile=_ZOO_TILE, include_flagged=False):
     """Cut one stamp per extended source from each SCA's full-res image.
 
@@ -2183,15 +2233,12 @@ def extended_zoo_stamps(results, *, max_objects=None, tile=_ZOO_TILE, include_fl
     px/deg (for the ellipse), ext_score, peak (top of the tile's stretch,
     measured on the native stamp: roman_zoo_stamps.stretch_peak).
     """
-    from scipy.ndimage import zoom
-    from roman_zoo_stamps import stretch_peak
     rows = []
     for r in results:
         img = r.get('full_image')
         ext = r.get('ext_table')
         if img is None or ext is None or len(ext) == 0:
             continue
-        ny, nx = img.shape
         morph = _extract_morph(ext)
         a, b, th = morph if morph is not None else (np.full(len(ext), 2.0),) * 2 + (np.zeros(len(ext)),)
         mag = (np.asarray(ext['mag_ab'], float) if 'mag_ab' in ext.colnames
@@ -2211,18 +2258,13 @@ def extended_zoo_stamps(results, *, max_objects=None, tile=_ZOO_TILE, include_fl
                                        np.asarray(ext['y_centroid'], float))):
             if not (np.isfinite(x) and np.isfinite(y)) or flagged[i]:
                 continue
-            half = int(np.clip(np.ceil(3 * (a[i] if np.isfinite(a[i]) else 3)), 8, 48))
-            xi, yi = int(round(x)), int(round(y))
-            st = np.full((2 * half + 1, 2 * half + 1), np.nan, np.float32)
-            y0, y1, x0, x1 = max(yi - half, 0), min(yi + half + 1, ny), max(xi - half, 0), min(xi + half + 1, nx)
-            if y1 <= y0 or x1 <= x0:
+            cut = zoo_cut(img, x, y, a[i], tile=tile)
+            if cut is None:
                 continue
-            st[y0 - (yi - half):y1 - (yi - half), x0 - (xi - half):x1 - (xi - half)] = img[y0:y1, x0:x1]
-            s = tile / st.shape[0]
-            rows.append(dict(img=zoom(np.nan_to_num(st, nan=np.nanmedian(st)), s, order=1)[:tile, :tile],
-                             sca=r['sca'], x=x, y=y, mag=mag[i], flux=flux[i],
+            im, s, peak = cut
+            rows.append(dict(img=im, sca=r['sca'], x=x, y=y, mag=mag[i], flux=flux[i],
                              a=a[i] * s, b=b[i] * s, theta=th[i], score=score[i],
-                             peak=stretch_peak(st)))
+                             peak=peak))
     key = lambda d: (d['mag'] if np.isfinite(d['mag']) else np.inf,
                      -d['flux'] if np.isfinite(d['flux']) else np.inf)
     rows.sort(key=key)
@@ -2245,13 +2287,7 @@ def make_extended_zoo_png(stamps, out_path, *, title=None, ncols=20, page=None,
     t = stamps[0]['img'].shape[0]
     canvas = np.full((nrows * t, ncols * t), np.nan, np.float32)
     for k, s in enumerate(stamps):
-        im = s['img'].astype(np.float32)
-        border = np.concatenate([im[:3].ravel(), im[-3:].ravel(), im[:, :3].ravel(), im[:, -3:].ravel()])
-        sky = np.nanmedian(border)
-        noise = 1.4826 * np.nanmedian(np.abs(border - sky)) or 1e-6
-        hi = s['peak'] - sky if np.isfinite(s.get('peak', np.nan)) else np.nanpercentile(im - sky, 99.7)
-        v = (im - sky) / max(hi, 5 * noise)
-        v = np.arcsinh(10 * np.clip(v, -0.05, 1.0)) / np.arcsinh(10)
+        v = zoo_stretch(s['img'], s.get('peak', np.nan))
         r, c = divmod(k, ncols)
         canvas[(nrows - 1 - r) * t:(nrows - r) * t, c * t:(c + 1) * t] = v
     fig_w = ncols * 0.8
@@ -3579,6 +3615,7 @@ def build_summary(results, sca_maps_full_fit=None):
 
     rows = []
     with_crowd = any('phot_method' in (r.get('diag') or {}) for r in results)
+    with_feedback = any('n_feedback_model' in (r.get('diag') or {}) for r in results)
     for r in results:
         sca = r['sca']
         det = r['detector']
@@ -3672,6 +3709,10 @@ def build_summary(results, sca_maps_full_fit=None):
                 'n_psf_trend_bins': int(diag.get('n_psf_trend_bins', 0)),
                 **{f'n_ext_screen_{k}': int(diag.get(f'n_ext_screen_{k}', 0))
                    for k in _EXT_SCREEN_REASONS},
+                # --zoo-labels / --class-model: rows each changed.
+                **({f'n_feedback_{k}': int(diag.get(f'n_feedback_{k}', 0))
+                    for k in ('galaxy', 'star', 'artifact', 'model')}
+                   if with_feedback else {}),
                 # --crowdphot: which photometry ran and the crowding check
                 # behind it (stars/arcmin^2 per 256 px box, |b|).
                 **({'phot_method': str(diag.get('phot_method', '')),
@@ -4230,6 +4271,20 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                                   _p_sub('zoo', f'{exp_label}_extended_zoo_p{k + 1:02d}.png')),
                                  dict(title=exp_title, page=k + 1, n_pages=n_pages,
                                       n_total=len(zoo), quiet=args.quiet)))
+        # The same zoo as one clickable page, plus what the screens took out
+        # and the borderline points, for labelling (roman_zoo_label).
+        if not getattr(args, 'no_zoo_html', False):
+            try:
+                import roman_zoo_label
+                with _stage(timer, 'zoo_html'):
+                    roman_zoo_label.write_zoo_html(
+                        roman_zoo_label.zoo_tiles(
+                            results, max_extended=getattr(args, 'zoo_max', None) or 0),
+                        _p_sub('zoo', f'{exp_label}_zoo.html'), exp_label=exp_label,
+                        title=exp_title, version=_PHOT_VERSION, quiet=args.quiet)
+            except Exception as exc:
+                print(f'[roman_phot] WARNING: zoo page not written: '
+                      f'{type(exc).__name__}: {exc}', file=sys.stderr)
         # Persist per-source stamps + a DS9-ready GRID image. Reused later by
         # roman-zoo-align to build aligned zoos across exposures without
         # re-streaming from MAST. Off by default (~300 MB/exposure);
@@ -4687,6 +4742,24 @@ def build_parser():
                     help='Zoo PNG pages for the N brightest extended sources (default: 1000; '
                          '0 = all). Does not affect the catalog — every extended source is '
                          'still in {exp}_extended_sources.csv.')
+    ap.add_argument('--no-zoo-html', action='store_true',
+                    help='Skip zoo/{exp}_zoo.html, the page where extended sources, screened '
+                         'rows and borderline points can be clicked as galaxy / star / artifact '
+                         '(roman-zoo-label). Written whenever the zoo PNGs are.')
+    ap.add_argument('--zoo-labels', action='append', default=None, metavar='PATH',
+                    help='Labels saved from zoo pages (a *_zoo_labels.csv, a merged '
+                         'roman-zoo-label collect file, or a folder searched for them; '
+                         'repeatable). Every detection within 0.3" of a labelled object '
+                         'takes its class: galaxy -> extended, star -> point, artifact -> '
+                         "artifact (psf_flag 'user_label'). Column class_source = 'label'.")
+    ap.add_argument('--class-model', default=None, metavar='JSON',
+                    help='Model from roman-zoo-label train: extended rows it scores below its '
+                         "threshold get ext_flag 'model_doubt' (see --class-model-action); "
+                         'every row gets p_galaxy. Labels (--zoo-labels) win over the model.')
+    ap.add_argument('--class-model-action', choices=('flag', 'remove'), default='flag',
+                    help="flag: doubted rows stay in the extended catalog with ext_flag "
+                         "'model_doubt' (shown on the zoo page's Screened tab); remove: they go "
+                         "to the artifact table (psf_flag 'class_model'). (default: %(default)s)")
     ap.add_argument('--zoo-stamps-fits', action='store_true',
                     help='Also write {exp}_zoo_stamps.fits (per-source stamps, ~300 MB per '
                          'exposure). Off by default; needed only to re-run roman-zoo-align '
@@ -4912,6 +4985,10 @@ def phot_kwargs_from_args(args):
         epsf_lib=args.epsf_lib,
         epsf_lib_detect=not args.no_epsf_lib_detect,
         epsf_lib_add=bool(args.epsf_lib_add),
+        zoo_labels=tuple(os.path.abspath(x) for x in (getattr(args, 'zoo_labels', None) or ())),
+        class_model=(os.path.abspath(args.class_model)
+                     if getattr(args, 'class_model', None) else None),
+        class_model_action=getattr(args, 'class_model_action', 'flag'),
         conc_ext_nsigma=args.conc_ext_nsigma,
         psf_ext_nsigma=args.psf_ext_nsigma,
         crowded=not (args.no_crowded or args.legacy_classify),

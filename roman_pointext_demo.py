@@ -2674,7 +2674,10 @@ def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
 _CARRY_COLS = ('ellipticity', 'compactness', 'concentration', 'class', 'detected_in',
                'bs_flag', 'bright_star_id', 'psf_flag', 'fwhm_fit', 'fwhm_fit_err',
                'fwhm_win_pix', 'concentration_err', 'ext_sig_size', 'ext_sig_conc',
-               'ext_score', 'top2_frac', 'win_big', 'win_big_excess', 'ext_flag')
+               'ext_score', 'top2_frac', 'win_big', 'win_big_excess', 'ext_flag',
+               # roman_zoo_label: the classifier's SNR (its log_snr feature) and,
+               # with --zoo-labels / --class-model, what re-classed the row
+               'snr_est', 'class_source', 'p_galaxy')
 
 
 # %% [markdown]
