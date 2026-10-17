@@ -118,6 +118,7 @@ Every file in the folder starts with `{exp_label}_`:
 | `sca{NN}_epsf.fits`, `epsf_mosaic.png` | unless `--no-epsf` | Effective PSF per SCA |
 | `overlays/…_sca{NN}_overlay.png` | image mosaic on | Each SCA at full resolution with its sources drawn |
 | `zoo/…_extended_zoo_pNN.png` | image mosaic on, unless `--no-zoo` | A stamp of every extended source, brightest first, 400 per page |
+| `zoo/…_zoo.html` | with the zoo PNGs, unless `--no-zoo-html` | The same zoo as one web page where each stamp can be marked galaxy / star / artifact, plus what the screens took out and the borderline point sources ([labelling](#telling-roman-phot-what-is-a-galaxy-zoo-labels)) |
 | `zoo_stamps.fits` | `--zoo-stamps-fits` | The zoo stamps as FITS (~300 MB per exposure), for `roman-zoo-align` without re-streaming |
 | `mosaic_data.npz` | background mosaic on | The arrays behind the mosaics: `bkg_fit_NN`, `bkg_res_NN`, `bkg_full_fit_NN`, `bkg_full_res_NN`, `zodi_NN`, `rbt_NN` |
 | `sca{NN}_gaia_dr3.ecsv` | `--gaia` | Gaia stars drawn on the overlays (in `--gaia-cache-dir` if given) |
@@ -402,13 +403,20 @@ Things to know:
   | `masked` | Much of it under masked pixels |
   | `on_spike` | A galaxy (or knot) that a bright star's diffraction spike crosses |
   | `fragment` | A piece of a galaxy that also has its own whole-segment row |
+  | `model_doubt` | `--class-model` scored it below its threshold (kept; see [zoo labels](#telling-roman-phot-what-is-a-galaxy-zoo-labels)) |
 
   The zoo hides `edge`, `multi`, `fragment` and `on_spike` unless
   `--zoo-all` is given.
+- **Every row.** `snr_est` is the SNR the classifier works with (segment
+  flux over its error). With `--zoo-labels` or `--class-model`:
+  `class_source` (`label`, `model` or empty) and `p_galaxy` (the model's
+  probability).
 - **Artifacts.** `psf_flag` gives the reason: `too_sharp` (narrower than
   the PSF: hot pixel or cosmic ray), `star_fan`, `streak`,
-  `masked_border`, `no_core`, `spike_ray` (on a diffraction spike); or
-  `bs_flag` for bright-star fragments (`bs_halo`, `bs_spike`).
+  `masked_border`, `no_core`, `spike_ray` (on a diffraction spike),
+  `user_label` (labelled artifact, `--zoo-labels`), `class_model`
+  (`--class-model-action remove`); or `bs_flag` for bright-star fragments
+  (`bs_halo`, `bs_spike`).
 - **Summary.** Background and sky models:
   - `bkg_level_mjysr`, `bkg_rms`: initial sky level and rms (MJy/sr).
   - `bkg_fit_median`, `bkg_fit_mean`: the fine background map (DN/s).
@@ -435,6 +443,40 @@ Things to know:
     `data` flux of the SNR ≥ 50 point sources (`n_dumo_*_ratio` stars).
     Only in runs that used `dumo`.
   - `n_ext_screen_*`: how many rows each Fix F/G screen changed.
+  - `n_feedback_galaxy`, `_star`, `_artifact`, `_model` (only with
+    `--zoo-labels` / `--class-model`): rows the labels moved to each class,
+    and rows the model flagged or removed.
+
+## Telling roman-phot what is a galaxy (zoo labels)
+
+The zoo page `zoo/{exp_label}_zoo.html` (one file, stamps inside, opens in
+any browser) has three tabs:
+
+| Tab | What it shows | Clicking marks |
+| --- | --- | --- |
+| Extended | The extended sources, brightest first (`--zoo-max`), as in the zoo PNGs | not galaxies (artifact) |
+| Screened out | Extended detections the screens moved to the artifact table or hid from the zoo (`psf_flag` / `ext_flag` in the corner), and what `--class-model` or `--zoo-labels` took out | real galaxies |
+| Borderline points | Point sources that Fix F turned back into points (`size_locus`, `pair`), then the ones closest to the extended cut | galaxies |
+
+Keys 1–4 switch what a click marks (artifact, star, galaxy, unsure; 0
+erases). Hover a stamp for its position and the classifier's numbers.
+Labels are kept in the browser and saved with **Download labels** as
+`{exp_label}_zoo_labels.csv`; with `roman-zoo-label serve` they are written
+next to the page as you click.
+
+The labels go back into `roman-phot` two ways:
+
+```bash
+# 1. The labelled objects themselves, in this and every later exposure of the field
+roman-phot ... --zoo-labels /data/phot/01062        # finds every *_zoo_labels.csv below
+# 2. A model learned from them (needs >= 10 galaxies and 10 non-galaxies on the Extended tab)
+roman-zoo-label train /data/phot/01062 -o f158_model.json --threshold 0.3
+roman-phot ... --class-model f158_model.json        # doubted rows: ext_flag model_doubt
+```
+
+Labels are matched on the sky, so they need a WCS good to ~0.3" between
+exposures. A label wins over the model. Details, the model report and the
+1062 test: [`roman-zoo-label`](program-tools.md#roman-zoo-label-mark-galaxies-in-the-zoo-and-feed-it-back).
 
 ## ePSF library
 
@@ -517,6 +559,10 @@ Details: [epsf-library.md](epsf-library.md).
 | `--zoo-max N` | 1000 | Zoo pages show the N brightest extended sources (0 = all). The catalog keeps every one |
 | `--zoo-all` | | Also show `edge`, `multi`, `fragment` and `on_spike` rows in the zoo |
 | `--zoo-stamps-fits` | off | Also write `zoo_stamps.fits` (~300 MB) for `roman-zoo-align` without re-streaming |
+| `--no-zoo-html` | on | The labelling page `zoo/…_zoo.html` |
+| `--zoo-labels PATH` | | Labels from zoo pages (a `*_zoo_labels.csv`, a `roman-zoo-label collect` file or a folder; repeatable): each detection within 0.3" of a labelled object takes its class |
+| `--class-model JSON` | | Model from `roman-zoo-label train`: extended rows it doubts get `ext_flag` `model_doubt` |
+| `--class-model-action flag\|remove` | flag | `remove` moves the doubted rows to the artifact table instead (`psf_flag` `class_model`) |
 | `--no-bkg-mosaic` | on | Background and source-density mosaics, sky-model maps and `mosaic_data.npz` |
 | `--bkg-only` | | Background maps only, no photometry |
 | `--bkg-method mesh\|poly`, `--bkg-poly N` | mesh, 3 | Background model for the maps (`poly` = one 2D polynomial per SCA) |

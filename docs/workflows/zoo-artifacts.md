@@ -169,6 +169,37 @@ doesn't cover 4 of the targets) and wrote to
 own difference zoos in `analysis/forced/fieldNN/diff/`, so for a quick
 look you may not need this step.
 
+## 4. `roman-zoo-label`: say which are galaxies, and make roman-phot use it
+
+Every `roman-phot` run with the zoo on also writes
+`zoo/{exp_label}_zoo.html`. Open it (straight from disk, or under the
+server below so clicks are saved as you go), and mark stamps:
+
+```bash
+roman-zoo-label serve /data/phot          # prints http://127.0.0.1:8144/01062/exposures/.../zoo/..._zoo.html
+```
+
+- **Extended** tab: click what is not a galaxy (key 2 for a star).
+- **Screened out** tab: what the screens removed or hid; click real galaxies.
+- **Borderline points** tab: point sources near the extended cut; click
+  galaxies. On 1062 WFI01/WFI10 this tab showed many elongated galaxies at
+  mag 24–26 catalogued as points with `psf_flag` `unmeasured`.
+
+Then:
+
+```bash
+roman-phot --visit-id 0106201001001005001 --zoo-labels /data/phot/01062   # the labelled objects, any exposure
+roman-zoo-label train /data/phot/01062 -o 01062_f158.json --threshold 0.3 # learn from them
+roman-phot --visit-id 0106201002001005001 --class-model 01062_f158.json   # flag what the model doubts
+```
+
+On 1062 (2026-10-16, 145 test labels on WFI01 + WFI10) every labelled
+object came out in its labelled class. The model is only as good as the
+labels: with doubtful "artifact" labels on diffuse patches it flagged 605
+faint extended rows, most of them diffuse galaxies by eye. Look at the
+flagged rows (Screened tab of the next page) before removing anything.
+Reference: [program-tools.md](../reference/program-tools.md#roman-zoo-label-mark-galaxies-in-the-zoo-and-feed-it-back).
+
 ## Things to know
 
 - **Only a dither separates sky from detector.** For 1062 the two passes
