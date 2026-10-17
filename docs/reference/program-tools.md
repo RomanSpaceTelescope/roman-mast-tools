@@ -855,8 +855,9 @@ roman-phot --visit-id ... --zoo-labels 01062_labels.csv --class-model 01062_f158
 
 ### The page
 
-One HTML file per exposure, with the stamps inside (8–10 MB for ~1550
-stamps), so it can be copied anywhere and opened without a server.
+One HTML file per exposure, with the stamps inside (about 3.4 kB per
+stamp: 17 MB for the 5100 stamps of two 1062 SCAs), so it can be copied
+anywhere and opened without a server.
 Three tabs: **Extended** (the zoo: what to clean up), **Screened out**
 (what the screens removed or hid, and what `--class-model` / `--zoo-labels`
 removed: what to rescue) and **Borderline points** (Fix F's `size_locus` /
@@ -865,6 +866,24 @@ galaxies). Each tab starts in the sensible click mode (artifact on
 Extended, galaxy on the other two); keys 1–4 switch to artifact, star,
 galaxy or unsure, 0 erases. Hover a stamp for its position, flags and
 the classifier's numbers.
+
+| Tab | How many |
+| --- | --- |
+| Extended | Every extended source of the exposure (not limited by `--zoo-max`, which is for the PNGs) |
+| Screened out | Every extended row hidden by an `ext_flag`, plus the 400 highest-SNR rows the screens moved to the artifact table |
+| Borderline points | 400 |
+
+Tiles are added 500 at a time as you scroll, so a page with tens of
+thousands of stamps still opens quickly; the line under the grid says how
+many are shown.
+
+**Right-click a stamp** for "what is this?": the SIMBAD objects at its
+position (nearest first, with type, separation and G/J/H magnitudes, each
+linked to its SIMBAD page), searched within a quarter of the stamp width
+(at least 2″), then once 5× wider (up to 1′) if nothing is there; plus
+links that open SIMBAD, NED and Aladin Lite at that position in a new
+tab. Esc or a click elsewhere closes it. It needs internet access
+(SIMBAD's TAP service answers pages opened from disk too).
 
 Labels live in the browser (localStorage, per exposure) until saved.
 **Download labels** writes `{exp_label}_zoo_labels.csv`; **Load labels…**
@@ -938,8 +957,8 @@ the best pair next to the current 2 and 3.
 
 ### Real example (1062 F158, exposure 1 of visit 0106201001001005001, WFI01 + WFI10, 2026-10-16)
 
-The page held 1000 extended stamps, 148 screened and 400 borderline
-points. 145 stamps were labelled by eye (by Claude, to test the code; not
+The page held 1000 extended stamps (the cap at the time; now every
+extended source, 4555 here), 148 screened and 400 borderline points. 145 stamps were labelled by eye (by Claude, to test the code; not
 science labels): 95 galaxy, 16 star, 34 artifact.
 
 - `--zoo-labels`: all 145 labelled objects came out in the labelled class
@@ -968,10 +987,12 @@ science labels): 95 galaxy, 16 star, 34 artifact.
   the Screened tab of the next page before `--class-model-action remove`.
 - **One model per filter** (and probably per program type): concentration
   and the PSF-relative numbers shift with the PSF.
-- The labelling page costs ~2.4 s and ~40 MB in the main process and 8–10
-  MB on disk per exposure (at most 1000 + 400 + 400 stamps, so about the
-  same for 18 SCAs); `--no-zoo-html` turns it off. It follows the zoo: no
-  page with `--no-zoo` or `--no-image-mosaic`.
+- The labelling page holds every extended source, so it grows with the
+  field: 2.4 s and 17 MB on disk for two 1062 SCAs (5100 stamps); a whole
+  1062 exposure (~43,000 stamps) would be ~145 MB, which Chromium opens in
+  under a second (~200 MB of browser memory, tiles added as you scroll).
+  `--no-zoo-html` turns it off. It follows the zoo: no page with
+  `--no-zoo` or `--no-image-mosaic`.
 - A label is tied to a sky position: if a source moves into another class
   for a good reason later (deeper data), the label still wins. Erase it
   on the page and save again.

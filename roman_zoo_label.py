@@ -63,6 +63,9 @@ LABELS = ('galaxy', 'star', 'artifact', 'unsure')
 FEATURES = ('ext_score', 'ext_sig_size', 'ext_sig_conc', 'concentration', 'ellipticity',
             'compactness', 'top2_frac', 'win_big_excess')
 LABEL_MATCH_ARCSEC = 0.3
+PIX_ARCSEC = 0.11           # WFI plate scale, for the SIMBAD search radius
+# Right-click on a stamp asks SIMBAD's TAP service (answers file:// pages too).
+SIMBAD_TAP = 'https://simbad.cds.unistra.fr/simbad/sim-tap/sync'
 # Rows the screens moved out of the extended class, or kept but hid from the
 # zoo; and the ones --class-model / --zoo-labels moved, so they can be checked.
 SCREEN_PSF_FLAGS = ('star_fan', 'streak', 'masked_border', 'no_core', 'spike_ray',
@@ -107,24 +110,27 @@ def feature_matrix(tbl):
 # The page (written by roman-phot)
 # ---------------------------------------------------------------------------
 
-def _magma_palette():
+def _magma_table():
+    """matplotlib magma for the page's SVG colour filter: three strings (R,
+    G, B) of 256 values in 0-1 (feComponentTransfer tableValues)."""
     import matplotlib
-    lut = (matplotlib.colormaps['magma'](np.linspace(0, 1, 256))[:, :3] * 255).astype(np.uint8)
-    return lut.ravel().tolist()
+    lut = matplotlib.colormaps['magma'](np.linspace(0, 1, 256))[:, :3]
+    return [' '.join(f'{v:.4f}' for v in lut[:, c]) for c in range(3)]
 
 
-def _png_b64(v, palette):
-    """0-1 tile (origin lower) -> base64 8-bit palette PNG (origin upper)."""
+def _png_b64(v):
+    """0-1 tile (origin lower) -> base64 8-bit grayscale PNG (origin upper).
+    The page colours it with magma (an SVG filter): a palette in every
+    stamp would make the PNG ~1.8x bigger."""
     from PIL import Image
     im = Image.fromarray(np.ascontiguousarray((np.nan_to_num(v[::-1], nan=0) * 255)
-                                              .clip(0, 255).astype(np.uint8)), mode='P')
-    im.putpalette(palette)
+                                              .clip(0, 255).astype(np.uint8)), mode='L')
     buf = io.BytesIO()
     im.save(buf, format='PNG', optimize=True)
     return base64.b64encode(buf.getvalue()).decode('ascii')
 
 
-def _rows(tbl, table, sca, img, sel, order, limit, palette, tile, a_pix=None):
+def _rows(tbl, table, sca, img, sel, order, limit, tile, a_pix=None):
     from roman_phot import zoo_cut, zoo_stretch
     if tbl is None or len(tbl) == 0:
         return []
@@ -143,13 +149,14 @@ def _rows(tbl, table, sca, img, sel, order, limit, palette, tile, a_pix=None):
         cut = zoo_cut(img, x[i], y[i], a_pix[i] if a_pix is not None else np.nan, tile=tile)
         if cut is None:
             continue
-        im, _, peak = cut
+        im, scale, peak = cut
         out.append(dict(t=table, sca=int(sca), x=round(float(x[i]), 2), y=round(float(y[i]), 2),
+                        w=int(round(tile / scale)),
                         ra=_num(ra[i], 7), dec=_num(dec[i], 7), mag=_num(mag[i], 3),
                         snr=_num(snr[i], 1),
                         cls=str(cls[i]), ef=str(ef[i]), pf=str(pf[i]),
                         f=[_num(v, 4) for v in feats[i]],
-                        png=_png_b64(zoo_stretch(im, peak), palette)))
+                        png=_png_b64(zoo_stretch(im, peak))))
     return out
 
 
@@ -158,15 +165,17 @@ def _num(v, nd):
     return round(v, nd) if np.isfinite(v) else None
 
 
-def zoo_tiles(results, *, max_extended=1000, max_screened=400, max_points=400, tile=64):
+def zoo_tiles(results, *, max_extended=0, max_screened=400, max_points=400, tile=64):
     """Stamps + catalog numbers for the zoo page, from roman-phot's per-SCA
     results (full_image + the tables). Returns {tab: [row dict, ...]};
     each tab is sorted over the whole exposure (brightest / most
-    galaxy-like first) and capped at its max (0 = all)."""
+    galaxy-like first). Caps (0 = all): `max_extended` on the Extended tab
+    (default all), `max_screened` on the artifact-table rows of the
+    Screened tab (the extended rows hidden by an ext_flag are all shown),
+    `max_points` on the Borderline points tab."""
     from roman_phot import _extract_morph
-    palette = _magma_palette()
     tabs = {'extended': [], 'screened': [], 'points': []}
-    keyed = {k: [] for k in tabs}
+    keyed = {k: [] for k in (*tabs, 'screened_art')}
     for r in results:
         img = r.get('full_image')
         if img is None:
@@ -181,16 +190,16 @@ def zoo_tiles(results, *, max_extended=1000, max_screened=400, max_points=400, t
             mag = _col(ext, 'mag_ab')
             m = np.where(np.isfinite(mag), mag, np.inf)
             for tab, sel in (('extended', ~hidden), ('screened', hidden)):
-                for row in _rows(ext, 'extended', sca, img, sel, m, 0, palette, tile, a):
+                for row in _rows(ext, 'extended', sca, img, sel, m, 0, tile, a):
                     keyed[tab].append((row['mag'] if row['mag'] is not None else np.inf, row))
         if art is not None and len(art):
             pf = _col(art, 'psf_flag', '', str)
             snr = _col(art, 'snr_est')
             for row in _rows(art, 'artifact', sca, img, np.isin(pf, SCREEN_PSF_FLAGS),
-                             -np.nan_to_num(snr, nan=-np.inf), max_screened, palette, tile):
+                             -np.nan_to_num(snr, nan=-np.inf), max_screened, tile):
                 # No Kron mag in the artifact table: sort among the screened
                 # rows by a pseudo-magnitude 30 - 2.5 log10 SNR.
-                keyed['screened'].append((30 - 2.5 * np.log10(max(row['snr'] or 1, 1)), row))
+                keyed['screened_art'].append((30 - 2.5 * np.log10(max(row['snr'] or 1, 1)), row))
         if pts is not None and len(pts):
             pf = _col(pts, 'psf_flag', '', str)
             score = _col(pts, 'ext_score')
@@ -199,20 +208,23 @@ def zoo_tiles(results, *, max_extended=1000, max_screened=400, max_points=400, t
             sel = np.isin(pf, POINT_PSF_FLAGS) | (np.isfinite(score) & (snr >= 10))
             # Fix-F demotions first, then the largest ext_score.
             key = np.where(np.isin(pf, POINT_PSF_FLAGS), -np.inf, -np.nan_to_num(score, nan=-np.inf))
-            for row in _rows(pts, 'point', sca, img, sel, key, max_points, palette, tile):
+            for row in _rows(pts, 'point', sca, img, sel, key, max_points, tile):
                 sc = row['f'][FEATURES.index('ext_score')]
                 k = -np.inf if row['pf'] in POINT_PSF_FLAGS else (-sc if sc is not None else np.inf)
                 keyed['points'].append((k, row))
-    for tab, lim in (('extended', max_extended), ('screened', max_screened), ('points', max_points)):
-        rows = [r for _, r in sorted(keyed[tab], key=lambda kr: kr[0])]
-        tabs[tab] = rows[:lim] if lim else rows
+    def first(kr, lim):
+        kr = sorted(kr, key=lambda k: k[0])
+        return kr[:lim] if lim else kr
+    keyed['screened'] += first(keyed.pop('screened_art'), max_screened)
+    for tab, lim in (('extended', max_extended), ('screened', 0), ('points', max_points)):
+        tabs[tab] = [r for _, r in first(keyed[tab], lim)]
     return tabs
 
 
 _TAB_INFO = {
     'extended': ('Extended', 'artifact',
-                 "roman-phot's extended sources, brightest first (the zoo PNGs, flagged rows "
-                 "excluded). Click the ones that are not galaxies."),
+                 "Every extended source of the exposure, brightest first (rows with an ext_flag "
+                 "the zoo hides are on Screened out). Click the ones that are not galaxies."),
     'screened': ('Screened out', 'galaxy',
                  'Extended detections that the screens moved to the artifact table '
                  '(psf_flag), or hid from the zoo (ext_flag), and the rows --class-model doubted '
@@ -225,18 +237,31 @@ _TAB_INFO = {
 
 
 def write_zoo_html(tabs, out_path, *, exp_label, title=None, version='', quiet=False):
-    """Write the self-contained labelling page. `tabs` from zoo_tiles."""
+    """Write the self-contained labelling page. `tabs` from zoo_tiles.
+    Written row by row: with every extended source a page can hold tens of
+    thousands of stamps (~5 kB each), so the JSON is never built whole."""
+    def dump(o):
+        return json.dumps(o, separators=(',', ':'), allow_nan=False).replace('</', '<\\/')
     data = dict(exp_label=exp_label, title=title or exp_label, version=version,
                 created=datetime.date.today().isoformat(), features=list(FEATURES),
-                csv_cols=list(CSV_COLS), labels=list(LABELS),
-                tabs={k: dict(name=_TAB_INFO[k][0], mode=_TAB_INFO[k][1], hint=_TAB_INFO[k][2],
-                              rows=v) for k, v in tabs.items()})
-    blob = json.dumps(data, separators=(',', ':'), allow_nan=False).replace('</', '<\\/')
-    page = (_HTML.replace('__TITLE__', html.escape(data['title']))
-                 .replace('__DATA__', blob))
+                csv_cols=list(CSV_COLS), labels=list(LABELS), pix_arcsec=PIX_ARCSEC,
+                simbad_tap=SIMBAD_TAP)
+    rgb = _magma_table()
+    head, tail = _HTML.split('__DATA__')
     tmp = out_path + '.tmp'
     with open(tmp, 'w', encoding='utf-8') as fh:
-        fh.write(page)
+        fh.write(head.replace('__TITLE__', html.escape(data['title']))
+                     .replace('__MAGMA_R__', rgb[0]).replace('__MAGMA_G__', rgb[1])
+                     .replace('__MAGMA_B__', rgb[2]))
+        fh.write(dump(data)[:-1] + ',"tabs":{')
+        for j, (k, rows) in enumerate(tabs.items()):
+            info = dict(name=_TAB_INFO[k][0], mode=_TAB_INFO[k][1], hint=_TAB_INFO[k][2])
+            fh.write((',' if j else '') + dump(k) + ':' + dump(info)[:-1] + ',"rows":[')
+            for i, r in enumerate(rows):
+                fh.write((',' if i else '') + dump(r))
+            fh.write(']}')
+        fh.write('}}')
+        fh.write(tail)
     os.replace(tmp, out_path)
     if not quiet:
         n = {k: len(v) for k, v in tabs.items()}
@@ -263,7 +288,7 @@ button.on{background:#ddd;color:#111;border-color:#ddd}
 #status{color:#999;margin-left:8px}
 main{display:flex;flex-wrap:wrap;gap:4px;padding:10px 12px}
 .tile{position:relative;width:96px;cursor:pointer;border:2px solid #222;border-radius:3px;background:#000}
-.tile img{display:block;width:96px;height:96px;image-rendering:pixelated}
+.tile img{display:block;width:96px;height:96px;image-rendering:pixelated;filter:url(#magma)}
 .tile .cap{position:absolute;left:2px;bottom:1px;font:10px monospace;color:#fff;text-shadow:0 0 2px #000}
 .tile .flag{position:absolute;right:2px;top:1px;font:9px monospace;color:#bbb;text-shadow:0 0 2px #000}
 .tile .lab{position:absolute;left:2px;top:1px;font:bold 12px monospace;text-shadow:0 0 2px #000}
@@ -271,8 +296,19 @@ main{display:flex;flex-wrap:wrap;gap:4px;padding:10px 12px}
 .tile.star{border-color:#39c5cf}.tile.star .lab{color:#39c5cf}
 .tile.galaxy{border-color:#57ab5a}.tile.galaxy .lab{color:#57ab5a}
 .tile.unsure{border-color:#d4a72c}.tile.unsure .lab{color:#d4a72c}
+#more{padding:6px 12px 30px;color:#999}
+#what{position:fixed;z-index:4;display:none;background:#1b1b1bf4;border:1px solid #555;border-radius:4px;padding:7px 10px;max-width:560px;box-shadow:0 2px 12px #000}
+#what .pos{font:11px monospace;white-space:pre;color:#bbb;margin-right:18px}
+#what .x{position:absolute;right:6px;top:2px;cursor:pointer;color:#999}
+#what table{border-collapse:collapse;margin-top:4px}
+#what td{padding:1px 8px 1px 0;vertical-align:top}#what td.num{text-align:right;font:11px monospace;white-space:nowrap}
+#what .links{margin-top:6px;display:flex;gap:12px}
+#what a{color:#6cb6ff}
 #info{position:fixed;right:10px;bottom:10px;background:#1b1b1bee;border:1px solid #444;border-radius:4px;padding:6px 9px;font:11px monospace;white-space:pre;display:none;z-index:3}
 </style></head><body>
+<svg width="0" height="0" style="position:absolute"><filter id="magma" color-interpolation-filters="sRGB">
+<feComponentTransfer><feFuncR type="table" tableValues="__MAGMA_R__"/><feFuncG type="table" tableValues="__MAGMA_G__"/>
+<feFuncB type="table" tableValues="__MAGMA_B__"/></feComponentTransfer></filter></svg>
 <header>
 <h1 id="title"></h1>
 <div class="row" id="tabs"></div>
@@ -286,10 +322,13 @@ main{display:flex;flex-wrap:wrap;gap:4px;padding:10px 12px}
  <button id="clear" title="Forget every label on this page">Clear all</button>
  <span id="status"></span></div>
 <div class="row hint">Keys: 1 artifact (not a real sky object) · 2 star · 3 galaxy · 4 unsure · 0 erase.
- Clicking a stamp with the label it already has removes it. Stamps: native detector orientation, asinh stretch, label = SCA and AB mag.</div>
+ Clicking a stamp with the label it already has removes it. Stamps: native detector orientation, asinh stretch, label = SCA and AB mag.
+ Right-click a stamp: what SIMBAD knows there, links to SIMBAD / NED / Aladin Lite.</div>
 </header>
 <main id="grid"></main>
+<div id="more"></div>
 <div id="info"></div>
+<div id="what"></div>
 <script>const ZOO = __DATA__;</script>
 <script>
 (function(){
@@ -357,11 +396,25 @@ function info(r){
   ZOO.features.forEach((f,j)=>lines.push(f.padEnd(15)+(r.f[j]===null?'—':r.f[j])));
   return lines.join('\n');
 }
+// Tiles are added CHUNK at a time as the page scrolls down: a tab can hold
+// every extended source of the exposure (tens of thousands of stamps).
+const CHUNK=500; let pending=[], nshown=0;
 function render(){
-  tabs(); const g=$('grid'); g.innerHTML=''; const show=$('show').value;
-  for(const r of ZOO.tabs[tab].rows){
-    const has=!!(labels[rid(r)]||{}).label;
-    if((show==='unl'&&has)||(show==='lab'&&!has)) continue;
+  tabs(); $('grid').innerHTML=''; const show=$('show').value;
+  pending=ZOO.tabs[tab].rows.filter(r=>{const has=!!(labels[rid(r)]||{}).label;
+    return !((show==='unl'&&has)||(show==='lab'&&!has));});
+  nshown=0; fill();
+}
+function fill(){
+  const g=$('grid'), more=$('more');
+  while(pending.length&&more.getBoundingClientRect().top<innerHeight+2000){
+    for(const r of pending.splice(0,CHUNK)) g.appendChild(tile(r));
+    nshown=g.childElementCount;}
+  more.textContent=pending.length?'Showing '+nshown+' of '+(nshown+pending.length)+' stamps; scroll down for more.':
+    (nshown?nshown+' stamps.':'No stamps.');
+}
+addEventListener('scroll',fill,{passive:true}); addEventListener('resize',fill);
+function tile(r){
     const d=document.createElement('div');
     d.innerHTML='<img alt="" src="data:image/png;base64,'+r.png+'"><span class="lab"></span>'+
       '<span class="cap">'+String(r.sca).padStart(2,'0')+(r.mag!==null?' '+r.mag.toFixed(1):'')+'</span>'+
@@ -372,9 +425,78 @@ function render(){
       labels[id]={label:nxt,at:new Date().toISOString()}; paint(d,r); persist(); tabs();};
     d.onmouseenter=()=>{$('info').textContent=info(r);$('info').style.display='block'};
     d.onmouseleave=()=>{$('info').style.display='none'};
-    g.appendChild(d);}
+    d.oncontextmenu=e=>{e.preventDefault(); what(r,e.clientX,e.clientY);};
+    return d;
 }
+
+// "What is this?" (right-click): SIMBAD objects at the stamp's centre (TAP,
+// nearest first; radius a quarter of the stamp width, at least 2"; if
+// nothing, once more 5x wider up to 1'), links to SIMBAD / NED / Aladin Lite.
+const enc=encodeURIComponent;
+const esc=t=>String(t).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const fmtArcsec=a=>a>=60?(a/60).toPrecision(3)+'′':a.toPrecision(a<10?2:3)+'″';
+const radec=(ra,dec)=>ra.toFixed(6)+' '+(dec>=0?'+':'')+dec.toFixed(6);
+function sexa(v,hours){const s=v<0?'-':(hours?'':'+'); v=Math.abs(hours?v/15:v);
+  const d=Math.floor(v), m=Math.floor((v-d)*60), x=((v-d)*60-m)*60;
+  return s+String(d).padStart(2,'0')+':'+String(m).padStart(2,'0')+':'+x.toFixed(hours?3:2).padStart(hours?6:5,'0');}
+const ext=(url,text)=>'<a target="_blank" rel="noopener" href="'+url+'">'+text+' &#8599;</a>';
+let simbadAbort=null;
+function simbadNear(ra,dec,r){
+  if(simbadAbort) simbadAbort.abort(); simbadAbort=new AbortController();
+  const c=ra.toFixed(7)+', '+dec.toFixed(7), pt="POINT('ICRS', "+c+")";
+  const q='SELECT TOP 10 b.main_id, b.otype, d.description, f.G, f.J, f.H, '+
+    "DISTANCE(POINT('ICRS', b.ra, b.dec), "+pt+') * 3600 AS sep '+
+    'FROM basic AS b LEFT JOIN otypedef AS d ON b.otype = d.otype LEFT JOIN allfluxes AS f ON f.oidref = b.oid '+
+    "WHERE CONTAINS(POINT('ICRS', b.ra, b.dec), CIRCLE('ICRS', "+c+', '+(r/3600).toPrecision(6)+')) = 1 ORDER BY sep';
+  return fetch(ZOO.simbad_tap+'?request=doQuery&lang=adql&format=json&query='+enc(q),{signal:simbadAbort.signal})
+    .then(res=>{if(!res.ok) throw new Error('HTTP '+res.status); return res.json();})
+    .then(j=>{const k=j.metadata.map(m=>m.name); return j.data.map(row=>Object.fromEntries(k.map((n,i)=>[n,row[i]])));});
+}
+function simbadTable(rows){
+  return '<table>'+rows.map(o=>{
+    const mags=['G','J','H'].filter(b=>o[b]!==null).map(b=>b+' '+o[b].toFixed(1)).join(' ');
+    return '<tr><td>'+ext('https://simbad.cds.unistra.fr/simbad/sim-id?Ident='+enc(o.main_id),esc(o.main_id.replace(/\s+/g,' ')))+
+      '</td><td>'+esc(o.description||o.otype||'')+'</td><td class="num">'+fmtArcsec(o.sep)+'</td><td class="num">'+mags+'</td></tr>';
+  }).join('')+'</table>';
+}
+function what(r,cx,cy){
+  const box=$('what');
+  if(r.ra===null||r.dec===null){box.innerHTML='<span class="x">✕</span>No sky position for this object.';}
+  else{
+    const ra=r.ra, dec=r.dec, w=(r.w||32)*ZOO.pix_arcsec;
+    const rad=Math.max(2,w/4), rad2=Math.min(5*rad,60);
+    const simbad=rr=>'https://simbad.cds.unistra.fr/simbad/sim-coo?Coord='+enc(radec(ra,dec))+
+      '&CooFrame=ICRS&CooEpoch=2000&CooEqui=2000&Radius='+rr.toFixed(2)+'&Radius.unit=arcsec&submit=submit+query';
+    const ned='https://ned.ipac.caltech.edu/conesearch?search_type=Near%20Position%20Search&in_csys=Equatorial'+
+      '&in_equinox=J2000&ra='+ra.toFixed(6)+'d&dec='+dec.toFixed(6)+'d&radius='+(Math.max(rad,6)/60).toPrecision(3)+
+      '&Z_CONSTRAINT=Unconstrained';
+    const aladin='https://aladin.cds.unistra.fr/AladinLite/?target='+enc(radec(ra,dec))+
+      '&fov='+Math.max(4*w/3600,1/60).toPrecision(3)+'&survey='+enc('CDS/P/DSS2/color');
+    box.innerHTML='<span class="x" title="Close (Esc)">✕</span><div class="pos">'+
+      esc(r.t+'  SCA '+r.sca+'  x '+r.x+'  y '+r.y+(r.mag!==null?'  mag '+r.mag:''))+'\n'+
+      sexa(ra,true)+'  '+sexa(dec,false)+'\n'+radec(ra,dec)+'</div>'+
+      '<div class="res">SIMBAD within '+fmtArcsec(rad)+': asking…</div>'+
+      '<div class="links">'+ext(simbad(rad2),'SIMBAD')+ext(ned,'NED')+ext(aladin,'Aladin Lite')+'</div>';
+    const res=box.querySelector('.res');
+    const show=(rows,rr,none)=>{res.innerHTML=rows.length?none+'SIMBAD within '+fmtArcsec(rr)+
+      (rows.length===10?', 10 nearest:':':')+simbadTable(rows):'Nothing in SIMBAD within '+fmtArcsec(rr)+'.'; place();};
+    simbadNear(ra,dec,rad).then(rows=>{
+      if(rows.length||rad2===rad) return show(rows,rad,'');
+      res.textContent='Nothing in SIMBAD within '+fmtArcsec(rad)+'; asking within '+fmtArcsec(rad2)+'…';
+      return simbadNear(ra,dec,rad2).then(rows2=>show(rows2,rad2,'Nothing within '+fmtArcsec(rad)+'. '));
+    }).catch(e=>{if(e.name!=='AbortError') res.textContent='SIMBAD did not answer ('+e.message+'); offline?';});
+  }
+  box.querySelector('.x').onclick=()=>{box.style.display='none'};
+  box.style.display='block';
+  function place(){   // next to the cursor, inside the window
+    const b=box.getBoundingClientRect();
+    box.style.left=Math.max(4,Math.min(cx+8,innerWidth-b.width-8))+'px';
+    box.style.top=Math.max(4,Math.min(cy+8,innerHeight-b.height-8))+'px';}
+  place();
+}
+document.addEventListener('mousedown',e=>{if(!$('what').contains(e.target)) $('what').style.display='none';});
 document.addEventListener('keydown',e=>{if(e.target.tagName==='INPUT') return;
+  if(e.key==='Escape'){$('what').style.display='none';return;}
   const k={'1':'artifact','2':'star','3':'galaxy','4':'unsure','0':''}[e.key];
   if(k!==undefined){mode=k;tabs();}});
 $('show').onchange=render;

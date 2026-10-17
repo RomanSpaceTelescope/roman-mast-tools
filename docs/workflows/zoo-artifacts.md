@@ -179,7 +179,9 @@ server below so clicks are saved as you go), and mark stamps:
 roman-zoo-label serve /data/phot          # prints http://127.0.0.1:8144/01062/exposures/.../zoo/..._zoo.html
 ```
 
-- **Extended** tab: click what is not a galaxy (key 2 for a star).
+- **Extended** tab (every extended source, brightest first): click what is
+  not a galaxy (key 2 for a star). Right-click a stamp to ask SIMBAD what
+  is there.
 - **Screened out** tab: what the screens removed or hid; click real galaxies.
 - **Borderline points** tab: point sources near the extended cut; click
   galaxies. On 1062 WFI01/WFI10 this tab showed many elongated galaxies at

@@ -4272,14 +4272,14 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                                  dict(title=exp_title, page=k + 1, n_pages=n_pages,
                                       n_total=len(zoo), quiet=args.quiet)))
         # The same zoo as one clickable page, plus what the screens took out
-        # and the borderline points, for labelling (roman_zoo_label).
+        # and the borderline points, for labelling (roman_zoo_label). The
+        # page has every extended source (--zoo-max only limits the PNGs).
         if not getattr(args, 'no_zoo_html', False):
             try:
                 import roman_zoo_label
                 with _stage(timer, 'zoo_html'):
                     roman_zoo_label.write_zoo_html(
-                        roman_zoo_label.zoo_tiles(
-                            results, max_extended=getattr(args, 'zoo_max', None) or 0),
+                        roman_zoo_label.zoo_tiles(results),
                         _p_sub('zoo', f'{exp_label}_zoo.html'), exp_label=exp_label,
                         title=exp_title, version=_PHOT_VERSION, quiet=args.quiet)
             except Exception as exc:
@@ -4741,11 +4741,13 @@ def build_parser():
     ap.add_argument('--zoo-max', type=int, default=1000, metavar='N',
                     help='Zoo PNG pages for the N brightest extended sources (default: 1000; '
                          '0 = all). Does not affect the catalog — every extended source is '
-                         'still in {exp}_extended_sources.csv.')
+                         'still in {exp}_extended_sources.csv — nor the zoo page '
+                         '({exp}_zoo.html), which shows them all.')
     ap.add_argument('--no-zoo-html', action='store_true',
-                    help='Skip zoo/{exp}_zoo.html, the page where extended sources, screened '
-                         'rows and borderline points can be clicked as galaxy / star / artifact '
-                         '(roman-zoo-label). Written whenever the zoo PNGs are.')
+                    help='Skip zoo/{exp}_zoo.html, the page where every extended source, the '
+                         'screened rows and borderline points can be clicked as galaxy / star / '
+                         'artifact (roman-zoo-label; right-click asks SIMBAD). Written whenever '
+                         'the zoo PNGs are.')
     ap.add_argument('--zoo-labels', action='append', default=None, metavar='PATH',
                     help='Labels saved from zoo pages (a *_zoo_labels.csv, a merged '
                          'roman-zoo-label collect file, or a folder searched for them; '

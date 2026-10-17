@@ -324,12 +324,14 @@ any browser) has three tabs:
 
 | Tab | What it shows | Clicking marks |
 | --- | --- | --- |
-| Extended | The extended sources, brightest first (`--zoo-max`), as in the zoo PNGs | not galaxies (artifact) |
-| Screened out | Extended detections the screens moved to the artifact table or hid from the zoo (`psf_flag` / `ext_flag` in the corner), and what `--class-model` or `--zoo-labels` took out | real galaxies |
+| Extended | Every extended source, brightest first (`--zoo-max` limits only the PNGs) | not galaxies (artifact) |
+| Screened out | Extended detections the screens moved to the artifact table (the 400 highest-SNR) or hid from the zoo (all; `psf_flag` / `ext_flag` in the corner), and what `--class-model` or `--zoo-labels` took out | real galaxies |
 | Borderline points | Point sources that Fix F turned back into points (`size_locus`, `pair`), then the ones closest to the extended cut | galaxies |
 
 Keys 1–4 switch what a click marks (artifact, star, galaxy, unsure; 0
-erases). Hover a stamp for its position and the classifier's numbers.
+erases). Hover a stamp for its position and the classifier's numbers;
+right-click it for the SIMBAD objects there (nearest first) and links to
+SIMBAD, NED and Aladin Lite.
 Labels are kept in the browser and saved with **Download labels** as
 `{exp_label}_zoo_labels.csv`; with `roman-zoo-label serve` they are written
 next to the page as you click.
@@ -420,7 +422,7 @@ Details: [epsf-library.md](epsf-library.md).
 | --- | --- | --- |
 | `--no-image-mosaic` | on | Image mosaic, stamp mosaic, overlays and zoo |
 | `--no-zoo` | on | Extended-source zoo pages |
-| `--zoo-max N` | 1000 | Zoo pages show the N brightest extended sources (0 = all). The catalog keeps every one |
+| `--zoo-max N` | 1000 | Zoo PNG pages show the N brightest extended sources (0 = all). The catalog and the zoo web page keep every one |
 | `--zoo-all` | | Also show `edge`, `multi`, `fragment` and `on_spike` rows in the zoo |
 | `--zoo-stamps-fits` | off | Also write `zoo_stamps.fits` (~300 MB) for `roman-zoo-align` without re-streaming |
 | `--no-zoo-html` | on | The labelling page `zoo/…_zoo.html` |
