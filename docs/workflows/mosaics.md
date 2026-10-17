@@ -11,7 +11,7 @@ export MAST_API_TOKEN=$(cat ~/.mast_token)
 
 ```
 roman-mosaic --list          which exposures form which group (nothing streamed)
-roman-mosaic                 one mosaic per group: tiles, binned FITS, PNG
+roman-mosaic                 one mosaic per group: tiles, binned FITS, PNG, HiPS
 roman-mosaic --from-tiles    a new look at a finished mosaic, no MAST
 roman-zoom                   a tile pyramid you open in the browser
 roman-hips                   HiPS tiles for Aladin / Pixel Clarity, filters on one sky grid
@@ -297,7 +297,10 @@ offset measured against blue (`--no-shift` to skip it).
 
 The three 1043 mosaics (F062, F129, F213, pass 1, 2 exposures each) are on
 different grids. As HiPS they are on the same HEALPix pixels, so one command
-makes the colour version too:
+makes the colour version too. (roman-mosaic now writes each filter's
+`<label>_hips/` itself, unless `--no-hips`; `roman-hips --rgb` then reuses
+them and only makes the colour tiles. The log below is from before that,
+when it made the three first.)
 
 ```bash
 roman-hips --rgb prog01043_filter_F062_dither01_n02 prog01043_filter_F129_dither01_n02 \
