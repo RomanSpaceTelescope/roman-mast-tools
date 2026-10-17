@@ -2323,7 +2323,8 @@ def make_extended_zoo_png(stamps, out_path, *, title=None, ncols=20, page=None,
             ax.add_patch(Ellipse((cx, cy), width=min(6 * s['a'], t), height=min(6 * s['b'], t),
                                  angle=s['theta'], facecolor='none', edgecolor='#33ddff',
                                  lw=0.4, alpha=0.7))
-        lab = f"{s['sca']:02d}" + (f"  {s['mag']:.1f}" if np.isfinite(s['mag']) else '')
+        lab = s.get('label') or (f"{s['sca']:02d}"
+                                 + (f"  {s['mag']:.1f}" if np.isfinite(s['mag']) else ''))
         ax.text(c * t + 2, (nrows - 1 - r) * t + 2, lab, color='white', fontsize=4.5,
                 va='bottom', ha='left', family='monospace')
     for k in range(1, ncols):

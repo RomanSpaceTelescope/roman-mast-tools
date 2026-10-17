@@ -19,6 +19,8 @@ Usage
     roman-zoo-force /data/phot/01062 --plan                 # what would be streamed
     roman-zoo-force /data/phot/01062 --n-objects 100        # -> 01062/analysis/forced/
     roman-zoo-force /data/phot/01062 --verdicts transient   # look at the flagged ones
+    roman-zoo-force /data/phot/01062 --classification pair --execution-plan 1 --n-objects 0
+                                     # every 'pair' of plan 1 -> analysis/forced_pair_plan01/
 
     # Outputs (prefix = 5-digit program; exposures split by pointing cluster
     # as in roman-zoo-align — control with --field-split-deg):
@@ -29,9 +31,13 @@ Usage
     #   fieldNN/{exp_label}_forced_stamps.fits    per exposure, roman-zoo-stamps layout
     #   fieldNN/diff/{filter}_{later}_minus_{earlier}.png
     #                                             same-filter forced diffs (unless --no-diff)
+    #   {prefix}_{classes}_zoo_pNN.png            --classification only: one tile per
+    #                                             target, from the exposure that flagged it
 
 Needs the roman-phot catalogs (sky->pixel maps from the point sources) and,
-for target selection, roman-ext-vet's CSV. MAST access as for roman-phot.
+for target selection, roman-ext-vet's CSV -- or, with --classification,
+roman-phot's own labels (class / psf_flag / ext_flag, e.g. 'pair') read from
+its catalogs. MAST access as for roman-phot.
 """
 
 import argparse
@@ -64,7 +70,7 @@ def _log(msg):
 # ---------------------------------------------------------------------------
 
 def select_targets(vet_csv, *, verdicts, n_objects, merge_arcsec=0.5, filters=None,
-                   exclude_flags=('edge', 'multi', 'fragment', 'on_spike')):
+                   exclude_flags=('edge', 'multi', 'fragment', 'on_spike'), exp_labels=None):
     """Unique sky positions from roman-ext-vet's detections, brightest first.
 
     Each target is the brightest detection not yet claimed, and claims every
@@ -75,6 +81,8 @@ def select_targets(vet_csv, *, verdicts, n_objects, merge_arcsec=0.5, filters=No
     transient` gives only transients. Detections with an ext_flag in
     `exclude_flags` are ignored (the zoo's cut by default; star_blend is not
     in it, since a foreground star on a real galaxy also sets it).
+    `exp_labels` keeps only detections from those exposures (--execution-plan
+    / --pass). `n_objects` 0 or None = all.
     """
     from scipy.spatial import cKDTree
     t = vet_mod._read(vet_csv, ['exp_label', 'filter', 'ra', 'dec', 'mag_ab', 'verdict',
@@ -83,6 +91,8 @@ def select_targets(vet_csv, *, verdicts, n_objects, merge_arcsec=0.5, filters=No
     ok &= ~np.isin(t['ext_flag'].astype(str), list(exclude_flags))
     if filters:
         ok &= np.isin(np.char.upper(t['filter'].astype(str)), [f.upper() for f in filters])
+    if exp_labels is not None:
+        ok &= np.isin(t['exp_label'].astype(str), list(exp_labels))
     t = {k: v[ok] for k, v in t.items()}
     xyz = vet_mod._unit(t['ra'], t['dec'])
     tree = cKDTree(xyz)
@@ -101,12 +111,173 @@ def select_targets(vet_csv, *, verdicts, n_objects, merge_arcsec=0.5, filters=No
         n_det.append(len(mem))
         filt.append(','.join(sorted(set(t['filter'][mem].astype(str)))))
         verd.append(','.join(sorted(set(t['verdict'][mem].astype(str)))))
-        if len(keep) == n_objects:
+        if n_objects and len(keep) == n_objects:
             break
     keep = np.array(keep, int)
     return dict(id=np.arange(1, len(keep) + 1), ra=t['ra'][keep], dec=t['dec'][keep],
                 mag=t['mag_ab'][keep], n_det=np.array(n_det, int),
                 det_filters=np.array(filt, dtype=str), verdicts=np.array(verd, dtype=str))
+
+
+# roman-phot's labels a target can be picked by (--classification): the
+# class, Fix F's psf_flag on rows it moved out of 'extended', Fix G's
+# spike_ray, the artifact screen's too_sharp, the PSF fit's 'unmeasured',
+# and the ext_flag on extended rows it kept.
+CLASS_NAMES = ('extended', 'point', 'bright_star', 'artifact',
+               'pair', 'size_locus', 'unmeasured',
+               'star_fan', 'streak', 'masked_border', 'no_core', 'spike_ray', 'too_sharp',
+               'edge', 'multi', 'star_blend', 'masked', 'on_spike', 'fragment')
+
+# (table, x column, y column, brightness column): roman-phot's four catalogs.
+_CLASS_TABLES = (('point_sources', 'x', 'y', 'mag_ab'),
+                 ('bright_stars', 'x', 'y', 'mag_ab'),
+                 ('extended_sources', 'x_centroid', 'y_centroid', 'mag_ab'),
+                 ('artifacts', 'x_centroid', 'y_centroid', 'flux'))
+
+
+def _str_col(t, name, n):
+    """A label column as strings, '' where empty. A column with no value at
+    all reads as numbers (-1 / NaN fill), i.e. all empty."""
+    c = t.get(name)
+    if c is None or c.dtype.kind not in 'US':
+        return np.full(n, '', 'U16')
+    c = np.char.strip(c.astype(str))
+    return np.where(np.isin(c, ('nan', 'None', '--')), '', c)
+
+
+def load_classified(e):
+    """Every catalog row of one exposure with roman-phot's label for it.
+
+    Returns column arrays: sca, x, y, ra, dec, mag, cls (class), flag
+    (psf_flag, else ext_flag; '' when neither) and `label` = 'class' or
+    'class:flag', which is what the forced table's phot_class column shows.
+    Artifact rows have no mag_ab: theirs is -2.5 log10(segment flux) + the
+    SCA's zp_ab (same MJy/sr units as the other catalogs). Cached on `e`.
+    """
+    if getattr(e, 'classified', None) is not None:
+        return e.classified
+    zp = _zp(e)
+    parts = []
+    for kind, xc, yc, bc in _CLASS_TABLES:
+        t = vet_mod._read(os.path.join(e.path, f'{e.label}_{kind}.csv'),
+                          ['sca', xc, yc, 'ra', 'dec', bc, 'class', 'psf_flag', 'ext_flag'])
+        if t is None or 'ra' not in t or len(t['ra']) == 0:
+            continue
+        n = len(t['ra'])
+        ok = np.isfinite(t['ra']) & np.isfinite(t['dec']) & np.isfinite(t[xc])
+        sca = t['sca'].astype(int)
+        b = t.get(bc, np.full(n, np.nan)).astype(float)
+        if bc == 'flux':
+            z = np.array([zp.get(int(s), np.nan) for s in sca])
+            with np.errstate(invalid='ignore', divide='ignore'):
+                b = np.where(b > 0, -2.5 * np.log10(np.where(b > 0, b, 1.0)) + z, np.nan)
+        cls = _str_col(t, 'class', n)
+        cls = np.where(cls != '', cls, kind.split('_')[0].rstrip('s'))
+        if kind == 'bright_stars':
+            cls = np.full(n, 'bright_star')
+        pf, ef = _str_col(t, 'psf_flag', n), _str_col(t, 'ext_flag', n)
+        flag = np.where(pf != '', pf, ef)
+        parts.append(dict(sca=sca[ok], x=t[xc][ok].astype(float), y=t[yc][ok].astype(float),
+                          ra=t['ra'][ok].astype(float), dec=t['dec'][ok].astype(float),
+                          mag=b[ok], cls=cls[ok].astype('U16'), flag=flag[ok].astype('U16')))
+    keys = ('sca', 'x', 'y', 'ra', 'dec', 'mag', 'cls', 'flag')
+    if parts:
+        out = {k: np.concatenate([q[k] for q in parts]) for k in keys}
+    else:
+        out = {k: np.array([], dtype=float if k in ('x', 'y', 'ra', 'dec', 'mag') else 'U16')
+               for k in keys}
+        out['sca'] = np.array([], int)
+    out['label'] = np.array([c if not f else f'{c}:{f}' for c, f in zip(out['cls'], out['flag'])],
+                            dtype='U32')
+    out['xyz'] = vet_mod._unit(out['ra'], out['dec'])
+    e.classified = out
+    return out
+
+
+def select_classified(exps, *, names, n_objects, merge_arcsec=0.5, filters=None,
+                      exclude_flags=('edge', 'multi', 'fragment', 'on_spike')):
+    """Targets = sky positions that roman-phot labelled with one of `names`
+    (class, psf_flag or ext_flag) in at least one exposure, brightest first.
+
+    Same merging as `select_targets` (brightest unclaimed detection claims
+    the others within `merge_arcsec`, no chaining), over the labelled
+    detections only. `n_objects` 0 or None = all of them. Rows with an
+    ext_flag in `exclude_flags` are ignored unless that flag was asked for.
+    Each target records the exposure + SCA of its brightest labelled
+    detection (`src_exp`, `src_sca`): the class zoo cuts its tile there.
+    """
+    from scipy.spatial import cKDTree
+    names = [n.strip() for n in names if n.strip()]
+    excl = [f for f in exclude_flags if f not in names]
+    filters = {f.upper() for f in filters} if filters else None
+    cols = {k: [] for k in ('ra', 'dec', 'mag', 'filter', 'exp', 'sca', 'label')}
+    for e in exps:
+        if filters and e.filter.upper() not in filters:
+            continue
+        c = load_classified(e)
+        sel = np.isin(c['cls'], names) | np.isin(c['flag'], names)
+        sel &= ~np.isin(c['flag'], excl)
+        n = int(sel.sum())
+        for k, v in (('ra', c['ra'][sel]), ('dec', c['dec'][sel]), ('mag', c['mag'][sel]),
+                     ('filter', np.full(n, e.filter)), ('exp', np.full(n, e.label)),
+                     ('sca', c['sca'][sel]), ('label', c['label'][sel])):
+            cols[k].append(v)
+    t = {k: (np.concatenate(v) if v else np.array([])) for k, v in cols.items()}
+    empty = dict(id=np.array([], int), ra=np.array([]), dec=np.array([]), mag=np.array([]),
+                 n_det=np.array([], int), n_exp=np.array([], int),
+                 det_filters=np.array([], str), classes=np.array([], str),
+                 src_exp=np.array([], str), src_sca=np.array([], int))
+    if len(t['ra']) == 0:
+        return empty
+    xyz = vet_mod._unit(t['ra'], t['dec'])
+    tree = cKDTree(xyz)
+    r = float(vet_mod._chord(merge_arcsec))
+    claimed = np.zeros(len(xyz), bool)
+    keep, n_det, n_exp, filt, lab = [], [], [], [], []
+    for i in np.argsort(np.where(np.isfinite(t['mag']), t['mag'], np.inf), kind='stable'):
+        if claimed[i]:
+            continue
+        mem = np.array([j for j in tree.query_ball_point(xyz[i], r) if not claimed[j]] or [i])
+        claimed[mem] = True
+        keep.append(i)
+        n_det.append(len(mem))
+        n_exp.append(len(set(t['exp'][mem])))
+        filt.append(','.join(sorted(set(t['filter'][mem].astype(str)))))
+        lab.append(','.join(sorted(set(t['label'][mem].astype(str)))))
+        if n_objects and len(keep) == n_objects:
+            break
+    keep = np.array(keep, int)
+    return dict(id=np.arange(1, len(keep) + 1), ra=t['ra'][keep], dec=t['dec'][keep],
+                mag=t['mag'][keep], n_det=np.array(n_det, int), n_exp=np.array(n_exp, int),
+                det_filters=np.array(filt, dtype=str), classes=np.array(lab, dtype=str),
+                src_exp=t['exp'][keep].astype(str), src_sca=t['sca'][keep].astype(int))
+
+
+def class_counts(exps, names):
+    """{label: (detections, exposures)} for the labels matching `names`."""
+    out = {}
+    for e in exps:
+        c = load_classified(e)
+        sel = np.isin(c['cls'], names) | np.isin(c['flag'], names)
+        for lab in np.unique(c['label'][sel]):
+            n, k = out.get(lab, (0, 0))
+            out[lab] = (n + int((c['label'][sel] == lab).sum()), k + 1)
+    return out
+
+
+def exposure_in(label, execution_plan=None, pass_=None):
+    """Does a roman-phot exposure label belong to this execution plan / pass?
+    (visit_id = PPPPP program, EE plan, AAA pass, SSS segment, OOO
+    observation, VVV visit.)"""
+    m = vet_mod._LABEL_RE.match(label)
+    if m is None:
+        return False
+    v = m['visit_id']
+    if execution_plan is not None and int(v[5:7]) != int(execution_plan):
+        return False
+    if pass_ is not None and int(v[7:10]) != int(pass_):
+        return False
+    return True
 
 
 def cal_filename(exp_label, sca):
@@ -282,15 +453,17 @@ def assemble(exps, targets, tasks, results, *, detect_radius, vet_lookup=None):
     txyz = vet_mod._unit(targets['ra'], targets['dec'])
     cols = {k: [] for k in ('target_id', 'exp_label', 'filter', 'exp_start', 'sca', 'x', 'y',
                             'status', 'flux', 'flux_err', 'snr', 'mag_ab', 'bkg', 'detected',
-                            'vet_verdict', 'frac_bad', 'frac_jump_det', 'frac_persistence',
+                            'phot_class', 'vet_verdict', 'frac_bad', 'frac_jump_det', 'frac_persistence',
                             'frac_hot', 'frac_warm', 'frac_saturated')}
-    trees = {}
+    trees, ctrees = {}, {}
     for (i, s), idx in sorted(tasks.items()):
         e = exps[i]
         res = results.get((i, s))
         if i not in trees:
             trees[i] = cKDTree(e.seen['xyz']) if len(e.seen['xyz']) else None
             e._zp = _zp(e)
+            c = load_classified(e)
+            ctrees[i] = (cKDTree(c['xyz']), c['label']) if len(c['xyz']) else None
         for j, t in enumerate(idx):
             cols['target_id'].append(int(targets['id'][t]))
             cols['exp_label'].append(e.label)
@@ -303,6 +476,15 @@ def assemble(exps, targets, tasks, results, *, detect_radius, vet_lookup=None):
                 d, _ = trees[i].query(txyz[t], distance_upper_bound=vet_mod._chord(detect_radius))
                 det = bool(np.isfinite(d))
             cols['detected'].append(det)
+            # What roman-phot called the nearest catalog row here (any of
+            # its four tables, artifacts included), e.g. 'point:pair'.
+            lab = ''
+            if ctrees[i] is not None:
+                d, k = ctrees[i][0].query(txyz[t],
+                                          distance_upper_bound=vet_mod._chord(detect_radius))
+                if np.isfinite(d):
+                    lab = str(ctrees[i][1][k])
+            cols['phot_class'].append(lab)
             if res is None:
                 for k in ('x', 'y', 'flux', 'flux_err', 'snr', 'mag_ab', 'bkg', 'frac_bad',
                           'frac_jump_det', 'frac_persistence', 'frac_hot', 'frac_warm',
@@ -402,11 +584,13 @@ _TEXT = '#c3c2b7'
 
 
 def plot_strips(tab, targets, exps, results, tasks, out_prefix, *, rows_per_page=25,
-                tile_px=48):
+                tile_px=48, mark_classes=None):
     """Rows = targets, columns = exposures (by filter, then time). One linear
     asinh stretch per row, so a non-detection looks as empty as it is.
     Corner marks: 'f' forced (nothing in the catalogs there), 'J' cosmic-ray
-    jump pixels in the aperture, 'P' pipeline persistence flag."""
+    jump pixels in the aperture, 'P' pipeline persistence flag, and with
+    `mark_classes` (--classification) 'c' where roman-phot gave this
+    exposure's detection one of those labels."""
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -483,6 +667,9 @@ def plot_strips(tab, targets, exps, results, tasks, out_prefix, *, rows_per_page
                     marks.append('J')
                 if r['frac_persistence'] > 0:
                     marks.append('P')
+                if mark_classes and any(p in mark_classes for p in
+                                        str(r['phot_class']).split(':')):
+                    marks.append('c')
                 if marks:
                     ax.text(x0 + tile_px - 2, y0 + tile_px - 2, ''.join(marks),
                             color='#ffffff', fontsize=4.5, ha='right', va='top',
@@ -500,11 +687,67 @@ def plot_strips(tab, targets, exps, results, tasks, out_prefix, *, rows_per_page
         page = p0 // rows_per_page + 1
         ax.set_title(f'forced cutouts, targets {rows[0] + 1}-{rows[-1] + 1} of {n_t}  '
                      f'(row: id, ref mag; tile: forced SNR; f = not in catalogs, '
-                     f'J = CR jump, P = persistence flag)', color='#ffffff', fontsize=6)
+                     f'J = CR jump, P = persistence flag'
+                     + (f', c = {"/".join(mark_classes)} here' if mark_classes else '')
+                     + ')', color='#ffffff', fontsize=6)
         path = f'{out_prefix}_forced_zoo_p{page:02d}.png'
         fig.savefig(path, dpi=200, facecolor=_SURFACE, bbox_inches='tight', pad_inches=0.05)
         plt.close(fig)
         paths.append(path)
+    return paths
+
+
+def plot_class_grid(targets, exps, tasks, results, out_prefix, *, title, grid_hw=12,
+                    per_page=400, ncols=20, tile=64, quiet=False):
+    """--classification zoo: one tile per target, brightest first, in
+    roman-phot's zoo layout (its renderer). Each tile is the central
+    (2 grid_hw + 1) px of the stamp from the exposure + SCA where the target
+    got its label (another covering exposure if that one failed), resampled
+    to `tile` px, own asinh stretch. Tile text: target id, filter, AB mag
+    (of that detection)."""
+    import matplotlib
+    matplotlib.use('Agg')
+    from scipy.ndimage import zoom
+    import roman_phot
+    from roman_zoo_stamps import stretch_peak
+
+    where = {}                       # target -> [(exp index, sca, position in task)]
+    for (i, s), idx in tasks.items():
+        if results.get((i, s)) is None:
+            continue
+        for j, t in enumerate(idx):
+            where.setdefault(int(t), []).append((i, s, j))
+    rows = []
+    for t in range(len(targets['id'])):
+        cands = where.get(t, [])
+        cands.sort(key=lambda c: (exps[c[0]].label != targets['src_exp'][t],
+                                  c[1] != targets['src_sca'][t], exps[c[0]].start))
+        for i, s, j in cands:
+            st = results[(i, s)]['stamps'][j]
+            c = st.shape[0] // 2
+            h = min(grid_hw, c)
+            crop = st[c - h:c + h + 1, c - h:c + h + 1]
+            if not np.isfinite(crop).sum() > 0.5 * crop.size:
+                continue
+            img = zoom(np.nan_to_num(crop, nan=np.nanmedian(crop)), tile / crop.shape[0],
+                       order=1)[:tile, :tile]
+            rows.append(dict(img=img, sca=s, mag=targets['mag'][t], a=np.nan, b=np.nan,
+                             theta=np.nan, peak=stretch_peak(crop),
+                             label=(f"{int(targets['id'][t])} {exps[i].filter}"
+                                    + (f" {targets['mag'][t]:.1f}"
+                                       if np.isfinite(targets['mag'][t]) else ''))))
+            break
+    paths = []
+    n_pages = int(np.ceil(len(rows) / per_page))
+    for k in range(n_pages):
+        path = f'{out_prefix}_zoo_p{k + 1:02d}.png'
+        roman_phot.make_extended_zoo_png(
+            rows[k * per_page:(k + 1) * per_page], path, ncols=ncols, quiet=True,
+            title=(f'{title}  —  page {k + 1}/{n_pages}  ({len(rows)} objects, brightest '
+                   f'first, {2 * grid_hw + 1} px tiles; label = target id, filter, AB mag)'))
+        paths.append(path)
+    if not quiet and len(rows) < len(targets['id']):
+        _log(f'{len(targets["id"]) - len(rows)} target(s) had no usable stamp for the class zoo')
     return paths
 
 
@@ -590,14 +833,17 @@ def plot_diffs(exps, targets, tasks, results, out_dir, *, stamp_hw, tile_px=64,
 # CLI
 # ---------------------------------------------------------------------------
 
-def find_exposures(paths, filters=None):
-    """Every roman-phot exposure with a point-source catalog (for its maps)."""
+def find_exposures(paths, filters=None, execution_plan=None, pass_=None):
+    """Every roman-phot exposure with a point-source catalog (for its maps),
+    optionally only those of one execution plan and/or pass."""
     filters = {f.lower() for f in filters} if filters else None
     exps = []
     for d in vet_mod._exposure_dirs(paths):
         label = os.path.basename(d)
         m = vet_mod._LABEL_RE.match(label)
         if filters and m['filter'] not in filters:
+            continue
+        if not exposure_in(label, execution_plan, pass_):
             continue
         if not os.path.exists(os.path.join(d, f'{label}_point_sources.csv')):
             continue
@@ -626,7 +872,22 @@ def build_parser():
                     help='roman-ext-vet CSV ("auto": PROGRAM_DIR/analysis/ext_vet/)')
     ap.add_argument('--verdicts', default=','.join(_DEFAULT_VERDICTS),
                     help='Keep targets whose detections all have one of these verdicts')
-    ap.add_argument('--n-objects', type=int, default=100, help='Brightest N targets')
+    ap.add_argument('--classification', default=None, metavar='NAMES',
+                    help="Pick targets by roman-phot's own label instead of roman-ext-vet's "
+                         "verdict: a class (extended, point, bright_star, artifact), psf_flag "
+                         "(pair, size_locus, unmeasured, star_fan, streak, masked_border, "
+                         "no_core, spike_ray, too_sharp) or ext_flag (edge, multi, star_blend, "
+                         "masked, on_spike, fragment); comma-separated. Targets = positions "
+                         "labelled so in at least one exposure; no ext-vet CSV needed. Adds a "
+                         "one-tile-per-target zoo. Default out dir analysis/forced_NAMES[_planEE]"
+                         "[_passAAA]")
+    ap.add_argument('--execution-plan', dest='execution_plan', type=int, default=None,
+                    metavar='N', help='Only exposures of this execution plan (visit_id digits '
+                                      '6-7), for targets and cutouts')
+    ap.add_argument('--pass', dest='pass_', type=int, default=None, metavar='N',
+                    help='Only exposures of this pass (visit_id digits 8-10)')
+    ap.add_argument('--n-objects', type=int, default=100,
+                    help='Brightest N targets (0 = all)')
     ap.add_argument('--exclude-flags', default='edge,multi,fragment,on_spike',
                     help='Ignore detections with these roman-phot ext_flag values')
     ap.add_argument('--target-filter', default=None,
@@ -654,6 +915,9 @@ def build_parser():
     o.add_argument('--out-dir', default=None,
                    help='Default: PROGRAM_DIR/analysis/forced')
     o.add_argument('--rows-per-page', type=int, default=25)
+    o.add_argument('--grid-hw', type=int, default=12, metavar='PX',
+                   help='--classification zoo: tile half-width in native px (central part '
+                        'of the --stamp-hw stamp)')
     o.add_argument('--no-plot', action='store_true')
     o.add_argument('--no-diff', action='store_true',
                    help='Skip difference zoos of forced stamps.')
@@ -675,21 +939,48 @@ def main(argv=None):
     from astropy.table import Table
 
     args = build_parser().parse_args(argv)
+    names = ([n.strip() for n in args.classification.split(',') if n.strip()]
+             if args.classification else None)
     vet_csv = vet_mod.find_vet_csv(args.path) if args.vet == 'auto' else args.vet
-    if not vet_csv or not os.path.exists(vet_csv):
-        _log('no roman-ext-vet CSV; run roman-ext-vet first (or pass --vet)')
+    if not names and (not vet_csv or not os.path.exists(vet_csv)):
+        _log('no roman-ext-vet CSV; run roman-ext-vet first (or pass --vet, or pick '
+             'targets with --classification)')
         return 1
-    verdicts = [v.strip() for v in args.verdicts.split(',') if v.strip()]
+    if vet_csv and not os.path.exists(vet_csv):
+        vet_csv = None
     tfilt = [f.strip() for f in args.target_filter.split(',')] if args.target_filter else None
-    targets = select_targets(vet_csv, verdicts=verdicts, n_objects=args.n_objects,
-                             filters=tfilt, exclude_flags=[f.strip() for f in
-                                                           args.exclude_flags.split(',')
-                                                           if f.strip()])
-    if len(targets['id']) == 0:
-        _log(f'no targets with verdicts {verdicts}')
-        return 1
+    excl = [f.strip() for f in args.exclude_flags.split(',') if f.strip()]
     filters = [f.strip() for f in args.filter.split(',')] if args.filter else None
-    exps = find_exposures([args.path], filters)
+    sel = dict(execution_plan=args.execution_plan, pass_=args.pass_)
+    where = ''.join([f' plan {args.execution_plan}' if args.execution_plan is not None else '',
+                     f' pass {args.pass_}' if args.pass_ is not None else ''])
+    exps = find_exposures([args.path], filters, **sel)
+    if not exps:
+        _log(f'no roman-phot exposures{" in" + where if where else ""} under {args.path}')
+        return 1
+    if names:
+        unknown = [n for n in names if n not in CLASS_NAMES]
+        if unknown:
+            _log(f'warning: {",".join(unknown)} is not a label roman-phot is known to write '
+                 f'({", ".join(CLASS_NAMES)})')
+        sel_exps = find_exposures([args.path], tfilt, **sel)
+        for lab, (n, k) in sorted(class_counts(sel_exps, names).items()):
+            _log(f'{lab}: {n} detection(s) in {k} of {len(sel_exps)} exposure(s){where}')
+        targets = select_classified(sel_exps, names=names, n_objects=args.n_objects,
+                                    filters=tfilt, exclude_flags=excl)
+        if len(targets['id']) == 0:
+            _log(f'no detections labelled {",".join(names)}{where}')
+            return 1
+    else:
+        verdicts = [v.strip() for v in args.verdicts.split(',') if v.strip()]
+        targets = select_targets(vet_csv, verdicts=verdicts, n_objects=args.n_objects,
+                                 filters=tfilt, exclude_flags=excl,
+                                 exp_labels=([e.label for e in find_exposures([args.path],
+                                                                              None, **sel)]
+                                             if where else None))
+        if len(targets['id']) == 0:
+            _log(f'no targets with verdicts {verdicts}{where}')
+            return 1
     for e in exps:
         vet_mod.load_exposure(e)
     tasks = plan(exps, targets, args.stamp_hw)
@@ -698,11 +989,23 @@ def main(argv=None):
          f'{targets["mag"].max():.1f}) -> {n_pairs} cutouts from {len(tasks)} SCA files '
          f'in {len({i for i, _ in tasks})} exposures')
     if args.plan:
+        if names:
+            for t in range(len(targets['id'])):
+                print(f"  target {targets['id'][t]:4d}  {targets['ra'][t]:.6f} "
+                      f"{targets['dec'][t]:+.6f}  mag {targets['mag'][t]:5.2f}  "
+                      f"{targets['classes'][t]} in {targets['n_exp'][t]} exposure(s), "
+                      f"first {targets['src_exp'][t]} SCA {targets['src_sca'][t]}")
         for (i, s), idx in sorted(tasks.items()):
             print(f'  {cal_filename(exps[i].label, s)}  {len(idx)} target(s)')
         return 0
 
-    out_dir = args.out_dir or os.path.join(args.path, 'analysis', 'forced')
+    tag = None
+    if names:
+        tag = '+'.join(names) + ''.join(
+            [f'_plan{args.execution_plan:02d}' if args.execution_plan is not None else '',
+             f'_pass{args.pass_:03d}' if args.pass_ is not None else ''])
+    out_dir = args.out_dir or os.path.join(args.path, 'analysis',
+                                           f'forced_{tag}' if tag else 'forced')
     os.makedirs(out_dir, exist_ok=True)
     kw = dict(stamp_hw=args.stamp_hw, r_ap=args.aper / vet_mod._PIX_ARCSEC,
               r_in=args.annulus[0] / vet_mod._PIX_ARCSEC,
@@ -744,15 +1047,22 @@ def main(argv=None):
     _log(f'streamed {len(results) - n_fail}/{len(results)} SCA files in '
          f'{time.time() - t0:.0f}s')
 
-    lookup = vet_mod.VetLookup(vet_csv)
+    lookup = vet_mod.VetLookup(vet_csv) if vet_csv else None
     tab = assemble(exps, targets, tasks, results, detect_radius=args.detect_radius,
                    vet_lookup=lookup)
     name = exps[0].label[:5]
     tab.write(os.path.join(out_dir, f'{name}_forced.csv'), format='ascii.csv', overwrite=True)
 
-    tt = Table({'target_id': targets['id'], 'ra': targets['ra'], 'dec': targets['dec'],
-                'mag_ab_ref': targets['mag'], 'n_det_vet': targets['n_det'],
-                'det_filters': targets['det_filters'], 'vet_verdicts': targets['verdicts']})
+    if names:
+        tt = Table({'target_id': targets['id'], 'ra': targets['ra'], 'dec': targets['dec'],
+                    'mag_ab_ref': targets['mag'], 'n_det_class': targets['n_det'],
+                    'n_exp_class': targets['n_exp'], 'det_filters': targets['det_filters'],
+                    'classes': targets['classes'], 'src_exp': targets['src_exp'],
+                    'src_sca': targets['src_sca']})
+    else:
+        tt = Table({'target_id': targets['id'], 'ra': targets['ra'], 'dec': targets['dec'],
+                    'mag_ab_ref': targets['mag'], 'n_det_vet': targets['n_det'],
+                    'det_filters': targets['det_filters'], 'vet_verdicts': targets['verdicts']})
     tid = np.asarray(tab['target_id'])
     ok = np.asarray(tab['status']) == 'ok'
     det = np.asarray(tab['detected'], bool)
@@ -797,7 +1107,7 @@ def main(argv=None):
                                 np.asarray(sub_targets['id']))]
             for p in plot_strips(f_tab, sub_targets, exps, results, f_tasks_local,
                                  os.path.join(field_dir, f'{name}_{field_tag}'),
-                                 rows_per_page=args.rows_per_page):
+                                 rows_per_page=args.rows_per_page, mark_classes=names):
                 _log(f'wrote {p}')
         if not args.no_diff:
             diff_dir = os.path.join(field_dir, 'diff')
@@ -806,6 +1116,13 @@ def main(argv=None):
                                 stamp_hw=args.stamp_hw, tile_px=args.diff_tile,
                                 register=args.register):
                 _log(f'wrote {p}')
+    if names and not args.no_plot:
+        for p in plot_class_grid(targets, exps, tasks, results,
+                                 os.path.join(out_dir, f'{name}_{tag}'),
+                                 title=f'{name} {", ".join(names)}{where}: '
+                                       f'{len(exps)} exposure(s)',
+                                 grid_hw=args.grid_hw, quiet=args.quiet):
+            _log(f'wrote {p}')
     _log(f'wrote {name}_forced.csv, {name}_forced_targets.csv and '
          f'{total_stamp_paths} stamp file(s) across {n_fields} field(s) in {out_dir}')
     return 0 if n_fail < len(results) else 1

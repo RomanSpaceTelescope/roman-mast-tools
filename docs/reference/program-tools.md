@@ -612,7 +612,12 @@ It needs at least two exposures. Per exposure it reads
 | `single` | No other exposure covers the position |
 
 Coverage comes from a cubic sky→pixel map fitted per exposure and SCA to its
-point sources, so chip gaps, edges and failed SCAs count as not covered. The
+point sources, so chip gaps, edges and failed SCAs count as not covered.
+(Until 2026-10-17, positions more than 0.1° from the middle of an SCA's
+point sources counted as not covered even when they were on the SCA; on
+WFI14 of 1062 that middle sat 0.04° from the SCA centre. Fixing it turned
+504 of 461,852 detections of 1062 plan 1 from `single` to `same_pixel`.
+`roman-zoo-force` and `roman-catalog-force` use the same maps.) The
 log also says how many hotspots and persistence hits to expect by chance (the
 same search with each pointing group's pixels shifted by 20–80 px).
 
@@ -666,7 +671,8 @@ to bright neighbours, present in the other exposure too
 
 `roman-phot` cuts zoo stamps only where it detected a source, so a galaxy
 seen in F062 but not in F158 has no F158 tile. `roman-zoo-force` works from
-the `roman-ext-vet` CSV:
+the `roman-ext-vet` CSV, or from `roman-phot`'s own labels with
+`--classification` (see [below](#zoo-of-one-classification---classification)):
 
 1. It picks targets: by default the brightest 100 whose detections are all
    `confirmed`, `same_pixel`, `blend_split`, `single` or `unseen_faint`.
@@ -689,13 +695,16 @@ roman-zoo-force /data/phot/01062 --plan                     # targets and the SC
 roman-zoo-force /data/phot/01062 --n-objects 100            # -> 01062/analysis/forced/
 roman-zoo-force /data/phot/01062 --verdicts transient       # look at what ext-vet flagged
 roman-zoo-force /data/phot/01062 --target-filter F062 --filter F062,F158   # F062 targets, F062+F158 cutouts
+roman-zoo-force /data/phot/01062 --classification pair --execution-plan 1 --n-objects 0   # every "pair" of plan 1
 ```
 
 | Option | Default | What it means |
 | --- | --- | --- |
 | `--vet` | `auto` | The `roman-ext-vet` CSV (`auto` = `PROGRAM_DIR/analysis/ext_vet/`) |
 | `--verdicts` | `confirmed,same_pixel,blend_split,single,unseen_faint` | Keep targets whose detections all have one of these verdicts |
-| `--n-objects` | 100 | Brightest N targets |
+| `--classification` | | Pick targets by `roman-phot`'s label instead of the ext-vet verdict (below); no ext-vet CSV needed |
+| `--execution-plan`, `--pass` | all | Only exposures of this execution plan / pass, for targets and cutouts |
+| `--n-objects` | 100 | Brightest N targets (0 = all) |
 | `--exclude-flags` | `edge,multi,fragment,on_spike` | Ignore detections with these `roman-phot` `ext_flag` values |
 | `--target-filter` | all | Pick targets from detections in these filters only |
 | `--filter` | all | Only cut from exposures in these filters |
@@ -708,6 +717,7 @@ roman-zoo-force /data/phot/01062 --target-filter F062 --filter F062,F158   # F06
 | `--server` | | MAST server, as `roman-phot` |
 | `--out-dir` | `PROGRAM_DIR/analysis/forced` | Output folder |
 | `--rows-per-page` | 25 | Targets per zoo page |
+| `--grid-hw` | 12 px | `--classification` zoo: tile half-width (the centre of the stamp) |
 | `--no-plot`, `--no-diff` | | Skip the zoo pages / the difference zoos |
 | `--field-split-deg` | 0.35° | Exposures whose pointings differ by more than this are separate fields |
 | `--diff-tile` | 64 px | Difference-zoo tile size |
@@ -729,9 +739,57 @@ fieldNN/diff/{filter}_{later}_minus_{earliest}.png  same-filter difference zoos
   `--detect-radius`), and the DQ fractions.
 - `{prog}_forced_targets.csv` adds per target: exposures covering it,
   detected in, and forced SNR ≥ 5 where not detected.
+- `{prog}_forced.csv` also has `phot_class`: what `roman-phot` called the
+  nearest catalog entry within `--detect-radius` in that exposure, as
+  `class` or `class:flag` (`point:pair`, `extended:star_blend`,
+  `artifact:too_sharp`, `bright_star`, ...; empty = nothing there).
 - In the zoo pages each row has one stretch, so a non-detection looks as
   empty as it is. Corner marks: `f` forced (not in the catalogs), `J`
-  cosmic-ray jump pixels in the aperture, `P` persistence flag.
+  cosmic-ray jump pixels in the aperture, `P` persistence flag, and with
+  `--classification` `c` = given that label in this exposure.
+
+### Zoo of one classification (`--classification`)
+
+`roman-phot` labels every row it keeps or moves: its class, and a flag that
+says why. `--classification` picks the targets by those labels, from all
+four `roman-phot` catalogs (point sources, bright stars, extended sources,
+artifacts) of the program, or of one execution plan or pass. A target is a
+sky position that got the label in at least one exposure (detections within
+0.5" merge, brightest first, as above). You can give several labels,
+comma-separated.
+
+| Label | Where it is set | What it means |
+| --- | --- | --- |
+| `extended`, `point`, `bright_star`, `artifact` | class | every row of that class |
+| `pair` | psf_flag on a point source | was extended; two PSFs fit much better than one smooth ellipse (a close double) |
+| `size_locus` | psf_flag on a point source | was extended; no bigger than the stars in a large window |
+| `unmeasured` | psf_flag on a point source | the ePSF fit didn't run or failed |
+| `star_fan`, `streak`, `masked_border`, `no_core`, `spike_ray` | psf_flag on an artifact | screened out of the extended list (bright-star fan, trail, cut by the mask, no core, on a spike ray) |
+| `too_sharp` | psf_flag on an artifact | sharper than the PSF (cosmic ray, hot pixel) |
+| `edge`, `multi`, `star_blend`, `masked`, `on_spike`, `fragment` | ext_flag on an extended source | kept extended but flagged |
+
+Besides the usual outputs it writes `{prog}_{labels}_zoo_pNN.png` (400 per
+page): one tile per target, brightest first, cut from the exposure where it
+got the label. Tiles are the central 25 px of the stamp (`--grid-hw 12`),
+in `roman-phot`'s zoo style and labelled with target id, filter and AB mag.
+The output folder is `analysis/forced_{labels}[_planEE][_passAAA]/`, so it
+doesn't overwrite the default run. `{prog}_forced_targets.csv` gets
+`n_det_class`, `n_exp_class` (detections and exposures with the label),
+`classes`, and `src_exp`/`src_sca` (where the zoo tile comes from) instead
+of the ext-vet columns.
+
+On 1062 plan 1 (12 exposures, 6 per pointing, 4 filters; 2026-10-17):
+81 `pair` detections → 31 targets, 108 SCA files, about 11 minutes with
+8 threads. Most of the bright ones are close doubles, the same in every
+exposure. No target was called `pair` in all 6 exposures that cover it;
+elsewhere the same source was `extended`, `bright_star`, `point` or
+`artifact`. Two faint ones look like detector features, but the six
+exposures share one pointing, so sky and detector can't be told apart: two
+identical dots on the same WFI09 pixels in every filter (one pixel flagged
+`HOT` and `PERSISTENCE` in the F106/F129 files only), and a regular grid of
+faint spots on WFI14.
+Artifact rows have no `mag_ab`: theirs comes from the segment flux and the
+SCA's `zp_ab`.
 
 ### Things to know
 

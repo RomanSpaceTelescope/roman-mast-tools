@@ -289,6 +289,34 @@ class _PixelMap:
     def xyz(self):
         return _unit(np.array([self.ra0]), np.array([self.dec0]))[0]
 
+    @property
+    def centre_xyz(self):
+        """Unit vector of the SCA's centre pixel. (ra0, dec0) is the middle
+        of the point sources, which can sit 0.04 deg off it when they bunch
+        up on one side."""
+        c = self.__dict__.get('_centre_xyz')
+        if c is None:
+            u = np.zeros(2)                 # tangent-plane deg about (ra0, dec0)
+            target = np.full(2, (_SCA_NPIX - 1) / 2.0)
+            f = lambda q: np.array([(_poly_terms(q[0:1] / self._S, q[1:2] / self._S)
+                                     @ cc)[0] for cc in (self.cx, self.cy)])
+            for _ in range(10):             # Newton, numerical Jacobian
+                r = f(u) - target
+                if np.hypot(*r) < 1e-3:
+                    break
+                h = 1e-5
+                J = np.column_stack([(f(u + d) - f(u)) / h for d in (np.array([h, 0.0]),
+                                                                     np.array([0.0, h]))])
+                u = u - np.linalg.solve(J, r)
+            ra0, dec0 = np.radians(self.ra0), np.radians(self.dec0)
+            e_ra = np.array([-np.sin(ra0), np.cos(ra0), 0.0])
+            e_dec = np.array([-np.sin(dec0) * np.cos(ra0), -np.sin(dec0) * np.sin(ra0),
+                              np.cos(dec0)])
+            c = self.xyz + np.radians(u[0]) * e_ra + np.radians(u[1]) * e_dec
+            c = c / np.linalg.norm(c)
+            self.__dict__['_centre_xyz'] = c
+        return c
+
 
 def project(e, xyz, ra, dec, margin):
     """(sca, x, y) of sky positions in exposure `e`; sca = -1 where no mapped
@@ -300,7 +328,7 @@ def project(e, xyz, ra, dec, margin):
     py = np.full(n, np.nan)
     near = np.cos(np.radians(0.1))       # SCA half-diagonal is ~0.09 deg
     for s, pm in e.maps.items():
-        cand = np.flatnonzero(xyz @ pm.xyz > near)
+        cand = np.flatnonzero(xyz @ pm.centre_xyz > near)
         if len(cand) == 0:
             continue
         x, y = pm(ra[cand], dec[cand])
