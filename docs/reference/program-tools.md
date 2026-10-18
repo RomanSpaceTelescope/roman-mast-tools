@@ -58,6 +58,7 @@ roman-catalog /data/phot/01062 --list                 # which exposures would be
 roman-catalog /data/phot/01062 --max-sources 0        # everything, all sources -> /data/phot/01062/catalog/
 roman-catalog /data/phot/01062 --execution-plan 1 --pass 1-2 --filter F106,F158   # a subset
 roman-catalog /data/phot/01043 --execution-plan 3 --after 2026-09-28   # only exposures from that date on
+roman-catalog /data/phot/01043 --select EP3 --select "EP4 P1" --exclude "EP4 O1"   # union of plans/passes, minus a visit
 roman-catalog /data/phot/01062 --format parquet --no-gaia             # parquet, no Gaia query
 ```
 
@@ -87,6 +88,8 @@ To look at the result, run [`roman-catalog-plots`](#roman-catalog-plots-diagnost
 | `--filter` | all | Filters to keep, e.g. `F158,F106` |
 | `--execution-plan`, `--pass`, `--segment`, `--observation`, `--visit` | all | Visit-ID fields (`N`, `N-M`, `N,M`). They pick exposure folders on disk by their visit ID; nothing is asked of MAST |
 | `--after ISO_DATE` | | Only exposures that started at or after this time (e.g. `2026-09-27`) |
+| `--select VISITS` | all | Keep exposures that match this visit spec. Repeat it (or separate specs with `;`) for a **union**: `--select EP3 --select "EP4 P1"` = all of execution plan 3 plus pass 1 of plan 4. A spec is space-separated tokens that must all match: `EP<N>` (execution plan), `P<N>` (pass), `S<N>` (segment), `O<N>` (observation), `V<N>` (visit), each `N`, `N-M` or `N,M`; filter names (`F158` or `F062,F158`); a 19-digit visit_id; an exp_label. The single-field options above still apply on top |
+| `--exclude VISITS` | | Leave out exposures that match this visit spec (same syntax, repeatable), e.g. `--exclude "EP4 O1"`: the single F062 exposure that opens each 1043 EP4 pass |
 | `--match-radius` | 0.25" | Detections closer than this are one source (a WFI pixel is 0.11") |
 | `--max-sources N` | 10000 | Keep only the N brightest sources (by their brightest per-filter flux). `0` = keep all |
 | `--no-gaia` | | Skip the Gaia DR3 query and names |
@@ -144,12 +147,16 @@ To look at the result, run [`roman-catalog-plots`](#roman-catalog-plots-diagnost
 | --- | --- | --- |
 | `{prefix}_catalog.{csv,fits,parquet}` | source | `roman_source_id` (e.g. `ROMAN J035453.43-495300.1`), `ra`, `dec`, `pos_rms_arcsec`, `class`, `star_frac`, `n_det`, `n_filters`, `n_point` / `n_bright_star` / `n_extended`, `gaia_source_id`, `gaia_name`, `gaia_sep_arcsec`, `gaia_g_mag`, `gaia_rp_mag`. Per filter (lower case, e.g. `f158_`): `_flux`, `_flux_err`, `_mag`, `_mag_err`, `_nobs`, `_chi2nu`. Per exposure: `{filter}_{visit_id}_{exp}_flux` and `_flux_err`. With `data + dumo` inputs, per filter and variant: `{f}_{aper,psf,aper_dumo,psf_dumo}_flux`, `_flux_err`, `_mag`, `_mag_err`, `_nobs`, `_chi2nu` |
 | `{prefix}_detections.*` | detection | `roman_source_id`, `exp_label`, `filter`, `sca`, `kind`, `catalog_id`, `x`/`y`, `ra`/`dec`, `sep_arcsec` from the mean, `flux` (µJy), `mag_ab`, `flux_method`, `in_mean`. With `data + dumo` inputs: `flux_{aper,psf,aper_dumo,psf_dumo}` and `_err` (µJy, NaN for galaxies) |
-| `{prefix}_exposures.csv` | exposure | Detection counts by kind, median offset vs merged positions and vs Gaia (mas), `n_gaia_covered`, `gaia_recovered_frac` (share of Gaia stars 14 < G < 20 in its coverage that it detected) |
+| `{prefix}_exposures.csv` | exposure | `pa_v3_deg`, `v1_ra_deg`, `v1_dec_deg` (roll and pointing from roman-phot's metadata; `roman-trend` splits segments on them), detection counts by kind, median offset vs merged positions and vs Gaia (mas), `n_gaia_covered`, `gaia_recovered_frac` (share of Gaia stars 14 < G < 20 in its coverage that it detected) |
 
 ### Things to know
 
 - Fluxes are µJy. NaN means either not detected **or** not covered by that
   exposure.
+- `--list` shows each exposure's execution plan, pass, observation and
+  PA_V3, in time order, and warns when the selection spans more than one
+  roll. Merging across a roll change is fine for the catalog (matching is
+  on the sky); `roman-trend` handles the trend side.
 - `--format fits` allows at most 999 columns (about 450 exposures); use CSV
   or parquet beyond that.
 - `roman-phot` rows flagged `fragment` (pieces of a galaxy that also has its
@@ -398,6 +405,8 @@ roman-trend /data/phot/01043 --filter F158,F213 --kinds point,bright_star   # ad
 roman-trend /data/phot/01043 --drop-exposures F062:1           # without exposure 1 of every F062 visit
 roman-trend /data/phot/01043 --color F087-F158 --color-groups 4   # colour groups from another pair
 roman-trend /data/phot/01043 --color gaia                      # colour groups by Gaia G - RP
+roman-trend /data/phot/01043 --drop-exposures "EP4 O1"         # without EP4's single-exposure F062 visit
+roman-trend /data/phot/01043 --segments "EP4 P2=EP4 P1"        # name the roll change and its link yourself
 ```
 
 | Option | Default | What it means |
@@ -407,7 +416,10 @@ roman-trend /data/phot/01043 --color gaia                      # colour groups b
 | `--flux` | the table's `flux` | Trend `aper`, `psf`, `aper_dumo` or `psf_dumo` photometry instead (columns `flux_{variant}`; the dumo ones need inputs measured with dumo, also with `--forced`). Output file names get `_{variant}` |
 | `--kinds` | `point` | Detection kinds: `point`, `bright_star` (saturated cores, ePSF flux), `extended` |
 | `--epoch-by` | `pass` | One epoch = a pass of the execution plan, one `visit`, or one UTC `day` |
-| `--ref-epoch` | `first` | Reference epoch: `first`, `mean` (each star's mean over all epochs) or a label such as `"EP3 P2"` |
+| `--ref-epoch` | `first` | Reference epoch: `first`, `mean` (each star's mean over all epochs) or a label such as `"EP3 P2"`. With several segments it must be in the first one, and `mean` is not allowed |
+| `--segments` | `auto` | Runs of epochs at one pointing and roll, trended separately and stitched (see below). `auto`: a new segment when an epoch's PA_V3 moves by more than `--pa-tol` or its V1 pointing by more than `--pointing-tol` from the segment's first epoch; `none`: one segment, as before; or the epochs that start a segment, e.g. `"EP4 P2"` or `"EP4 P2=EP4 P1"` (after `=`: the link epoch; default the epoch just before) |
+| `--pa-tol` | 0.1° | `--segments auto`: PA_V3 change that starts a segment |
+| `--pointing-tol` | 10" | `--segments auto`: V1 pointing change that starts a segment (1043 repeats to ~2" between plans) |
 | `--max-mag-err` | 0.02 | Stars in the trend need an epoch-mean mag error below this |
 | `--floor-err` | 0.01 | The repeatability floor uses stars with a visit-mean mag error below this |
 | `--drop-exposures SPEC,...` | | Leave these exposures out (see the table below) |
@@ -432,6 +444,7 @@ Drop specs (`--drop-exposures`, `--drop-list`):
 | `F062:1:EP3 P2` | Exposure 1 of the F062 visit of that epoch only |
 | `0104303002001001001` | Every exposure of that visit |
 | `0104303002001001001_0001_f062` | That one exposure |
+| `"EP4 O1"` | A visit spec as in `roman-catalog --select/--exclude` (`EP`, `P`, `S`, `O`, `V` numbers and filters, all must match): here observation 1 of every EP4 pass, the single F062 exposure that opens it |
 
 Dropped exposures leave the repeatability statistics, the epoch zeropoint
 errors and the trend. The exposure zeropoint table and plot still list them
@@ -447,7 +460,9 @@ the repeatability with every exposure is printed to the log.
 | `{prefix}_repeat_mag.csv` | The same scatter per filter and 0.5 mag bin |
 | `{prefix}_repeat_visits.csv` | The same statistics per filter and visit (does repeatability change over time?) |
 | `{prefix}_repeat_exposures.csv`, `.png` | Each exposure's zeropoint vs its visit (median of its stars with error < 20 mmag), by exposure number, with `roman-phot`'s PSF width (`epsf_ee50`, `epsf_ee80`), PSF flux scale and background for that exposure |
-| `{prefix}_trend.csv`, `.png` | Median flux change of stars vs the reference epoch, per filter and epoch: whole field (`sca` 0), per SCA, per cell (`cell_x`, `cell_y` with `--cell`) |
+| `{prefix}_trend.csv`, `.png` | Median flux change of stars vs the reference epoch, per filter and epoch: whole field (`sca` 0), per SCA, per cell (`cell_x`, `cell_y` with `--cell`). Stitched (several segments): also `segment`, `seg_ref_epoch` (the segment's own reference), `link_epoch`, `link_mmag` and `link_err_mmag` (the offset added and its error); the plot marks each segment start with a dotted line |
+| `{prefix}_segments.csv` | Per epoch: start time, exposures, median PA_V3, its range within the epoch, V1 pointing, segment number, explicit link |
+| `{prefix}_segment_links.csv` | Per filter and later segment (only when stitched): link epoch, the segment's reference epoch, the whole-field offset added (`link_mmag`, `link_err_mmag`), and the same-star check across the link: stars seen on both sides (`n_common`, `n_same_sca`) and their median change (`cross_dmag_mmag`, `cross_err_mmag`, per-star `cross_scatter_mmag`) |
 | `{prefix}_trend_cells_{filter}.png` | Focal-plane map of each cell's change at the last epoch minus the whole field's (needs `--cell`) |
 | `{prefix}_population.png` | The trend stars by colour group: colour histogram, colour-magnitude, colour-colour (stellar locus), Roman colour vs Gaia G − RP with a line fit, magnitudes of each group, stars per SCA |
 | `{prefix}_color_groups.csv` | Per colour group: colour range and median, trend stars and their median magnitude per filter, Gaia G − RP median, star fraction |
@@ -479,6 +494,46 @@ colour and magnitude are correlated in the field, the colour-only slope
 picks that up. If the two fits disagree, check the magnitude dependence
 before calling it colour.
 
+### Several pointings or rolls: segments
+
+A star's change is measured on the SCA it fell on in the reference epoch,
+so the trend measures the detector only while pointing and roll stay put.
+1043 had to change roll at EP4 pass 2 (PA_V3 276.6 → 250.9; the old roll
+was no longer available, and it may change again every ~30 days). After a
+roll change the field turns on the focal plane: most stars land on another
+SCA, and those that stay on one land elsewhere on it, so a per-star change
+across the roll would mix in the flat field.
+
+`--segments auto` (the default) reads PA_V3 and the V1 pointing of every
+exposure (from the catalog's exposures table, or `roman-phot`'s
+`{exp_label}_metadata.csv` for older catalogs) and starts a new segment
+where they move. Then:
+
+1. Each segment is trended against its own first epoch, per star on the SCA
+   it falls on there, exactly as a single segment would be.
+2. The segment is **stitched** to the one before at a link epoch assumed to
+   have the same throughput: by default the filter's last epoch before the
+   segment. On 1043 that is EP4 pass 1, taken right before pass 2 (about an
+   hour apart per filter), so both see the same ice.
+3. Per filter and region (whole field, each SCA, each cell, each colour
+   group), every change in the new segment is shifted by that region's
+   stitched change at the link epoch; the link's error adds in quadrature.
+   A region with no point at the link epoch (too few stars there) has no
+   stitched points. Chains of segments stitch one after the other.
+4. The colour diagnostics that work on single stars shift each star by its
+   colour group's link on its SCA (else its SCA's).
+
+The stars seen on both sides of a link, wherever they fell, give a check
+that the stitch does not use: with the same throughput on both sides,
+their median change (`cross_dmag_mmag` in `{prefix}_segment_links.csv`)
+measures how well the flat field and per-SCA zeropoints agree between the
+two places a star fell, and `cross_scatter_mmag` the per-star mismatch.
+
+`ref_epoch` in the stitched trend table stays the first segment's
+reference, so a fit over time (e.g. the ice model proposed in PR #157)
+reads a stitched table like any other.
+One segment gives byte-identical tables to the unstitched code.
+
 ### Real example
 
 1043 EP3 passes 1–4 (2026-09-28 to 10-03), SCAs 1 and 10, F062, F158, F184,
@@ -505,6 +560,14 @@ with the default 10,000-source cap.
 
 ### Things to know
 
+- The stitch rests on one assumption: the link epoch and the new segment's
+  first epoch have the same throughput. Pick links that are back to back
+  (`--segments "EPOCH=LINK"` to choose); anything that changed in between
+  goes into every later point of that segment.
+- Each stitch adds the link's error to every later point, so errors grow
+  with the number of roll changes.
+- `--epoch-by day` can put two rolls in one epoch (1043 EP4 passes 1 and 2
+  are the same day); the tool warns. Use `pass` or `visit` then.
 - An exposure far off the rest of its visit moves its epoch's mean. Drop it
   (`--drop-exposures`, `--max-zp-offset`): it then leaves the repeatability
   tables and the trend, and stays marked in the exposure zeropoint table.
