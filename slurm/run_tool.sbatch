@@ -16,6 +16,7 @@
 #   sbatch slurm/run_tool.sbatch roman-fits    <args...>
 #   sbatch slurm/run_tool.sbatch roman-flat    <args...>
 #   sbatch slurm/run_tool.sbatch roman-hips    MOSAIC_DIR [args...]
+#   sbatch slurm/run_tool.sbatch roman-catalog PROGRAM_DIR [args...]
 #   sbatch --array=0-N slurm/run_tool.sbatch roman-catalog-force PROGRAM_DIR --slurm-array
 #   sbatch --dependency=afterany:JOB slurm/run_tool.sbatch roman-catalog-force PROGRAM_DIR --merge
 #
@@ -31,7 +32,7 @@ set -euo pipefail
 source "$ROMAN_PHOT_ENV"
 
 if [[ $# -lt 1 ]]; then
-    echo "usage: sbatch $0 [--partition=PART] <roman-phot|roman-mosaic|roman-color|roman-fits|roman-flat|roman-hips|roman-lolo|roman-catalog-force> [args...]" >&2
+    echo "usage: sbatch $0 [--partition=PART] <roman-phot|roman-mosaic|roman-color|roman-fits|roman-flat|roman-hips|roman-lolo|roman-catalog|roman-catalog-force> [args...]" >&2
     exit 2
 fi
 
@@ -45,7 +46,7 @@ TOOL="$1"
 shift
 
 case "$TOOL" in
-    roman-phot|roman-mosaic|roman-color|roman-fits|roman-flat|roman-hips|roman-lolo|roman-catalog-force) ;;
+    roman-phot|roman-mosaic|roman-color|roman-fits|roman-flat|roman-hips|roman-lolo|roman-catalog|roman-catalog-force) ;;
     *) echo "unsupported tool: $TOOL" >&2; exit 2 ;;
 esac
 
