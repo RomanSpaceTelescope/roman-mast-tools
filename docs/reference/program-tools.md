@@ -493,70 +493,87 @@ already exists (seconds, no catalog needed). The whole chain on real data:
 [workflows/ice.md](../workflows/ice.md).
 
 ```bash
-roman-trend /data/phot/01043 --flux aper_dumo --ice --cell 1024        # rate per SCA and per 1024-px cell
-roman-trend /data/phot/01043 --flux aper_dumo --ice --ice-grey         # + one grey offset per epoch
-roman-ice 01043/analysis/trend/01043_aper_dumo_trend.csv --cell 1024 --ice-d0 fit-region --ice-grey   # 1043 EP3 best
-roman-ice TREND.csv --filter F087,F106,F129,F146,F158,F184,F213        # leave F062 out
+roman-trend /data/phot/01043 --flux aper_dumo --ice --cell 1024 --ice-t0 2026-09-20   # rate per SCA and per 1024-px cell, ice <= 50 nm at EP1
+roman-ice 01043/analysis/trend/01043_aper_dumo_trend.csv --cell 1024 --ice-t0 2026-09-20   # same, on an existing trend table
+roman-ice TREND.csv --ice-t0 2026-09-20 --ice-grey                      # + one grey offset per epoch
+roman-ice TREND.csv --ice-t0 2026-09-20 --filter F087,F106,F129,F146,F158,F184,F213   # leave F062 out
 ```
 
-The model, top to bottom: vacuum | ice (index 1.29, thickness d) | A/R
-coating (one layer with index n_c and thickness t_c, or two with
-`--ice-layers 2`) | HgCdTe (index 3.5). Light hits at normal incidence; the
-detector keeps 1 − R (the films don't absorb). Each filter's change is the
-band average of (1 − R) over the WFI system throughput (stpsf WFI01 curves,
-built in; photon-weighted for a flat-F_ν star), relative to the reference
-epoch. The ice grows linearly: d = d0 + rate × (t − t_ref).
+The model, top to bottom: vacuum | ice (amorphous, index 1.25, thickness
+d) | A/R coating (two layers, each with an index and a thickness;
+`--ice-layers 1` for one) | HgCdTe (index 3.5). Light hits at normal
+incidence; the detector keeps 1 − R (the films don't absorb). Each filter's
+change is the band average of (1 − R) over the WFI system throughput (stpsf
+WFI01 curves, built in; photon-weighted for a flat-F_ν star), relative to
+the reference epoch. The ice grows linearly from a time origin t0
+(`--ice-t0`): d = d0 + rate × (t − t0), with d0 between 0 and
+`--ice-d0-max` (50 nm). For 1043, t0 = EP1 (2026-09-20), just after the
+decontamination.
 
-The fit runs in two stages. First, the coating (shared by every SCA), the
-optional d0 and grey offsets, and one rate per SCA, from the per-SCA trend
-points of every filter and epoch. Second, with those fixed, one rate for
-the whole field and one per `--cell` cell.
+The coating is fitted separately for every SCA (and, in stage 2, for every
+cell and the whole field), because coatings differ between detectors. It
+is pinned by each SCA's pre-launch QE curve (median QE vs wavelength from
+the GSFC Detector Characterization Lab, published in
+roman_technical_information and built in): with no ice, QE = η (1 − R0),
+η ≤ 1, so the wiggles in the QE curve are the coating's. One layer can't
+follow them (4–5 % rms); two layers do (0.6–1 % rms).
+
+The fit runs in two stages. First, per SCA: the coating, d0 and rate (and,
+with `--ice-grey`, one grey offset per epoch shared by all SCAs), from the
+per-SCA trend points of every filter and epoch plus the QE curves. The fit
+has local minima, so it starts from the best few points of a coating × d0
+grid, then refines each SCA's coating from there and from its own grid.
+Second, with any grey offsets fixed, the same per cell and for the field,
+each started from its SCA's solution.
 
 | Option | Default | What it means |
 | --- | --- | --- |
 | `--ice` | off | Fit the ice model after the trend |
-| `--ice-n` | 1.29 | Refractive index of the ice |
-| `--ice-d0 NM\|fit\|fit-region` | `fit-region` | Ice already on the detector at the reference epoch: a thickness, `fit` = one value for all SCAs, `fit-region` = one per SCA, and per cell and for the field in stage 2 (start: a 0–2000 nm grid, 20 nm steps) |
+| `--ice-n` | 1.25 | Refractive index of the ice (amorphous ice deposited at ~90–100 K; compact crystalline ice is 1.29–1.31) |
+| `--ice-t0 EPOCH\|MJD\|DATE` | reference epoch | Time origin of the ice: an epoch of the trend (`"EP1 P1"`), an MJD or a date (`2026-09-20`) |
+| `--ice-d0 NM\|fit\|fit-region` | `fit-region` | Ice at the time origin: a thickness, `fit` = one value for all SCAs, `fit-region` = one per SCA, and per cell and for the field in stage 2 |
+| `--ice-d0-max` | 50 | Most ice (nm) a fitted d0 may have |
+| `--ice-coating-per region\|global` | `region` | A coating per SCA (and cell, field), or one for all |
+| `--ice-layers 1\|2` | 2 | Layers of the fitted coating |
+| `--ice-qe on\|off\|ECSV` | on | Fit each SCA's coating to its QE curve too (built-in table, or `WFI_Quantum_efficiency.ecsv`); `off` = mean-R0 limit only |
+| `--ice-qe-range LO,HI` | 0.8,2.35 | Wavelengths (µm) of the QE curve used. Blue of 0.8 µm the QE falls for reasons other than reflection |
+| `--ice-qe-sigma` | 0.01 | Error of each QE point: how hard the QE curve pulls on the coating |
 | `--ice-grey` | off | Also fit one grey offset per epoch (same in every filter and SCA): a throughput or calibration step that doesn't depend on wavelength |
-| `--ice-coating N,T[,N2,T2]` | fitted | Fix the coating (index, thickness in nm per layer, top first) instead of fitting it |
-| `--ice-layers 1\|2` | 1 | Layers of the fitted coating |
+| `--ice-coating N,T[,N2,T2]` | fitted | Fix the coating (index, thickness in nm per layer, top first) for every SCA instead of fitting it |
 | `--ice-substrate-n` | 3.5 | Index of the detector under the coating |
-| `--ice-max-r0` | 10 | Largest mean reflectance (%) of the bare coating over the eight WFI bands (a steep penalty, nearly a hard limit; 0 = none). Detector QE leaves no room for a coating that reflects much; without the limit the fit can trade a thick, strongly reflecting layer against the rates |
+| `--ice-max-r0` | 10 | For SCAs without a QE curve (or `--ice-qe off`): largest mean reflectance (%) of the bare coating over the eight WFI bands (a steep penalty) |
 | `--ice-sys-pct` | 0 | Error (%) added to every trend point |
 
 | File | What it shows |
 | --- | --- |
-| `{prefix}_ice_fit.png` | Per filter: measured change per SCA and for the field vs time, with the model lines; then the change vs wavelength at the last epoch (monochromatic model, band model, measured), and the bare coating's reflectance R0 and the phase of r0 vs wavelength |
-| `{prefix}_ice_fit.json` | Coating, d0, grey offsets, chi², field rate, ice at the last epoch, change per filter for one day of growth |
-| `{prefix}_ice_rates.csv` | Rate and error per SCA (`level` sca, joint fit), for the whole field (`field`) and per cell (`cell`), with chi²r, points, filters and stars |
+| `{prefix}_ice_fit.png` | Per filter: measured change per SCA and for the field vs time, with the model lines; the change vs wavelength at the last epoch (monochromatic model, band model, measured); the bare coating's reflectance R0 per SCA; each SCA's QE curve against η (1 − R0) |
+| `{prefix}_ice_fit.json` | Coating per SCA and for the field, d0, t0, grey offsets, chi² (trend points and QE separately), field rate, ice at the last epoch, change per filter for one day of growth |
+| `{prefix}_ice_rates.csv` | Per SCA (`level` sca, joint fit), for the whole field (`field`) and per cell (`cell`): rate and error, d0 and error, ice at the reference epoch (`d_ref_nm`), coating layers, mean R0, η and QE rms, chi²r, points, filters and stars |
 | `{prefix}_ice_model.csv` | Every trend point used, with its model and residual (σ) |
-| `{prefix}_ice_coating.csv` | Per wavelength: bare reflectance R0, phase of r0, R at the reference and last epoch, monochromatic change |
+| `{prefix}_ice_coating.csv` | Per SCA and the field, per wavelength: bare reflectance R0, phase of r0, R at the reference and last epoch, monochromatic change, QE model and measured QE |
 | `{prefix}_ice_rate_scas.png` | Rate per SCA on the focal plane |
 | `{prefix}_ice_rate_cells.png`, `_err.png` | Rate per cell and its error on the focal plane (`--cell`) |
-| `{prefix}_ice_d0_cells.png` | Ice at the reference epoch per cell (`--ice-d0 fit-region`) |
+| `{prefix}_ice_d0_cells.png` | Ice at the time origin per cell (`--ice-d0 fit-region`) |
+| `{prefix}_ice_r0_cells.png` | Mean bare-coating R0 per cell (coating per region) |
 
 Things to know about the ice model:
 
 - To first order the change is rate × |r0| × (a function of the coating's
-  phase), so the rate and the coating are strongly correlated. Rate ratios
-  between SCAs and cells are much tighter than the absolute rate.
-- On a one-layer A/R coating, a thin ice film moves the coating's
-  reflection minimum to the red: it gains light red of the minimum and
-  loses it blue of it. A loss in the reddest filters needs ice that thins
-  (negative rate) or ice already there (`--ice-d0`). A negative rate with
-  d0 = 0 means a negative thickness: the data want less optical thickness
-  on top of the coating than at the reference.
-- A layer of a few hundred nm puts interference fringes into the
-  spectrum. As it grows the fringes move, so neighbouring filters can
-  change in opposite directions, and a filter's change need not be linear
-  in time. The fringe phase makes the d0 fit have aliases; check
-  `chi2` against a scan of fixed `--ice-d0` values if the answer matters.
+  phase), so the rate and the coating are correlated. Rate ratios between
+  SCAs and cells are tighter than the absolute rate.
+- The ice index scales the answer: on 1043, n = 1.20 / 1.25 / 1.29 give
+  ~8 / 6 / 5 nm/day, and the data fit n = 1.20 best. The optical thickness
+  (n − 1) × d is better determined than d.
+- With t0 before the reference epoch, the ice at the reference epoch is
+  d0 + rate × (t_ref − t0) (`d_ref_nm`): the fringe phase at the start of
+  the trend is tied to the rate, which is what pins the fit.
+- The QE curves are pre-launch medians per SCA, measured without ice. They
+  cover the whole SCA, so cells get their SCA's curve.
 - The fit is only as good as the trend. A change in PSF width moves
   aperture fluxes (F062 on 1043), and an epoch's zeropoint error is shared
   by every SCA. Leave out filters you don't trust with `--filter`.
-- `--ice-grey`, d0 and a second coating layer each add freedom that the
-  coating can trade against; with few filters they are nearly degenerate.
-  Use all eight.
+- `--ice-grey`, d0 and the coating each add freedom the others can trade
+  against; with few filters they are nearly degenerate. Use all eight.
 
 ### Real example
 

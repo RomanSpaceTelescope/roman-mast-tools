@@ -951,7 +951,7 @@ roman-trend /data/phot/01043 --ref-epoch "EP3 P2"               # change vs anot
 roman-trend /data/phot/01043 --max-zp-offset 20                 # trend without outlier exposures
 roman-trend /data/phot/01043 --drop-exposures F062:1             # without exposure 1 of every F062 visit
 roman-trend /data/phot/01043 --color gaia                        # colour groups by Gaia G - RP
-roman-trend /data/phot/01043 --flux aper_dumo --ice --cell 1024  # ice growth rate per SCA and cell (roman_ice)
+roman-trend /data/phot/01043 --flux aper_dumo --ice --cell 1024 --ice-t0 2026-09-20  # ice growth rate per SCA and cell (roman_ice)
 ```
 
 | File | What it shows |
@@ -2093,10 +2093,10 @@ broader PSF; `--max-zp-offset` keeps such exposures out of the trend.
 → [workflows/trending.md](docs/workflows/trending.md)
 
 `roman-trend --flux aper_dumo --ice` fits a thin-film ice model to all eight
-filters at once. On 1043 EP3 (passes 1–6, SCAs 1 and 10) neighbouring
+filters at once. On 1043 (EP3 P1 → EP4 P1, SCAs 1 and 10) neighbouring
 filters change in opposite directions (F087 +6 %, F106 −0.7 %, F129 +3.6 %
-in 16.6 days): interference in ~450 nm of ice already there, growing
-~5 nm/day. → [workflows/ice.md](docs/workflows/ice.md)
+in 16.6 days): amorphous ice growing ~5–6 nm/day from ≤ 50 nm at EP1, on a
+two-layer A/R coating fitted per SCA to its QE curve. → [workflows/ice.md](docs/workflows/ice.md)
 
 ### 6. A gap-filled mosaic, viewed in the browser
 

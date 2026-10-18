@@ -79,7 +79,7 @@ Outputs (PROGRAM/analysis/trend/, prefix = 5-digit program or --name):
     {prefix}_trend_color_mag.csv, .png  change per colour group and magnitude bin
     {prefix}_color_slope.csv, .png colour term per filter, epoch (and SCA)
     {prefix}_ice_*                 --ice: thin-film ice model fitted to the trend
-                                   (roman_ice): growth rate per SCA / cell, coating
+                                   (roman_ice): growth rate and coating per SCA / cell
 
 Usage
 -----
@@ -95,6 +95,7 @@ Usage
     roman-trend /data/phot/01043 --forced                 # roman-catalog-force photometry
     roman-trend /data/phot/01043 --psf-chi2r-clip 2.5     # harder ePSF quality cut
     roman-trend /data/phot/01043 --flux aper_dumo --ice --cell 1024   # ice growth rate maps
+    roman-trend /data/phot/01043 --flux aper_dumo --ice --ice-t0 2026-09-20   # ice ~0 at EP1
 
 The notebook notebooks/photometry_trending.ipynb drives the same functions
 interactively (pick filter, SCA, cell size and box).
@@ -1787,9 +1788,10 @@ def build_parser():
     ap.add_argument('--title', default=None, help='Plot title prefix (default: the prefix)')
     ice = ap.add_argument_group('ice model (roman_ice; --ice turns it on)')
     ice.add_argument('--ice', action='store_true',
-                     help='Fit a thin-film ice model to the trend: ice on a one-layer A/R coating, '
-                          'thickness growing linearly in time; the coating jointly over every '
-                          'filter, the growth rate per SCA, for the field and per --cell')
+                     help='Fit a thin-film ice model to the trend: ice on a two-layer A/R '
+                          'coating (per SCA, fitted to its QE curve too), thickness growing '
+                          'linearly in time from <= 50 nm at --ice-t0; the coating jointly over '
+                          'every filter, the growth rate per SCA, for the field and per --cell')
     roman_ice.add_ice_args(ice)
     return ap
 

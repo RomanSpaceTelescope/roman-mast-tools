@@ -7,9 +7,10 @@ light the detectors reflect, by a different amount at each wavelength. The
 and roll, in all eight filters every few days, so its stars can measure that
 change. This page runs the whole chain, from the archive's L2 files to an
 ice growth rate per SCA and per detector cell, on real data: 1043 EP3 passes
-1, 3, 4, 5, 6 (2026-09-28 to 10-14, 16.6 days), all eight filters,
-exposures 2 and 3 of every visit, SCAs 1 and 10 (160 exposure files, run
-2026-10-18). Reference: [program-tools.md](../reference/program-tools.md#ice-model---ice-or-roman-ice-trendcsv).
+1, 3, 4, 5, 6 (2026-09-28 to 10-14, 16.6 days) and EP4 pass 1 (10-18,
+20.1 days after EP3 P1), all eight filters, exposures 2 and 3 of every
+visit, SCAs 1 and 10 (192 exposure files, run 2026-10-18). EP1 (09-20) and
+EP2 (09-21) were tried as well; see section 4. Reference: [program-tools.md](../reference/program-tools.md#ice-model---ice-or-roman-ice-trendcsv).
 
 ```
 roman-phot (every visit, data + dumo)  → exposures/<exp_label>/
@@ -26,7 +27,15 @@ for p in 1 3 4 5 6; do for obs in 1 2 3 4 5 6 7 8; do
   roman-phot --program 1043 --execution-plan 3 --pass $p --observation $obs \
       --exposures 2,3 --scas 1,10 --no-zoo --no-zoo-html --no-depth
 done; done
+# EP4 pass 1: observation 1 is an extra settling F062 visit, 2-9 are the eight filters
+for obs in 2 3 4 5 6 7 8 9; do
+  roman-phot --program 1043 --execution-plan 4 --pass 1 --observation $obs \
+      --exposures 2,3 --scas 1,10 --no-zoo --no-zoo-html --no-depth
+done
 ```
+
+EP4 pass 2 was taken at a new roll angle; trending across that needs the
+stitching of PR #161 and is left out here.
 
 `roman-phot` measures every point source with an aperture and with the
 ePSF, on the L2 image and again on data + dumo (on by default). dumo is the
@@ -44,10 +53,10 @@ epochs alike.
 ## 2. One catalog
 
 ```bash
-roman-catalog /data/phot/01043 --execution-plan 3 --max-sources 0
+roman-catalog /data/phot/01043 --execution-plan 3,4 --max-sources 0
 ```
 
-18,440 sources (13,327 stars), 10 s.
+19,647 sources (14,169 stars), 10 s.
 
 ## 3. The trend, on aperture + dumo fluxes
 
@@ -74,19 +83,19 @@ trend errors shrink 3–8× in the blue filters. The trend values themselves
 agree with data-only apertures and with the ePSF fluxes (data or data +
 dumo) within 0.3 %.
 
-Median change of the stars vs pass 1, whole field (SCAs 1 + 10, about
-1,500–3,300 stars per filter; errors 0.02–0.07 %):
+Median change of the stars vs EP3 pass 1, whole field (SCAs 1 + 10, about
+1,500–3,300 stars per filter; errors 0.02–0.07 %, up to 0.3 % at EP4 P1):
 
-| filter | P3 (+1.5 d) | P4 (+5.2 d) | P5 (+9.9 d) | P6 (+16.6 d) |
-|---|---|---|---|---|
-| F062 | +0.32 % | +0.65 % | −0.37 % | −2.68 % |
-| F087 | +0.37 | +2.02 | +4.58 | +6.18 |
-| F106 | −0.09 | −0.29 | −0.61 | −0.73 |
-| F129 | +0.49 | +1.62 | +2.72 | +3.63 |
-| F146 | −0.01 | +0.16 | +0.38 | +1.24 |
-| F158 | −0.02 | +0.18 | +0.79 | +2.65 |
-| F184 | −0.42 | −1.11 | −2.07 | −1.87 |
-| F213 | −0.30 | −1.00 | −2.14 | −2.84 |
+| filter | P3 (+1.5 d) | P4 (+5.2 d) | P5 (+9.9 d) | P6 (+16.6 d) | EP4 P1 (+20.1 d) |
+|---|---|---|---|---|---|
+| F062 | +0.32 % | +0.65 % | −0.37 % | −2.68 % | −3.12 % |
+| F087 | +0.37 | +2.02 | +4.58 | +6.18 | +5.64 |
+| F106 | −0.09 | −0.29 | −0.61 | −0.73 | −0.72 |
+| F129 | +0.49 | +1.62 | +2.72 | +3.63 | +3.55 |
+| F146 | −0.01 | +0.16 | +0.38 | +1.24 | +1.53 |
+| F158 | −0.02 | +0.18 | +0.79 | +2.65 | +3.51 |
+| F184 | −0.42 | −1.11 | −2.07 | −1.87 | −1.66 |
+| F213 | −0.30 | −1.00 | −2.14 | −2.84 | −3.32 |
 
 Neighbouring filters move in opposite directions (F087 up 6 %, F106 down
 0.7 %, F129 up 3.6 %), and some filters turn around (F062, F184). Checks
@@ -112,92 +121,116 @@ in the spectrum, which move as the layer grows.
 ## 4. The ice model
 
 ```bash
-roman-trend /data/phot/01043 --flux aper_dumo --cell 1024 --ice --ice-grey     # --ice-d0 fit-region is the default
-# or, on the trend table that already exists (seconds):
-roman-ice /data/phot/01043/analysis/trend/01043_aper_dumo_trend.csv --cell 1024 --ice-d0 fit-region --ice-grey
+# the ice was ~0 at EP1 (2026-09-20), just after the decontamination:
+roman-trend /data/phot/01043 --flux aper_dumo --cell 1024 --ice --ice-t0 2026-09-20
+# or, on the trend table that already exists (~1 minute with cells):
+roman-ice /data/phot/01043/analysis/trend/01043_aper_dumo_trend.csv --cell 1024 --ice-t0 2026-09-20
 ```
 
-The stack, top to bottom: vacuum | ice (index 1.29, thickness d) | A/R
-coating (one layer: index n_c, thickness t_c) | HgCdTe (index 3.5), at
-normal incidence. The detector keeps 1 − R of the light; the films don't
-absorb. Each filter's change is the band average of (1 − R) over the WFI
-system throughput (stpsf), photon-weighted for a flat-F_ν star, relative to
-pass 1:
+The stack, top to bottom: vacuum | ice (amorphous, index 1.25, thickness d)
+| A/R coating (two layers, each with an index and a thickness) | HgCdTe
+(index 3.5), at normal incidence. The detector keeps 1 − R of the light;
+the films don't absorb. Each filter's change is the band average of
+(1 − R) over the WFI system throughput (stpsf), photon-weighted for a
+flat-F_ν star, relative to the reference epoch (EP3 P1):
 
-    change_f(t) = <1 − R(λ, d(t))>_f / <1 − R(λ, d0)>_f − 1 (+ grey(epoch))
-    d(t) = d0 + rate × (t − t_P1)
+    change_f(t) = <1 − R(λ, d(t))>_f / <1 − R(λ, d(t_P1))>_f − 1 (+ grey(epoch))
+    d(t) = d0 + rate × (t − t0),   t0 = EP1 (2026-09-20),   0 ≤ d0 ≤ 50 nm
 
-- **The coating** (n_c, t_c) is one complex reflectance r0(λ) for every
-  SCA. It is fitted, with its mean reflectance over the eight bands held
-  at ≤ 10 % (a detector with QE ~0.9 can't reflect more). Without that
-  limit the fit trades a thick, strongly reflecting layer against the
-  rate.
-- **d0** is the ice already there at pass 1 (`--ice-d0 fit-region`: one
-  per SCA, and per cell).
+- **The coating** is fitted separately for every SCA (and every cell), since
+  no two detectors have quite the same coating. Each SCA's coating must also
+  match its pre-launch QE curve (median QE vs wavelength from the GSFC
+  Detector Characterization Lab, in roman_technical_information): with no
+  ice, QE = η (1 − R0) with η ≤ 1, so the QE curve's wiggles (a peak at
+  1.0 µm, a dip at 1.4 µm, a rise to 1.9 µm) are the coating's reflectance.
+  A one-layer coating can't follow them (4–5 % rms); two layers do (0.6–1 %
+  rms on the QE curve alone, 1.9–2.7 % in the joint fit).
+- **d0** is the ice at EP1, held at 0–50 nm (`--ice-d0-max`). The ice at
+  EP3 P1 is then d0 + rate × 7.8 days, so the fringe phase at the start of
+  the trend is tied to the rate.
 - **The rate** is per SCA in the joint fit, then per cell and for the whole
-  field with the coating and grey offsets fixed.
+  field, each with its own coating and d0.
 - **Grey offsets** (`--ice-grey`): one per epoch, the same in every filter
-  and SCA.
+  and SCA. Off by default: with this model they come out at zero.
 
-Every model fitted to the same 64 trend points (8 filters × 4 epochs × 2
-SCAs):
+Every model fitted to the same 80 trend points (8 filters × 5 epochs after
+EP3 P1 × 2 SCAs):
 
-| model | χ² / dof | coating | d0 (SCA 1 / 10) | rate (SCA 1 / 10) |
-|---|---|---|---|---|
-| no ice at P1 (d0 = 0) | 60972 / 60 | n 1.97, 196 nm | 0 | −2.1 / −1.2 nm/d |
-| d0 = 0, grey offsets | 60873 / 56 | n 1.95, 196 nm | 0 | −2.0 / −1.1 |
-| one d0 for both SCAs | 21744 / 59 | n 1.88, 146 nm | 474 nm | 5.0 / 4.2 |
-| d0 per SCA | 21160 / 58 | n 1.86, 147 nm | 480 / 461 | 4.9 / 4.3 |
-| **d0 per SCA + grey offsets** | **4242 / 54** | **n 1.87, 154 nm** | **452 / 410** | **5.15 ± 0.26 / 5.02 ± 0.26** |
-| same, F062 left out | 2169 / 46 | n 1.87, 156 nm | 448 / 401 | 5.01 / 5.01 |
-| same, two-layer coating | 3398 / 52 | 1.38 / 270 nm on 1.97 / 151 nm | 144 / 100 | 5.59 / 5.71 |
+| model | χ² of the trend points | rate (SCA 1 / 10) | ice at EP1 (SCA 1 / 10) |
+|---|---|---|---|
+| before review: one 1-layer coating for both SCAs, d0 free at EP3 P1, grey offsets | 7469 | 5.5 / 5.1 nm/d | (476 / 436 nm at EP3 P1) |
+| **2-layer coating per SCA + QE curves, ≤ 50 nm at EP1** (default) | **3330** (QE 350) | **6.04 ± 0.17 / 5.13 ± 0.16** | **41 / 50** |
+| same + grey offsets | 3149 | 6.04 / 5.19 | 40 / 50 |
+| same, no QE curves | 3321 | 6.00 / 5.07 | 41 / 50 |
+| same, one coating for both SCAs | 7091 | 5.93 / 4.92 | 48 / 36 |
+| same, ≤ 100 nm at EP1 | 3296 | 6.04 / 5.16 | 41 / 56 |
+| same, no ice at EP1 (d0 = 0) | 6038 | 6.30 / 5.08 | 0 / 0 |
+| same, ice index 1.29 | 3964 | 5.12 / 4.34 | 49 / 50 |
+| same, ice index 1.20 | 2237 | 8.35 / 6.97 | 19 / 38 |
+| same, F062 left out (70 points) | 1704 | 7.95 / 8.30 | 45 / 50 |
 
-<p align="center"><img src="../img/ice_fit_1043.jpg" width="760" alt="1043 EP3 ice model fit: change per filter vs time, change vs wavelength, coating reflectance"></p>
+<p align="center"><img src="../img/ice_fit_1043.jpg" width="760" alt="1043 EP3-EP4 ice model fit: change per filter vs time, change vs wavelength, coating reflectance per SCA, QE curves vs coating model"></p>
 
-- **Ice was already there at pass 1, and it is growing by ~5 nm per day.**
-  Without ice at the start, no realistic one-layer coating gives the
-  pattern: the fit runs to a negative rate and χ² is 3× worse than with d0
-  free (14× with grey offsets). With d0 free, the 450 nm solution stands
-  out: in a scan of fixed d0 from 0 to 2000 nm (linear rates, grey offsets)
-  the next separate minimum, at ~1950 nm, has 2.4× its χ². The rate is the robust number: 4.2–5.7
-  nm/day in every model with ice at the start. d0 is not: 400–480 nm with a
-  one-layer coating, 100–145 nm with two layers. The fringe pattern pins
-  the change in optical thickness better than the thickness itself.
-- **Change per filter for one more day of ice** (field rate 4.86 nm/day):
-  F062 −0.06, F087 +0.26, F106 −0.16, F129 +0.16, F146 −0.07, F158 −0.04,
-  F184 −0.27, F213 −0.30 %.
-- **Grey offsets are needed, and they grow steadily**: +0.13 ± 0.10, +0.56 ±
-  0.09, +0.91 ± 0.12, +1.55 ± 0.13 % at P3, P4, P5, P6, about +0.09 % per
-  day in every filter. They cut χ² by 5× and barely move the rate (4.9 → 5.1
-  nm/day on SCA 1). With F062 left out they read +0.11 / +0.55 / +0.97 /
-  +1.75 %, and +0.11 / +0.47 / +0.75 / +1.33 % with a two-layer coating. So
-  the ice model separates a grey part from the chromatic part, but how big
-  the grey part is depends on the coating model at the ±15 % level.
-- **What it doesn't fit**: χ²r is still 79. The trend errors (0.02–0.07 %)
-  count only star scatter and the exposure-zeropoint scatter. The worst
-  points are F062 at P6 (model −0.9 %, measured −2.7 %), F087 at P6 (+7.5
-  vs +6.2 %), F184 at P6 (the measured turnaround is sharper) and F158 at P4
-  (+0.5 vs +0.2 %). A one-layer coating with a constant ice index is a crude
-  r0(λ). The two-layer coating lowers χ² by 20 %, with the same rate.
+- **Ice that starts near zero at EP1 fits better than the old 450 nm
+  solution**, by 2.2× in χ², once each SCA has its own two-layer coating.
+  The model follows the F062 turnaround, the F087 / F129 rise, the F106
+  dip and the F184 / F213 losses. The ice is ~90 nm at EP3 P1 and ~200 nm
+  at EP4 P1.
+- **The coating has to differ between SCAs**: one coating for both doubles
+  χ². The two SCAs' coatings come out at mean R0 8.5 and 8.9 % over the
+  eight bands (η 0.91 and 0.95).
+- **The QE curves cost little**: χ² of the trend points goes from 3321 to
+  3330 when the coating must also match them. They pick one coating out of
+  several the trend alone allows.
+- **No grey offsets needed**: fitted, they are −0.03 to −0.23 % and lower χ²
+  by 5 %. (With the old model they grew to +1.5 % at P6: that was the
+  one-coating model failing, not a grey change.)
+- **The data want a little ice at EP1**: d0 = 0 doubles χ², and SCA 10 sits
+  at the 50 nm limit (56 nm with the limit at 100, for a 1 % lower χ²).
+- **The rate depends on the ice index**: amorphous ice deposited at ~95 K
+  has n ≈ 1.2–1.28. n = 1.20 fits best (χ² 2237) and gives ~8 / 7 nm/day;
+  the optical thickness (n − 1) × d is what the fringes measure.
+- **F062 pulls the rate**: without it χ² halves and the rate is ~8 nm/day
+  on both SCAs. F062's PSF changes the most between passes (section "Things
+  to know"), so treat 5–8 nm/day as the range.
+- **What it doesn't fit**: χ²r is still ~28 per trend point (vs ~100
+  before). The trend errors (0.02–0.07 %) count only star scatter and the
+  exposure-zeropoint scatter; the worst points are F184 and F106 on SCA 1.
+
+**EP1 and EP2 as the reference.** It would be better to measure the change
+from EP1 itself. That doesn't work with these data:
+
+- Their L2 WCS is wrong. The stars land on the same SCA pixels as in EP3,
+  shifted by 163 px (the ~15″ pointing change), but their sky positions
+  match nothing within 2′. For this test their positions were put on
+  EP3's sky frame (a cubic pixel → sky fit to the matched EP3 P1 stars,
+  13–34 mas rms).
+- Their photometry is not stable at the % level: within one visit,
+  exposures 2 and 3 differ by 50–250 mmag in most filters, and a star's
+  scatter is 40–160 mmag (10 mmag at EP3), with aperture and ePSF fluxes
+  alike. The ePSF of some EP1 exposures is irregular. A change vs EP1
+  comes out with 1–20 % errors.
+
+So EP1 enters only through `--ice-t0`: the date when the ice was near zero.
 
 ### Where on the detector
 
-`--cell 1024` fits every 1024-px cell (rate and d0 each; 57–85 stars per cell,
-filter and epoch, median 73):
+`--cell 1024` fits every 1024-px cell with its own coating, d0 and rate
+(57–85 stars per cell, filter and epoch):
 
 <p align="center"><img src="../img/ice_rate_cells_1043.jpg" width="600" alt="1043 ice growth rate per 1024-px cell, SCAs 1 and 10"></p>
 
-- SCA 1: 4.5–6.3 nm/day across the detector, a gradient from the
-  low-x / high-y corner (fastest) to the high-x / low-y corner (slowest),
-  in detector pixels. The cell-to-cell
-  scatter (0.55 nm/day) is twice the per-cell error (0.26). d0 varies
-  less: 440–456 nm.
-- SCA 10: 4.7–5.3 nm/day, scatter 0.17, within the per-cell errors (0.25):
-  flat at this resolution. d0 389–423 nm.
-- The per-cell errors use the coating and grey offsets of the joint fit as
-  fixed. They are right for cell-to-cell differences, not for the absolute
-  rate (in the joint fit the rates are up to 50 % correlated with the
-  coating, d0 and grey offsets).
+- SCA 1: 5.4–8.0 nm/day (median 6.5), fastest at low x / high y (in
+  detector pixels), slowest at high x / low y. The cell-to-cell scatter
+  (0.77 nm/day) is 3.5× the per-cell error (0.22).
+- SCA 10: 5.3–6.6 nm/day (median 5.8), fastest at low x; scatter 0.44 vs
+  errors of 0.26.
+- Ice at EP1: 22–50 nm per cell (14 of 32 cells at the 50 nm limit). The
+  cells' coatings stay close to their SCA's (mean R0 6.4–8.6 %).
+- Per cell, χ²r is ~6 (vs ~42 per SCA): a coating per cell absorbs much of
+  what the SCA-wide model misses.
+- The per-cell errors take the grey offsets (here none) as fixed, and the
+  cells borrow their SCA's QE curve (only SCA-wide medians exist).
 
 ## Things to know
 
@@ -209,9 +242,11 @@ filter and epoch, median 73):
 - F062 is the least trustworthy filter. Its PSF changes most between passes
   (EE50 0.96 → 0.78 px from P1 to P6 on SCA 1), and it is the first visit
   after the slew.
-- The ice index (1.29) is that of compact crystalline ice. Ice deposited
-  slowly at ~100 K is porous and can have a lower index, which scales the
-  thickness, not the pattern. `--ice-n` changes it.
+- The ice index (1.25) is that of amorphous ice deposited at ~90–100 K;
+  compact crystalline ice is 1.29–1.31. It scales the thickness and the
+  rate (table above). `--ice-n` changes it.
+- The QE curves are pre-launch, whole-SCA medians. Their wiggles are taken
+  to be all coating; η is one number per SCA over 0.8–2.35 µm.
 - Interference only needs a thin film with a different index; nothing here
   proves the film is water or that it sits on the detectors rather than on
   another cold surface in the beam (the filter, for example). The RCS ice
