@@ -206,6 +206,30 @@ How it works:
      α. A small p means one power law does not describe the levels (a
      warning is logged when p < 0.01).
    - The star centroid shift and width change from lamp-off to lamp-on.
+6. **Data and data + dumo.** Every unit is fitted twice: on the L2 `data`
+   (optimally weighted ramp fit) in `sca_NN/`, and on data + `dumo` (the
+   uniform-weight ramp fit, cosmic rays on JUMP_DET pixels clipped as in
+   roman-phot) in `sca_NN/dumo/`, same file names. Optimal weights depend
+   on each pixel's rate, so on the pedestal; uniform weights don't. If the
+   ramps are not straight lines, the two fits read the pedestal differently
+   and α differs between them (`lolo_dumo_vs_data.png`). Files without
+   `dumo` get the data fit only, with a note.
+7. **Residuals around the stars.** Per lamp level, the residual
+   R = on − off − P around isolated stars (no other peak or bad pixel within
+   7 px; single-pixel sources, peak > 60 % of the aperture flux, left out:
+   hot pixels and cosmic rays in the selecting exposure), with the same
+   lamp-off split as the fit, so the star template is not in R's noise.
+   Each star's local offset (median of R in a 5–7 px annulus) is taken out.
+   - `star_cutouts_counts<N>.png`: example stamps of R/σ, a row per flux bin.
+   - `star_stacks_counts<N>.png`: median over the stars of R/F (F = lamp-off
+     aperture flux), of the CRNL model M/F on the same pixels, and of
+     R − M, with radial profiles. A dipole means the star moved, a ring
+     means the PSF changed width, a core excess or deficit that grows with
+     flux and matches the model column is non-linearity.
+   - `star_decomp.csv/.png`: each star's R fitted (central 11×11 px) as
+     flux change × T + shift · ∇T + size change + offset, T = the lamp-off
+     star; and again with the CRNL term, which gives that star's own α − 1.
+     Plotted as medians per flux bin, one line per lamp level.
 
 Inputs: local romancal L2 (a folder searched for `*_cal.asdf`, files, or a
 `cal_files.txt`, e.g. what `roman-l1-batch` wrote), or MAST L2 with
@@ -257,6 +281,9 @@ sbatch slurm/run_tool.sbatch roman-lolo report lolo
 | `--max-pixels` | 4e5 | Random subsample of fitted pixels per level |
 | `--off-exposure both\|1\|2` | both | With two lamp-off exposures: Δ against each in turn, or only against exposure 1 or 2 (the other one selects pixels and stars) |
 | `--no-compare-off-exposures` | | Skip the extra fits against each lamp-off exposure alone (they add ~50 % run time) |
+| `--image both\|data\|dumo` | both | Fit the L2 data (`sca_NN/`), data + dumo (`sca_NN/dumo/`), or both |
+| `--dumo-jumps clip\|keep\|data` | clip | data + dumo on JUMP_DET pixels: keep the uniform value unless it is a cosmic ray (clip), always (keep), or never (data); see `roman_dumo.uniform_delta` |
+| `--no-star-residuals` | | Skip the residual stamps around the stars (`star_cutouts_*`, `star_stacks_*`, `star_decomp.*`) |
 | `--workers N` | 1 | (set, SCA) units in parallel, one process each |
 | `--task I --ntasks N`, `--slurm-array` | | Run one unit of N (round robin); `--slurm-array` takes them from SLURM |
 | `--no-plots` | | Skip the PNGs |
@@ -275,8 +302,14 @@ sbatch slurm/run_tool.sbatch roman-lolo report lolo
 | `<set>/sca_NN/exposure_flux.csv`, `.png` | Star flux in every exposure relative to lamp-off exposure 1, binned by flux |
 | `<set>/sca_NN/lolo.png` | Response vs rate (pixel, star) with model and both null tests, and the pedestal map |
 | `<set>/sca_NN/joint_money.png` | Joint fit: the joint model drawn per level, residuals about it, both χ² and the one-α p-value |
-| `lolo_summary.csv` | (`report`) one row per set, SCA, level and estimator |
-| `lolo_alpha.png` | (`report`) CRNL per filter and vs pedestal |
+| `<set>/sca_NN/star_cutouts_counts<N>.png` | Example stamps of (on − off − pedestal − local offset)/σ per flux bin |
+| `<set>/sca_NN/star_stacks_counts<N>.png` | Median residual stamps R/F, model M/F and R − M per flux bin, radial profiles |
+| `<set>/sca_NN/star_decomp.csv`, `.png` | Per star and level: flux change, shift, size change, offset, own α − 1, aperture residual |
+| `<set>/sca_NN/dumo/...` | The same products for data + dumo |
+| `lolo_summary.csv` | (`report`) one row per set, SCA, image (data / dumo), level and estimator |
+| `lolo_star_residuals.csv` | (`report`) star residual medians per set, SCA, image, level and flux bin |
+| `lolo_alpha.png`, `lolo_focal_plane.png` | (`report`) CRNL per filter and vs pedestal, and across the focal plane, for the data (`_dumo` copies for data + dumo) |
+| `lolo_dumo_vs_data.png` | (`report`) α(data + dumo) against α(data), and their difference per lamp level |
 
 [`notebooks/lolo_exploration.ipynb`](../../notebooks/lolo_exploration.ipynb)
 walks through one set on one SCA with the same functions: images of
@@ -315,8 +348,27 @@ detection. **These numbers test the tool, not the detector.**
   the binned χ²/dof is 11.8. The per-level αs disagree (p ≈ 1e-48) with
   either reference, so one power law still doesn't fit.
 
+- Issue #156 (2026-10-18), same stand-in calibration, now with an
+  optimally weighted slope as `data` and romancal's uniform-weight slope as
+  `dumo` (no jump detection), F106 SCA 1. Again, **this tests the tool, not
+  the detector.**
+  - Half of the faintest "stars" (3–9 DN/s) were single pixels (peak
+    pixel 90 % of the aperture flux); they showed a −4.5 % core deficit
+    in the stacks, in data and data + dumo alike. The residual stamps now
+    leave them out (2130 of ~8000 per level). The star estimator still
+    uses them.
+  - The brightest stars' residual is a dipole: from lamp-off, the stars
+    moved by +0.003 / +0.004 px in x at lamp levels 300 / 600 and by
+    −0.003 px at level 1200 (the 98 s exposures). The per-level pixel αs
+    follow the sign (1.0014, 1.0021 vs 0.9958); level 60 (+0.0015 px, the
+    smallest pedestal) gives 0.9966.
+  - data + dumo moves the joint pixel α from 0.99954 to 0.99994 (±0.00004)
+    and the star α by −0.00002; per level, by −0.001 to +0.0009.
+
 ### Things to know
 
+- Both images (the default) double the run time: two fits per unit, the
+  files are read twice. The residual stamps add ~10 s per level.
 - About 35–40 s and 1.8 GB peak per (set, SCA) for the 5-level F106 set
   from local files. Pass 27 is 126 units, about 80 min one at a time. Budget
   ~1.8 GB per `--workers` process.
