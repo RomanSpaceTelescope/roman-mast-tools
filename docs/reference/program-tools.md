@@ -404,6 +404,7 @@ roman-trend /data/phot/01043 --color gaia                      # colour groups b
 | --- | --- | --- |
 | `PATH` | | The program folder, its `catalog/` folder, or a `*_detections.csv/.parquet/.fits` file |
 | `--filter`, `--scas` | all | Filters and SCAs to use |
+| `--flux` | the table's `flux` | Trend `aper`, `psf`, `aper_dumo` or `psf_dumo` photometry instead (columns `flux_{variant}`; the dumo ones need inputs measured with dumo, also with `--forced`). Output file names get `_{variant}` |
 | `--kinds` | `point` | Detection kinds: `point`, `bright_star` (saturated cores, ePSF flux), `extended` |
 | `--epoch-by` | `pass` | One epoch = a pass of the execution plan, one `visit`, or one UTC `day` |
 | `--ref-epoch` | `first` | Reference epoch: `first`, `mean` (each star's mean over all epochs) or a label such as `"EP3 P2"` |
