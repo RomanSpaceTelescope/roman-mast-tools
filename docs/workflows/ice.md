@@ -112,7 +112,7 @@ in the spectrum, which move as the layer grows.
 ## 4. The ice model
 
 ```bash
-roman-trend /data/phot/01043 --flux aper_dumo --cell 1024 --ice --ice-d0 fit-region --ice-grey
+roman-trend /data/phot/01043 --flux aper_dumo --cell 1024 --ice --ice-grey     # --ice-d0 fit-region is the default
 # or, on the trend table that already exists (seconds):
 roman-ice /data/phot/01043/analysis/trend/01043_aper_dumo_trend.csv --cell 1024 --ice-d0 fit-region --ice-grey
 ```

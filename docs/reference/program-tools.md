@@ -516,7 +516,7 @@ the whole field and one per `--cell` cell.
 | --- | --- | --- |
 | `--ice` | off | Fit the ice model after the trend |
 | `--ice-n` | 1.29 | Refractive index of the ice |
-| `--ice-d0 NM\|fit\|fit-region` | 0 | Ice already on the detector at the reference epoch: a thickness, `fit` = one value for all SCAs, `fit-region` = one per SCA, and per cell and for the field in stage 2 (start: a 0–2000 nm grid, 20 nm steps) |
+| `--ice-d0 NM\|fit\|fit-region` | `fit-region` | Ice already on the detector at the reference epoch: a thickness, `fit` = one value for all SCAs, `fit-region` = one per SCA, and per cell and for the field in stage 2 (start: a 0–2000 nm grid, 20 nm steps) |
 | `--ice-grey` | off | Also fit one grey offset per epoch (same in every filter and SCA): a throughput or calibration step that doesn't depend on wavelength |
 | `--ice-coating N,T[,N2,T2]` | fitted | Fix the coating (index, thickness in nm per layer, top first) instead of fitting it |
 | `--ice-layers 1\|2` | 1 | Layers of the fitted coating |

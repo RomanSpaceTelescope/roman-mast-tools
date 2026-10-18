@@ -23,8 +23,8 @@ for a flat F_nu source):
     change_f(t) = <1 - R(lambda, d(t))>_f / <1 - R(lambda, d(t_ref))>_f - 1
 
 with the ice thickness growing linearly, d(t) = d0 + rate x (t - t_ref);
-d0 = the ice already there at the reference epoch (default 0; --ice-d0 sets
-it, fits one value for every SCA, or with fit-region one per SCA and cell;
+d0 = the ice already there at the reference epoch (--ice-d0: a value, one
+fitted value for every SCA, or by default fit-region, one per SCA and cell;
 a negative rate with d0 > 0 is ice that sublimates). A layer of a few
 hundred nm puts interference fringes into the spectrum; as it grows they
 move, so neighbouring filters can change in opposite directions.
@@ -824,7 +824,7 @@ def add_ice_args(ap, prefix='--ice-'):
     """The ice-model options (shared by roman-trend --ice and roman-ice)."""
     ap.add_argument(f'{prefix}n', dest='ice_n', type=float, default=N_ICE,
                     help='Refractive index of the ice')
-    ap.add_argument(f'{prefix}d0', dest='ice_d0', type=parse_d0, default=0.0,
+    ap.add_argument(f'{prefix}d0', dest='ice_d0', type=parse_d0, default='fit-region',
                     metavar='NM|fit|fit-region',
                     help='Ice already on the coating at the reference epoch (nm); fit = one '
                          'value for every SCA; fit-region = one per SCA, per cell and for the '
