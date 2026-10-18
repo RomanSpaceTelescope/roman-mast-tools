@@ -368,7 +368,7 @@ detection. **These numbers test the tool, not the detector.**
 ### Things to know
 
 - Both images (the default) double the run time: two fits per unit, the
-  files are read twice. The residual stamps add ~10 s per level.
+  files are read twice. The residual stamps add ~2 s per lamp level.
 - About 35–40 s and 1.8 GB peak per (set, SCA) for the 5-level F106 set
   from local files. Pass 27 is 126 units, about 80 min one at a time. Budget
   ~1.8 GB per `--workers` process.
