@@ -71,6 +71,7 @@ roman_group_batch.py   roman-group-batch: roman-fits --stack / roman-mosaic per 
 roman_l1_batch.py      roman-l1-batch: romancal L1 → L2 on SLURM
 roman_lolo_fit.py      roman-lolo: lamp-on/lamp-off count-rate non-linearity
 roman_cmdlog.py        roman-cmdlog and the command log every tool writes
+roman_phot_digest.py   roman-phot-digest: one record per exposure roman-phot processed
 roman_s3.py            roman-s3-check: S3 network path and cost
 ```
 
@@ -178,6 +179,7 @@ pass it on as `--out-dir`/`--output-root` themselves.
 | `ROMAN_CMDLOG_MAX_FILES` | List files one by one up to this many (20) |
 | `ROMAN_CMDLOG_IGNORE` | Extra folders that never count as outputs (`:`-separated) |
 | `ROMAN_CMDLOG_SINK`, `ROMAN_CMDLOG_PARENT` | Set by the log itself for workers and child commands; don't set them |
+| `ROMAN_PHOT_DIGEST` | [roman-phot digest](calibration-and-ops.md#roman-phot-digest-what-roman-phot-processed) file (default `$ROMAN_CMDLOG_DIR/roman_phot_digest.jsonl`); `0` = don't record |
 
 **Performance and debugging**
 
