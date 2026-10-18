@@ -23,8 +23,11 @@ for a flat F_nu source):
     change_f(t) = <1 - R(lambda, d(t))>_f / <1 - R(lambda, d(t_ref))>_f - 1
 
 with the ice thickness growing linearly, d(t) = d0 + rate x (t - t_ref);
-d0 = the ice already there at the reference epoch (default 0, --ice-d0 sets
-or fits it; a negative rate with d0 > 0 is ice that sublimates).
+d0 = the ice already there at the reference epoch (default 0; --ice-d0 sets
+it, fits one value for every SCA, or with fit-region one per SCA and cell;
+a negative rate with d0 > 0 is ice that sublimates). A layer of a few
+hundred nm puts interference fringes into the spectrum; as it grows they
+move, so neighbouring filters can change in opposite directions.
 
 Fit (roman-trend --ice, or roman-ice TREND.csv):
 
@@ -50,6 +53,7 @@ Outputs (in roman-trend's output folder, prefix = its prefix):
     {prefix}_ice_rate_scas.png  rate per SCA on the focal plane
     {prefix}_ice_rate_cells.png rate per cell on the focal plane (--cell), and
     {prefix}_ice_rate_cells_err.png its error
+    {prefix}_ice_d0_cells.png   ice at the reference epoch per cell (fit-region)
 
 Usage
 -----
@@ -264,13 +268,13 @@ def mean_r0(coat):
 
 class _Problem:
     """Residuals of the trend points for the parameters
-    [n_c, t_c] (unless the coating is fixed) + [d0] (fit_d0) + grey per epoch
-    (fit_grey) + one rate per region. Ice thickness d = d0 + rate (t - t_ref)."""
+    [n_c, t_c per layer] (unless the coating is fixed) + d0 (one with fit_d0
+    'global', one per region with 'region') + grey per epoch (fit_grey) + one
+    rate per region. Ice thickness d = d0 + rate (t - t_ref)."""
 
     def __init__(self, rows, model, *, coating=None, n_sub=N_SUB, n_layers=1, d0=0.0,
                  fit_d0=False, grey=None, fit_grey=False, sys_pct=0.0, r0_max=R0_MAX):
         self.rows, self.model, self.n_sub, self.r0_max = rows, model, n_sub, r0_max
-        self.d0, self.fit_d0 = float(d0), fit_d0
         self.fixed = coating
         self.f = rows['filter'].str.upper().to_numpy()
         self.t = rows['mjd'].to_numpy(float)
@@ -280,6 +284,14 @@ class _Problem:
         self.regions = sorted(set(_region_key(rows)))
         rmap = {r: i for i, r in enumerate(self.regions)}
         self.ireg = np.array([rmap[r] for r in _region_key(rows)])
+        n_r = len(self.regions)
+        # d0: a number, or {region: nm} (missing regions get the mean)
+        if isinstance(d0, dict):
+            mean = float(np.mean(list(d0.values()))) if d0 else 0.0
+            self.d0 = np.array([float(d0.get(r, mean)) for r in self.regions])
+        else:
+            self.d0 = np.full(n_r, float(d0))
+        self.fit_d0 = fit_d0
         self.fit_grey = fit_grey
         t_ep = rows.groupby('epoch')['mjd'].median()
         self.epochs = sorted(rows['epoch'].unique(), key=lambda e: t_ep[e])
@@ -288,15 +300,17 @@ class _Problem:
         self.grey_fixed = np.array([(grey or {}).get(e, 0.0) for e in self.epochs])
         self.n_layers = len(coating.layers) if coating is not None else n_layers
         self.n_coat = 0 if coating is not None else 2 * n_layers
-        self.n_d0 = 1 if fit_d0 else 0
+        self.n_d0 = {'global': 1, 'region': n_r}.get(fit_d0, 0)
         self.n_grey = len(self.epochs) if fit_grey else 0
         self.n_glob = self.n_coat + self.n_d0 + self.n_grey
 
     def split(self, p):
+        """(coating, d0 per region, grey per epoch, rate per region)."""
         p = np.asarray(p, float)
         coat = self.fixed or coating_from(p[:self.n_coat], self.n_sub)
         k = self.n_coat
-        d0 = p[k] if self.fit_d0 else self.d0
+        d0 = (np.full(len(self.regions), p[k]) if self.fit_d0 == 'global'
+              else p[k:k + self.n_d0] if self.fit_d0 == 'region' else self.d0)
         k += self.n_d0
         grey = p[k:k + self.n_grey] if self.fit_grey else self.grey_fixed
         rates = p[self.n_glob:]
@@ -304,8 +318,8 @@ class _Problem:
 
     def predict(self, p):
         coat, d0, grey, rates = self.split(p)
-        r = rates[self.ireg]
-        d, dref = d0 + r * (self.t - self.tref), np.full(len(r), d0)
+        r, dref = rates[self.ireg], d0[self.ireg]
+        d = dref + r * (self.t - self.tref)
         cache = {}
         out = np.empty(len(self.y))
         for i in range(len(self.y)):
@@ -332,14 +346,21 @@ class _Problem:
 
     def linear_start(self, coat, d0=None):
         """Grey offsets (fit_grey) and rates solving the thin-ice linear model
-        for a given coating and d0: weighted least squares, closed form."""
-        d0 = self.d0 if d0 is None else d0
+        for a given coating and d0 (a number or one per region): weighted least
+        squares, closed form."""
+        if d0 is None:
+            d0 = self.d0
+        else:
+            d0 = np.broadcast_to(np.asarray(d0, float), (len(self.regions),))
+        h = 0.5
         slope = {}
-        for f in set(self.f):
-            h = 0.5
-            slope[f] = 100.0 * (self.model.band_T(f, d0 + h, coat)
-                                / self.model.band_T(f, d0, coat) - 1.0) / h
-        s = np.array([slope[f] for f in self.f])
+        s = np.empty(len(self.y))
+        for i, (f, dd) in enumerate(zip(self.f, d0[self.ireg])):
+            k = (f, float(dd))
+            if k not in slope:
+                slope[k] = 100.0 * (self.model.band_T(f, dd + h, coat)
+                                    / self.model.band_T(f, dd, coat) - 1.0) / h
+            s[i] = slope[k]
         n_r = len(self.regions)
         a = np.zeros((len(self.y), self.n_grey + n_r))
         a[np.arange(len(self.y)), self.n_grey + self.ireg] = s * (self.t - self.tref)
@@ -352,26 +373,39 @@ class _Problem:
         return sol, chi2
 
 
-D0_GRID = (0.0, 10.0, 25.0, 50.0, 100.0, 200.0)
+# d0 start grid: up to 2 um, fine enough to land in the right interference
+# fringe (a 1 um layer shifts its fringes by a full period for ~ lambda / 2.6).
+D0_GRID = tuple(np.arange(0.0, 2001.0, 20.0))
 D0_BOUNDS = (0.0, 2000.0)
 
 
 def _grid_start(prob):
     """Start values [coating?, d0?, grey?, rates] from a grid over the coating
-    (when free) and d0 (when fitted), rates from the linear model."""
+    (when free) and one d0 (when fitted), rates from the linear model; with
+    fit_d0 'region', then each region's d0 on the grid in turn."""
     coats = ([prob.fixed] if prob.fixed is not None else
              [coating_from(c, prob.n_sub) for c in (GRID_1 if prob.n_layers == 1 else GRID_2)])
     best = None
     for coat in coats:
         if prob.fixed is None and prob.r0_max and prob.mean_r0(coat) > prob.r0_max:
             continue
-        for d0 in (D0_GRID if prob.fit_d0 else (prob.d0,)):
+        for d0 in (D0_GRID if prob.fit_d0 else (None,)):
             sol, chi2 = prob.linear_start(coat, d0)
             if best is None or chi2 < best[0]:
                 best = (chi2, coat, d0, sol)
-    _, coat, d0, sol = best
+    chi2, coat, d0, sol = best
+    d0s = np.full(len(prob.regions), 0.0 if d0 is None else d0)
+    if prob.fit_d0 == 'region' and len(prob.regions) > 1:
+        for i in range(len(prob.regions)):
+            for v in D0_GRID:
+                trial = d0s.copy()
+                trial[i] = v
+                s, c = prob.linear_start(coat, trial)
+                if c < chi2:
+                    chi2, d0s, sol = c, trial, s
     head = [] if prob.fixed is not None else [v for layer in coat.layers for v in layer]
-    return np.concatenate([head, [d0] if prob.fit_d0 else [], sol])
+    d0p = {'global': d0s[:1], 'region': d0s}.get(prob.fit_d0, [])
+    return np.concatenate([head, d0p, sol])
 
 
 def _solve(prob, p0, lo, hi):
@@ -388,28 +422,35 @@ def _solve(prob, p0, lo, hi):
     return res.x, err, cov, chi2, dof
 
 
+def _bounds(prob):
+    lo, hi = [], []
+    if prob.fixed is None:
+        lo += [COATING_BOUNDS[0][0], COATING_BOUNDS[1][0]] * prob.n_layers
+        hi += [COATING_BOUNDS[0][1], COATING_BOUNDS[1][1]] * prob.n_layers
+    lo += [D0_BOUNDS[0]] * prob.n_d0
+    hi += [D0_BOUNDS[1]] * prob.n_d0
+    n = prob.n_grey + len(prob.regions)
+    return lo + [-np.inf] * n, hi + [np.inf] * n
+
+
 def fit_global(rows, model, *, coating=None, n_sub=N_SUB, n_layers=1, d0=0.0, fit_d0=False,
                fit_grey=False, sys_pct=0.0, r0_max=R0_MAX):
-    """Stage 1: coating (unless given) + d0 (fit_d0) + grey offsets (fit_grey)
-    + one rate per region of `rows`, jointly over every filter and epoch. The
-    coating's mean reflectance over the fitted bands is held below r0_max
-    (0 = no limit)."""
+    """Stage 1: coating (unless given) + d0 (fit_d0 'global' or 'region') +
+    grey offsets (fit_grey) + one rate per region of `rows`, jointly over every
+    filter and epoch. The coating's mean reflectance over the eight bands is
+    held below r0_max (0 = no limit)."""
     prob = _Problem(rows, model, coating=coating, n_sub=n_sub, n_layers=n_layers, d0=d0,
                     fit_d0=fit_d0, fit_grey=fit_grey, sys_pct=sys_pct, r0_max=r0_max)
     n_r = len(prob.regions)
-    p0 = _grid_start(prob)
-    lo, hi = [], []
-    if coating is None:
-        lo += [COATING_BOUNDS[0][0], COATING_BOUNDS[1][0]] * n_layers
-        hi += [COATING_BOUNDS[0][1], COATING_BOUNDS[1][1]] * n_layers
-    if fit_d0:
-        lo.append(D0_BOUNDS[0])
-        hi.append(D0_BOUNDS[1])
-    lo = lo + [-np.inf] * (prob.n_grey + n_r)
-    hi = hi + [np.inf] * (prob.n_grey + n_r)
-    p, err, cov, chi2, dof = _solve(prob, p0, lo, hi)
-    coat, d0, grey, rates = prob.split(p)
+    p, err, cov, chi2, dof = _solve(prob, _grid_start(prob), *_bounds(prob))
+    coat, d0s, grey, rates = prob.split(p)
     k = prob.n_coat
+    if fit_d0 == 'global':
+        d0_err = np.full(n_r, err[k])
+    elif fit_d0 == 'region':
+        d0_err = err[k:k + n_r]
+    else:
+        d0_err = np.zeros(n_r)
     out = {
         'coating': {'layers': [{'n': float(n), 't_nm': float(t),
                                 'n_err': float(err[2 * i]) if k else 0.0,
@@ -417,7 +458,7 @@ def fit_global(rows, model, *, coating=None, n_sub=N_SUB, n_layers=1, d0=0.0, fi
                                for i, (n, t) in enumerate(coat.layers)],
                     'n_sub': float(coat.n_sub), 'fitted': coating is None,
                     'mean_R0_pct': 100.0 * float(prob.mean_r0(coat))},
-        'd0_nm': float(d0), 'd0_nm_err': float(err[k]) if fit_d0 else 0.0,
+        'd0': d0s, 'd0_errs': d0_err,
         'grey_pct': ({e: float(g) for e, g in zip(prob.epochs, grey)} if fit_grey else {}),
         'grey_pct_err': ({e: float(v) for e, v in
                           zip(prob.epochs, err[k + prob.n_d0:k + prob.n_d0 + prob.n_grey])}
@@ -433,20 +474,29 @@ def fit_global(rows, model, *, coating=None, n_sub=N_SUB, n_layers=1, d0=0.0, fi
     return out
 
 
-def fit_rates(rows, model, coating, *, d0=0.0, grey=None, sys_pct=0.0, min_points=3):
-    """Stage 2: one rate per region with the coating, d0 and grey offsets fixed.
-    Returns a table: sca, cell_x, cell_y, rate_nm_day, rate_err, chi2r, n_points."""
+def fit_rates(rows, model, coating, *, d0=0.0, fit_d0=False, grey=None, sys_pct=0.0,
+              min_points=3):
+    """Stage 2: per region, the rate (and with fit_d0 its own d0, started on
+    the grid) with the coating and grey offsets fixed. d0 = a number or
+    {(sca, cell_x, cell_y): nm}; a cell without its own entry starts from its
+    SCA's. Returns a table: sca, cell_x, cell_y, rate_nm_day, rate_err, d0_nm,
+    d0_err, chi2r, n_points, n_filters, n_stars_med."""
     import pandas as pd
     out = []
     for key, g in rows.groupby(['sca', 'cell_x', 'cell_y'], sort=True):
-        if len(g) < min_points:
+        key = tuple(int(v) for v in key)
+        if len(g) < min_points + (1 if fit_d0 else 0):
             continue
-        prob = _Problem(g.reset_index(drop=True), model, coating=coating, d0=d0, grey=grey,
-                        sys_pct=sys_pct)
-        sol, _ = prob.linear_start(coating)
-        p, err, _, chi2, dof = _solve(prob, sol, [-np.inf], [np.inf])
-        out.append({'sca': int(key[0]), 'cell_x': int(key[1]), 'cell_y': int(key[2]),
-                    'rate_nm_day': float(p[0]), 'rate_err': float(err[0]),
+        dd = d0 if not isinstance(d0, dict) else d0.get(key, d0.get((key[0], -1, -1),
+                                                                    np.mean(list(d0.values()))))
+        prob = _Problem(g.reset_index(drop=True), model, coating=coating, d0=dd, grey=grey,
+                        fit_d0='region' if fit_d0 else False, sys_pct=sys_pct)
+        p0 = _grid_start(prob)
+        p, err, _, chi2, dof = _solve(prob, p0, *_bounds(prob))
+        _, d0s, _, rates = prob.split(p)
+        out.append({'sca': key[0], 'cell_x': key[1], 'cell_y': key[2],
+                    'rate_nm_day': float(rates[0]), 'rate_err': float(err[-1]),
+                    'd0_nm': float(d0s[0]), 'd0_err': float(err[0]) if fit_d0 else 0.0,
                     'chi2r': chi2 / dof, 'n_points': int(len(g)),
                     'n_filters': int(g['filter'].nunique()),
                     'n_stars_med': float(g['n_stars'].median())})
@@ -456,7 +506,9 @@ def fit_rates(rows, model, coating, *, d0=0.0, grey=None, sys_pct=0.0, min_point
 def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coating=None,
         n_sub=N_SUB, n_layers=1, fit_grey=False, sys_pct=0.0, r0_max=R0_MAX):
     """The ice fit on a roman-trend trend table; writes the outputs (out(name) ->
-    path) and returns the fit dict."""
+    path) and returns the fit dict. fit_d0: False (d0 fixed), 'global' (one
+    for every SCA) or 'region' (one per SCA, and per cell / for the field in
+    stage 2)."""
     import pandas as pd
     rows = fit_rows(tr)
     if rows.empty:
@@ -469,26 +521,26 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
         sca_rows = rows[rows['cell_x'] < 0]
     _log(f'joint fit: {len(sca_rows)} points, {sca_rows["filter"].nunique()} filters, '
          f'{sca_rows["epoch"].nunique()} epochs, {sca_rows["sca"].nunique()} SCA(s)'
-         + (', grey offset per epoch' if fit_grey else ''))
+         + (', grey offset per epoch' if fit_grey else '')
+         + (f', d0 fitted ({fit_d0})' if fit_d0 else ''))
     g = fit_global(sca_rows, model, coating=coating, n_sub=n_sub, n_layers=n_layers, d0=d0,
                    fit_d0=fit_d0, fit_grey=fit_grey, sys_pct=sys_pct, r0_max=r0_max)
     coat = coating_from([v for la in g['coating']['layers'] for v in (la['n'], la['t_nm'])],
                         n_sub)
-    d0 = g['d0_nm']
     grey = g['grey_pct'] or None
-    if fit_d0:
-        _log(f'ice at the reference epoch d0 = {d0:.1f} ± {g["d0_nm_err"]:.1f} nm')
     _log('coating (top first) ' + '; '.join(
         f'n = {la["n"]:.3f} ± {la["n_err"]:.3f}, t = {la["t_nm"]:.1f} ± {la["t_nm_err"]:.1f} nm'
         for la in g['coating']['layers'])
         + f' (mean R0 {g["coating"]["mean_R0_pct"]:.1f} %); chi2 = {g["chi2"]:.1f} / '
           f'{g["dof"]} dof')
     rates = pd.DataFrame([{'level': 'sca', 'sca': r[0], 'cell_x': r[1], 'cell_y': r[2],
-                           'rate_nm_day': float(v), 'rate_err': float(e)}
-                          for r, v, e in zip(g['regions'], g['rates'], g['rate_errs'])])
+                           'rate_nm_day': float(v), 'rate_err': float(e),
+                           'd0_nm': float(a), 'd0_err': float(b)}
+                          for r, v, e, a, b in zip(g['regions'], g['rates'], g['rate_errs'],
+                                                   g['d0'], g['d0_errs'])])
     # Per-SCA chi2 / point counts from the joint fit's residuals.
     prob = g['prob']
-    res = prob.resid(g["p"])[:len(prob.y)]
+    res = prob.resid(g['p'])[:len(prob.y)]
     rr = pd.DataFrame({'i': prob.ireg, 'r2': res ** 2})
     agg = rr.groupby('i').agg(chi2=('r2', 'sum'), n_points=('r2', 'size'))
     rates['chi2r'] = (agg['chi2'] / agg['n_points'].clip(lower=1)).to_numpy()
@@ -497,17 +549,23 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
     rates['n_filters'] = [by.get_group(r)['filter'].nunique() for r in prob.regions]
     rates['n_stars_med'] = [float(by.get_group(r)['n_stars'].median()) for r in prob.regions]
     parts = [rates]
+    # Stage 2 d0: fixed (the global value) unless fitted per region; cells
+    # then start from their SCA's.
+    d0_reg = {r: float(v) for r, v in zip(g['regions'], g['d0'])}
+    d0_fixed = float(g['d0'][0]) if len(g['d0']) else float(d0)
+    per_region = fit_d0 == 'region'
+    d0_stage2 = d0_reg if per_region else d0_fixed
     field = rows[(rows['sca'] == 0) & (rows['cell_x'] < 0)]
     if len(field):
-        parts.append(fit_rates(field, model, coat, d0=d0, grey=grey, sys_pct=sys_pct)
-                     .assign(level='field'))
+        parts.append(fit_rates(field, model, coat, d0=d0_stage2, fit_d0=per_region, grey=grey,
+                               sys_pct=sys_pct).assign(level='field'))
     cells = rows[rows['cell_x'] >= 0]
     if len(cells):
-        parts.append(fit_rates(cells, model, coat, d0=d0, grey=grey, sys_pct=sys_pct)
-                     .assign(level='cell'))
+        parts.append(fit_rates(cells, model, coat, d0=d0_stage2, fit_d0=per_region, grey=grey,
+                               sys_pct=sys_pct).assign(level='cell'))
     allr = pd.concat(parts, ignore_index=True)
-    cols = ['level', 'sca', 'cell_x', 'cell_y', 'rate_nm_day', 'rate_err', 'chi2r', 'n_points',
-            'n_filters', 'n_stars_med']
+    cols = ['level', 'sca', 'cell_x', 'cell_y', 'rate_nm_day', 'rate_err', 'd0_nm', 'd0_err',
+            'chi2r', 'n_points', 'n_filters', 'n_stars_med']
     allr = allr[[c for c in cols if c in allr]]
     if cell:
         allr.insert(4, 'cell', np.where(allr['level'] == 'cell', cell, -1))
@@ -516,22 +574,26 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
 
     # Every point with its model (per-SCA rows from the joint fit, field and
     # cell rows with their own stage-2 rate).
-    rmap = {(int(a.sca), int(a.cell_x), int(a.cell_y)): a.rate_nm_day
-            for a in allr.itertuples()}
-    rows = rows.assign(rate_nm_day=[rmap.get(k, np.nan) for k in _region_key(rows)])
+    ra = {(int(a.sca), int(a.cell_x), int(a.cell_y)): (a.rate_nm_day, a.d0_nm)
+          for a in allr.itertuples()}
+    keys = _region_key(rows)
+    rows = rows.assign(rate_nm_day=[ra.get(k, (np.nan, np.nan))[0] for k in keys],
+                       d0_nm=[ra.get(k, (np.nan, np.nan))[1] for k in keys])
     rows = rows[rows['rate_nm_day'].notna()].reset_index(drop=True)
-    rows['model_pct'] = predict_rows(rows, model, coat, d0, grey)
+    rows['model_pct'] = predict_rows(rows, model, coat, grey)
     rows['resid_sigma'] = (rows['pct'] - rows['model_pct']) / np.hypot(rows['pct_err'], sys_pct)
     keep = ['filter', 'sca', 'cell_x', 'cell_y', 'epoch', 'ref_epoch', 'mjd', 'mjd_ref',
-            'n_stars', 'pct', 'pct_err', 'rate_nm_day', 'model_pct', 'resid_sigma']
+            'n_stars', 'pct', 'pct_err', 'rate_nm_day', 'd0_nm', 'model_pct', 'resid_sigma']
     rows[keep].to_csv(out('ice_model.csv'), index=False, float_format='%.5f')
     _log(f'wrote {out("ice_model.csv")}')
 
     fld = allr[allr['level'] == 'field']
-    rate_f = float(fld['rate_nm_day'].iloc[0]) if len(fld) else float(np.median(g['rates']))
+    if len(fld):
+        rate_f, d_ref = float(fld['rate_nm_day'].iloc[0]), float(fld['d0_nm'].iloc[0])
+    else:
+        rate_f, d_ref = float(np.median(g['rates'])), float(np.median(g['d0']))
     t_last = float((rows['mjd'] - rows['mjd_ref']).max())
-    d_ref = d0
-    d_last = d0 + rate_f * t_last
+    d_last = d_ref + rate_f * t_last
     lam = np.arange(0.45, 2.40, 0.005)
     r0 = reflection(lam, 0.0, coat, n_ice)
     r_last = reflection(lam, d_last, coat, n_ice)
@@ -547,10 +609,12 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
 
     per_day = {f: model.change_pct(f, d_ref + rate_f, d_ref, coat) for f in filters}
     summary = {
-        'model': 'vacuum | ice | one-layer A/R coating | HgCdTe, normal incidence; '
-                 'band average over the stpsf throughput, flat F_nu',
+        'model': f'vacuum | ice | {len(coat.layers)}-layer A/R coating | HgCdTe, normal '
+                 'incidence; band average over the stpsf throughput, flat F_nu',
         'n_ice': n_ice, 'coating': g['coating'], 'r0_max_pct': 100.0 * r0_max,
-        'd0_nm': d0, 'd0_nm_err': g['d0_nm_err'], 'fit_d0': fit_d0,
+        'fit_d0': fit_d0 or 'fixed', 'd0_nm_field': d_ref,
+        'd0_nm_sca': {f'{r[0]}': float(v) for r, v in zip(g['regions'], g['d0'])},
+        'd0_nm_sca_err': {f'{r[0]}': float(v) for r, v in zip(g['regions'], g['d0_errs'])},
         'fit_grey': fit_grey, 'grey_pct': g['grey_pct'], 'grey_pct_err': g['grey_pct_err'],
         'chi2': g['chi2'], 'dof': g['dof'], 'chi2r': g['chi2'] / g['dof'],
         'n_points': g['n_points'], 'filters': filters, 'sys_pct': sys_pct,
@@ -572,19 +636,24 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
     plot_rate_map(allr[allr['level'] == 'sca'], 4096, out('ice_rate_scas.png'),
                   title=f'{title}: ice growth rate per SCA')
     if cell and (allr['level'] == 'cell').any():
-        plot_rate_map(allr[allr['level'] == 'cell'], cell, out('ice_rate_cells.png'),
+        cl = allr[allr['level'] == 'cell']
+        plot_rate_map(cl, cell, out('ice_rate_cells.png'),
                       title=f'{title}: ice growth rate, {cell}-px cells')
-        plot_rate_map(allr[allr['level'] == 'cell'], cell, out('ice_rate_cells_err.png'),
+        plot_rate_map(cl, cell, out('ice_rate_cells_err.png'),
                       title=f'{title}: error of the ice growth rate, {cell}-px cells',
                       value='rate_err')
+        if per_region:
+            plot_rate_map(cl, cell, out('ice_d0_cells.png'),
+                          title=f'{title}: ice at the reference epoch, {cell}-px cells',
+                          value='d0_nm')
     return summary
 
 
-def predict_rows(rows, model, coat, d0=0.0, grey=None):
-    """Model change (%) for trend rows with a rate_nm_day column."""
+def predict_rows(rows, model, coat, grey=None):
+    """Model change (%) for trend rows with rate_nm_day and d0_nm columns."""
     r = rows['rate_nm_day'].to_numpy(float)
-    d = d0 + r * (rows['mjd'].to_numpy(float) - rows['mjd_ref'].to_numpy(float))
-    dref = np.full(len(r), float(d0))
+    dref = rows['d0_nm'].to_numpy(float)
+    d = dref + r * (rows['mjd'].to_numpy(float) - rows['mjd_ref'].to_numpy(float))
     out = np.array([model.change_pct(f, a, b, coat)
                     for f, a, b in zip(rows['filter'].str.upper(), d, dref)])
     if grey:
@@ -629,7 +698,7 @@ def plot_fit(rows, rates, summary, coat, model, path, *, title=''):
             # model line: dense in time, grey offsets drawn at the epochs only
             tt = np.linspace(float(g['mjd_ref'].iloc[0]), t_end, 40)
             r = float(g['rate_nm_day'].iloc[0])
-            tref, dref = float(g['mjd_ref'].iloc[0]), summary['d0_nm']
+            tref, dref = float(g['mjd_ref'].iloc[0]), float(g['d0_nm'].iloc[0])
             m = [model.change_pct(f, dref + r * (x - tref), dref, coat) for x in tt]
             ax.plot(tt - t0, m, '-' if s == 0 else '--', color=c, lw=1.4 if s == 0 else 0.9,
                     zorder=4)
@@ -644,7 +713,7 @@ def plot_fit(rows, rates, summary, coat, model, path, *, title=''):
     lam = np.arange(0.45, 2.40, 0.005)
     rate = summary['field_rate_nm_day']
     d_last = summary['ice_last_nm']
-    d_ref = summary['d0_nm']
+    d_ref = summary['d0_nm_field']
     r_ref = np.abs(reflection(lam, d_ref, coat, summary['n_ice'])) ** 2
     r_last = np.abs(reflection(lam, d_last, coat, summary['n_ice'])) ** 2
     ax.plot(lam, 100 * ((1 - r_last) / (1 - r_ref) - 1), color=cp._TEXT, lw=1,
@@ -741,22 +810,25 @@ def parse_coating(spec):
 
 
 def parse_d0(spec):
-    """--ice-d0: a thickness in nm, or 'fit'."""
-    if str(spec).lower() == 'fit':
-        return 'fit'
+    """--ice-d0: a thickness in nm, 'fit' (one for all) or 'fit-region'."""
+    v = str(spec).lower()
+    if v in ('fit', 'fit-region'):
+        return v
     try:
         return float(spec)
     except ValueError:
-        raise argparse.ArgumentTypeError('--ice-d0 needs a thickness in nm or fit')
+        raise argparse.ArgumentTypeError('--ice-d0 needs a thickness in nm, fit or fit-region')
 
 
 def add_ice_args(ap, prefix='--ice-'):
     """The ice-model options (shared by roman-trend --ice and roman-ice)."""
     ap.add_argument(f'{prefix}n', dest='ice_n', type=float, default=N_ICE,
                     help='Refractive index of the ice')
-    ap.add_argument(f'{prefix}d0', dest='ice_d0', type=parse_d0, default=0.0, metavar='NM|fit',
-                    help='Ice already on the coating at the reference epoch (nm), or fit it '
-                         '(one value for every SCA)')
+    ap.add_argument(f'{prefix}d0', dest='ice_d0', type=parse_d0, default=0.0,
+                    metavar='NM|fit|fit-region',
+                    help='Ice already on the coating at the reference epoch (nm); fit = one '
+                         'value for every SCA; fit-region = one per SCA, per cell and for the '
+                         'field')
     ap.add_argument(f'{prefix}grey', dest='ice_grey', action='store_true',
                     help='Also fit one grey offset per epoch, shared by every filter and SCA')
     ap.add_argument(f'{prefix}coating', dest='ice_coating', type=parse_coating, default=None,
@@ -777,7 +849,8 @@ def add_ice_args(ap, prefix='--ice-'):
 def run_from_args(tr, out, args, *, title='', cell=None):
     coat = args.ice_coating
     return run(tr, out, title=title, cell=cell, n_ice=args.ice_n,
-               d0=0.0 if args.ice_d0 == 'fit' else args.ice_d0, fit_d0=args.ice_d0 == 'fit',
+               d0=args.ice_d0 if isinstance(args.ice_d0, float) else 0.0,
+               fit_d0={'fit': 'global', 'fit-region': 'region'}.get(args.ice_d0, False),
                coating=coating_from(coat, args.ice_substrate_n) if coat else None,
                n_sub=args.ice_substrate_n, n_layers=args.ice_layers, fit_grey=args.ice_grey,
                sys_pct=args.ice_sys_pct,

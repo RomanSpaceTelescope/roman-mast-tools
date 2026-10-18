@@ -951,6 +951,7 @@ roman-trend /data/phot/01043 --ref-epoch "EP3 P2"               # change vs anot
 roman-trend /data/phot/01043 --max-zp-offset 20                 # trend without outlier exposures
 roman-trend /data/phot/01043 --drop-exposures F062:1             # without exposure 1 of every F062 visit
 roman-trend /data/phot/01043 --color gaia                        # colour groups by Gaia G - RP
+roman-trend /data/phot/01043 --flux aper_dumo --ice --cell 1024  # ice growth rate per SCA and cell (roman_ice)
 ```
 
 | File | What it shows |
