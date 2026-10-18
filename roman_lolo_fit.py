@@ -464,26 +464,44 @@ def write_inventory(out_dir, infos, sets):
 # Arrays
 # ---------------------------------------------------------------------------
 
-def read_arrays(fi, missions=None):
-    """(data, err, dq) of one L2 file as float32/float32/uint32."""
+def read_arrays(fi, missions=None, image='data', jumps='clip'):
+    """(data, err, dq) of one L2 file as float32/float32/uint32.
+
+    image='dumo' returns data + dumo (the uniform-weight ramp fit, via
+    roman_dumo.uniform_delta with `jumps`); err and dq stay those of data."""
+    dumo = None
     if fi.source == 'local':
         import asdf
         with asdf.open(fi.key, lazy_load=True, memmap=False) as af:
             r = af.tree['roman']
-            return (np.array(r['data'], dtype=np.float32),
-                    np.array(r['err'], dtype=np.float32),
-                    np.array(r['dq'], dtype=np.uint32))
-    import roman_fits
-    from roman_mast import close_streams
-    _, dm = roman_fits._stream_one_sca(fi.sca, fi.key, missions)
-    if dm is None:
-        raise RuntimeError(f'could not stream {fi.key} from MAST')
-    try:
-        return (np.array(dm.data, dtype=np.float32),
-                np.array(dm.err, dtype=np.float32),
-                np.array(dm.dq, dtype=np.uint32))
-    finally:
-        close_streams({fi.sca: dm})
+            d = np.array(r['data'], dtype=np.float32)
+            e = np.array(r['err'], dtype=np.float32)
+            q = np.array(r['dq'], dtype=np.uint32)
+            if image == 'dumo':
+                if 'dumo' not in r:
+                    raise RuntimeError(f'{fi.key} has no dumo array')
+                dumo = np.array(r['dumo'], dtype=np.float32)
+    else:
+        import roman_fits
+        from roman_mast import close_streams
+        _, dm = roman_fits._stream_one_sca(
+            fi.sca, fi.key, missions,
+            extra_attrs=('dumo',) if image == 'dumo' else ())
+        if dm is None:
+            raise RuntimeError(f'could not stream {fi.key} from MAST')
+        try:
+            d = np.array(dm.data, dtype=np.float32)
+            e = np.array(dm.err, dtype=np.float32)
+            q = np.array(dm.dq, dtype=np.uint32)
+            if image == 'dumo':
+                dumo = np.array(dm.dumo, dtype=np.float32)
+        finally:
+            close_streams({fi.sca: dm})
+    if dumo is not None:
+        from roman_dumo import uniform_delta
+        delta, _, _ = uniform_delta(d, dumo, q, e, jumps=jumps)
+        d = d + delta
+    return d, e, q
 
 
 @dataclass
@@ -501,11 +519,11 @@ class Obs:
     exptime: float = float('nan')
 
 
-def load_obs(files, missions=None, keep_pair=False):
+def load_obs(files, missions=None, keep_pair=False, image='data', jumps='clip'):
     data = var = dq = None
     first = second = None
     for i, fi in enumerate(files):
-        d, e, q = read_arrays(fi, missions)
+        d, e, q = read_arrays(fi, missions, image, jumps)
         if keep_pair and i == 0:
             first = (d.copy(), e.copy())
         if keep_pair and i == 1:
@@ -849,6 +867,9 @@ class Params:
     # With two lamp-off exposures, also fit with each one alone as the
     # reference and report those alphas (fit.json 'off_exposure_fits').
     compare_off_exposures: bool = True
+    # Image fitted: 'data' or 'dumo' (= data + dumo, the uniform-weight ramp fit).
+    image: str = 'data'
+    dumo_jumps: str = 'clip'
 
 
 def write_delta_minus_pedestal_fits(path, delta, P, k, alpha, lv_info,
@@ -1060,7 +1081,8 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
     t0 = time.time()
     rng = np.random.default_rng(p.seed)
     off_files = lset.exposures(lset.off_visit, sca)
-    off = load_obs(off_files, missions, keep_pair=len(off_files) >= 2)
+    off = load_obs(off_files, missions, keep_pair=len(off_files) >= 2,
+                   image=p.image, jumps=p.dumo_jumps)
 
     # Load every lamp-on observation and compute each level's pedestal map
     # (no star/pixel selection yet). Keeps DQ + counts so we can pick the
@@ -1070,7 +1092,8 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
         files = lset.exposures(v, sca)
         if not files:
             continue
-        on = load_obs(files, missions, keep_pair=len(files) >= 2)
+        on = load_obs(files, missions, keep_pair=len(files) >= 2,
+                      image=p.image, jumps=p.dumo_jumps)
         delta = on.data - off.data
         bad0 = (bad_mask(off.dq, on.dq) | ~np.isfinite(delta)
                 | ~np.isfinite(off.data))
@@ -2015,7 +2038,7 @@ def plot_focal_plane(path, rows):
                 else:
                     ax.text(cx, cy, f'SCA {sca:02d}\nn/a', ha='center',
                             va='center', fontsize=7, color='0.5')
-            ax.set_xlim(xmin - 40, xmax + 40)
+            ax.set_xlim(xmax + 40, xmin - 40)
             ax.set_ylim(ymin - 40, ymax + 40)
             ax.set_aspect('equal')
             ax.set_title(f'{method}  —  {lset}  ({filt})', fontsize=10)
@@ -2168,6 +2191,12 @@ def cmd_run(argv):
                     action='store_false',
                     help='Skip the extra fits with each lamp-off exposure '
                          'alone (fit.json off_exposure_fits; ~2x run time).')
+    ap.add_argument('--image', choices=('data', 'dumo'), default='data',
+                    help='Image to fit: the L2 data (default) or data + dumo, '
+                         'the uniform-weight ramp fit (use a separate --out-dir).')
+    ap.add_argument('--dumo-jumps', choices=('clip', 'keep', 'data'), default='clip',
+                    help='With --image dumo: what happens on JUMP_DET pixels '
+                         '(see roman_dumo.uniform_delta).')
     ap.add_argument('--workers', type=int, default=1,
                     help='Units in parallel (processes, ~1.5 GB each).')
     ap.add_argument('--task', type=int, help='Run only unit TASK of NTASKS (round robin).')
@@ -2196,7 +2225,8 @@ def cmd_run(argv):
                sat_check_max_pedestal=args.sat_check_max_pedestal,
                shared_pedestal_shape=args.shared_pedestal_shape,
                off_exposure=args.off_exposure,
-               compare_off_exposures=args.compare_off_exposures)
+               compare_off_exposures=args.compare_off_exposures,
+               image=args.image, dumo_jumps=args.dumo_jumps)
     tasks = [(s, sca, p, args.out_dir, not args.no_plots,
               any(f.source == 'mast' for f in s.files)) for s, sca in todo]
     failed = []
