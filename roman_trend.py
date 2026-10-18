@@ -79,7 +79,10 @@ Outputs (PROGRAM/analysis/trend/, prefix = 5-digit program or --name):
     {prefix}_trend.csv             per filter, epoch and region (sca 0 = all
                                    SCAs; cell -1 = whole SCA): median change
                                    (stitched: + segment, seg_ref_epoch,
-                                   link_epoch, link_mmag, link_err_mmag)
+                                   link_epoch, link_mmag, link_err_mmag,
+                                   seg_start_mjd; a later segment's own
+                                   reference epoch is left out: it only
+                                   repeats the link)
     {prefix}_segments.csv          per epoch: PA_V3, V1 pointing, segment
     {prefix}_segment_links.csv     per filter and later segment: link epoch,
                                    link offset, same-star check across the link
@@ -977,7 +980,10 @@ def stitch_trend(tr, links, quiet=False):
     Region = every column of `tr` that is not an epoch / statistics column
     (sca, cell_x, cell_y, colour group, region). Rows whose region has no
     trend point at the link epoch are dropped. Adds segment, seg_ref_epoch,
-    link_epoch, link_mmag, link_err_mmag; ref_epoch becomes segment 1's."""
+    link_epoch, link_mmag, link_err_mmag, seg_start_mjd; ref_epoch becomes
+    segment 1's. A later segment's own reference epoch is left out: stitched,
+    it only repeats the link epoch's value, and a fit over time would count
+    that point twice."""
     import pandas as pd
     if links is None or tr.empty or links['segment'].nunique() < 2:
         return tr
@@ -991,6 +997,7 @@ def stitch_trend(tr, links, quiet=False):
     t['link_epoch'] = None
     t['link_mmag'] = 0.0
     t['link_err_mmag'] = 0.0
+    t['seg_start_mjd'] = np.nan
     for _, lk in links.iterrows():
         m = (t['filter'] == lk['filter']) & (t['seg_ref_epoch'] == lk['seg_ref_epoch']) \
             & (t['segment'] == 0)
@@ -1019,7 +1026,9 @@ def stitch_trend(tr, links, quiet=False):
         r['link_err_mmag'] = r['_le']
         r['dmag_mmag'] = r['dmag_mmag'] + r['_l']
         r['dmag_err_mmag'] = np.hypot(r['dmag_err_mmag'], r['_le'])
-        out.append(_pct_from_mmag(r.drop(columns=['_l', '_le'])))
+        at_ref = r['epoch'] == lk['seg_ref_epoch']
+        r['seg_start_mjd'] = r.loc[at_ref, 'mjd'].median() if at_ref.any() else np.nan
+        out.append(_pct_from_mmag(r[~at_ref].drop(columns=['_l', '_le'])))
     if n_drop and not quiet:
         _log(f'stitching: {n_drop} trend point(s) dropped (their filter/region has no '
              f'point at the link epoch)')
@@ -1035,7 +1044,9 @@ def stitch_star_changes(ch, links, tables):
     star gets the link offset of the first table in `tables` (stitched trend
     tables) that has a row for its filter, link epoch and region (the columns
     that table and `ch` share, e.g. sca + color_group, then sca). Stars
-    without one are dropped. For the colour diagnostics, which work on stars."""
+    without one are dropped, and so is each later segment's own reference
+    epoch (it only repeats the link). For the colour diagnostics, which work
+    on stars."""
     import pandas as pd
     if links is None or links['segment'].nunique() < 2 or 'segment' not in ch:
         return ch
@@ -1058,7 +1069,7 @@ def stitch_star_changes(ch, links, tables):
                 continue
             v = rows.join(at.set_index(reg)['dmag_mmag'].rename('_v'), on=reg)['_v']
             rows['_l'] = rows['_l'].fillna(v)
-        rows = rows[rows['_l'].notna()]
+        rows = rows[rows['_l'].notna() & (rows['epoch'] != lk['seg_ref_epoch'])]
         rows['dmag'] = rows['dmag'] + rows['_l'] / 1000.0
         rows['pct'] = 100.0 * (10 ** (-0.4 * rows['dmag']) - 1.0)
         rows['ref_epoch'] = lk['ref_epoch']
@@ -1557,17 +1568,18 @@ def _days(mjd, t0):
 
 
 def _mark_segments(ax, t, xs):
-    """Dotted vertical line where each later segment starts (stitched trend);
-    True when one was drawn."""
+    """Dotted vertical line where each later segment starts (stitched trend,
+    time axis only); True when one was drawn."""
     import roman_catalog_plots as cp
-    if 'segment' not in t or t.empty:
+    if 'seg_start_mjd' not in t or t.empty:
         return False
-    st = t[(t['segment'] > 1) & (t['epoch'] == t['seg_ref_epoch'])]
-    for _, g in st.groupby('segment'):
-        x = np.nanmedian(np.asarray(xs(g), float))
-        if np.isfinite(x):
+    drawn = False
+    for _, g in t[t['segment'] > 1].groupby('segment'):
+        x = np.nanmedian(np.asarray(xs(g.assign(mjd=g['seg_start_mjd'])), float))
+        if np.isfinite(x) and 'mjd' in g and g['mjd'].notna().any():
             ax.axvline(x, color=cp._TEXT, lw=1, ls=':', zorder=1)
-    return len(st) > 0
+            drawn = True
+    return drawn
 
 
 def plot_repeat(rep, path=None, *, title='', filters=None):
@@ -2403,10 +2415,12 @@ def main(argv=None):
             lt = lt.merge(chk, on=['filter', 'segment', 'link_epoch', 'seg_ref_epoch'],
                           how='left')
         if len(tr):
-            w = tr[(tr['sca'] == (args.region[0] if args.region else 0)) & (tr['cell_x'] < 0)
-                   & (tr['epoch'] == tr['seg_ref_epoch']) & (tr['segment'] > 1)]
-            lt = lt.merge(w[['filter', 'segment', 'link_mmag', 'link_err_mmag']],
-                          on=['filter', 'segment'], how='left')
+            # The whole-field (or --region) offset each segment was shifted by.
+            w = tr[(tr['sca'] == (args.region[0] if args.region else 0)) & (tr['cell_x'] < 0)]
+            w = w[['filter', 'epoch', 'dmag_mmag', 'dmag_err_mmag']].rename(
+                columns={'epoch': 'link_epoch', 'dmag_mmag': 'link_mmag',
+                         'dmag_err_mmag': 'link_err_mmag'})
+            lt = lt.merge(w, on=['filter', 'link_epoch'], how='left')
         lt.to_csv(out('segment_links.csv'), index=False, float_format='%.4f')
         _log(f'{segs["segment"].nunique()} segments stitched; wrote '
              f'{out("segment_links.csv")}:\n'
