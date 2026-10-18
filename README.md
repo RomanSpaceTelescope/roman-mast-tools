@@ -2092,6 +2092,12 @@ days. The first F062 exposure after the slew is 54–86 mmag faint, with a
 broader PSF; `--max-zp-offset` keeps such exposures out of the trend.
 → [workflows/trending.md](docs/workflows/trending.md)
 
+`roman-trend --flux aper_dumo --ice` fits a thin-film ice model to all eight
+filters at once. On 1043 EP3 (passes 1–6, SCAs 1 and 10) neighbouring
+filters change in opposite directions (F087 +6 %, F106 −0.7 %, F129 +3.6 %
+in 16.6 days): interference in ~450 nm of ice already there, growing
+~5 nm/day. → [workflows/ice.md](docs/workflows/ice.md)
+
 ### 6. A gap-filled mosaic, viewed in the browser
 
 ```bash

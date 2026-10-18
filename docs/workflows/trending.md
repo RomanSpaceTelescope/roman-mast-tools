@@ -138,6 +138,9 @@ at P4:
 For an interactive version, open `notebooks/photometry_trending.ipynb` and
 set `PROGRAM_DIR` in its first cell.
 
+All eight filters, data + dumo photometry and an ice model fitted to the
+trend (growth rate per SCA and cell): [ice.md](ice.md).
+
 ## Things to know
 
 - Trends need the **same pointing and roll** in every epoch, as in 1043.

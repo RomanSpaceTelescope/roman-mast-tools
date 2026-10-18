@@ -16,6 +16,7 @@ tool on master.
 | [program-catalog.md](workflows/program-catalog.md) | merge many exposures into one source catalog with Gaia names |
 | [zoo-artifacts.md](workflows/zoo-artifacts.md) | decide which extended sources are real (ext-vet → zoo-force → zoo-align), and label them for roman-phot (zoo-label) |
 | [trending.md](workflows/trending.md) | measure repeatability and throughput trends in a revisited field (1043) |
+| [ice.md](workflows/ice.md) | from L2 to an ice growth rate per SCA and cell: data + dumo photometry, trend, thin-film ice model (1043) |
 | [mosaics.md](workflows/mosaics.md) | put dithered exposures on one sky grid and pan around it in a browser (1084) |
 | [ramps-to-l2.md](workflows/ramps-to-l2.md) | make L2 from L1 ramps on SLURM, use local L2, fit non-linearity (1024) |
 | [telemetry.md](workflows/telemetry.md) | trend engineering telemetry, mark CARs, run the RCS ice monitor |
