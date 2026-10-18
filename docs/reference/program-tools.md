@@ -495,7 +495,7 @@ already exists (seconds, no catalog needed). The whole chain on real data:
 ```bash
 roman-trend /data/phot/01043 --flux aper_dumo --ice --cell 1024        # rate per SCA and per 1024-px cell
 roman-trend /data/phot/01043 --flux aper_dumo --ice --ice-grey         # + one grey offset per epoch
-roman-ice 01043/analysis/trend/01043_aper_dumo_trend.csv --cell 1024 --ice-d0 fit   # refit with ice already there
+roman-ice 01043/analysis/trend/01043_aper_dumo_trend.csv --cell 1024 --ice-d0 fit-region --ice-grey   # 1043 EP3 best
 roman-ice TREND.csv --filter F087,F106,F129,F146,F158,F184,F213        # leave F062 out
 ```
 
@@ -516,12 +516,12 @@ the whole field and one per `--cell` cell.
 | --- | --- | --- |
 | `--ice` | off | Fit the ice model after the trend |
 | `--ice-n` | 1.29 | Refractive index of the ice |
-| `--ice-d0 NM\|fit` | 0 | Ice already on the detector at the reference epoch; `fit` = one value for all SCAs |
+| `--ice-d0 NM\|fit\|fit-region` | 0 | Ice already on the detector at the reference epoch: a thickness, `fit` = one value for all SCAs, `fit-region` = one per SCA, and per cell and for the field in stage 2 (start: a 0–2000 nm grid, 20 nm steps) |
 | `--ice-grey` | off | Also fit one grey offset per epoch (same in every filter and SCA): a throughput or calibration step that doesn't depend on wavelength |
 | `--ice-coating N,T[,N2,T2]` | fitted | Fix the coating (index, thickness in nm per layer, top first) instead of fitting it |
 | `--ice-layers 1\|2` | 1 | Layers of the fitted coating |
 | `--ice-substrate-n` | 3.5 | Index of the detector under the coating |
-| `--ice-max-r0` | 10 | Largest mean reflectance (%) of the bare coating over the eight WFI bands (soft limit). Detector QE leaves no room for a coating that reflects much; without the limit the fit can trade a thick, strongly reflecting layer against the rates |
+| `--ice-max-r0` | 10 | Largest mean reflectance (%) of the bare coating over the eight WFI bands (a steep penalty, nearly a hard limit; 0 = none). Detector QE leaves no room for a coating that reflects much; without the limit the fit can trade a thick, strongly reflecting layer against the rates |
 | `--ice-sys-pct` | 0 | Error (%) added to every trend point |
 
 | File | What it shows |
@@ -533,6 +533,7 @@ the whole field and one per `--cell` cell.
 | `{prefix}_ice_coating.csv` | Per wavelength: bare reflectance R0, phase of r0, R at the reference and last epoch, monochromatic change |
 | `{prefix}_ice_rate_scas.png` | Rate per SCA on the focal plane |
 | `{prefix}_ice_rate_cells.png`, `_err.png` | Rate per cell and its error on the focal plane (`--cell`) |
+| `{prefix}_ice_d0_cells.png` | Ice at the reference epoch per cell (`--ice-d0 fit-region`) |
 
 Things to know about the ice model:
 
@@ -545,6 +546,11 @@ Things to know about the ice model:
   (negative rate) or ice already there (`--ice-d0`). A negative rate with
   d0 = 0 means a negative thickness: the data want less optical thickness
   on top of the coating than at the reference.
+- A layer of a few hundred nm puts interference fringes into the
+  spectrum. As it grows the fringes move, so neighbouring filters can
+  change in opposite directions, and a filter's change need not be linear
+  in time. The fringe phase makes the d0 fit have aliases; check
+  `chi2` against a scan of fixed `--ice-d0` values if the answer matters.
 - The fit is only as good as the trend. A change in PSF width moves
   aperture fluxes (F062 on 1043), and an epoch's zeropoint error is shared
   by every SCA. Leave out filters you don't trust with `--filter`.

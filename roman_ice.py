@@ -137,7 +137,7 @@ GRID_1 = [(n, t) for n in np.arange(1.3, 2.81, 0.1) for t in np.arange(20.0, 501
 _G2 = [(n, t) for n in (1.4, 1.7, 2.0, 2.3, 2.6) for t in (40.0, 100.0, 160.0, 240.0, 340.0)]
 GRID_2 = [a + b for a in _G2 for b in _G2]
 R0_MAX = 0.10           # mean bare-coating reflectance allowed over the 8 WFI bands
-R0_SOFT = 0.005         # penalty scale above R0_MAX (one sigma per 0.5 %)
+R0_SOFT = 0.0005        # penalty scale above R0_MAX (one sigma per 0.05 %: nearly a hard limit)
 
 
 def _log(msg):
@@ -753,7 +753,7 @@ def plot_fit(rows, rates, summary, coat, model, path, *, title=''):
         items.append((col[s], f'SCA {s} ({float(r.iloc[0]):.2f} nm/d)' if len(r) else f'SCA {s}',
                       'o', '--'))
     if grey:
-        items.append((cp._TEXT, 'model incl. grey offset', 'x', ''))
+        items.append((cp._TEXT, 'model incl. grey offset (lines: ice only)', 'x', ''))
     sub = (f'chi2r {summary["chi2r"]:.2f}'
            + (', grey offset per epoch' if grey else ''))
     cp._finish(fig, plt, path, f'{title}: ice model fit ({sub})', legend=cp._legend(plt, items),
