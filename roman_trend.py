@@ -116,6 +116,7 @@ _REF_PIX = 4
 
 _LABEL_RE = re.compile(r'^(?P<visit_id>\d{19})_(?P<exposure>\d{4})_(?P<filter>[a-z0-9]+)$')
 EPOCH_BY = ('pass', 'visit', 'day')
+FLUX_VARIANTS = ('aper', 'psf', 'aper_dumo', 'psf_dumo')     # --flux: flux_{variant} columns
 
 
 def _log(msg):
@@ -224,7 +225,7 @@ def epoch_keys(visit_id, mjd, epoch_by='pass'):
 
 
 def load_detections(path, *, filters=None, kinds=('point',), scas=None, exposures=None,
-                    epoch_by='pass', quiet=False):
+                    epoch_by='pass', flux=None, quiet=False):
     """roman-catalog detections as a DataFrame, one row per usable detection.
 
     Adds visit_id, exposure, epoch (label), epoch_key (sorts epochs), mjd,
@@ -236,11 +237,23 @@ def load_detections(path, *, filters=None, kinds=('point',), scas=None, exposure
     detected or not) works too: its kind is the catalog class (star = point,
     galaxy = extended, else ambiguous), bright_star where the blind detection
     was one.
+
+    `flux` (one of FLUX_VARIANTS) trends flux_{flux} / flux_{flux}_err instead
+    of the table's own flux (roman-catalog / roman-catalog-force inputs
+    measured with dumo carry all four).
     """
     want = ['roman_source_id', 'exp_label', 'filter', 'sca', 'kind', 'x', 'y',
             'flux', 'flux_err', 'in_mean', 'catalog_id', 'flux_method',
             'det_kind', 'psf_chi2r', 'psf_ok']
+    if flux:
+        want += [f'flux_{flux}', f'flux_{flux}_err']
     df = _read_table(path, want)
+    if flux:
+        if f'flux_{flux}' not in df or f'flux_{flux}_err' not in df:
+            raise SystemExit(f'[roman_trend] {path} has no flux_{flux} / flux_{flux}_err '
+                             f'columns (the dumo variants need roman-phot / roman-catalog-force '
+                             f'run with dumo)')
+        df['flux'], df['flux_err'] = df.pop(f'flux_{flux}'), df.pop(f'flux_{flux}_err')
     if 'kind' not in df:
         df['kind'] = forced_kinds(df, catalog_path(path), quiet=quiet)
     df['filter'] = df['filter'].astype(str).str.lower()
@@ -1141,17 +1154,19 @@ def filter_order(names):
 
 
 def _done(fig, path, title, legend):
-    """Legend + title; save and close when path is given, else return the figure."""
+    """Legend (rows of up to 10) + title; save and close when path is given, else
+    return the figure."""
     import matplotlib.pyplot as plt
     import roman_catalog_plots as cp
     title = title.lstrip(': ')
+    ncol = min(10, len(legend)) or None
     if path:
-        cp._finish(fig, plt, path, title, legend=legend)
+        cp._finish(fig, plt, path, title, legend=legend, ncol=ncol)
         return None
-    fig.legend(handles=legend, loc='lower center', ncol=min(10, len(legend)), frameon=False,
+    fig.legend(handles=legend, loc='lower center', ncol=ncol or 1, frameon=False,
                labelcolor=cp._TEXT, fontsize=9)
     fig.suptitle(title, color=cp._INK, fontsize=11)
-    fig.tight_layout(rect=(0, 0.06, 1, 0.95))
+    fig.tight_layout(rect=(0, 0.06 * -(-len(legend) // (ncol or 1)), 1, 0.95))
     return fig
 
 
@@ -1305,7 +1320,7 @@ def plot_trend(tr, path=None, *, title='', filters=None, scas=None, cells=None,
                 ax.legend(fontsize=7, labelcolor=cp._TEXT, frameon=False)
     ref = tr['ref_epoch'].iloc[0] if len(tr) else ''
     return _done(fig, path, f'{title}: median change of stars vs {ref} (+ = brighter)',
-                 cp._legend(plt, items[:10]))
+                 cp._legend(plt, items))
 
 
 def plot_cell_map(tr, filt, epoch, cell, path, *, title=None, value='pct', relative=True,
@@ -1708,6 +1723,10 @@ def build_parser():
                          '(catalog/forced/{prefix}_forced.csv: every catalog source measured at '
                          'its catalog position in every covering exposure) instead of the '
                          'blind detections; output to PROGRAM/analysis/trend_forced')
+    ap.add_argument('--flux', choices=FLUX_VARIANTS, default=None,
+                    help="Photometry to trend instead of the table's flux: aperture or ePSF, on "
+                         "the data or on data + dumo (columns flux_{aper,psf,aper_dumo,psf_dumo}); "
+                         "the output prefix gets _VARIANT")
     ap.add_argument('--psf-chi2r-clip', type=float, default=3.0, metavar='K',
                     help='Drop star detections whose ePSF fit chi2r is more than K robust sigma '
                          'above the chi2r locus of their filter, SCA and 0.5-mag bin (log10 '
@@ -1790,7 +1809,7 @@ def trend_by_color(df, ch, tr, args, *, det_path, out, title, kinds, scas, dropp
     dfc = df
     if any(f not in set(df['filter']) for f in need):
         dfc = load_detections(det_path, filters=need, kinds=kinds, scas=scas,
-                              epoch_by=args.epoch_by, quiet=True)
+                              epoch_by=args.epoch_by, flux=args.flux, quiet=True)
         dfc = apply_psf_cut(dfc, det_path, args, quiet=True)[0]
         dfc = drop_exposures(dfc, labels=dropped, quiet=True)
     name = color_name(color)
@@ -1864,6 +1883,8 @@ def main(argv=None):
     out_dir = args.out_dir or out_dir
     prefix, forced, _, _ = table_layout(det_path)
     name = args.name or prefix or 'trend'
+    if args.flux:
+        name += f'_{args.flux}'
     if args.region is not None:
         name += '_region_{}_{}-{}_{}-{}'.format(*args.region)
     title = args.title or (f'{name} (forced)' if forced else name)
@@ -1874,7 +1895,7 @@ def main(argv=None):
     kinds = [k.strip() for k in args.kinds.split(',')]
     scas = [int(s) for s in args.scas.split(',')] if args.scas else None
     df = load_detections(det_path, exposures=exp_path, filters=filters, kinds=kinds, scas=scas,
-                         epoch_by=args.epoch_by)
+                         epoch_by=args.epoch_by, flux=args.flux)
     df, psf_cut = apply_psf_cut(df, det_path, args)
     if df.empty:
         _log('no detections left after the selection')

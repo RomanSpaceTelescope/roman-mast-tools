@@ -301,13 +301,17 @@ def _density_cmap(hue):
     return LinearSegmentedColormap.from_list('d', ['#2b2b29', hue, '#f4f3ee'])
 
 
-def _finish(fig, plt, path, title, legend=None):
+def _finish(fig, plt, path, title, legend=None, ncol=None):
+    """ncol: legend entries per row (default all in one row)."""
+    rows = 0
     if legend:
-        fig.legend(handles=legend, loc='lower center', ncol=len(legend), frameon=False,
+        ncol = ncol or len(legend)
+        rows = -(-len(legend) // ncol)
+        fig.legend(handles=legend, loc='lower center', ncol=ncol, frameon=False,
                    labelcolor=_TEXT, fontsize=9)
     if title:
         fig.suptitle(title, color=_INK, fontsize=11)
-    fig.tight_layout(rect=(0, 0.05 if legend else 0, 1, 0.95))
+    fig.tight_layout(rect=(0, 0.05 * rows, 1, 0.95))
     fig.savefig(path, dpi=130, facecolor=_SURFACE)
     plt.close(fig)
     _log(f'wrote {path}')

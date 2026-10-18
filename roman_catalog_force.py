@@ -196,6 +196,9 @@ def load_inputs(program_dir, cat_dir, prefix, cat_path):
                          f'without --no-detections)')
     cat = Table.read(cat_path, format='ascii.csv', fast_reader=True)
     labels = [str(v) for v in _read(exp_path, ['exp_label'])['exp_label']]
+    if not os.path.isdir(program_dir):
+        raise SystemExit(f'[roman_catalog_force] program folder {program_dir!r} does not exist '
+                         f'(relative to {os.getcwd()})')
     found = {e.label: e for e in roman_catalog.find_exposures([program_dir])}
     missing = [lab for lab in labels if lab not in found]
     if missing:
