@@ -1130,8 +1130,15 @@ total) and the fraction of the aperture the pipeline DQ flags as `JUMP_DET`
 roman-zoo-force /data/phot/01062 --plan                     # SCA files it would stream
 roman-zoo-force /data/phot/01062 --n-objects 100            # -> 01062/analysis/forced/
 roman-zoo-force /data/phot/01062 --verdicts transient       # look at what ext-vet flagged
+roman-zoo-force /data/phot/01062 --classification pair --execution-plan 1 --n-objects 0
+                                                            # every roman-phot "pair" of plan 1
 roman-zoo-align --program 1062 --forced                     # blink zoos from the forced stamps
 ```
+
+`--classification LABELS` picks the targets by `roman-phot`'s own labels
+instead (`pair`, `size_locus`, `star_fan`, `too_sharp`, `star_blend`, a class,
+...; see [program-tools.md](docs/reference/program-tools.md#zoo-of-one-classification---classification)),
+needs no ext-vet run, and adds a one-tile-per-object zoo page.
 
 Outputs: `{program}_forced.csv` (target × exposure: status, forced flux/SNR/mag,
 detected in the catalogs or not, DQ fractions), `_forced_targets.csv`,

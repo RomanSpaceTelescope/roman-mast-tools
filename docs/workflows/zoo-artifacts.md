@@ -120,6 +120,34 @@ in both for five targets, and the same offset blob in both for the sixth.
 The catalogs simply split the halo differently. This is the usual result:
 most "transients" are deblending differences, so look before believing one.
 
+### A zoo of one `roman-phot` label (pairs, size_locus, ...)
+
+`roman-phot` moves some extended detections out of the extended list and
+says why in `psf_flag`: `pair` (a close double), `size_locus`, `star_fan`,
+`too_sharp`, ... To look at all of one kind for a program or one execution
+plan, pick the targets by that label instead of by ext-vet verdict (no
+ext-vet run needed):
+
+```bash
+roman-zoo-force /data/phot/01062 --classification pair --execution-plan 1 --plan   # count + files
+roman-zoo-force /data/phot/01062 --classification pair --execution-plan 1 --n-objects 0
+```
+
+```
+[roman_zoo_force] point:pair: 81 detection(s) in 12 of 12 exposure(s) plan 1
+[roman_zoo_force] 31 targets (mag 20.6-25.0) -> 186 cutouts from 108 SCA files in 12 exposures
+...
+[roman_zoo_force] wrote .../analysis/forced_pair_plan01/01062_pair_plan01_zoo_p01.png
+```
+
+`01062_pair_plan01_zoo_p01.png` has one tile per target, from the exposure
+that called it a pair; the `fieldNN/` strip pages show the same targets in
+every exposure, with `c` where that exposure also called it a pair. In
+`01062_forced.csv`, `phot_class` says what each exposure called it. Here no
+target was a `pair` in all six exposures that cover it: the pair test is
+not stable from one exposure to the next. The labels are listed in
+[program-tools.md](../reference/program-tools.md#zoo-of-one-classification---classification).
+
 ## 3. `roman-zoo-align`: the same objects in the same tiles, and differences
 
 ```bash
