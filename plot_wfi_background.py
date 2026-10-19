@@ -603,6 +603,67 @@ def has_prediction(df: pd.DataFrame, model: str) -> bool:
     return c in df.columns and df[c].notna().any()
 
 
+def exposure_ratios(df: pd.DataFrame, model: str) -> pd.DataFrame:
+    """One row per exposure: pitch, roll, median MJy/sr measured sky and
+    `model` prediction over its SCAs, and their `ratio`."""
+    pred = PREDICTIONS[model][0]
+    exp = (df.groupby(["label", "program", "filter"], as_index=False, observed=True)
+             .agg({"pitch_deg": "first", "roll_deg": "first",
+                   "bkg_mjysr": "median", pred: "median"}))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        exp["ratio"] = exp["bkg_mjysr"] / exp[pred]
+    return exp
+
+
+# Attitude heatmaps: 1° cells (exposures sit at a few exact pitches/rolls,
+# so wider cells only merge neighbours), over Roman's |pitch| ≤ 36, |roll| ≤ 15.
+HEATMAP_PITCH_EDGES = np.arange(-37.0, 37.5, 1.0)
+HEATMAP_ROLL_EDGES = np.arange(-16.0, 16.5, 1.0)
+
+
+def plot_attitude_heatmap(ax: plt.Axes, pitch, roll, value, label: str) -> None:
+    """Median `value` per pitch x roll cell (log colour scale, own colorbar),
+    with the attitude limits drawn as in roman-sky's sky_pitch_roll.png."""
+    from matplotlib.colors import LogNorm
+
+    pitch, roll, value = (np.asarray(a, float) for a in (pitch, roll, value))
+    ok = np.isfinite(pitch) & np.isfinite(roll) & np.isfinite(value) & (value > 0)
+    ax.set_facecolor("#f0f0f0")
+    ax.add_patch(plt.Rectangle((-36, -15), 72, 30, fill=False, ls="-.",
+                               lw=0.8, ec="#4a7fc0", zorder=4))
+    ax.axhline(0, color="gray", ls=":", lw=0.6, zorder=3)
+    ax.axvline(0, color="gray", ls=":", lw=0.6, zorder=3)
+    ax.set_xlim(-40, 40)
+    ax.set_ylim(-18, 18)
+    if not ok.any():
+        ax.text(0.5, 0.5, "no data", transform=ax.transAxes,
+                ha="center", va="center", color="#777", fontsize=9)
+        return
+    p, r, v = pitch[ok], roll[ok], value[ok]
+    ip = np.clip(np.digitize(p, HEATMAP_PITCH_EDGES) - 1, 0, len(HEATMAP_PITCH_EDGES) - 2)
+    ir = np.clip(np.digitize(r, HEATMAP_ROLL_EDGES) - 1, 0, len(HEATMAP_ROLL_EDGES) - 2)
+    grid = np.full((len(HEATMAP_ROLL_EDGES) - 1, len(HEATMAP_PITCH_EDGES) - 1), np.nan)
+    cells = pd.DataFrame({"ir": ir, "ip": ip, "v": v}).groupby(["ir", "ip"])["v"].median()
+    for (j, i), m in cells.items():
+        grid[j, i] = m
+    lo, hi = np.nanmin(grid), np.nanmax(grid)
+    if hi <= lo:
+        lo, hi = lo / 1.05, hi * 1.05
+    # One square marker per occupied cell, larger than the cell: exposures
+    # sit at a few isolated attitudes, which 1° pixels would draw as specks.
+    jj, ii = np.nonzero(np.isfinite(grid))
+    pc = 0.5 * (HEATMAP_PITCH_EDGES[:-1] + HEATMAP_PITCH_EDGES[1:])
+    rc = 0.5 * (HEATMAP_ROLL_EDGES[:-1] + HEATMAP_ROLL_EDGES[1:])
+    mesh = ax.scatter(pc[ii], rc[jj], c=grid[jj, ii], marker="s", s=55,
+                      cmap="viridis", norm=LogNorm(lo, hi),
+                      edgecolors="k", linewidths=0.3, zorder=2)
+    cb = ax.figure.colorbar(mesh, ax=ax, pad=0.02, fraction=0.05)
+    cb.set_label(label, fontsize=8)
+    cb.ax.tick_params(labelsize=7, which="both")
+    cb.ax.yaxis.set_minor_formatter(ticker.FormatStrFormatter("%.2g"))
+    cb.ax.yaxis.set_major_formatter(ticker.FormatStrFormatter("%.2g"))
+
+
 def plot_mjysr_ratio(
     df: pd.DataFrame,
     ax: plt.Axes,
@@ -631,13 +692,7 @@ def plot_mjysr_ratio(
     if df.empty:
         return
 
-    # Collapse to one row per exposure.
-    exp = (df.groupby(["label", "program", "filter"], as_index=False, observed=True)
-             .agg({x_col: "first",
-                   "bkg_mjysr": "median",
-                   pred: "median"}))
-    with np.errstate(divide="ignore", invalid="ignore"):
-        exp["ratio"] = exp["bkg_mjysr"] / exp[pred]
+    exp = exposure_ratios(df, model)
 
     filters_in_data = exp["filter"].unique()
     filters_in_data = [f for f in filter_order if f in filters_in_data] \
@@ -676,6 +731,40 @@ def plot_mjysr_ratio(
                   borderpad=0.4, framealpha=0.85, edgecolor="#999")
 
     ax.set_ylabel(f"measured sky / {name} prediction", fontsize=11)
+
+
+def plot_heatmap_grid(fig, spec, df: pd.DataFrame, filters: list[str],
+                      models: list[str]) -> None:
+    """Pitch x roll heatmaps in `spec`: a row per filter; columns = median
+    DN/s/pix, then measured / predicted sky for each model (zodipy leaves
+    F213 out, as its scatter rows do)."""
+    one = df.drop_duplicates("label")
+    ratios = {m: exposure_ratios(df, m) for m in models}
+    cols = [("Background (DN/s/pix)", "DN/s/pix")] + \
+        [(f"Measured / {PREDICTIONS[m][1]}", f"sky / {PREDICTIONS[m][1]}")
+         for m in models]
+    sub = spec.subgridspec(len(filters), len(cols), wspace=0.22, hspace=0.35)
+    for i, filt in enumerate(filters):
+        for j, (title, cb_label) in enumerate(cols):
+            ax = fig.add_subplot(sub[i, j])
+            if j == 0:
+                d = one[one["filter"] == filt]
+                vals = d["bkg_location"]
+            else:
+                m = models[j - 1]
+                d = ratios[m][ratios[m]["filter"] == filt]
+                if m == "zodi" and filt.lower() == "f213":
+                    d = d.iloc[:0]
+                vals = d["ratio"]
+            plot_attitude_heatmap(ax, d["pitch_deg"], d["roll_deg"], vals, cb_label)
+            ax.tick_params(labelsize=8)
+            if i == 0:
+                ax.set_title(f"{title}: median per 1° pitch x roll cell",
+                             fontsize=10, pad=6)
+            if i == len(filters) - 1:
+                ax.set_xlabel("Pitch angle (deg)", fontsize=9)
+            if j == 0:
+                ax.set_ylabel(f"{filt.upper()}\nroll (deg)", fontsize=9)
 
 
 def build_figure(
@@ -793,11 +882,12 @@ def build_figure(
             )
             program_handles.append(h)
 
-    # Place legends in right margin
-    fig.legend(
+    # Place legends in the right margin, beside the scatter rows (anchored
+    # to the roll panel, so the heatmaps below don't move them)
+    leg = ax_roll.legend(
         handles=program_handles,
-        loc="upper right",
-        bbox_to_anchor=(0.99, 0.95),
+        loc="upper left",
+        bbox_to_anchor=(1.03, 1.1),
         title="Program",
         fontsize=9,
         title_fontsize=10,
@@ -805,10 +895,11 @@ def build_figure(
         framealpha=0.95,
     )
 
-    fig.legend(
+    ax_roll.add_artist(leg)
+    ax_roll.legend(
         handles=filter_handles,
-        loc="upper right",
-        bbox_to_anchor=(0.99, 0.58),
+        loc="upper left",
+        bbox_to_anchor=(1.03, 0.0) if models else (1.03, 0.6),
         title="Filter",
         fontsize=9,
         title_fontsize=10,
@@ -821,6 +912,28 @@ def build_figure(
 
     # Save
     outpath.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(outpath, dpi=150, bbox_inches="tight")
+    logger.info(f"Saved figure: {outpath}")
+    plt.close(fig)
+
+    build_heatmap_figure(df, outpath.with_name(outpath.stem + "_heatmaps.png"),
+                         models, filter_order)
+
+
+def build_heatmap_figure(df: pd.DataFrame, outpath: Path, models: list[str],
+                         filter_order: list[str] = ROMAN_FILTER_ORDER) -> None:
+    """Pitch x roll heatmaps (a row per filter; DN/s/pix, then measured /
+    each prediction), laid out like roman-sky's sky_pitch_roll.png."""
+    filters = [f for f in filter_order if f in df["filter"].values] \
+        + [f for f in df["filter"].unique() if f not in filter_order]
+    height = 2.6 * len(filters) + 0.8
+    fig = plt.figure(figsize=(5 * (1 + len(models)), height))
+    fig.patch.set_facecolor("#f8f8f8")
+    plot_heatmap_grid(fig, fig.add_gridspec(1, 1, top=1 - 0.6 / height)[0],
+                      df, filters, models)
+    fig.suptitle("WFI background vs. attitude, per filter "
+                 "(dash-dot box: |pitch| ≤ 36°, |roll| ≤ 15°)",
+                 fontsize=12, y=0.995)
     fig.savefig(outpath, dpi=150, bbox_inches="tight")
     logger.info(f"Saved figure: {outpath}")
     plt.close(fig)
