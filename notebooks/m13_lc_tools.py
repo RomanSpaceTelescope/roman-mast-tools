@@ -25,7 +25,16 @@ MASTER = ANALYSIS / 'm13_timeseries_sca02' / 'master_box_x2300-2812_y1800-2312.c
 DRIZZLE = (ROOT / '01055/exposures/v0105501001001004001_prog01055_filter_F146_dither01_stack720'
            / 'drizzle_x4/sca_02.fits')
 L2 = ROOT / '01055/l2_mast/F146_wfi02'
+IMAGE_OS = 4                               # image px per reference native px (4 = drizzle, 1 = native stack)
+SCA = 2
 EXPOSURE_S = 66.0
+
+
+def configure(sca, image, oversample=1, l2=None):
+    """Other SCAs (m13_allsca_plan.md): cutouts from `image` (e.g. scaNN/stack/.../sca_NN.fits, `oversample`
+    image px per native px) and L2 cutouts from `l2` (local folder) or, if None, streamed from MAST."""
+    global DRIZZLE, IMAGE_OS, SCA, L2
+    DRIZZLE, IMAGE_OS, SCA, L2 = Path(image), int(oversample), int(sca), (Path(l2) if l2 else None)
 DURATIONS_MIN = (15, 30, 60, 120, 240)     # box widths of the single-event search
 
 
@@ -103,23 +112,36 @@ def load(work=None, **kw):
 # ---------------------------------------------------------------- cutouts
 def drizzle_cutout(x, y, half=12):
     """×4 drizzle around reference native (x, y); returns image (drz px) and its extent in native px."""
-    xd, yd = 4 * (x + .5) - .5, 4 * (y + .5) - .5
-    h = 4 * half
+    k = IMAGE_OS
+    xd, yd = k * (x + .5) - .5, k * (y + .5) - .5
+    h = k * half
     x0, y0 = int(round(xd)) - h, int(round(yd)) - h
     with fits.open(DRIZZLE, memmap=True) as hd:
         sci = hd['SCI'] if 'SCI' in hd else hd[0]
-        im = np.array(sci.section[y0:y0 + 2 * h + 1, x0:x0 + 2 * h + 1], float)
-    to_nat = lambda v: (v + .5) / 4 - .5
+        im = np.array(sci.section[max(y0, 0):y0 + 2 * h + 1, max(x0, 0):x0 + 2 * h + 1], float)
+    if im.shape != (2 * h + 1, 2 * h + 1):          # SCA edge: pad with NaN
+        pad = np.full((2 * h + 1, 2 * h + 1), np.nan)
+        pad[max(-y0, 0):max(-y0, 0) + im.shape[0], max(-x0, 0):max(-x0, 0) + im.shape[1]] = im
+        im = pad
+    to_nat = lambda v: (v + .5) / k - .5
     return im, (to_nat(x0 - .5), to_nat(x0 + 2 * h + .5), to_nat(y0 - .5), to_nat(y0 + 2 * h + .5))
 
 
 def exposure_cutout(name, x, y, half=12, dumo=True):
     """L2 data (+ dumo) around this exposure's native (x, y): image, extent, DQ."""
     import asdf
-    f = L2 / f'r{name}_wfi02_f146_cal.asdf'
+    fn = f'r{name}_wfi{SCA:02d}_f146_cal.asdf'
     x0, y0 = int(round(x)) - half, int(round(y)) - half
     s = np.s_[y0:y0 + 2 * half + 1, x0:x0 + 2 * half + 1]
-    with asdf.open(f, lazy_load=True, memmap=False) as af:
+    if L2 is None:                                   # stream (configure(l2=None))
+        import roman_mast as rm
+        global _MISSIONS
+        if '_MISSIONS' not in globals():
+            _MISSIONS = rm.connect()
+        opened = _MISSIONS.read_product(fn)          # an open AsdfFile
+    else:
+        opened = asdf.open(L2 / fn, lazy_load=True, memmap=False)
+    with opened as af:
         r = af['roman']
         im = np.array(r['data'][s], float)
         if dumo:

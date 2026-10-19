@@ -1,5 +1,7 @@
 # M13 (program 1055) F146 SCA02 time series: handoff
 
+> All-SCA extension (2026-10-17): plan and progress in `m13_allsca_plan.md`.
+
 Goal (user: Maxime): light curves of the stars in M13 from the small-dither
 exposures of 1055, measured with CrowdPhot.jl. Approach agreed with the user:
 one master star list from a deep ×4 drizzle → per exposure, CrowdPhot fluxes at

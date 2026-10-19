@@ -85,6 +85,44 @@ STEP_UM = 0.01          # sampling of the embedded throughput table
 FINE_UM = 0.002         # band-average grid
 
 Coating = namedtuple('Coating', 'layers n_sub')    # layers: ((n, t_nm), ...) from the top
+# --ice-substrate free: whatever is under the ice, as one complex reflectance
+# from vacuum per filter ({filter: r0}), constant across the band.
+FreeSubstrate = namedtuple('FreeSubstrate', 'r0')
+
+# --ice-substrate spline: r0(lambda) a smooth complex curve, Re and Im at knots
+# spaced evenly in wavenumber 1/lambda (thin-film phases are linear in it),
+# natural cubic between them; band-averaged like the coating.
+SPLINE_UM = (0.45, 2.40)
+SPLINE_BOUNDS = (-0.8, 0.8)      # Re, Im of r0 at a knot
+R0_LAM_MAX = 0.15               # spline: bare reflectance R0 allowed at any wavelength
+
+
+class SplineSubstrate:
+    def __init__(self, values):
+        from scipy.interpolate import CubicSpline
+        v = np.asarray(values, float)
+        self.values = v
+        # knots evenly in log lambda (evenly in 1/lambda put half of them at or
+        # below F062, the only band there: unconstrained, R0 up to 80 %)
+        self.sigma = 1.0 / np.geomspace(SPLINE_UM[1], SPLINE_UM[0], len(v) // 2)
+        self._re = CubicSpline(self.sigma, v[0::2], bc_type='natural')
+        self._im = CubicSpline(self.sigma, v[1::2], bc_type='natural')
+
+    def r0(self, lam_um):
+        s = 1.0 / np.asarray(lam_um, float)
+        return self._re(s) + 1j * self._im(s)
+
+
+def spline_basis(n_knots, lam_um):
+    """Matrix B with r0(lam) = B @ knot values (Re or Im alone): the spline is
+    linear in its knot values."""
+    eye = np.eye(n_knots)
+    out = []
+    for k in range(n_knots):
+        v = np.zeros(2 * n_knots)
+        v[0::2] = eye[k]
+        out.append(SplineSubstrate(v).r0(lam_um).real)
+    return np.array(out).T
 
 
 # System throughput (telescope x filter x detector) of WFI01 from stpsf
@@ -182,7 +220,18 @@ def coating_from(params, n_sub=N_SUB):
     return Coating(tuple(zip(p[0::2], p[1::2])), float(n_sub))
 
 
+def free_from(params, filters):
+    """FreeSubstrate from a flat (|r0|, phase in rad) sequence, one pair per filter."""
+    p = [float(v) for v in params]
+    return FreeSubstrate({f: p[2 * i] * np.exp(1j * p[2 * i + 1])
+                          for i, f in enumerate(filters)})
+
+
 def coating_label(coat):
+    if isinstance(coat, FreeSubstrate):
+        return 'free r0 per filter'
+    if isinstance(coat, SplineSubstrate):
+        return f'smooth r0(λ), {len(coat.sigma)} knots'
     return ' / '.join(f'n={n:.2f}, t={t:.0f} nm' for n, t in coat.layers)
 
 
@@ -209,22 +258,57 @@ def reflection(lam_um, d_ice_nm, coating, n_ice=N_ICE):
     return (1.0 - y) / (1.0 + y)
 
 
-class IceModel:
-    """Band-averaged detected fraction <1 - R>_f for a set of filters."""
+def free_reflection(lam_um, d_ice_nm, r0, n_ice=N_ICE):
+    """Amplitude reflectance of ice (d_ice_nm) on a substrate whose bare
+    reflectance from vacuum is r0 (two-interface Airy sum; d = 0 gives r0)."""
+    lam_um = np.asarray(lam_um, float)
+    if not d_ice_nm:
+        return np.broadcast_to(np.asarray(r0, complex), lam_um.shape).copy()
+    r1 = (1.0 - n_ice) / (1.0 + n_ice)
+    r_sub = (r0 - r1) / (1.0 - r1 * r0)          # the same substrate seen from inside the ice
+    e = np.exp(-4j * np.pi * n_ice * d_ice_nm / (1000.0 * lam_um))
+    return (r1 + r_sub * e) / (1.0 + r1 * r_sub * e)
 
-    def __init__(self, filters, n_ice=N_ICE, sca=None):
+
+def reflection_any(lam_um, d_ice_nm, coat, n_ice=N_ICE, filt=None):
+    """reflection() for a Coating, free_reflection() with filt's r0 for a FreeSubstrate."""
+    if isinstance(coat, FreeSubstrate):
+        return free_reflection(lam_um, d_ice_nm, coat.r0[filt.upper()], n_ice)
+    if isinstance(coat, SplineSubstrate):
+        return free_reflection(lam_um, d_ice_nm, coat.r0(lam_um), n_ice)
+    return reflection(lam_um, d_ice_nm, coat, n_ice)
+
+
+def sca_throughput_file(filt, sca):
+    root = os.environ.get('STPSF_PATH')
+    if not (sca and root):
+        return None
+    path = os.path.join(root, 'WFI', 'filters', f'WFI{int(sca):02d}',
+                        f'{filt.upper()}_throughput.fits')
+    return path if os.path.exists(path) else None
+
+
+class IceModel:
+    """Band-averaged detected fraction <1 - R>_f for a set of filters; with
+    scas, each SCA's own stpsf throughput where $STPSF_PATH has it (else, and
+    for sca 0 = the field, WFI01's)."""
+
+    def __init__(self, filters, n_ice=N_ICE, sca=None, scas=()):
         self.n_ice = n_ice
         self.bands = {f.upper(): band_weights(f, sca) for f in filters}
+        self.bands_sca = {(int(s), f.upper()): band_weights(f, s)
+                          for s in scas for f in filters if sca_throughput_file(f, s)}
 
-    def band_T(self, filt, d_nm, coating):
-        lam, w = self.bands[filt.upper()]
-        r = reflection(lam, d_nm, coating, self.n_ice)
+    def band_T(self, filt, d_nm, coating, sca=0):
+        f = filt.upper()
+        lam, w = self.bands_sca.get((int(sca), f)) or self.bands[f]
+        r = reflection_any(lam, d_nm, coating, self.n_ice, f)
         return float(np.sum(w * (1.0 - np.abs(r) ** 2)))
 
-    def change_pct(self, filt, d_nm, d_ref_nm, coating):
+    def change_pct(self, filt, d_nm, d_ref_nm, coating, sca=0):
         """Throughput change (%) at ice thickness d vs d_ref (+ = more light)."""
-        return 100.0 * (self.band_T(filt, d_nm, coating)
-                        / self.band_T(filt, d_ref_nm, coating) - 1.0)
+        return 100.0 * (self.band_T(filt, d_nm, coating, sca)
+                        / self.band_T(filt, d_ref_nm, coating, sca) - 1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -261,7 +345,10 @@ def _all_bands():
 
 def mean_r0(coat):
     """Mean reflectance of the bare coating over the eight WFI imaging bands
-    (whatever filters are fitted: the coating is the same)."""
+    (whatever filters are fitted: the coating is the same); a FreeSubstrate:
+    the mean over its own filters."""
+    if isinstance(coat, FreeSubstrate):
+        return float(np.mean([abs(r) ** 2 for r in coat.r0.values()]))
     m = _all_bands()
     return 1.0 - float(np.mean([m.band_T(f, 0.0, coat) for f in m.bands]))
 
@@ -273,10 +360,23 @@ class _Problem:
     rate per region. Ice thickness d = d0 + rate (t - t_ref)."""
 
     def __init__(self, rows, model, *, coating=None, n_sub=N_SUB, n_layers=1, d0=0.0,
-                 fit_d0=False, grey=None, fit_grey=False, sys_pct=0.0, r0_max=R0_MAX):
+                 fit_d0=False, grey=None, fit_grey=False, sys_pct=0.0, r0_max=R0_MAX,
+                 substrate='coating', growth='linear', tau=None, n_knots=8, smooth=0.0,
+                 r0_lam_max=R0_LAM_MAX):
+        self.r0_lam_max = r0_lam_max
+        self.kw = dict(n_sub=n_sub, d0=d0, fit_d0=fit_d0, grey=grey, fit_grey=fit_grey,
+                       sys_pct=sys_pct, r0_max=r0_max, growth=growth, tau=tau,
+                       r0_lam_max=r0_lam_max)
         self.rows, self.model, self.n_sub, self.r0_max = rows, model, n_sub, r0_max
         self.fixed = coating
+        # substrate 'free': (|r0|, phase) per filter instead of coating layers;
+        # 'spline': (Re, Im) of r0 at n_knots knots (evenly in log lambda), R0 <= r0_lam_max
+        self.free = coating is None and substrate == 'free'
+        self.spline = coating is None and substrate == 'spline'
+        self.n_knots, self.smooth = n_knots, smooth
+        self.free_filters = sorted(model.bands)
         self.f = rows['filter'].str.upper().to_numpy()
+        self.s = rows['sca'].to_numpy(int)
         self.t = rows['mjd'].to_numpy(float)
         self.tref = rows['mjd_ref'].to_numpy(float)
         self.y = rows['pct'].to_numpy(float)
@@ -298,16 +398,26 @@ class _Problem:
         emap = {e: i for i, e in enumerate(self.epochs)}
         self.iep = rows['epoch'].map(emap).to_numpy()
         self.grey_fixed = np.array([(grey or {}).get(e, 0.0) for e in self.epochs])
-        self.n_layers = len(coating.layers) if coating is not None else n_layers
-        self.n_coat = 0 if coating is not None else 2 * n_layers
+        self.n_layers = (len(coating.layers) if isinstance(coating, Coating) else
+                         0 if coating is not None or self.free or self.spline else n_layers)
+        self.n_coat = (0 if coating is not None else
+                       2 * len(self.free_filters) if self.free else
+                       2 * n_knots if self.spline else 2 * n_layers)
         self.n_d0 = {'global': 1, 'region': n_r}.get(fit_d0, 0)
         self.n_grey = len(self.epochs) if fit_grey else 0
-        self.n_glob = self.n_coat + self.n_d0 + self.n_grey
+        # growth 'sqrt': d = d0 + rate x grow_dt(t - t_ref, tau), tau fitted
+        # (one, after the grey offsets) unless given; self.tau = its start value
+        self.fit_tau = growth == 'sqrt' and tau is None
+        self.tau = (TAU_START if self.fit_tau else tau) if growth == 'sqrt' else None
+        self.n_glob = self.n_coat + self.n_d0 + self.n_grey + int(self.fit_tau)
+
+    def tau_of(self, p):
+        return float(np.asarray(p, float)[self.n_glob - 1]) if self.fit_tau else self.tau
 
     def split(self, p):
         """(coating, d0 per region, grey per epoch, rate per region)."""
         p = np.asarray(p, float)
-        coat = self.fixed or coating_from(p[:self.n_coat], self.n_sub)
+        coat = self.coat(p)
         k = self.n_coat
         d0 = (np.full(len(self.regions), p[k]) if self.fit_d0 == 'global'
               else p[k:k + self.n_d0] if self.fit_d0 == 'region' else self.d0)
@@ -316,19 +426,27 @@ class _Problem:
         rates = p[self.n_glob:]
         return coat, d0, grey, rates
 
+    def coat(self, p):
+        if self.fixed is not None:
+            return self.fixed
+        head = np.asarray(p, float)[:self.n_coat]
+        if self.spline:
+            return SplineSubstrate(head)
+        return free_from(head, self.free_filters) if self.free else coating_from(head, self.n_sub)
+
     def predict(self, p):
         coat, d0, grey, rates = self.split(p)
         r, dref = rates[self.ireg], d0[self.ireg]
-        d = dref + r * (self.t - self.tref)
+        d = dref + r * grow_dt(self.t - self.tref, self.tau_of(p))
         cache = {}
         out = np.empty(len(self.y))
         for i in range(len(self.y)):
             for dd in (d[i], dref[i]):
-                k = (self.f[i], round(float(dd), 9))
+                k = (self.f[i], self.s[i], round(float(dd), 9))
                 if k not in cache:
-                    cache[k] = self.model.band_T(self.f[i], dd, coat)
-            out[i] = 100.0 * (cache[(self.f[i], round(float(d[i]), 9))]
-                              / cache[(self.f[i], round(float(dref[i]), 9))] - 1.0)
+                    cache[k] = self.model.band_T(self.f[i], dd, coat, self.s[i])
+            out[i] = 100.0 * (cache[(self.f[i], self.s[i], round(float(d[i]), 9))]
+                              / cache[(self.f[i], self.s[i], round(float(dref[i]), 9))] - 1.0)
         return out + grey[self.iep]
 
     def mean_r0(self, coat):
@@ -342,6 +460,13 @@ class _Problem:
             # reflecting layer (R0 up to 30 %) against the rates.
             pen = max(0.0, self.mean_r0(self.split(p)[0]) - self.r0_max) / R0_SOFT
             r = np.append(r, pen)
+        if self.spline:
+            coat = self.coat(p)
+            a2 = np.abs(coat.r0(_SPLINE_CHECK_UM)) ** 2
+            r = np.append(r, np.sum(np.clip(a2 - self.r0_lam_max, 0, None)) / R0_SOFT)
+            if self.smooth:     # second differences of Re and Im over the knots
+                r = np.concatenate([r, self.smooth * np.diff(coat.values[0::2], 2),
+                                    self.smooth * np.diff(coat.values[1::2], 2)])
         return r
 
     def linear_start(self, coat, d0=None):
@@ -355,22 +480,40 @@ class _Problem:
         h = 0.5
         slope = {}
         s = np.empty(len(self.y))
-        for i, (f, dd) in enumerate(zip(self.f, d0[self.ireg])):
-            k = (f, float(dd))
+        for i, (f, sc, dd) in enumerate(zip(self.f, self.s, d0[self.ireg])):
+            k = (f, sc, float(dd))
             if k not in slope:
-                slope[k] = 100.0 * (self.model.band_T(f, dd + h, coat)
-                                    / self.model.band_T(f, dd, coat) - 1.0) / h
+                slope[k] = 100.0 * (self.model.band_T(f, dd + h, coat, sc)
+                                    / self.model.band_T(f, dd, coat, sc) - 1.0) / h
             s[i] = slope[k]
         n_r = len(self.regions)
         a = np.zeros((len(self.y), self.n_grey + n_r))
-        a[np.arange(len(self.y)), self.n_grey + self.ireg] = s * (self.t - self.tref)
+        a[np.arange(len(self.y)), self.n_grey + self.ireg] = s * grow_dt(self.t - self.tref,
+                                                                          self.tau)
         if self.fit_grey:
             a[np.arange(len(self.y)), self.iep] = 1.0
         y = self.y - (0.0 if self.fit_grey else self.grey_fixed[self.iep])
         w = 1.0 / self.sig
         sol, *_ = np.linalg.lstsq(a * w[:, None], y * w, rcond=None)
         chi2 = float(np.sum(((a @ sol - y) * w) ** 2))
+        if self.fit_tau:        # [grey, tau (start value), rates], as the parameters
+            sol = np.insert(sol, self.n_grey, self.tau)
         return sol, chi2
+
+
+# growth 'sqrt': rate(t) = rate x sqrt(tau / (tau + t - t_ref)) (diffusion-limited
+# slow-down), so d - d0 = 2 rate tau (sqrt(1 + dt / tau) - 1); tau -> inf = linear.
+TAU_START = 30.0
+TAU_GRID = (5.0, 15.0, 50.0, 1000.0)
+TAU_BOUNDS = (0.3, 1e5)
+
+
+def grow_dt(dt, tau):
+    """Effective growth time: dt (linear) or 2 tau (sqrt(1 + dt / tau) - 1)."""
+    dt = np.asarray(dt, float)
+    if tau is None:
+        return dt
+    return 2.0 * tau * (np.sqrt(1.0 + dt / tau) - 1.0)
 
 
 # d0 start grid: up to 2 um, fine enough to land in the right interference
@@ -379,11 +522,98 @@ D0_GRID = tuple(np.arange(0.0, 2001.0, 20.0))
 D0_BOUNDS = (0.0, 2000.0)
 
 
+FREE_AMP_BOUNDS = (0.0, 0.7)                     # |r0| per filter (R0 up to 49 %)
+FREE_PHASE_GRID = tuple(np.arange(-np.pi, np.pi, np.pi / 12))
+FREE_AMP_GRID = (0.15, 0.25, 0.35)
+
+
+def _free_start(prob):
+    """Start values for substrate 'free': one shared (|r0|, phase) on a grid,
+    then each filter's own on the grid in turn (two sweeps), rates (and grey)
+    from the linear model, judged by the full non-linear chi2 (growing ice
+    passes a quarter wave in F062 within the run, so the linear chi2 misleads)."""
+    nf = len(prob.free_filters)
+
+    def score(head):
+        sol, _ = prob.linear_start(free_from(head, prob.free_filters))
+        p = np.concatenate([head, sol])
+        return float(np.sum(prob.resid(p) ** 2)), p
+
+    best = None
+    for tau in (TAU_GRID if prob.fit_tau else (prob.tau,)):
+        prob.tau = tau
+        for a in FREE_AMP_GRID:
+            for ph in FREE_PHASE_GRID[::2]:
+                c, p = score(np.tile([a, ph], nf))
+                if best is None or c < best[0]:
+                    best = (c, p, tau)
+    prob.tau = best[2]
+    best = best[:2]
+    for _ in range(2):
+        for i in range(nf):
+            for a in FREE_AMP_GRID:
+                for ph in FREE_PHASE_GRID:
+                    head = best[1][:2 * nf].copy()
+                    head[2 * i:2 * i + 2] = (a, ph)
+                    c, p = score(head)
+                    if c < best[0]:
+                        best = (c, p)
+    return best[1]
+
+
+_SPLINE_CHECK_UM = np.linspace(SPLINE_UM[0], SPLINE_UM[1], 60)
+
+
+QE_ERR = 0.05                    # relative uncertainty of the measured QE
+
+
+def qe_r0_cap(path, flat=R0_LAM_MAX, qe_err=QE_ERR):
+    """Per-wavelength cap on the bare reflectance from a measured QE table
+    (ECSV: wavelength in nm + one column per SCU, e.g. WFI_Quantum_efficiency.ecsv):
+    R0 <= 1 - QE (all light that enters is detected at best), with QE lowered
+    by its relative uncertainty qe_err, median over the detectors (r0 is
+    shared), and never above `flat`; on _SPLINE_CHECK_UM. An upper bound only:
+    QE also has internal losses, so R0 can be anywhere below."""
+    from astropy.table import Table
+    t = Table.read(path)
+    w = np.asarray(t['wavelength'], float) / 1000.0
+    cols = [c for c in t.colnames if c != 'wavelength']
+    qe = np.median(np.array([np.asarray(t[c], float) for c in cols]), axis=0)
+    cap = np.interp(_SPLINE_CHECK_UM, w, 1.0 - qe * (1.0 - qe_err))   # flat beyond the table
+    return np.minimum(cap, flat)
+
+
+def _spline_start(prob):
+    """Start values for substrate 'spline': the free-per-filter fit of the same
+    rows, its r0 put on the knots (least squares at the band pivots, plus a
+    weak second-difference term so knots between pivots stay smooth); grey,
+    tau and rates taken over as they are."""
+    free = _Problem(prob.rows, prob.model, substrate='free', **prob.kw)
+    pf = _solve(free, _free_start(free), *_bounds(free))[0]
+    coat = free.coat(pf)
+    fs = [f for f in free.free_filters if f in PIVOT_UM]
+    b = spline_basis(prob.n_knots, [PIVOT_UM[f] for f in fs])
+    d2 = 0.1 * np.diff(np.eye(prob.n_knots), 2, axis=0)
+    a = np.vstack([b, d2])
+    head = np.empty(2 * prob.n_knots)
+    for j, part in ((0, np.real), (1, np.imag)):
+        y = np.concatenate([[part(coat.r0[f]) for f in fs], np.zeros(len(d2))])
+        head[j::2] = np.linalg.lstsq(a, y, rcond=None)[0]
+    head = np.clip(head, SPLINE_BOUNDS[0] + 1e-6, SPLINE_BOUNDS[1] - 1e-6)
+    _log(f'spline start from the free-per-filter fit (chi2r '
+         f'{np.sum(free.resid(pf)[:len(free.y)] ** 2) / max(1, len(free.y) - len(pf)):.1f})')
+    return np.concatenate([head, pf[free.n_coat:]])
+
+
 def _grid_start(prob):
     """Start values [coating?, d0?, grey?, rates] from a grid over the coating
     (when free) and one d0 (when fitted), rates from the linear model; with
     fit_d0 'region', then each region's d0 on the grid in turn."""
-    coats = ([prob.fixed] if prob.fixed is not None else
+    if prob.free:
+        return _free_start(prob)
+    if prob.spline:
+        return _spline_start(prob)
+    coats =([prob.fixed] if prob.fixed is not None else
              [coating_from(c, prob.n_sub) for c in (GRID_1 if prob.n_layers == 1 else GRID_2)])
     best = None
     for coat in coats:
@@ -424,25 +654,50 @@ def _solve(prob, p0, lo, hi):
 
 def _bounds(prob):
     lo, hi = [], []
-    if prob.fixed is None:
+    if prob.free:
+        lo += [FREE_AMP_BOUNDS[0], -2 * np.pi] * len(prob.free_filters)
+        hi += [FREE_AMP_BOUNDS[1], 2 * np.pi] * len(prob.free_filters)
+    elif prob.spline:
+        lo += [SPLINE_BOUNDS[0]] * prob.n_coat
+        hi += [SPLINE_BOUNDS[1]] * prob.n_coat
+    elif prob.fixed is None:
         lo += [COATING_BOUNDS[0][0], COATING_BOUNDS[1][0]] * prob.n_layers
         hi += [COATING_BOUNDS[0][1], COATING_BOUNDS[1][1]] * prob.n_layers
     lo += [D0_BOUNDS[0]] * prob.n_d0
     hi += [D0_BOUNDS[1]] * prob.n_d0
-    n = prob.n_grey + len(prob.regions)
+    lo += [-np.inf] * prob.n_grey + [TAU_BOUNDS[0]] * int(prob.fit_tau)
+    hi += [np.inf] * prob.n_grey + [TAU_BOUNDS[1]] * int(prob.fit_tau)
+    n = len(prob.regions)
     return lo + [-np.inf] * n, hi + [np.inf] * n
 
 
 def fit_global(rows, model, *, coating=None, n_sub=N_SUB, n_layers=1, d0=0.0, fit_d0=False,
-               fit_grey=False, sys_pct=0.0, r0_max=R0_MAX):
-    """Stage 1: coating (unless given) + d0 (fit_d0 'global' or 'region') +
-    grey offsets (fit_grey) + one rate per region of `rows`, jointly over every
-    filter and epoch. The coating's mean reflectance over the eight bands is
-    held below r0_max (0 = no limit)."""
+               fit_grey=False, sys_pct=0.0, r0_max=R0_MAX, substrate='coating',
+               growth='linear', n_knots=8, smooth=0.0, p0=None, r0_lam_max=R0_LAM_MAX):
+    """Stage 1: coating (unless given; substrate 'free' = |r0| and phase per
+    filter, 'spline' = smooth r0(lambda)) + d0 (fit_d0 'global' or 'region') +
+    grey offsets (fit_grey) + tau (growth 'sqrt') + one rate per region of
+    `rows`, jointly over every filter and epoch. The coating's mean reflectance
+    over the eight bands (free: over the fitted filters) is held below r0_max
+    (0 = no limit). p0: start values (a previous fit of the same problem)."""
     prob = _Problem(rows, model, coating=coating, n_sub=n_sub, n_layers=n_layers, d0=d0,
-                    fit_d0=fit_d0, fit_grey=fit_grey, sys_pct=sys_pct, r0_max=r0_max)
+                    fit_d0=fit_d0, fit_grey=fit_grey, sys_pct=sys_pct, r0_max=r0_max,
+                    substrate=substrate, growth=growth, n_knots=n_knots, smooth=smooth,
+                    r0_lam_max=r0_lam_max)
     n_r = len(prob.regions)
-    p, err, cov, chi2, dof = _solve(prob, _grid_start(prob), *_bounds(prob))
+    p, err, cov, chi2, dof = _solve(prob, _grid_start(prob) if p0 is None else p0,
+                                    *_bounds(prob))
+    if (prob.free or prob.spline) and np.median(p[prob.n_glob:]) < 0:
+        # With d0 = 0, (rate, phase of r0) -> (-rate, -phase) conjugates r: the
+        # same |r|^2, so the sign is a convention. Report growth. (Free: the
+        # phases; spline: Im at the knots, both at the odd indices.)
+        p = p.copy()
+        p[1:prob.n_coat:2] *= -1
+        p[prob.n_glob:] *= -1
+        if cov is not None:
+            s = np.ones(len(p))
+            s[1:prob.n_coat:2] = s[prob.n_glob:] = -1
+            cov = cov * np.outer(s, s)
     coat, d0s, grey, rates = prob.split(p)
     k = prob.n_coat
     if fit_d0 == 'global':
@@ -451,13 +706,34 @@ def fit_global(rows, model, *, coating=None, n_sub=N_SUB, n_layers=1, d0=0.0, fi
         d0_err = err[k:k + n_r]
     else:
         d0_err = np.zeros(n_r)
+    if isinstance(coat, FreeSubstrate):
+        cdesc = {'free': True, 'bands': {}, 'fitted': coating is None}
+        for i, f in enumerate(sorted(coat.r0)):
+            r = coat.r0[f]
+            a_err = float(err[2 * i]) if k else 0.0
+            cdesc['bands'][f] = {
+                'R0_pct': 100.0 * abs(r) ** 2, 'R0_pct_err': 200.0 * abs(r) * a_err,
+                'phase_deg': float(np.degrees(np.angle(r))),
+                'phase_deg_err': float(np.degrees(err[2 * i + 1])) if k else 0.0}
+    elif isinstance(coat, SplineSubstrate):
+        r = coat.r0(1.0 / coat.sigma)
+        cdesc = {'spline': True, 'fitted': True, 'smooth': smooth,
+                 'knots': [{'lambda_um': float(1.0 / s), 're': float(v.real),
+                            'im': float(v.imag), 're_err': float(err[2 * i]),
+                            'im_err': float(err[2 * i + 1]), 'R0_pct': 100.0 * abs(v) ** 2,
+                            'phase_deg': float(np.degrees(np.angle(v)))}
+                           for i, (s, v) in enumerate(zip(coat.sigma, r))],
+                 'bands': {f: {'R0_pct': 100.0 * (1.0 - model.band_T(f, 0.0, coat))}
+                           for f in sorted(model.bands)}}
+    else:
+        cdesc = {'layers': [{'n': float(n), 't_nm': float(t),
+                             'n_err': float(err[2 * i]) if k else 0.0,
+                             't_nm_err': float(err[2 * i + 1]) if k else 0.0}
+                            for i, (n, t) in enumerate(coat.layers)],
+                 'n_sub': float(coat.n_sub), 'fitted': coating is None}
+    cdesc['mean_R0_pct'] = 100.0 * float(prob.mean_r0(coat))
     out = {
-        'coating': {'layers': [{'n': float(n), 't_nm': float(t),
-                                'n_err': float(err[2 * i]) if k else 0.0,
-                                't_nm_err': float(err[2 * i + 1]) if k else 0.0}
-                               for i, (n, t) in enumerate(coat.layers)],
-                    'n_sub': float(coat.n_sub), 'fitted': coating is None,
-                    'mean_R0_pct': 100.0 * float(prob.mean_r0(coat))},
+        'coating': cdesc, 'coat': coat,
         'd0': d0s, 'd0_errs': d0_err,
         'grey_pct': ({e: float(g) for e, g in zip(prob.epochs, grey)} if fit_grey else {}),
         'grey_pct_err': ({e: float(v) for e, v in
@@ -466,6 +742,8 @@ def fit_global(rows, model, *, coating=None, n_sub=N_SUB, n_layers=1, d0=0.0, fi
         'chi2': chi2, 'dof': dof, 'n_points': int(len(prob.y)),
         'regions': prob.regions, 'rates': rates, 'rate_errs': err[prob.n_glob:],
         'prob': prob, 'p': p,
+        'tau_days': prob.tau_of(p),
+        'tau_err': float(err[prob.n_glob - 1]) if prob.fit_tau else None,
     }
     if cov is not None and prob.n_glob and n_r:
         sd = np.sqrt(np.diag(cov))
@@ -475,9 +753,10 @@ def fit_global(rows, model, *, coating=None, n_sub=N_SUB, n_layers=1, d0=0.0, fi
 
 
 def fit_rates(rows, model, coating, *, d0=0.0, fit_d0=False, grey=None, sys_pct=0.0,
-              min_points=3):
+              min_points=3, tau=None):
     """Stage 2: per region, the rate (and with fit_d0 its own d0, started on
-    the grid) with the coating and grey offsets fixed. d0 = a number or
+    the grid) with the coating, grey offsets and tau (growth 'sqrt', when
+    given) fixed. d0 = a number or
     {(sca, cell_x, cell_y): nm}; a cell without its own entry starts from its
     SCA's. Returns a table: sca, cell_x, cell_y, rate_nm_day, rate_err, d0_nm,
     d0_err, chi2r, n_points, n_filters, n_stars_med."""
@@ -490,7 +769,8 @@ def fit_rates(rows, model, coating, *, d0=0.0, fit_d0=False, grey=None, sys_pct=
         dd = d0 if not isinstance(d0, dict) else d0.get(key, d0.get((key[0], -1, -1),
                                                                     np.mean(list(d0.values()))))
         prob = _Problem(g.reset_index(drop=True), model, coating=coating, d0=dd, grey=grey,
-                        fit_d0='region' if fit_d0 else False, sys_pct=sys_pct)
+                        fit_d0='region' if fit_d0 else False, sys_pct=sys_pct,
+                        growth='linear' if tau is None else 'sqrt', tau=tau)
         p0 = _grid_start(prob)
         p, err, _, chi2, dof = _solve(prob, p0, *_bounds(prob))
         _, d0s, _, rates = prob.split(p)
@@ -503,19 +783,51 @@ def fit_rates(rows, model, coating, *, d0=0.0, fit_d0=False, grey=None, sys_pct=
     return pd.DataFrame(out)
 
 
+SYS_AUTO_ITER = 4
+
+
+def sys_floor(resid, err, dof):
+    """Error floor s (%) with sum r^2 / (err^2 + s^2) = dof (0 when chi2r <= 1)."""
+    from scipy.optimize import brentq
+    r2, e2 = np.asarray(resid, float) ** 2, np.asarray(err, float) ** 2
+
+    def f(s):
+        return float(np.sum(r2 / (e2 + s * s))) - dof
+    if f(0.0) <= 0:
+        return 0.0
+    return float(brentq(f, 0.0, 10.0 * float(np.sqrt(r2.max())) + 1.0))
+
+
 def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coating=None,
-        n_sub=N_SUB, n_layers=1, fit_grey=False, sys_pct=0.0, r0_max=R0_MAX):
+        n_sub=N_SUB, n_layers=1, fit_grey=False, sys_pct=0.0, r0_max=R0_MAX,
+        substrate='coating', growth='linear', n_knots=8, smooth=0.0,
+        r0_lam_max=R0_LAM_MAX):
     """The ice fit on a roman-trend trend table; writes the outputs (out(name) ->
     path) and returns the fit dict. fit_d0: False (d0 fixed), 'global' (one
     for every SCA) or 'region' (one per SCA, and per cell / for the field in
-    stage 2)."""
+    stage 2). substrate 'free': a free r0 per filter instead of the coating
+    layers, 'spline': a smooth r0(lambda) with n_knots knots; for both d0 is
+    0 (ice already there is part of r0). growth 'sqrt': the rate slows as
+    sqrt(tau / (tau + t - t_ref)), one tau for all. sys_pct 'auto': the error
+    floor that makes the joint fit's chi2r 1, found by refitting."""
     import pandas as pd
+    free = substrate in ('free', 'spline')
+    if free and coating is not None:
+        raise SystemExit(f'[roman_ice] --ice-substrate {substrate} fits r0 itself: '
+                         'no --ice-coating with it')
+    if free and (fit_d0 or d0):
+        _log(f'substrate {substrate}: d0 fixed at 0 (ice at the reference epoch is part of r0)')
+        d0, fit_d0 = 0.0, False
     rows = fit_rows(tr)
     if rows.empty:
         _log('no trend points after the reference epoch: no ice fit')
         return None
     filters = sorted(rows['filter'].str.upper().unique())
-    model = IceModel(filters, n_ice=n_ice)
+    scas = sorted(int(s) for s in rows['sca'].unique() if s > 0)
+    model = IceModel(filters, n_ice=n_ice, scas=scas)
+    n_own = len({s for s, _ in model.bands_sca})
+    _log(f'throughput: own stpsf curve for {n_own} of {len(scas)} SCA(s)'
+         + ('' if n_own == len(scas) else ', WFI01 for the rest (set $STPSF_PATH)'))
     sca_rows = rows[(rows['sca'] > 0) & (rows['cell_x'] < 0)]
     if sca_rows.empty:          # --region: its box is the only region
         sca_rows = rows[rows['cell_x'] < 0]
@@ -523,16 +835,45 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
          f'{sca_rows["epoch"].nunique()} epochs, {sca_rows["sca"].nunique()} SCA(s)'
          + (', grey offset per epoch' if fit_grey else '')
          + (f', d0 fitted ({fit_d0})' if fit_d0 else ''))
-    g = fit_global(sca_rows, model, coating=coating, n_sub=n_sub, n_layers=n_layers, d0=d0,
-                   fit_d0=fit_d0, fit_grey=fit_grey, sys_pct=sys_pct, r0_max=r0_max)
-    coat = coating_from([v for la in g['coating']['layers'] for v in (la['n'], la['t_nm'])],
-                        n_sub)
+    gkw = dict(coating=coating, n_sub=n_sub, n_layers=n_layers, d0=d0, fit_d0=fit_d0,
+               fit_grey=fit_grey, r0_max=r0_max, substrate=substrate, growth=growth,
+               n_knots=n_knots, smooth=smooth, r0_lam_max=r0_lam_max)
+    sys_auto = sys_pct == 'auto'
+    g = fit_global(sca_rows, model, sys_pct=0.0 if sys_auto else sys_pct, **gkw)
+    if sys_auto:
+        sys_pct = 0.0
+        for _ in range(SYS_AUTO_ITER):
+            prob = g['prob']
+            new = sys_floor(prob.predict(g['p']) - prob.y,
+                            sca_rows['pct_err'].to_numpy(float), g['dof'])
+            _log(f'sys-pct auto: chi2r {g["chi2"] / g["dof"]:.2f} at {sys_pct:.3f} % '
+                 f'-> floor {new:.3f} %')
+            if abs(new - sys_pct) < 0.002:
+                break
+            sys_pct = new
+            g = fit_global(sca_rows, model, sys_pct=sys_pct, p0=g['p'], **gkw)
+    coat = g.pop('coat')
+    tau = g['tau_days']
+    if tau is not None:
+        _log(f'growth sqrt: tau = {tau:.1f} ± {g["tau_err"]:.1f} days')
     grey = g['grey_pct'] or None
-    _log('coating (top first) ' + '; '.join(
-        f'n = {la["n"]:.3f} ± {la["n_err"]:.3f}, t = {la["t_nm"]:.1f} ± {la["t_nm_err"]:.1f} nm'
-        for la in g['coating']['layers'])
-        + f' (mean R0 {g["coating"]["mean_R0_pct"]:.1f} %); chi2 = {g["chi2"]:.1f} / '
-          f'{g["dof"]} dof')
+    if substrate == 'free':
+        desc = 'free r0 per filter ' + '; '.join(
+            f'{f} R0 {b["R0_pct"]:.1f} ± {b["R0_pct_err"]:.1f} %, '
+            f'phase {b["phase_deg"]:.0f} ± {b["phase_deg_err"]:.0f} deg'
+            for f, b in g['coating']['bands'].items())
+    elif substrate == 'spline':
+        desc = (f'smooth r0, {n_knots} knots: ' + '; '.join(
+            f'{k["lambda_um"]:.2f} um R0 {k["R0_pct"]:.1f} %, phase {k["phase_deg"]:.0f} deg'
+            for k in g['coating']['knots'])
+            + '; band R0 ' + ', '.join(f'{f} {b["R0_pct"]:.1f} %'
+                                       for f, b in g['coating']['bands'].items()))
+    else:
+        desc = 'coating (top first) ' + '; '.join(
+            f'n = {la["n"]:.3f} ± {la["n_err"]:.3f}, t = {la["t_nm"]:.1f} ± {la["t_nm_err"]:.1f} nm'
+            for la in g['coating']['layers'])
+    _log(desc + f' (mean R0 {g["coating"]["mean_R0_pct"]:.1f} %); chi2 = {g["chi2"]:.1f} / '
+                f'{g["dof"]} dof')
     rates = pd.DataFrame([{'level': 'sca', 'sca': r[0], 'cell_x': r[1], 'cell_y': r[2],
                            'rate_nm_day': float(v), 'rate_err': float(e),
                            'd0_nm': float(a), 'd0_err': float(b)}
@@ -558,11 +899,11 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
     field = rows[(rows['sca'] == 0) & (rows['cell_x'] < 0)]
     if len(field):
         parts.append(fit_rates(field, model, coat, d0=d0_stage2, fit_d0=per_region, grey=grey,
-                               sys_pct=sys_pct).assign(level='field'))
+                               sys_pct=sys_pct, tau=tau).assign(level='field'))
     cells = rows[rows['cell_x'] >= 0]
     if len(cells):
         parts.append(fit_rates(cells, model, coat, d0=d0_stage2, fit_d0=per_region, grey=grey,
-                               sys_pct=sys_pct).assign(level='cell'))
+                               sys_pct=sys_pct, tau=tau).assign(level='cell'))
     allr = pd.concat(parts, ignore_index=True)
     cols = ['level', 'sca', 'cell_x', 'cell_y', 'rate_nm_day', 'rate_err', 'd0_nm', 'd0_err',
             'chi2r', 'n_points', 'n_filters', 'n_stars_med']
@@ -580,7 +921,7 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
     rows = rows.assign(rate_nm_day=[ra.get(k, (np.nan, np.nan))[0] for k in keys],
                        d0_nm=[ra.get(k, (np.nan, np.nan))[1] for k in keys])
     rows = rows[rows['rate_nm_day'].notna()].reset_index(drop=True)
-    rows['model_pct'] = predict_rows(rows, model, coat, grey)
+    rows['model_pct'] = predict_rows(rows, model, coat, grey, tau=tau)
     rows['resid_sigma'] = (rows['pct'] - rows['model_pct']) / np.hypot(rows['pct_err'], sys_pct)
     keep = ['filter', 'sca', 'cell_x', 'cell_y', 'epoch', 'ref_epoch', 'mjd', 'mjd_ref',
             'n_stars', 'pct', 'pct_err', 'rate_nm_day', 'd0_nm', 'model_pct', 'resid_sigma']
@@ -593,12 +934,21 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
     else:
         rate_f, d_ref = float(np.median(g['rates'])), float(np.median(g['d0']))
     t_last = float((rows['mjd'] - rows['mjd_ref']).max())
-    d_last = d_ref + rate_f * t_last
-    lam = np.arange(0.45, 2.40, 0.005)
-    r0 = reflection(lam, 0.0, coat, n_ice)
-    r_last = reflection(lam, d_last, coat, n_ice)
-    r_ref = reflection(lam, d_ref, coat, n_ice)
-    pd.DataFrame({'lambda_um': lam, 'R0_pct': 100 * np.abs(r0) ** 2,
+    d_last = d_ref + rate_f * float(grow_dt(t_last, tau))
+    per_filter = substrate == 'free'
+    if per_filter:  # r0 only known per filter: one row per filter at its pivot
+        fs = [f for f in PIVOT_UM if f in coat.r0]
+        lam = np.array([PIVOT_UM[f] for f in fs])
+        r0, r_last, r_ref = (np.array([complex(free_reflection(PIVOT_UM[f], d, coat.r0[f],
+                                                               n_ice)) for f in fs])
+                             for d in (0.0, d_last, d_ref))
+    else:
+        lam = np.arange(0.45, 2.40, 0.005)
+        r0 = reflection_any(lam, 0.0, coat, n_ice)
+        r_last = reflection_any(lam, d_last, coat, n_ice)
+        r_ref = reflection_any(lam, d_ref, coat, n_ice)
+    pd.DataFrame({**({'filter': fs} if per_filter else {}),
+                  'lambda_um': lam, 'R0_pct': 100 * np.abs(r0) ** 2,
                   'phase0_deg': np.degrees(np.angle(r0)),
                   'R_ref_pct': 100 * np.abs(r_ref) ** 2,
                   'R_last_pct': 100 * np.abs(r_last) ** 2,
@@ -609,8 +959,17 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
 
     per_day = {f: model.change_pct(f, d_ref + rate_f, d_ref, coat) for f in filters}
     summary = {
-        'model': f'vacuum | ice | {len(coat.layers)}-layer A/R coating | HgCdTe, normal '
-                 'incidence; band average over the stpsf throughput, flat F_nu',
+        'model': (('vacuum | ice | free r0 per filter (constant in the band)'
+                   if substrate == 'free' else
+                   f'vacuum | ice | smooth r0(lambda), {n_knots} knots in log lambda, '
+                   + (f'R0 <= {100 * r0_lam_max:.0f} %' if np.ndim(r0_lam_max) == 0 else
+                      'R0 <= 1 - QE (median detector)')
+                   if substrate == 'spline' else
+                   f'vacuum | ice | {len(coat.layers)}-layer A/R coating | HgCdTe')
+                  + '; normal incidence; band average over the stpsf throughput '
+                  f'({n_own} SCAs with their own), flat F_nu'),
+        'substrate': substrate, 'n_knots': n_knots if substrate == 'spline' else None,
+        'sys_pct_auto': sys_auto,
         'n_ice': n_ice, 'coating': g['coating'], 'r0_max_pct': 100.0 * r0_max,
         'fit_d0': fit_d0 or 'fixed', 'd0_nm_field': d_ref,
         'd0_nm_sca': {f'{r[0]}': float(v) for r, v in zip(g['regions'], g['d0'])},
@@ -618,6 +977,7 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
         'fit_grey': fit_grey, 'grey_pct': g['grey_pct'], 'grey_pct_err': g['grey_pct_err'],
         'chi2': g['chi2'], 'dof': g['dof'], 'chi2r': g['chi2'] / g['dof'],
         'n_points': g['n_points'], 'filters': filters, 'sys_pct': sys_pct,
+        'growth': growth, 'tau_days': tau, 'tau_err': g['tau_err'],
         'field_rate_nm_day': rate_f,
         'field_rate_err': float(fld['rate_err'].iloc[0]) if len(fld) else None,
         'days_last': t_last, 'ice_last_nm': d_last,
@@ -649,13 +1009,14 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
     return summary
 
 
-def predict_rows(rows, model, coat, grey=None):
+def predict_rows(rows, model, coat, grey=None, tau=None):
     """Model change (%) for trend rows with rate_nm_day and d0_nm columns."""
     r = rows['rate_nm_day'].to_numpy(float)
     dref = rows['d0_nm'].to_numpy(float)
-    d = dref + r * (rows['mjd'].to_numpy(float) - rows['mjd_ref'].to_numpy(float))
-    out = np.array([model.change_pct(f, a, b, coat)
-                    for f, a, b in zip(rows['filter'].str.upper(), d, dref)])
+    d = dref + r * grow_dt(rows['mjd'].to_numpy(float) - rows['mjd_ref'].to_numpy(float), tau)
+    out = np.array([model.change_pct(f, a, b, coat, s)
+                    for f, a, b, s in zip(rows['filter'].str.upper(), d, dref,
+                                          rows['sca'].astype(int))])
     if grey:
         out = out + rows['epoch'].map(grey).fillna(0.0).to_numpy(float)
     return out
@@ -699,7 +1060,8 @@ def plot_fit(rows, rates, summary, coat, model, path, *, title=''):
             tt = np.linspace(float(g['mjd_ref'].iloc[0]), t_end, 40)
             r = float(g['rate_nm_day'].iloc[0])
             tref, dref = float(g['mjd_ref'].iloc[0]), float(g['d0_nm'].iloc[0])
-            m = [model.change_pct(f, dref + r * (x - tref), dref, coat) for x in tt]
+            m = [model.change_pct(f, dref + r * float(grow_dt(x - tref, summary['tau_days'])),
+                                  dref, coat, s) for x in tt]
             ax.plot(tt - t0, m, '-' if s == 0 else '--', color=c, lw=1.4 if s == 0 else 0.9,
                     zorder=4)
             if grey:
@@ -714,10 +1076,19 @@ def plot_fit(rows, rates, summary, coat, model, path, *, title=''):
     rate = summary['field_rate_nm_day']
     d_last = summary['ice_last_nm']
     d_ref = summary['d0_nm_field']
-    r_ref = np.abs(reflection(lam, d_ref, coat, summary['n_ice'])) ** 2
-    r_last = np.abs(reflection(lam, d_last, coat, summary['n_ice'])) ** 2
-    ax.plot(lam, 100 * ((1 - r_last) / (1 - r_ref) - 1), color=cp._TEXT, lw=1,
-            label='monochromatic')
+    n_ice = summary['n_ice']
+    free = isinstance(coat, FreeSubstrate)
+    if free:    # r0 per filter only: monochromatic curve over each band's own r0
+        for f in filters:
+            lb = model.bands[f][0]
+            rr = np.abs(free_reflection(lb, d_ref, coat.r0[f], n_ice)) ** 2
+            rl = np.abs(free_reflection(lb, d_last, coat.r0[f], n_ice)) ** 2
+            ax.plot(lb, 100 * ((1 - rl) / (1 - rr) - 1), color=cp._TEXT, lw=1)
+    else:
+        r_ref = np.abs(reflection_any(lam, d_ref, coat, n_ice)) ** 2
+        r_last = np.abs(reflection_any(lam, d_last, coat, n_ice)) ** 2
+        ax.plot(lam, 100 * ((1 - r_last) / (1 - r_ref) - 1), color=cp._TEXT, lw=1,
+                label='monochromatic')
     fld = rows[(rows['sca'] == 0) & (rows['cell_x'] < 0)]
     if fld.empty:
         fld = whole
@@ -734,15 +1105,29 @@ def plot_fit(rows, rates, summary, coat, model, path, *, title=''):
     cp._note(ax, 'line: monochromatic\nsquare: measured\nring: band model', loc='lower left')
 
     ax = axes[len(filters) + 1]
-    ax.plot(lam, 100 * np.abs(reflection(lam, 0.0, coat, summary['n_ice'])) ** 2,
-            color=cp._TEXT, lw=1.5)
-    ax.plot(lam, 100 * r_last, '--', color='#e5a039', lw=1.2)
+    if free:
+        x = np.array([PIVOT_UM[f] for f in filters])
+        r0 = np.array([coat.r0[f] for f in filters])
+        rl = np.array([complex(free_reflection(PIVOT_UM[f], d_last, coat.r0[f], n_ice))
+                       for f in filters])
+        ax.plot(x, 100 * np.abs(r0) ** 2, 'o-', color=cp._TEXT, lw=1.5, ms=4)
+        ax.plot(x, 100 * np.abs(rl) ** 2, 'o--', color='#e5a039', lw=1.2, ms=3)
+        phase = np.degrees(np.angle(r0))
+    else:
+        x = lam
+        r0 = reflection_any(lam, 0.0, coat, n_ice)
+        ax.plot(lam, 100 * np.abs(r0) ** 2, color=cp._TEXT, lw=1.5)
+        ax.plot(lam, 100 * r_last, '--', color='#e5a039', lw=1.2)
+        phase = np.degrees(np.angle(r0))
+        if isinstance(coat, SplineSubstrate):
+            ax.plot(1.0 / coat.sigma, 100 * np.abs(coat.r0(1.0 / coat.sigma)) ** 2, 'o',
+                    color=cp._TEXT, ms=4)
     ax.set_xlabel('wavelength (um)', fontsize=9)
     ax.set_ylabel('reflectance R (%)', fontsize=9)
-    ax.set_title(f'A/R: {coating_label(coat)}', fontsize=10 if len(coat.layers) == 1 else 8)
+    ax.set_title(f'A/R: {coating_label(coat)}',
+                 fontsize=10 if not isinstance(coat, Coating) or len(coat.layers) == 1 else 8)
     ax2 = ax.twinx()
-    ax2.plot(lam, np.degrees(np.angle(reflection(lam, 0.0, coat, summary['n_ice']))), ':',
-             color='#3987e5', lw=1)
+    ax2.plot(x, phase, ':' + ('o' if free else ''), color='#3987e5', lw=1, ms=3)
     ax2.set_ylabel('phase of r0 (deg)', fontsize=8, color='#3987e5')
     ax2.tick_params(colors='#3987e5', labelsize=7)
     cp._note(ax, 'solid: bare coating R0\ndashed: + ice at last epoch\ndotted: phase of r0',
@@ -755,7 +1140,9 @@ def plot_fit(rows, rates, summary, coat, model, path, *, title=''):
     if grey:
         items.append((cp._TEXT, 'model incl. grey offset (lines: ice only)', 'x', ''))
     sub = (f'chi2r {summary["chi2r"]:.2f}'
-           + (', grey offset per epoch' if grey else ''))
+           + (', grey offset per epoch' if grey else '')
+           + (f', rate ∝ sqrt(tau/(tau+t)), tau {summary["tau_days"]:.0f} d'
+              if summary.get('tau_days') else ''))
     cp._finish(fig, plt, path, f'{title}: ice model fit ({sub})', legend=cp._legend(plt, items),
                ncol=min(8, len(items)))
 
@@ -820,6 +1207,16 @@ def parse_d0(spec):
         raise argparse.ArgumentTypeError('--ice-d0 needs a thickness in nm, fit or fit-region')
 
 
+def parse_sys(spec):
+    """--ice-sys-pct: a percentage or 'auto'."""
+    if str(spec).lower() == 'auto':
+        return 'auto'
+    try:
+        return float(spec)
+    except ValueError:
+        raise argparse.ArgumentTypeError('--ice-sys-pct needs a percentage or auto')
+
+
 def add_ice_args(ap, prefix='--ice-'):
     """The ice-model options (shared by roman-trend --ice and roman-ice)."""
     ap.add_argument(f'{prefix}n', dest='ice_n', type=float, default=N_ICE,
@@ -839,22 +1236,62 @@ def add_ice_args(ap, prefix='--ice-'):
                     help='Layers in the fitted A/R coating')
     ap.add_argument(f'{prefix}substrate-n', dest='ice_substrate_n', type=float, default=N_SUB,
                     help='Refractive index of the detector material under the coating')
-    ap.add_argument(f'{prefix}sys-pct', dest='ice_sys_pct', type=float, default=0.0,
-                    help='Systematic error (%%) added in quadrature to every trend point')
+    ap.add_argument(f'{prefix}sys-pct', dest='ice_sys_pct', type=parse_sys, default=0.0,
+                    metavar='PCT|auto',
+                    help='Systematic error (%%) added in quadrature to every trend point; '
+                         'auto = the floor that brings the joint fit to chi2r 1 (refits)')
     ap.add_argument(f'{prefix}max-r0', dest='ice_max_r0', type=float, default=100 * R0_MAX,
                     help='Largest mean reflectance (%%) of the bare A/R coating over the eight '
                          'WFI bands (a soft limit; 0 = none)')
+    ap.add_argument(f'{prefix}substrate', dest='ice_substrate',
+                    choices=('coating', 'free', 'spline'), default='coating',
+                    help='What is under the ice: coating = thin-film A/R layers on HgCdTe; '
+                         'free = one fitted reflectance + phase per filter; spline = a smooth '
+                         'complex reflectance r0(lambda), band-averaged (--ice-knots); free and '
+                         'spline are shared by every SCA, d0 is then 0 (ice already there is '
+                         'part of r0)')
+    ap.add_argument(f'{prefix}knots', dest='ice_knots', type=int, default=8,
+                    help='Knots of --ice-substrate spline, evenly spaced in log lambda over '
+                         '0.45-2.4 um (8 follow a one-layer coating to 0.07 %% in the band '
+                         'change at 100 nm of ice, 6 to 0.3 %%)')
+    ap.add_argument(f'{prefix}max-r0-lambda', dest='ice_max_r0_lambda', type=float,
+                    default=100 * R0_LAM_MAX,
+                    help='--ice-substrate spline: largest bare reflectance (%%) at any '
+                         'wavelength (a soft limit)')
+    ap.add_argument(f'{prefix}qe', dest='ice_qe', default=None, metavar='ECSV',
+                    help='--ice-substrate spline: measured QE table (wavelength in nm + one '
+                         'column per detector); caps R0 at 1 - QE (median detector) as well '
+                         'as at --ice-max-r0-lambda')
+    ap.add_argument(f'{prefix}qe-err', dest='ice_qe_err', type=float, default=100 * QE_ERR,
+                    help='Relative uncertainty (%%) of the --ice-qe QE: the cap is '
+                         '1 - QE x (1 - err)')
+    ap.add_argument(f'{prefix}smooth', dest='ice_smooth', type=float, default=0.0,
+                    help='Weight of a second-difference penalty on the spline knots (0 = none)')
+    ap.add_argument(f'{prefix}growth', dest='ice_growth', choices=('linear', 'sqrt'),
+                    default='linear',
+                    help='linear = constant rate; sqrt = rate slowing as '
+                         'sqrt(tau / (tau + t - t_ref)) (diffusion-limited), one fitted tau')
 
 
 def run_from_args(tr, out, args, *, title='', cell=None):
     coat = args.ice_coating
+    cap = getattr(args, 'ice_max_r0_lambda', 100 * R0_LAM_MAX) / 100.0
+    if getattr(args, 'ice_qe', None):
+        cap = qe_r0_cap(args.ice_qe, cap, getattr(args, 'ice_qe_err', 100 * QE_ERR) / 100.0)
+        _log(f'R0 cap from {args.ice_qe}: ' + ', '.join(
+            f'{lam:.2f} um {100 * c:.0f} %' for lam, c in
+            zip(_SPLINE_CHECK_UM[::8], cap[::8])))
     return run(tr, out, title=title, cell=cell, n_ice=args.ice_n,
                d0=args.ice_d0 if isinstance(args.ice_d0, float) else 0.0,
                fit_d0={'fit': 'global', 'fit-region': 'region'}.get(args.ice_d0, False),
                coating=coating_from(coat, args.ice_substrate_n) if coat else None,
                n_sub=args.ice_substrate_n, n_layers=args.ice_layers, fit_grey=args.ice_grey,
                sys_pct=args.ice_sys_pct,
-               r0_max=args.ice_max_r0 / 100.0)
+               r0_max=args.ice_max_r0 / 100.0,
+               substrate=getattr(args, 'ice_substrate', 'coating'),
+               growth=getattr(args, 'ice_growth', 'linear'),
+               n_knots=getattr(args, 'ice_knots', 8), smooth=getattr(args, 'ice_smooth', 0.0),
+               r0_lam_max=cap)
 
 
 def build_parser():
