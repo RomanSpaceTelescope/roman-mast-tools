@@ -61,7 +61,7 @@ to tie the astrometry (the offsets are in `group_offsets.csv`). Then:
 
 | test | rule | default |
 | --- | --- | --- |
-| strong enough | \|sig_fit\| ≥ `--min-sig-fit` | 3 |
+| strong enough | \|sig_fit\| ≥ `--min-sig-fit` (a change of one star of a close pair looks partly like a shift, so this is low) | 2 |
 | bad exposure | peak count `--bad-exposure-z` robust σ high, or S MAD off by > 0.5 | 5 |
 | pixel-fixed (detector) | a detector pixel with detections at ≥ 2 sky positions (≥ 2 each) or ≥ 3 | — |
 | sky cluster | friends-of-friends on the sky | `--radius` 1.5 px |

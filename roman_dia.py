@@ -1356,7 +1356,7 @@ def group_offsets(run, sca, ra0, dec0, *, match_px=2.0, min_match=10):
 
 
 def find_events(det, infos, *, offsets=None, ra0=None, dec0=None, radius=1.5, min_det=3,
-                window_h=2.0, min_positions=2, min_sig_fit=3.0, pix_radius=0.75,
+                window_h=2.0, min_positions=2, min_sig_fit=2.0, pix_radius=0.75,
                 bad_exposure_z=5.0, sat_level=SAT_LEVEL, zones=None, dipole_frac=0.6):
     """Cluster detections on the sky and pick candidates. Pure function.
 
@@ -2109,9 +2109,10 @@ def main(argv=None):
     p.add_argument('--window', type=float, default=2.0, help='Window (hours, default 2).')
     p.add_argument('--min-positions', type=int, default=2,
                    help='Distinct detector positions (> 0.5 px apart) among them (default 2).')
-    p.add_argument('--min-sig-fit', type=float, default=3.0,
+    p.add_argument('--min-sig-fit', type=float, default=2.0,
                    help='|change / error| of the fixed-position fit with shift terms '
-                        'a detection needs to count (default 3).')
+                        'a detection needs to count (default 2: a change of one star of a '
+                        'close pair looks partly like a shift; 3 lost the M13 SCA02 eclipse).')
     p.add_argument('--bad-exposure-z', type=float, default=5.0,
                    help='Exposures with a peak count this many robust sigmas high are left out.')
     p.add_argument('--sat-level', type=float, default=SAT_LEVEL)
