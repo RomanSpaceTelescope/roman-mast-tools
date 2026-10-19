@@ -138,10 +138,109 @@ at P4:
 For an interactive version, open `notebooks/photometry_trending.ipynb` and
 set `PROGRAM_DIR` in its first cell.
 
+## 5. Several execution plans and a roll change (1043 EP3 + EP4)
+
+On 2026-10-18 1043 moved on to execution plan 4. Each EP4 pass opens with
+one extra F062 visit of a single exposure (observation 1), then the usual
+eight filters at 4 exposures each (observations 2–9, so the observation
+numbers are one higher than in EP3). Pass 1 kept the EP3 roll (PA_V3
+276.65); pass 2, an hour later, had to use PA_V3 250.88 because the old
+roll was no longer available, and the V1 pointing moved 0.25°. This can
+happen again every ~30 days. Real data below: EP3 passes 1, 3–6 and EP4
+passes 1–2, SCAs 1 and 10, exposures 2–3 of every visit, all 8 filters
+(112 exposures; roman-phot ~3.7 min per visit with 1 worker).
+
+**Pick the visits.** The visit-ID options (`--execution-plan`, `--pass`, …)
+must all match, so they can't say "all of EP3 plus pass 1 of EP4".
+`--select` can (repeat it for a union), and `--exclude` drops a visit:
+
+```bash
+# old roll only: all of EP3 + EP4 pass 1, without EP4's single-exposure F062 visit
+roman-catalog /data/phot/01043 --select EP3 --select "EP4 P1" --exclude "EP4 O1" --list
+roman-catalog /data/phot/01043 --select EP3 --select "EP4 P1" --exclude "EP4 O1" --max-sources 0
+# both rolls in one catalog (matching is on the sky, so the roll doesn't matter here)
+roman-catalog /data/phot/01043 --select EP3 --select EP4 --exclude "EP4 O1" --max-sources 0
+```
+
+`--list` now shows EP, pass, observation and PA_V3 of each exposure and
+warns when a selection spans two rolls. Old roll: 96 exposures, 19,647
+sources, 11 s; both rolls: 112 exposures, 24,192 sources.
+
+**Trend through the roll change.** Nothing new to type: `roman-trend`
+reads PA_V3 and the pointing of every exposure and splits the epochs into
+segments (`01043_segments.csv`):
+
+```bash
+roman-trend /data/phot/01043 --cell 1024        # --segments auto (default)
+```
+
+```
+ epoch    pa_v3_deg  v1_ra_deg  v1_dec_deg  segment
+ EP3 P1    276.649    293.836     45.957       1
+ ...
+ EP4 P1    276.649    293.836     45.957       1
+ EP4 P2    250.881    294.157     45.853       2
+```
+
+Segment 2 is trended against EP4 P2, star by star on the SCA it falls on
+now, and stitched to segment 1 at EP4 P1: per filter, SCA and cell, its
+changes are shifted by the stitched change at EP4 P1, whose error is
+added. That rests on one assumption: passes 1 and 2, taken back to back,
+see the same ice. EP4 P2 itself then gets no trend point (it would just
+repeat EP4 P1), so the stitched trend gains its first new-roll point
+from the next pass.
+
+Why not compare each star with itself across the roll? The stars moved
+~1250 px on the detectors (most stay on SCA 1 or 10, at other pixels).
+With `--segments none` (the old behaviour) the EP4 P2 point per SCA jumps
+by up to 2 % from EP4 P1, an hour earlier, with opposite signs on the two
+SCAs, while the whole field barely moves:
+
+| filter | SCA | EP4 P1 | EP4 P2, `--segments none` | EP4 P2, stitched |
+|---|---|---|---|---|
+| F129 | 1 | +3.53 % | +1.50 % | (= EP4 P1) |
+| F129 | 10 | +3.90 % | +5.18 % | |
+| F158 | 1 | +4.08 % | +2.69 % | |
+| F158 | 10 | +2.88 % | +4.22 % | |
+| F213 | 1 | −3.09 % | −4.67 % | |
+| F213 | 10 | −3.61 % | −2.47 % | |
+
+That is the change across each SCA (ice that has built up unevenly, flat
+field), not throughput over an hour. Star by star (mag errors < 5 mmag),
+the same stars agree to 7–12 mmag between EP3 P6 and EP4 P1 at the same
+pixels (F129–F213), but only to 21–28 mmag between EP4 P1 and EP4 P2.
+`01043_segment_links.csv` keeps this check per filter: across the link,
+the common stars' median changes by +2.4 to +5.5 mmag (F087–F213; F062
+−13 mmag) with a per-star scatter of 24–34 mmag. The stitch doesn't use
+it.
+
+Stitched trend vs EP3 P1 (whole field, ePSF fluxes), through EP4 P1 at
++20.1 days: F087 +5.6 %, F106 −0.6 %, F129 +3.7 %, F146 +1.7 %, F158
++3.5 %, F184 −1.6 %, F213 −3.4 %. The stitched table keeps the usual
+columns plus `segment`, `seg_ref_epoch`, `link_epoch`, `link_mmag`,
+`link_err_mmag`, and `ref_epoch` stays EP3 P1, so fits over time (the
+ice model of PR #157) read it as before: on `--flux aper_dumo` it gives
+4.4 ± 0.4 nm/day for the field (SCA 1 5.0, SCA 10 4.3). From the
+old-roll catalog alone it gives 4.8 ± 0.5: adding the new-roll exposures
+to the catalog moves the old trend points by ≤ 0.03 % (it changes which
+detections match), and that fit (χ²ᵣ ~500) is sensitive to it.
+
+- To say where a roll changed, or tie to another epoch:
+  `--segments "EP4 P2=EP4 P1"`. The tool warns when a link is more than a
+  day from the segment it ties (anything that changed in between ends up
+  in the stitch).
+- Each stitch adds the link's error to every later point.
+- `--drop-exposures "EP4 O1"` takes the same visit specs, if the F062
+  settling visit is in the catalog.
+- The notebook does the same (section 3a, `SEGMENTS = 'auto'`).
+
 ## Things to know
 
-- Trends need the **same pointing and roll** in every epoch, as in 1043.
-  Dithered programs mix detector position into the change.
+- Trends need the **same pointing and roll** within each segment. A roll
+  or pointing change starts a new segment, which is stitched to the one
+  before (section 5). Dithered programs mix detector position into the
+  change.
 - Without `crds`, every `zp_ab` is 27.5. Trends are relative, so they still
   work; absolute fluxes and colours do not.
-- `--epoch-by day` groups by calendar day instead of pass.
+- `--epoch-by day` groups by calendar day instead of pass. Two rolls on one
+  day (1043 EP4 passes 1 and 2) then share an epoch; the tool warns.

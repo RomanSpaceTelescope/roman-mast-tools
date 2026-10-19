@@ -25,6 +25,8 @@ Usage
     roman-catalog /data/phot/01062 --list            # what would be merged
     roman-catalog /data/phot/01062                    # -> 01062/catalog/
     roman-catalog /data/phot/01062 --execution-plan 1 --pass 1 --filter F158,F106
+    # Several execution plans / passes at once (union), minus one visit:
+    roman-catalog /data/phot/01043 --select EP3 --select "EP4 P1" --exclude "EP4 O1"
 
     # Outputs (prefix = 5-digit program, or --name):
     #   {prefix}_catalog.csv      one row per source (wide)
@@ -93,6 +95,9 @@ class ExposureCatalogs:
     exposure: int
     filter: str
     start: str = None
+    pa_v3: float = np.nan                       # roman-phot metadata (deg)
+    v1_ra: float = np.nan                       # pointing (V1), deg
+    v1_dec: float = np.nan
     zp: dict = field(default_factory=dict)      # sca -> zp_ab
     psf_scale: dict = field(default_factory=dict)   # sca -> psf_flux_scale
 
@@ -124,9 +129,70 @@ def _read_csv(path, names=None):
     return Table.read(path, format='ascii.csv', include_names=keep, fast_reader=True)
 
 
+_SPEC_FIELDS = (('EP', 'execution_plan'), ('P', 'pass'), ('S', 'segment'),
+                ('O', 'observation'), ('V', 'visit'))
+_SPEC_TOKEN_RE = re.compile(r'^(EP|P|S|O|V)(\d[\d,\-]*)$', re.I)
+_FILTER_TOKEN_RE = re.compile(r'^(F\d{3}|GRISM|PRISM|DARK)$', re.I)
+
+
+def parse_visit_spec(spec):
+    """One visit spec -> dict of what it pins (all must hold).
+
+    Tokens separated by spaces: EP<N> (execution plan), P<N> (pass), S<N>
+    (segment), O<N> (observation), V<N> (visit), each N, N-M or N,M,...;
+    filter names (F062 or F062,F158); a 19-digit visit_id; an exp_label.
+    E.g. 'EP3', 'EP4 P1', 'EP4 O1', 'EP3 P2-4 F158', '0104304001001001001'.
+    """
+    from roman_mast import parse_int_spec
+    out = {}
+    for tok in str(spec).split():
+        if _LABEL_RE.match(tok.lower()):
+            out.setdefault('exp_label', set()).add(tok.lower())
+        elif re.match(r'^\d{19}$', tok):
+            out.setdefault('visit_id', set()).add(tok)
+        elif all(_FILTER_TOKEN_RE.match(f) for f in tok.split(',')):
+            out.setdefault('filter', set()).update(f.lower() for f in tok.split(','))
+        else:
+            m = _SPEC_TOKEN_RE.match(tok)
+            if not m:
+                raise ValueError(f'bad visit spec token {tok!r} in {spec!r}: use EP<N>, P<N>, '
+                                 f'S<N>, O<N>, V<N> (N, N-M, N,M), a filter, a visit_id or an '
+                                 f'exp_label')
+            field = dict(_SPEC_FIELDS)[m[1].upper()]
+            vals = set(parse_int_spec(m[2]))
+            out[field] = out[field] & vals if field in out else vals
+    if not out:
+        raise ValueError(f'empty visit spec {spec!r}')
+    return out
+
+
+def visit_spec_match(spec, label):
+    """Does the exposure `label` ({visit_id}_{exposure}_{filter}) match a
+    parse_visit_spec() dict?"""
+    from roman_mast import parse_visit_id
+    m = _LABEL_RE.match(label)
+    vid = parse_visit_id(m['visit_id'])
+    for k, want in spec.items():
+        have = {'exp_label': label, 'visit_id': m['visit_id'],
+                'filter': m['filter']}.get(k, vid.get(k))
+        if have not in want:
+            return False
+    return True
+
+
+def split_specs(values):
+    """--select / --exclude values (repeatable, ';' also separates) -> spec dicts."""
+    return [parse_visit_spec(s) for v in (values or []) for s in v.split(';') if s.strip()]
+
+
 def find_exposures(paths, *, filters=None, execution_plan=None, pass_=None, segment=None,
-                   observation=None, visit=None, after=None):
-    """ExposureCatalogs for every roman-phot exposure folder that matches the filters."""
+                   observation=None, visit=None, after=None, select=None, exclude=None):
+    """ExposureCatalogs for every roman-phot exposure folder that matches the filters.
+
+    `select`: list of parse_visit_spec() dicts; an exposure must match at least
+    one (union, e.g. all of EP3 plus pass 1 of EP4). `exclude`: the same; an
+    exposure matching any is left out. Both on top of the single-field filters.
+    """
     from roman_mast import parse_visit_id
     want = {'execution_plan': execution_plan, 'pass': pass_, 'segment': segment,
             'observation': observation, 'visit': visit}
@@ -139,6 +205,10 @@ def find_exposures(paths, *, filters=None, execution_plan=None, pass_=None, segm
             continue
         vid = parse_visit_id(m['visit_id'])
         if any(v is not None and vid[k] not in v for k, v in want.items()):
+            continue
+        if select and not any(visit_spec_match(sp, label) for sp in select):
+            continue
+        if exclude and any(visit_spec_match(sp, label) for sp in exclude):
             continue
         # roman-phot writes the summary after the catalogs, so no summary means
         # an unfinished (or killed) run; it also carries the zeropoints.
@@ -158,9 +228,15 @@ def find_exposures(paths, *, filters=None, execution_plan=None, pass_=None, segm
                            for a, b in zip(s['sca'], s['psf_flux_scale'])}
         meta = os.path.join(d, f'{label}_metadata.csv')
         if os.path.exists(meta):
-            t = _read_csv(meta, ['exp_start'])
+            t = _read_csv(meta, ['exp_start', 'pa_v3_deg', 'ra_deg', 'dec_deg'])
             if len(t) and 'exp_start' in t.colnames and not np.ma.is_masked(t['exp_start'][0]):
                 e.start = str(t['exp_start'][0])
+            for col, attr in (('pa_v3_deg', 'pa_v3'), ('ra_deg', 'v1_ra'), ('dec_deg', 'v1_dec')):
+                if len(t) and col in t.colnames and not np.ma.is_masked(t[col][0]):
+                    try:
+                        setattr(e, attr, float(t[col][0]))
+                    except (TypeError, ValueError):
+                        pass
         if after is not None and (e.start is None or e.start < after):
             continue
         exps.append(e)
@@ -727,6 +803,9 @@ def build_catalog(exps, det, *, match_radius=0.25, gaia=True, gaia_radius=0.3,
     ex['exp_label'] = [e.label for e in exps]
     ex['filter'] = [e.filter for e in exps]
     ex['exp_start'] = [e.start or '' for e in exps]
+    ex['pa_v3_deg'] = [e.pa_v3 for e in exps]
+    ex['v1_ra_deg'] = [e.v1_ra for e in exps]
+    ex['v1_dec_deg'] = [e.v1_dec for e in exps]
     ex['column'] = [e.key for e in exps]
     ex['n_det'] = counts.sum(1)
     for k, kind in enumerate(KINDS):
@@ -789,6 +868,15 @@ def build_parser():
                        ('--segment', 'segment'), ('--observation', 'observation'),
                        ('--visit', 'visit')):
         sel.add_argument(flag, dest=dest, default=None, metavar='SPEC')
+    sel.add_argument('--select', action='append', default=None, metavar='VISITS',
+                     help='Keep exposures matching this visit spec; repeat (or separate with '
+                          '";") for a union. Tokens: EP<N> P<N> S<N> O<N> V<N> (N, N-M, N,M), '
+                          'filters, a visit_id or an exp_label; all tokens of one spec must '
+                          'match. E.g. --select EP3 --select "EP4 P1"')
+    sel.add_argument('--exclude', action='append', default=None, metavar='VISITS',
+                     help='Leave out exposures matching this visit spec (same syntax, '
+                          'repeatable), e.g. --exclude "EP4 O1" (the single F062 exposure '
+                          'that opens each EP4 pass)')
     m = ap.add_argument_group('matching')
     m.add_argument('--match-radius', type=float, default=0.25, metavar='ARCSEC',
                    help='Detections closer than this are the same source (WFI pixel = 0.11")')
@@ -823,18 +911,31 @@ def main(argv=None):
     spec = {k: (set(parse_int_spec(getattr(args, k))) if getattr(args, k) else None)
             for k in ('execution_plan', 'pass_', 'segment', 'observation', 'visit')}
     filters = [f.strip() for f in args.filter.split(',')] if args.filter else None
-    exps = find_exposures(args.paths, filters=filters, after=args.after, **spec)
+    try:
+        select, exclude = split_specs(args.select), split_specs(args.exclude)
+    except ValueError as err:
+        raise SystemExit(f'[roman_catalog] {err}') from None
+    exps = find_exposures(args.paths, filters=filters, after=args.after, select=select,
+                          exclude=exclude, **spec)
     if not exps:
         _log('no roman-phot exposure folders with catalogs found')
         return 1
 
     if args.list:
-        print(f'{"#":>3}  {"exp_label":<30} {"filter":<6} {"exp_start":<20} catalogs')
-        for i, e in enumerate(exps, 1):
+        from roman_mast import parse_visit_id
+        print(f'{"#":>3}  {"exp_label":<30} {"EP":>2} {"P":>3} {"O":>3} {"filter":<6} '
+              f'{"exp_start":<20} {"PA_V3":>7}  catalogs')
+        for i, e in enumerate(sorted(exps, key=lambda e: (e.start or '', e.label)), 1):
             have = [c[1] for c in _CATALOGS
                     if os.path.exists(os.path.join(e.path, f'{e.label}_{c[0]}.csv'))]
-            print(f'{i:>3}  {e.label:<30} {e.filter.upper():<6} {(e.start or "?")[:19]:<20} '
-                  f'{",".join(have)}')
+            v = parse_visit_id(e.visit_id)
+            print(f'{i:>3}  {e.label:<30} {v["execution_plan"]:>2} {v["pass"]:>3} '
+                  f'{v["observation"]:>3} {e.filter.upper():<6} {(e.start or "?")[:19]:<20} '
+                  f'{e.pa_v3:>7.2f}  {",".join(have)}')
+        pas = np.array([e.pa_v3 for e in exps])
+        if np.isfinite(pas).any() and np.nanmax(pas) - np.nanmin(pas) > 0.1:
+            _log(f'these exposures span PA_V3 {np.nanmin(pas):.2f}-{np.nanmax(pas):.2f} deg: '
+                 f'roman-trend treats each roll as its own segment and stitches them')
         return 0
 
     programs = sorted({e.visit_id[:5] for e in exps})
