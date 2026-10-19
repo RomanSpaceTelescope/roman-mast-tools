@@ -59,6 +59,12 @@ time. roman-color uses the same reader for ``--mosaic-dir`` and
 ``--from-tiles``) also exports the full-resolution mosaic as a deep-zoom
 tile pyramid for web browsers (`roman_zoom`).
 
+Every new mosaic also gets a HiPS folder, ``<label>/<label>_hips/``, the
+one `roman_hips` makes from the tiles (``roman-hips <label>``), here sampled
+straight from the accumulators (``--no-hips`` skips it; ``--hips-format``,
+``--hips-order``). A failed HiPS export is logged and leaves the mosaic as
+it is.
+
 Per input SCA
 -------------
 The same steps as `roman_stack` (and its functions): DQ bad-pixel bits
@@ -1607,11 +1613,12 @@ def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
                    weight='ivar', register=True, sky='match', destripe=None,
                    edge_trim=0, tile=4096, bin_='auto', max_side=8192, png=True,
                    compress=False, display=None, tiles_mode='full',
-                   zoom=None, selfcal=None) -> dict:
+                   zoom=None, selfcal=None, hips=None) -> dict:
     """Tiles, binned FITS, PNGs and CSVs of a filled grid, and with `zoom`
-    (roman_zoom.export keyword arguments) the deep-zoom pyramid, straight
-    from the accumulators. `tiles_mode`: 'full' (SCI + ERR + NEXP), 'sci'
-    or 'none'. Returns a summary dict (no timing)."""
+    (roman_zoom.export keyword arguments) the deep-zoom pyramid and with
+    `hips` (roman_hips.export_mosaic keyword arguments) the HiPS, both
+    straight from the accumulators. `tiles_mode`: 'full' (SCI + ERR +
+    NEXP), 'sci' or 'none'. Returns a summary dict (no timing)."""
     grid = acc.grid
     if not rows:
         raise RuntimeError(f"{label}: no input SCA landed on the grid")
@@ -1672,19 +1679,43 @@ def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
             title=title.replace('\n', '   ', 1).split('\n')[0]))
     _write_csv(os.path.join(out_dir, 'mosaic_members.csv'), members)
     _write_csv(os.path.join(out_dir, 'mosaic_inputs.csv'), rows)
-    zoomed = {}
-    if zoom:
-        from roman_zoom import MosaicSource, export
+    del sci_b, nexp_b
+    zoomed, hips_dir = {}, None
+    if zoom or hips is not None:
         hdr_z = fits.Header()
         for k, v in extra.items():
             hdr_z[k] = v
-        src = MosaicSource(_AccProducts(acc, out_dir, label, hdr_z, members,
-                                        sky0), display=zoom.get('display'))
-        zoomed = export(src, out_dir=out_dir, **zoom)
+        prods = _AccProducts(acc, out_dir, label, hdr_z, members, sky0,
+                             binned={b: stem + '.fits'})
+    if zoom:
+        from roman_zoom import MosaicSource, export
+        zoomed = export(MosaicSource(prods, display=zoom.get('display')),
+                        out_dir=out_dir, **zoom)
+    if hips is not None:
+        hips_dir = _export_hips(prods, out_dir, hips)
     n_out = sum(1 for r in rows if not r['used'])
     return dict(label=label, grid=(grid.nx, grid.ny), bin=b, tiles=tiles,
                 pngs=pngs, coverage=cov, units=units, sky0=sky0,
-                n_inputs=len(rows), n_left_out=n_out, zoom=zoomed)
+                n_inputs=len(rows), n_left_out=n_out, zoom=zoomed,
+                hips=hips_dir)
+
+
+def _export_hips(prods, out_dir, hips) -> str | None:
+    """HiPS of a finished grid (roman_hips.export_mosaic, same folder and
+    files as `roman-hips <out_dir>`). A failure is logged, not raised: the
+    mosaic is already on disk and roman-hips can make the HiPS later.
+    Returns the HiPS folder or None."""
+    try:
+        import astropy_healpix  # noqa: F401 - before any HiPS file is made
+        from roman_hips import export_mosaic
+        return export_mosaic(prods, **hips)
+    except ImportError as e:
+        _log(f"{prods.label}: no HiPS ({e}; install astropy-healpix, or "
+             f"--no-hips)")
+    except Exception as e:     # noqa: BLE001 - the mosaic itself is done
+        _log(f"{prods.label}: HiPS export failed ({type(e).__name__}: {e}); "
+             f"the mosaic is complete, run `roman-hips {out_dir}` to retry")
+    return None
 
 
 def make_mosaic(exps, missions, out_dir, label, *, scas=None,
@@ -1696,11 +1727,12 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
                 destripe=None, edge_trim=0, feather=0, grid_from=None,
                 tiles_mode='full', zoom=None, selfcal=False,
                 selfcal_from=None, selfcal_save=None,
-                selfcal_min_pointings=SELFCAL_MIN_POINTINGS):
+                selfcal_min_pointings=SELFCAL_MIN_POINTINGS, hips=None):
     """Plan, accumulate and write one mosaic. Returns a summary dict.
     `selfcal`: measure the detector pattern from the group's inputs first
     (`build_patterns`; `selfcal_save` = folder for it); `selfcal_from`: a
-    saved pattern folder instead."""
+    saved pattern folder instead. `hips`: roman_hips.export_mosaic keyword
+    arguments for the HiPS folder, None = no HiPS."""
     t0 = time.perf_counter()
     exps = list(exps)
     grid, predicted = plan_mosaic(
@@ -1749,7 +1781,7 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
             _sky0(skies, sky), weight=weight, register=register, sky=sky,
             destripe=destripe, edge_trim=edge_trim, tile=tile, bin_=bin_,
             max_side=max_side, png=png, compress=compress, display=display,
-            tiles_mode=tiles_mode, zoom=zoom, selfcal=tag)
+            tiles_mode=tiles_mode, zoom=zoom, selfcal=tag, hips=hips)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     el = time.perf_counter() - t0
@@ -1903,7 +1935,7 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
                     scratch_dir=None, display=None, destripe=None,
                     edge_trim=0, feather=0, grid_from=None, tiles_mode='full',
                     zoom=None, selfcal=False, selfcal_from=None,
-                    selfcal_save=None, selfcal_min_pointings=None):
+                    selfcal_save=None, selfcal_min_pointings=None, hips=None):
     """One stage of a split mosaic: 'ref', a part number (1, 2, ...) or
     'merge'. Every stage must get the same group and options. Only a saved
     pattern (`selfcal_from`), no `selfcal`."""
@@ -1975,7 +2007,7 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
                                    tile=tile, bin_=bin_, max_side=max_side,
                                    png=png, compress=compress,
                                    display=display, tiles_mode=tiles_mode,
-                                   zoom=zoom, selfcal=selfcal_from)
+                                   zoom=zoom, selfcal=selfcal_from, hips=hips)
         else:
             a, b = parts[k]
             if k:
@@ -2372,11 +2404,14 @@ def _read_footprint(path) -> dict:
 
 class _AccProducts(MosaicProducts):
     """A grid still in its accumulators, read like MosaicProducts at full
-    resolution: `roman-mosaic --zoom` without writing or reading tiles."""
+    resolution: `roman-mosaic --zoom` and its HiPS without writing or
+    reading tiles. `binned` = {bin: path} of binned FITS already written
+    (roman-hips picks its candidate tiles from them)."""
 
-    def __init__(self, acc, out_dir, label, header, members, sky0):
+    def __init__(self, acc, out_dir, label, header, members, sky0,
+                 binned=None):
         self.acc, self.root, self.label = acc, out_dir, label
-        self.tiles, self.binned = [], {}
+        self.tiles, self.binned = [], dict(binned or {})
         self.header, self.grid = header, acc.grid
         self.units = header.get('BUNIT', '')
         self.sky = str(header.get('MOSSKY', 'keep'))
@@ -2387,7 +2422,7 @@ class _AccProducts(MosaicProducts):
 
     has_pixels = True
 
-    def load(self, b: int = 1, box=None):
+    def load(self, b: int = 1, box=None, quiet=True):
         if b != 1:
             raise ValueError('accumulators are read at full resolution only')
         x0, x1, y0, y1 = box or self.whole()
@@ -2535,6 +2570,8 @@ the group's first exposure. Dithers fill the chip gaps.
         <label>_binN.png             quick look, N/E compass
         <label>_nexp_binN.png        exposures per pixel
         mosaic_members.csv, mosaic_inputs.csv, mosaic_footprint.csv
+        <label>_hips/                HiPS for Aladin / Pixel Clarity
+                                     (roman-hips; --no-hips skips it)
         <label>_zoom/index.html      --zoom: full resolution in a browser
 
 Default <out-dir>: roman-phot's output root + <program>/mosaics/.
@@ -2751,7 +2788,25 @@ Examples:
                         '--from-tiles (with its --near / --clip-to-scas).')
     from roman_zoom import add_zoom_args
     add_zoom_args(p)
-    add_display_args(p, 'PNG display (new mosaics, --from-tiles, --zoom)')
+    hp = p.add_argument_group(
+        'HiPS (new mosaics; on by default)',
+        'Each new mosaic also gets <label>/<label>_hips/, the same HiPS '
+        'folder `roman-hips <label>` makes (HEALPix tiles for Aladin and '
+        'Pixel Clarity; see roman-hips). Made from the accumulators, so it '
+        'works with --tiles sci/none too. --from-tiles makes none; run '
+        'roman-hips on the folder instead.')
+    hp.add_argument('--no-hips', action='store_true',
+                    help='Skip the HiPS (saves ~1-2 min and ~3.6 GB for a '
+                         '500 Mpx mosaic with fits,png).')
+    hp.add_argument('--hips-format', default='fits,png', metavar='FMT[,FMT]',
+                    help='HiPS tile formats, as roman-hips --format: fits '
+                         '(float32, mosaic units), png or jpg (8-bit preview '
+                         'with the PNG display flags). Default fits,png.')
+    hp.add_argument('--hips-order', type=int, default=None, metavar='K',
+                    help='Deepest HiPS order (default: as roman-hips, pixels '
+                         'no larger than the mosaic\'s; 0.11"/px → 12).')
+    add_display_args(p, 'PNG display (new mosaics, --from-tiles, --zoom, '
+                        'HiPS previews)')
     split = p.add_argument_group(
         'Split one mosaic over several jobs (roman-group-batch --split; '
         'slurm/submit_groups.sh --split N)',
@@ -2787,6 +2842,14 @@ Examples:
                         tool='roman-mosaic', **stage_kwargs(args))
         except ValueError as e:
             p.error(f'--zoom: {e}')
+    hips = None
+    if not args.no_hips:
+        from roman_hips import parse_formats as hips_formats
+        try:
+            hips = dict(formats=hips_formats(args.hips_format),
+                        order=args.hips_order, display=display)
+        except ValueError as e:
+            p.error(f'--hips-format: {e}')
     if args.from_tiles:
         if args.png and len(args.from_tiles) > 1:
             p.error('--png takes one --from-tiles folder')
@@ -2951,7 +3014,8 @@ Examples:
                 zoom=zoom, selfcal=args.selfcal,
                 selfcal_from=args.selfcal_from,
                 selfcal_save=args.selfcal_save,
-                selfcal_min_pointings=args.selfcal_min_pointings))
+                selfcal_min_pointings=args.selfcal_min_pointings,
+                hips=hips))
         except (ValueError, RuntimeError) as e:
             _log(f"{name}: {e}")
             failed.append(name)

@@ -13,7 +13,7 @@ the number of exposures. They also read local L2 files with `--l2-dir`
 | The whole field on one sky grid, chip gaps filled | `roman-mosaic` |
 | A different look for a finished mosaic, without MAST | `roman-mosaic --from-tiles` |
 | To pan and zoom a huge mosaic or image in a web browser | `roman-zoom`, or `roman-mosaic --zoom` |
-| A mosaic in Aladin, Pixel Clarity or any other HiPS viewer, filters on one sky grid | `roman-hips` |
+| A mosaic in Aladin, Pixel Clarity or any other HiPS viewer, filters on one sky grid | `roman-mosaic` (every new mosaic gets one), or `roman-hips` for older mosaic folders and colour |
 | Many groups (a whole program) on a SLURM cluster | `slurm/submit_groups.sh` (`roman-group-batch`) |
 
 ---
@@ -382,7 +382,7 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
 | `--selfcal`, `--selfcal-save DIR`, `--selfcal-from DIR`, `--selfcal-min-pointings N` | Measure and subtract the fixed detector pattern, see [below](#fixed-detector-pattern---selfcal) |
 | `--no-register`, `--max-shift PX` | Trust the WCS; largest correction accepted (default 50) |
 | `--tile-size PX` | Full-resolution FITS tiles (default 4096; 0 = no tiles, binned products only) |
-| `--tiles full\|sci\|none` | What the tiles hold: SCI + ERR + NEXP (default), SCI only (enough for roman-zoom, roman-color, `--from-tiles`; ~2–3 bytes/px with `--compress`), or no tiles (`--zoom` still works) |
+| `--tiles full\|sci\|none` | What the tiles hold: SCI + ERR + NEXP (default), SCI only (enough for roman-zoom, roman-color, `--from-tiles`; ~2–3 bytes/px with `--compress`), or no tiles (`--zoom` and the HiPS still work) |
 | `--write-grid PATH` | Plan one grid covering every selected group, write it as JSON and stop (reads one exposure's WCS) |
 | `--grid-from PATH` | Use that grid instead of planning one, so several filters share pixels (needed by `roman-zoom --rgb`); `--near` still crops it |
 | `--bin N\|auto` | Block-average factor for the binned FITS and PNGs (`auto`: under 8192 px) |
@@ -391,7 +391,9 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
 | `--scratch-dir DIR`, `--max-mpix N` | Where the memmaps go (default TMPDIR); refuse when the inputs reach more than N Mpx of the grid (default 1500 = 27 GB of scratch) |
 | `--workers N` | SCAs downloading at once (default 3, ~0.25 GB each) |
 | `--zoom [FMT]` | Also write a browser tile pyramid, see [roman-zoom](#roman-zoom-very-large-images-in-a-web-browser) |
-| `--stretch`, `--lo-sigma`, `--hi-pct`, `--hi-sigma`, `--lo`, `--hi` | PNG display, see [Display flags](#display-flags) |
+| `--no-hips` | Skip the HiPS folder every new mosaic gets by default (see [roman-hips](#roman-hips-mosaics-as-hips-aladin-pixel-clarity)) |
+| `--hips-format FMT[,FMT]`, `--hips-order K` | HiPS tile formats (`fits`, `png`, `jpg`; default `fits,png`) and deepest order (default: pixels no larger than the mosaic's, 12 for 0.11″), as `roman-hips --format` / `--order` |
+| `--stretch`, `--lo-sigma`, `--hi-pct`, `--hi-sigma`, `--lo`, `--hi` | PNG display (and the HiPS preview tiles), see [Display flags](#display-flags) |
 
 ### Outputs
 
@@ -411,6 +413,7 @@ label plus the number of exposures, e.g.
 | `mosaic_selfcal.csv` | `--selfcal` only: one row per SCA: files, pointings, pattern rms (DN/s), fraction of pixels measured and masked as sources, minutes |
 | `mosaic_footprint.csv` | The first exposure's SCA outlines on the grid (written first, so it survives a crash); used by `--clip-to-scas`, `roman-color --sca` and the zoom overlay |
 | `<label>_zoom/` | With `--zoom`, built straight from the accumulators (no tiles read back) |
+| `<label>_hips/` | HiPS (unless `--no-hips`): the same folder `roman-hips <label>` makes, also built straight from the accumulators, so it works with `--tiles sci/none`. If it fails (e.g. no `astropy-healpix`), the log says so and the mosaic is kept; `roman-hips <label>` makes it later. Split runs make it in the merge stage |
 
 The exit code is 1 if any group failed, so batch jobs notice.
 `roman-color --mosaic-dir` (grayscale) and `--blue-mosaic/--green-mosaic/--red-mosaic`
@@ -757,6 +760,14 @@ cuts the mosaic's own pixel grid, a HiPS resamples onto HEALPix, a grid of
 the whole sky. So every HiPS shares the same pixels: mosaics of different
 filters, programs or epochs line up pixel for pixel without
 `--write-grid`/`--grid-from`.
+
+`roman-mosaic` writes this HiPS for every new mosaic (`<label>/<label>_hips/`,
+`--no-hips` to skip, `--hips-format`/`--hips-order` as `--format`/`--order`
+here). Use `roman-hips` for mosaic folders made before that, for other
+formats or display settings, and for `--rgb` (which reuses the
+`<label>_hips` folders roman-mosaic made, as long as they have FITS tiles).
+The two agree to one float32 rounding step (≤ 3e-6 relative): roman-mosaic
+uses the grid WCS as planned, roman-hips the one stored in the tile headers.
 
 ```bash
 # One mosaic: FITS tiles (MJy/sr) + PNG previews → <label>/<label>_hips/

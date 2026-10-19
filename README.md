@@ -365,7 +365,10 @@ Per group (`<out-dir>/<label>/`, default `<output_root>/<program>/mosaics/`):
 (whole mosaic, block-averaged), `<label>_binN.png` (quick look with N/E compass),
 `<label>_nexp_binN.png` (exposures per pixel), `mosaic_members.csv`,
 `mosaic_inputs.csv` (one row per input SCA: sky level, weight, registration)
-and `mosaic_footprint.csv` (the first exposure's SCA outlines on the grid).
+and `mosaic_footprint.csv` (the first exposure's SCA outlines on the grid),
+plus `<label>_hips/`, the mosaic as HiPS for Aladin and Pixel Clarity (see
+[`roman-hips`](#roman-hips--mosaics-as-hips-aladin-pixel-clarity); `--no-hips`
+skips it).
 
 Re-render the PNG later from the tiles on disk, with other display settings,
 without streaming anything (`--stretch asinh|sqrt|log|linear`, `--lo-sigma`,
@@ -455,7 +458,9 @@ viewers, and what Pixel Clarity is to read. `roman-hips` resamples a
 roman-mosaic folder onto HEALPix tiles: float32 FITS tiles in MJy/sr, PNG
 previews, a coverage map, `properties` and an Aladin Lite page. All HiPS share
 one sky grid, so filters line up pixel for pixel; `--rgb` makes a colour HiPS
-from three mosaics on any grids.
+from three mosaics on any grids. New `roman-mosaic` runs already write
+`<label>/<label>_hips/` (FITS + PNG), so `roman-hips` is for older mosaic
+folders, other formats or stretches, and colour.
 
 ```bash
 roman-hips <out-dir>/<label>                          # → <label>/<label>_hips/
