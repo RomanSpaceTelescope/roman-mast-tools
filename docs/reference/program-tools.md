@@ -8,7 +8,7 @@ exposures, or read what it wrote for many exposures and combine them:
 | [`roman-catalog`](#roman-catalog-one-catalog-per-program) | One source catalog per program: cross-matched on the sky, Roman source IDs, Gaia DR3 names, fluxes per exposure and per filter |
 | [`roman-catalog-force`](#roman-catalog-force-fill-the-catalogs-gaps-with-forced-photometry) | After `roman-catalog`: re-streams each covering SCA once and measures every catalog source (aperture + ePSF) in every exposure that covers it, detected there or not |
 | [`roman-catalog-plots`](#roman-catalog-plots-diagnostic-plots-for-a-program-catalog) | Standard plots and a per-filter summary of that catalog: Hess and color-color diagrams, counts, depth, repeatability, a Gaia zeropoint check |
-| [`roman-trend`](#roman-trend-photometry-trends-over-epochs) | For fields that are revisited (the 1043 ice monitor): how well back-to-back exposures repeat, and how each filter's flux changes from epoch to epoch |
+| [`roman-trend`](#roman-trend-photometry-trends-over-epochs) | For fields that are revisited (the 1043 ice monitor): how well back-to-back exposures repeat, and how each filter's flux changes from epoch to epoch; `--ice` (or `roman-ice`) fits an ice-growth model to it |
 | [`roman-sky`](#roman-sky-where-every-program-points-on-the-sky) | All programs in an output folder on one all-sky map |
 | [`roman-ext-vet`](#roman-ext-vet-flag-extended-source-artifacts-across-exposures) | Flags extended sources that are detector features, persistence, transients or deblending artifacts, using the other exposures |
 | [`roman-zoo-force`](#roman-zoo-force-forced-cutouts-wherever-a-source-is-covered) | Cutouts and forced fluxes at chosen positions in every exposure that covers them |
@@ -407,6 +407,7 @@ roman-trend /data/phot/01043 --color F087-F158 --color-groups 4   # colour group
 roman-trend /data/phot/01043 --color gaia                      # colour groups by Gaia G - RP
 roman-trend /data/phot/01043 --drop-exposures "EP4 O1"         # without EP4's single-exposure F062 visit
 roman-trend /data/phot/01043 --segments "EP4 P2=EP4 P1"        # name the roll change and its link yourself
+roman-trend /data/phot/01043 --flux aper_dumo --ice --cell 1024   # ice growth rate per SCA and cell
 ```
 
 | Option | Default | What it means |
@@ -471,6 +472,7 @@ the repeatability with every exposure is printed to the log.
 | `{prefix}_trend_vs_color.png` | Each star's change vs its colour, per filter: medians in 8 equal-size colour bins per epoch, the straight-line fit dashed, the last epoch's stars as dots |
 | `{prefix}_trend_color_mag.csv`, `.png` | Change per colour group and 0.5-mag bin of the reference-epoch magnitude; the plot shows each filter's last epoch. Groups apart at the same magnitude = colour; groups that slope together = magnitude |
 | `{prefix}_color_slope.csv`, `.png` | The colour term: slope of change vs colour (% and mmag per mag of colour) per filter and epoch, whole field and per SCA, from a colour-only fit and a fit with a magnitude term (`mag_slope_mmag`) |
+| `{prefix}_ice_*` | `--ice`: the ice model fit (see below) |
 
 Changes are in % of flux, positive = brighter, so ice shows up as a growing
 negative %. Trend errors combine the stars' scatter with the epoch's
@@ -536,6 +538,82 @@ two places a star fell, and `cross_scatter_mmag` the per-star mismatch.
 reference, so a fit over time (e.g. the ice model proposed in PR #157)
 reads a stitched table like any other.
 One segment gives byte-identical tables to the unstitched code.
+### Ice model (`--ice`, or `roman-ice TREND.csv`)
+
+Water ice condensing on a cold detector adds a thin, nearly transparent layer
+on top of its anti-reflection (A/R) coating. It changes how much light the
+detector reflects, and by a different amount in each filter. `--ice` fits a
+thin-film model to the trend, jointly over every filter and epoch, and turns
+the per-filter changes into one number per region: the ice growth rate in
+nm per day. `roman-ice` does the same on a `{prefix}_trend.csv` that
+already exists (seconds, no catalog needed). The whole chain on real data:
+[workflows/ice.md](../workflows/ice.md).
+
+```bash
+roman-trend /data/phot/01043 --flux aper_dumo --ice --cell 1024        # rate per SCA and per 1024-px cell
+roman-trend /data/phot/01043 --flux aper_dumo --ice --ice-grey         # + one grey offset per epoch
+roman-ice 01043/analysis/trend/01043_aper_dumo_trend.csv --cell 1024 --ice-d0 fit-region --ice-grey   # 1043 EP3 best
+roman-ice TREND.csv --filter F087,F106,F129,F146,F158,F184,F213        # leave F062 out
+```
+
+The model, top to bottom: vacuum | ice (index 1.29, thickness d) | A/R
+coating (one layer with index n_c and thickness t_c, or two with
+`--ice-layers 2`) | HgCdTe (index 3.5). Light hits at normal incidence; the
+detector keeps 1 − R (the films don't absorb). Each filter's change is the
+band average of (1 − R) over the WFI system throughput (stpsf WFI01 curves,
+built in; photon-weighted for a flat-F_ν star), relative to the reference
+epoch. The ice grows linearly: d = d0 + rate × (t − t_ref).
+
+The fit runs in two stages. First, the coating (shared by every SCA), the
+optional d0 and grey offsets, and one rate per SCA, from the per-SCA trend
+points of every filter and epoch. Second, with those fixed, one rate for
+the whole field and one per `--cell` cell.
+
+| Option | Default | What it means |
+| --- | --- | --- |
+| `--ice` | off | Fit the ice model after the trend |
+| `--ice-n` | 1.29 | Refractive index of the ice |
+| `--ice-d0 NM\|fit\|fit-region` | `fit-region` | Ice already on the detector at the reference epoch: a thickness, `fit` = one value for all SCAs, `fit-region` = one per SCA, and per cell and for the field in stage 2 (start: a 0–2000 nm grid, 20 nm steps) |
+| `--ice-grey` | off | Also fit one grey offset per epoch (same in every filter and SCA): a throughput or calibration step that doesn't depend on wavelength |
+| `--ice-coating N,T[,N2,T2]` | fitted | Fix the coating (index, thickness in nm per layer, top first) instead of fitting it |
+| `--ice-layers 1\|2` | 1 | Layers of the fitted coating |
+| `--ice-substrate-n` | 3.5 | Index of the detector under the coating |
+| `--ice-max-r0` | 10 | Largest mean reflectance (%) of the bare coating over the eight WFI bands (a steep penalty, nearly a hard limit; 0 = none). Detector QE leaves no room for a coating that reflects much; without the limit the fit can trade a thick, strongly reflecting layer against the rates |
+| `--ice-sys-pct` | 0 | Error (%) added to every trend point |
+
+| File | What it shows |
+| --- | --- |
+| `{prefix}_ice_fit.png` | Per filter: measured change per SCA and for the field vs time, with the model lines; then the change vs wavelength at the last epoch (monochromatic model, band model, measured), and the bare coating's reflectance R0 and the phase of r0 vs wavelength |
+| `{prefix}_ice_fit.json` | Coating, d0, grey offsets, chi², field rate, ice at the last epoch, change per filter for one day of growth |
+| `{prefix}_ice_rates.csv` | Rate and error per SCA (`level` sca, joint fit), for the whole field (`field`) and per cell (`cell`), with chi²r, points, filters and stars |
+| `{prefix}_ice_model.csv` | Every trend point used, with its model and residual (σ) |
+| `{prefix}_ice_coating.csv` | Per wavelength: bare reflectance R0, phase of r0, R at the reference and last epoch, monochromatic change |
+| `{prefix}_ice_rate_scas.png` | Rate per SCA on the focal plane |
+| `{prefix}_ice_rate_cells.png`, `_err.png` | Rate per cell and its error on the focal plane (`--cell`) |
+| `{prefix}_ice_d0_cells.png` | Ice at the reference epoch per cell (`--ice-d0 fit-region`) |
+
+Things to know about the ice model:
+
+- To first order the change is rate × |r0| × (a function of the coating's
+  phase), so the rate and the coating are strongly correlated. Rate ratios
+  between SCAs and cells are much tighter than the absolute rate.
+- On a one-layer A/R coating, a thin ice film moves the coating's
+  reflection minimum to the red: it gains light red of the minimum and
+  loses it blue of it. A loss in the reddest filters needs ice that thins
+  (negative rate) or ice already there (`--ice-d0`). A negative rate with
+  d0 = 0 means a negative thickness: the data want less optical thickness
+  on top of the coating than at the reference.
+- A layer of a few hundred nm puts interference fringes into the
+  spectrum. As it grows the fringes move, so neighbouring filters can
+  change in opposite directions, and a filter's change need not be linear
+  in time. The fringe phase makes the d0 fit have aliases; check
+  `chi2` against a scan of fixed `--ice-d0` values if the answer matters.
+- The fit is only as good as the trend. A change in PSF width moves
+  aperture fluxes (F062 on 1043), and an epoch's zeropoint error is shared
+  by every SCA. Leave out filters you don't trust with `--filter`.
+- `--ice-grey`, d0 and a second coating layer each add freedom that the
+  coating can trade against; with few filters they are nearly degenerate.
+  Use all eight.
 
 ### Real example
 

@@ -100,6 +100,8 @@ Outputs (PROGRAM/analysis/trend/, prefix = 5-digit program or --name):
     {prefix}_trend_vs_color.png    each star's change vs its colour (binned)
     {prefix}_trend_color_mag.csv, .png  change per colour group and magnitude bin
     {prefix}_color_slope.csv, .png colour term per filter, epoch (and SCA)
+    {prefix}_ice_*                 --ice: thin-film ice model fitted to the trend
+                                   (roman_ice): growth rate per SCA / cell, coating
 
 Usage
 -----
@@ -116,6 +118,7 @@ Usage
     roman-trend /data/phot/01043 --psf-chi2r-clip 2.5     # harder ePSF quality cut
     roman-trend /data/phot/01043 --drop-exposures "EP4 O1"   # without EP4's F062 settling visit
     roman-trend /data/phot/01043 --segments "EP4 P2=EP4 P1"  # say where the roll changed
+    roman-trend /data/phot/01043 --flux aper_dumo --ice --cell 1024   # ice growth rate maps
 
 The notebook notebooks/photometry_trending.ipynb drives the same functions
 interactively (pick filter, SCA, cell size and box).
@@ -132,6 +135,7 @@ import sys
 import numpy as np
 
 import roman_cmdlog
+import roman_ice
 
 AB_UJY_ZP = 23.9
 SIGMA_TO_MAGERR = 2.5 / np.log(10)
@@ -2209,6 +2213,12 @@ def build_parser():
                     help='Output folder (default: PROGRAM/analysis/trend)')
     ap.add_argument('--name', default=None, help='File prefix (default: the catalog prefix)')
     ap.add_argument('--title', default=None, help='Plot title prefix (default: the prefix)')
+    ice = ap.add_argument_group('ice model (roman_ice; --ice turns it on)')
+    ice.add_argument('--ice', action='store_true',
+                     help='Fit a thin-film ice model to the trend: ice on a one-layer A/R coating, '
+                          'thickness growing linearly in time; the coating jointly over every '
+                          'filter, the growth rate per SCA, for the field and per --cell')
+    roman_ice.add_ice_args(ice)
     return ap
 
 
@@ -2448,6 +2458,9 @@ def main(argv=None):
             plot_cell_map(tr, f, e, args.cell, out(f'trend_cells_{f}.png'),
                           title=f'{title}: {f.upper()} {e} vs '
                                 f'{tr["ref_epoch"].iloc[0]}, {args.cell}-px cells')
+    if args.ice:
+        roman_ice.run_from_args(tr, out, args, title=title,
+                                cell=args.cell if args.region is None else None)
     return 0
 
 

@@ -233,6 +233,8 @@ detections match), and that fit (χ²ᵣ ~500) is sensitive to it.
 - `--drop-exposures "EP4 O1"` takes the same visit specs, if the F062
   settling visit is in the catalog.
 - The notebook does the same (section 3a, `SEGMENTS = 'auto'`).
+All eight filters, data + dumo photometry and an ice model fitted to the
+trend (growth rate per SCA and cell): [ice.md](ice.md).
 
 ## Things to know
 
