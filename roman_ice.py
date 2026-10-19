@@ -65,7 +65,10 @@ Usage
 Limits: one-layer coating (a real multi-layer coating has more structure in
 r0(lambda)); no absorption in the ice (water ice's 1.5 and 2.0 um bands add
 < 0.1 % for 100 nm); ice index constant with wavelength; the band average
-uses a flat-F_nu spectrum for every star.
+uses a flat-F_nu spectrum for every star unless --ice-sed bb (a blackbody of
+the stars' colour; on roman-trend's {prefix}_trend_color.csv one per colour
+group, all groups sharing the rates: the colour dependence of the change
+measures how it varies inside each band; writes {prefix}_ice_color.{csv,png}).
 """
 
 import argparse
@@ -214,6 +217,87 @@ def band_weights(filt, sca=None):
     return grid, w / w.sum()
 
 
+# --ice-sed bb: each star's spectrum as a blackbody whose synthetic AB colour
+# matches the measured one (stars: within ~0.1 mag over F062-F213 down to K;
+# M dwarfs' molecular bands are not in it). The photon-counting weight of a
+# source with F_nu is throughput / lambda x F_nu, i.e. band_weights x F_nu.
+HC_K_UM = 14387.77              # hc / k in um K
+BB_T_RANGE = (1200.0, 60000.0)
+
+
+def bb_fnu(lam_um, temp):
+    """Blackbody F_nu (arbitrary scale) at lam_um; temp None = flat F_nu."""
+    lam_um = np.asarray(lam_um, float)
+    if temp is None:
+        return np.ones_like(lam_um)
+    x = HC_K_UM / (lam_um * float(temp))
+    return 1.0 / (lam_um ** 3 * np.expm1(np.minimum(x, 700.0)))
+
+
+# --ice-sed stars: the colour group's median SED from roman-trend's
+# star_colors.csv (median of mag_f - mag_F158 over stars measured in every
+# filter used), log F_nu linear in log lambda between the band pivots, the
+# end slopes extended. F146 is left out: in 1043 its catalog magnitudes sit
+# ~1.35 mag below F129/F158 for every colour (a zeropoint problem), and it
+# overlaps both.
+SED_FILTERS = ('F062', 'F087', 'F106', 'F129', 'F158', 'F184', 'F213')
+
+
+class PivotSED:
+    """F_nu(lambda) through (pivot um, AB mag) points: log F_nu linear in log lambda."""
+
+    def __init__(self, lam_um, mags):
+        o = np.argsort(lam_um)
+        self.x = np.log(np.asarray(lam_um, float)[o])
+        self.y = -0.4 * np.log(10.0) * np.asarray(mags, float)[o]
+
+    def __call__(self, lam_um):
+        x = np.log(np.asarray(lam_um, float))
+        y = np.interp(x, self.x, self.y)
+        lo, hi = x < self.x[0], x > self.x[-1]
+        y[lo] = self.y[0] + (x[lo] - self.x[0]) * (self.y[1] - self.y[0]) / (self.x[1] - self.x[0])
+        y[hi] = self.y[-1] + (x[hi] - self.x[-1]) * ((self.y[-1] - self.y[-2])
+                                                    / (self.x[-1] - self.x[-2]))
+        return np.exp(y)
+
+
+def star_seds(path, filters=SED_FILTERS):
+    """{colour group: PivotSED} from roman-trend's {prefix}_star_colors.csv, and
+    {group: (n stars, {filter: median mag - F158})} for the log."""
+    import pandas as pd
+    s = pd.read_csv(path)
+    fs = [f for f in filters if f'mag_{f.lower()}' in s and f in PIVOT_UM]
+    cols = [f'mag_{f.lower()}' for f in fs]
+    s = s[s[cols].notna().all(axis=1) & s['color_group'].gt(0)]
+    ref = 'mag_f158' if 'mag_f158' in cols else cols[0]
+    seds, info = {}, {}
+    for g, d in s.groupby('color_group'):
+        m = d[cols].sub(d[ref], axis=0).median()
+        seds[int(g)] = PivotSED([PIVOT_UM[f] for f in fs], m.to_numpy(float))
+        info[int(g)] = (len(d), dict(zip(fs, m.round(3).tolist())))
+    return seds, info
+
+
+def bb_color(f1, f2, temp):
+    """Synthetic AB colour f1 - f2 of a blackbody (photon-counting bands)."""
+    def mean_fnu(f):
+        grid, w = band_weights(f)
+        return float(np.sum(w * bb_fnu(grid, temp)))
+    return -2.5 * np.log10(mean_fnu(f1) / mean_fnu(f2))
+
+
+def bb_temp_for_color(color, f1, f2):
+    """Blackbody temperature whose AB colour f1 - f2 is `color` (clipped to BB_T_RANGE)."""
+    from scipy.optimize import brentq
+    lo, hi = np.log(BB_T_RANGE)
+    g = lambda lt: bb_color(f1, f2, np.exp(lt)) - color          # noqa: E731
+    if g(lo) <= 0:          # redder than the coolest (colour falls with T)
+        return BB_T_RANGE[0]
+    if g(hi) >= 0:          # bluer than the hottest
+        return BB_T_RANGE[1]
+    return float(np.exp(brentq(g, lo, hi)))
+
+
 def coating_from(params, n_sub=N_SUB):
     """Coating from a flat (n1, t1, n2, t2, ...) sequence, top layer first."""
     p = [float(v) for v in params]
@@ -291,24 +375,40 @@ def sca_throughput_file(filt, sca):
 class IceModel:
     """Band-averaged detected fraction <1 - R>_f for a set of filters; with
     scas, each SCA's own stpsf throughput where $STPSF_PATH has it (else, and
-    for sca 0 = the field, WFI01's)."""
+    for sca 0 = the field, WFI01's). seds: {key: blackbody temperature, or a
+    callable F_nu(lambda um), or None (flat F_nu)}; band_T's sed picks one
+    (0 / missing = flat F_nu)."""
 
-    def __init__(self, filters, n_ice=N_ICE, sca=None, scas=()):
+    def __init__(self, filters, n_ice=N_ICE, sca=None, scas=(), seds=None):
         self.n_ice = n_ice
+        self.seds = dict(seds or {})
         self.bands = {f.upper(): band_weights(f, sca) for f in filters}
         self.bands_sca = {(int(s), f.upper()): band_weights(f, s)
                           for s in scas for f in filters if sca_throughput_file(f, s)}
+        self._sed_w = {}
 
-    def band_T(self, filt, d_nm, coating, sca=0):
+    def weights(self, filt, sca=0, sed=0):
         f = filt.upper()
-        lam, w = self.bands_sca.get((int(sca), f)) or self.bands[f]
+        base = self.bands_sca.get((int(sca), f)) or self.bands[f]
+        temp = self.seds.get(sed)
+        if temp is None:
+            return base
+        k = (int(sca), f, sed)
+        if k not in self._sed_w:
+            w = base[1] * (temp(base[0]) if callable(temp) else bb_fnu(base[0], temp))
+            self._sed_w[k] = (base[0], w / w.sum())
+        return self._sed_w[k]
+
+    def band_T(self, filt, d_nm, coating, sca=0, sed=0):
+        f = filt.upper()
+        lam, w = self.weights(f, sca, sed)
         r = reflection_any(lam, d_nm, coating, self.n_ice, f)
         return float(np.sum(w * (1.0 - np.abs(r) ** 2)))
 
-    def change_pct(self, filt, d_nm, d_ref_nm, coating, sca=0):
+    def change_pct(self, filt, d_nm, d_ref_nm, coating, sca=0, sed=0):
         """Throughput change (%) at ice thickness d vs d_ref (+ = more light)."""
-        return 100.0 * (self.band_T(filt, d_nm, coating, sca)
-                        / self.band_T(filt, d_ref_nm, coating, sca) - 1.0)
+        return 100.0 * (self.band_T(filt, d_nm, coating, sca, sed)
+                        / self.band_T(filt, d_ref_nm, coating, sca, sed) - 1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -326,7 +426,8 @@ def fit_rows(tr):
     if (tr['ref_epoch'] == 'mean').any():
         raise SystemExit('[roman_ice] the ice fit needs a reference epoch (not --ref-epoch mean)')
     t = tr.copy()
-    keys = ['filter', 'sca', 'cell_x', 'cell_y']
+    keys = ['filter', 'sca', 'cell_x', 'cell_y'] + (['color_group'] if 'color_group' in t
+                                                     else [])
     ref = t[t['epoch'] == t['ref_epoch']].set_index(keys)['mjd'].rename('mjd_ref')
     # Fall back to the filter's whole-field reference time where a region has no
     # reference point of its own (all its stars were too faint there).
@@ -377,6 +478,8 @@ class _Problem:
         self.free_filters = sorted(model.bands)
         self.f = rows['filter'].str.upper().to_numpy()
         self.s = rows['sca'].to_numpy(int)
+        # spectrum key per point (IceModel.seds; the colour group), 0 = flat F_nu
+        self.e = (rows['sed'].to_numpy(int) if 'sed' in rows else np.zeros(len(rows), int))
         self.t = rows['mjd'].to_numpy(float)
         self.tref = rows['mjd_ref'].to_numpy(float)
         self.y = rows['pct'].to_numpy(float)
@@ -441,16 +544,30 @@ class _Problem:
         cache = {}
         out = np.empty(len(self.y))
         for i in range(len(self.y)):
+            f, s, e = self.f[i], self.s[i], self.e[i]
             for dd in (d[i], dref[i]):
-                k = (self.f[i], self.s[i], round(float(dd), 9))
+                k = (f, s, e, round(float(dd), 9))
                 if k not in cache:
-                    cache[k] = self.model.band_T(self.f[i], dd, coat, self.s[i])
-            out[i] = 100.0 * (cache[(self.f[i], self.s[i], round(float(d[i]), 9))]
-                              / cache[(self.f[i], self.s[i], round(float(dref[i]), 9))] - 1.0)
+                    cache[k] = self.model.band_T(f, dd, coat, s, e)
+            out[i] = 100.0 * (cache[(f, s, e, round(float(d[i]), 9))]
+                              / cache[(f, s, e, round(float(dref[i]), 9))] - 1.0)
         return out + grey[self.iep]
 
     def mean_r0(self, coat):
         return mean_r0(coat)
+
+    def sparsity(self, p):
+        """Jacobian structure for least_squares: a point depends on every global
+        parameter and its own region's rate; the penalty rows on the globals.
+        None with few regions (dense is as fast)."""
+        if len(self.regions) < 8:
+            return None
+        from scipy.sparse import lil_matrix
+        n_y = len(self.y)
+        m = lil_matrix((len(self.resid(p)), len(p)), dtype=int)
+        m[:, :self.n_glob] = 1
+        m[np.arange(n_y), self.n_glob + self.ireg] = 1
+        return m
 
     def resid(self, p):
         r = (self.predict(p) - self.y) / self.sig
@@ -480,11 +597,11 @@ class _Problem:
         h = 0.5
         slope = {}
         s = np.empty(len(self.y))
-        for i, (f, sc, dd) in enumerate(zip(self.f, self.s, d0[self.ireg])):
-            k = (f, sc, float(dd))
+        for i, (f, sc, e, dd) in enumerate(zip(self.f, self.s, self.e, d0[self.ireg])):
+            k = (f, sc, e, float(dd))
             if k not in slope:
-                slope[k] = 100.0 * (self.model.band_T(f, dd + h, coat, sc)
-                                    / self.model.band_T(f, dd, coat, sc) - 1.0) / h
+                slope[k] = 100.0 * (self.model.band_T(f, dd + h, coat, sc, e)
+                                    / self.model.band_T(f, dd, coat, sc, e) - 1.0) / h
             s[i] = slope[k]
         n_r = len(self.regions)
         a = np.zeros((len(self.y), self.n_grey + n_r))
@@ -641,7 +758,8 @@ def _grid_start(prob):
 def _solve(prob, p0, lo, hi):
     from scipy.optimize import least_squares
     p0 = np.clip(p0, np.asarray(lo) + 1e-9, np.asarray(hi) - 1e-9)
-    res = least_squares(prob.resid, p0, bounds=(lo, hi), x_scale='jac', diff_step=1e-4)
+    res = least_squares(prob.resid, p0, bounds=(lo, hi), x_scale='jac', diff_step=1e-4,
+                        jac_sparsity=prob.sparsity(p0))
     dof = max(1, len(prob.y) - len(res.x))
     chi2 = float(np.sum(res.fun[:len(prob.y)] ** 2))
     try:
@@ -673,13 +791,15 @@ def _bounds(prob):
 
 def fit_global(rows, model, *, coating=None, n_sub=N_SUB, n_layers=1, d0=0.0, fit_d0=False,
                fit_grey=False, sys_pct=0.0, r0_max=R0_MAX, substrate='coating',
-               growth='linear', n_knots=8, smooth=0.0, p0=None, r0_lam_max=R0_LAM_MAX):
+               growth='linear', n_knots=8, smooth=0.0, p0=None, r0_lam_max=R0_LAM_MAX,
+               starts=()):
     """Stage 1: coating (unless given; substrate 'free' = |r0| and phase per
     filter, 'spline' = smooth r0(lambda)) + d0 (fit_d0 'global' or 'region') +
     grey offsets (fit_grey) + tau (growth 'sqrt') + one rate per region of
     `rows`, jointly over every filter and epoch. The coating's mean reflectance
     over the eight bands (free: over the fitted filters) is held below r0_max
-    (0 = no limit). p0: start values (a previous fit of the same problem)."""
+    (0 = no limit). p0: start values (a previous fit of the same problem).
+    starts: spline knot vectors (re, im interleaved) tried as well; lowest chi2 wins."""
     prob = _Problem(rows, model, coating=coating, n_sub=n_sub, n_layers=n_layers, d0=d0,
                     fit_d0=fit_d0, fit_grey=fit_grey, sys_pct=sys_pct, r0_max=r0_max,
                     substrate=substrate, growth=growth, n_knots=n_knots, smooth=smooth,
@@ -687,6 +807,21 @@ def fit_global(rows, model, *, coating=None, n_sub=N_SUB, n_layers=1, d0=0.0, fi
     n_r = len(prob.regions)
     p, err, cov, chi2, dof = _solve(prob, _grid_start(prob) if p0 is None else p0,
                                     *_bounds(prob))
+    if prob.spline and p0 is None:
+        # Other spline starts (knots of earlier fits, rates from the linear model):
+        # 1043 per-SCA r0 + cells found a second branch (higher |r0|, lower rate).
+        for i, head in enumerate(starts):
+            head = np.clip(np.asarray(head, float), SPLINE_BOUNDS[0] + 1e-6,
+                           SPLINE_BOUNDS[1] - 1e-6)
+            if len(head) != prob.n_coat:
+                _log(f'start {i + 1}: {len(head) // 2} knots, not {prob.n_knots}: skipped')
+                continue
+            q = np.concatenate([head, prob.linear_start(SplineSubstrate(head))[0]])
+            cand = _solve(prob, q, *_bounds(prob))
+            _log(f'start {i + 1}: chi2 {cand[3]:.1f} vs {chi2:.1f}, median rate '
+                 f'{np.median(cand[0][prob.n_glob:]):.2f} vs {np.median(p[prob.n_glob:]):.2f}')
+            if cand[3] < chi2 - 1e-6:
+                p, err, cov, chi2, dof = cand
     if (prob.free or prob.spline) and np.median(p[prob.n_glob:]) < 0:
         # With d0 = 0, (rate, phase of r0) -> (-rate, -phase) conjugates r: the
         # same |r|^2, so the sign is a convention. Report growth. (Free: the
@@ -752,6 +887,9 @@ def fit_global(rows, model, *, coating=None, n_sub=N_SUB, n_layers=1, d0=0.0, fi
     return out
 
 
+STAGE2_RATE_STARTS = (-8.0, 0.0, 4.0, 8.0, 12.0)
+
+
 def fit_rates(rows, model, coating, *, d0=0.0, fit_d0=False, grey=None, sys_pct=0.0,
               min_points=3, tau=None):
     """Stage 2: per region, the rate (and with fit_d0 its own d0, started on
@@ -773,6 +911,16 @@ def fit_rates(rows, model, coating, *, d0=0.0, fit_d0=False, grey=None, sys_pct=
                         growth='linear' if tau is None else 'sqrt', tau=tau)
         p0 = _grid_start(prob)
         p, err, _, chi2, dof = _solve(prob, p0, *_bounds(prob))
+        if not fit_d0:
+            # The linear start can land in the wrong fringe alias (1043 EP3+EP4,
+            # spline: 5 WFI18 cells at -3 nm/d, chi2r 20 vs 0.8): retry from a
+            # few rates and keep the best.
+            for r0 in STAGE2_RATE_STARTS:
+                q = np.array(p0, float)
+                q[-1] = r0
+                cand = _solve(prob, q, *_bounds(prob))
+                if cand[3] < chi2 - 1e-6:
+                    p, err, _, chi2, dof = cand
         _, d0s, _, rates = prob.split(p)
         out.append({'sca': key[0], 'cell_x': key[1], 'cell_y': key[2],
                     'rate_nm_day': float(rates[0]), 'rate_err': float(err[-1]),
@@ -801,7 +949,8 @@ def sys_floor(resid, err, dof):
 def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coating=None,
         n_sub=N_SUB, n_layers=1, fit_grey=False, sys_pct=0.0, r0_max=R0_MAX,
         substrate='coating', growth='linear', n_knots=8, smooth=0.0,
-        r0_lam_max=R0_LAM_MAX):
+        r0_lam_max=R0_LAM_MAX, joint='sca', starts=(), sed='flat', sed_colors=None,
+        sed_color=None, sed_filters=None, sed_stars=None):
     """The ice fit on a roman-trend trend table; writes the outputs (out(name) ->
     path) and returns the fit dict. fit_d0: False (d0 fixed), 'global' (one
     for every SCA) or 'region' (one per SCA, and per cell / for the field in
@@ -809,7 +958,15 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
     layers, 'spline': a smooth r0(lambda) with n_knots knots; for both d0 is
     0 (ice already there is part of r0). growth 'sqrt': the rate slows as
     sqrt(tau / (tau + t - t_ref)), one tau for all. sys_pct 'auto': the error
-    floor that makes the joint fit's chi2r 1, found by refitting."""
+    floor that makes the joint fit's chi2r 1, found by refitting. joint
+    'cells': stage 1 on the cell points (one rate per cell) instead of the SCA
+    averages; SCA rates then come from stage 2, and with a single SCA (roman-ice
+    --scas N: its own r0) there is no field fit. sed 'bb': band averages for a
+    blackbody of the stars' colour (sed_filters = (f1, f2), AB) instead of flat
+    F_nu: per colour group (roman-trend's trend_color table, sed_colors =
+    {group: median colour}; the groups share every rate) or, without groups,
+    sed_color. sed 'stars': the median star SED (per colour group, or of all
+    stars) from roman-trend's star_colors.csv (sed_stars)."""
     import pandas as pd
     free = substrate in ('free', 'spline')
     if free and coating is not None:
@@ -824,34 +981,88 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
         return None
     filters = sorted(rows['filter'].str.upper().unique())
     scas = sorted(int(s) for s in rows['sca'].unique() if s > 0)
-    model = IceModel(filters, n_ice=n_ice, scas=scas)
+    grouped = 'color_group' in rows
+    rows['sed'] = rows['color_group'].astype(int) if grouped else 0
+    seds, sed_info = {}, None
+    if sed == 'bb':
+        f1, f2 = sed_filters
+        if grouped:
+            missing = sorted(set(rows['sed']) - set(sed_colors or {}))
+            if missing:
+                raise SystemExit(f'[roman_ice] --ice-sed bb: no colour for group(s) {missing} '
+                                 '(roman-trend {prefix}_color_groups.csv)')
+            seds = {int(k): bb_temp_for_color(float(sed_colors[k]), f1, f2)
+                    for k in sorted(set(rows['sed']))}
+            cols = {k: float(sed_colors[k]) for k in seds}
+        else:
+            if sed_color is None:
+                raise SystemExit('[roman_ice] --ice-sed bb needs --ice-sed-color '
+                                 '(or roman-trend\'s color_groups.csv next to the table)')
+            seds = {0: bb_temp_for_color(float(sed_color), f1, f2)}
+            cols = {0: float(sed_color)}
+        _log(f'spectra: blackbody per {"colour group" if grouped else "star"}, '
+             + ', '.join(f'{k}: {f1}-{f2} {cols[k]:.2f} -> {seds[k]:.0f} K' for k in seds))
+    elif sed == 'stars':
+        if not sed_stars:
+            raise SystemExit("[roman_ice] --ice-sed stars needs roman-trend's "
+                             '{prefix}_star_colors.csv (--ice-star-colors)')
+        by_group, info = star_seds(sed_stars)
+        if grouped:
+            missing = sorted(set(rows['sed']) - set(by_group))
+            if missing:
+                raise SystemExit(f'[roman_ice] --ice-sed stars: no stars for group(s) {missing}')
+            seds = {k: by_group[k] for k in sorted(set(rows['sed']))}
+        else:       # one SED for every star: the group medians' median
+            ks = sorted(info)
+            fs = list(info[ks[0]][1])
+            seds = {0: PivotSED([PIVOT_UM[f] for f in fs],
+                                [np.median([info[k][1][f] for k in ks]) for f in fs])}
+            info = {0: (sum(info[k][0] for k in ks),
+                        {f: float(np.median([info[k][1][f] for k in ks])) for f in fs})}
+        sed_info = {str(k): {'n_stars': info[k][0], 'mag_minus_f158': info[k][1]} for k in seds}
+        _log(f'spectra: median star SED per {"colour group" if grouped else "field"} from '
+             f'{sed_stars}: ' + '; '.join(
+                 f'{k}: {info[k][0]} stars, ' + ' '.join(f'{f} {v:+.2f}'
+                                                       for f, v in info[k][1].items())
+                 for k in seds))
+    elif grouped:
+        _log('colour groups with flat F_nu spectra: every group gets the same model '
+             '(--ice-sed bb for their own)')
+    model = IceModel(filters, n_ice=n_ice, scas=scas, seds=seds)
     n_own = len({s for s, _ in model.bands_sca})
     _log(f'throughput: own stpsf curve for {n_own} of {len(scas)} SCA(s)'
          + ('' if n_own == len(scas) else ', WFI01 for the rest (set $STPSF_PATH)'))
     sca_rows = rows[(rows['sca'] > 0) & (rows['cell_x'] < 0)]
     if sca_rows.empty:          # --region: its box is the only region
         sca_rows = rows[rows['cell_x'] < 0]
-    _log(f'joint fit: {len(sca_rows)} points, {sca_rows["filter"].nunique()} filters, '
-         f'{sca_rows["epoch"].nunique()} epochs, {sca_rows["sca"].nunique()} SCA(s)'
+    cell_rows = rows[(rows['sca'] > 0) & (rows['cell_x'] >= 0)]
+    if joint == 'cells' and cell_rows.empty:
+        raise SystemExit('[roman_ice] --ice-joint cells needs a trend table with cells '
+                         '(roman-trend --cell)')
+    stage_rows = cell_rows if joint == 'cells' else sca_rows
+    _log(f'joint fit ({joint}): {len(stage_rows)} points, {stage_rows["filter"].nunique()} filters, '
+         f'{stage_rows["epoch"].nunique()} epochs, {stage_rows["sca"].nunique()} SCA(s), '
+         f'{stage_rows.groupby(["sca", "cell_x", "cell_y"]).ngroups} regions'
          + (', grey offset per epoch' if fit_grey else '')
          + (f', d0 fitted ({fit_d0})' if fit_d0 else ''))
     gkw = dict(coating=coating, n_sub=n_sub, n_layers=n_layers, d0=d0, fit_d0=fit_d0,
                fit_grey=fit_grey, r0_max=r0_max, substrate=substrate, growth=growth,
                n_knots=n_knots, smooth=smooth, r0_lam_max=r0_lam_max)
     sys_auto = sys_pct == 'auto'
-    g = fit_global(sca_rows, model, sys_pct=0.0 if sys_auto else sys_pct, **gkw)
+    g = fit_global(stage_rows, model, sys_pct=0.0 if sys_auto else sys_pct, starts=starts,
+                   **gkw)
     if sys_auto:
         sys_pct = 0.0
         for _ in range(SYS_AUTO_ITER):
             prob = g['prob']
             new = sys_floor(prob.predict(g['p']) - prob.y,
-                            sca_rows['pct_err'].to_numpy(float), g['dof'])
+                            stage_rows['pct_err'].to_numpy(float), g['dof'])
             _log(f'sys-pct auto: chi2r {g["chi2"] / g["dof"]:.2f} at {sys_pct:.3f} % '
                  f'-> floor {new:.3f} %')
             if abs(new - sys_pct) < 0.002:
                 break
             sys_pct = new
-            g = fit_global(sca_rows, model, sys_pct=sys_pct, p0=g['p'], **gkw)
+            g = fit_global(stage_rows, model, sys_pct=sys_pct, p0=g['p'], **gkw)
     coat = g.pop('coat')
     tau = g['tau_days']
     if tau is not None:
@@ -874,7 +1085,8 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
             for la in g['coating']['layers'])
     _log(desc + f' (mean R0 {g["coating"]["mean_R0_pct"]:.1f} %); chi2 = {g["chi2"]:.1f} / '
                 f'{g["dof"]} dof')
-    rates = pd.DataFrame([{'level': 'sca', 'sca': r[0], 'cell_x': r[1], 'cell_y': r[2],
+    stage_level = 'cell' if joint == 'cells' else 'sca'
+    rates = pd.DataFrame([{'level': stage_level, 'sca': r[0], 'cell_x': r[1], 'cell_y': r[2],
                            'rate_nm_day': float(v), 'rate_err': float(e),
                            'd0_nm': float(a), 'd0_err': float(b)}
                           for r, v, e, a, b in zip(g['regions'], g['rates'], g['rate_errs'],
@@ -886,7 +1098,7 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
     agg = rr.groupby('i').agg(chi2=('r2', 'sum'), n_points=('r2', 'size'))
     rates['chi2r'] = (agg['chi2'] / agg['n_points'].clip(lower=1)).to_numpy()
     rates['n_points'] = agg['n_points'].to_numpy()
-    by = sca_rows.groupby(['sca', 'cell_x', 'cell_y'])
+    by = stage_rows.groupby(['sca', 'cell_x', 'cell_y'])
     rates['n_filters'] = [by.get_group(r)['filter'].nunique() for r in prob.regions]
     rates['n_stars_med'] = [float(by.get_group(r)['n_stars'].median()) for r in prob.regions]
     parts = [rates]
@@ -897,10 +1109,15 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
     per_region = fit_d0 == 'region'
     d0_stage2 = d0_reg if per_region else d0_fixed
     field = rows[(rows['sca'] == 0) & (rows['cell_x'] < 0)]
+    if joint == 'cells' and len(scas) == 1:
+        field = field.iloc[:0]      # this SCA's own r0 says nothing about the field
     if len(field):
         parts.append(fit_rates(field, model, coat, d0=d0_stage2, fit_d0=per_region, grey=grey,
                                sys_pct=sys_pct, tau=tau).assign(level='field'))
-    cells = rows[rows['cell_x'] >= 0]
+    if joint == 'cells':
+        parts.append(fit_rates(sca_rows, model, coat, d0=d0_stage2, fit_d0=per_region,
+                               grey=grey, sys_pct=sys_pct, tau=tau).assign(level='sca'))
+    cells = rows[rows['cell_x'] >= 0] if joint == 'sca' else rows.iloc[:0]
     if len(cells):
         parts.append(fit_rates(cells, model, coat, d0=d0_stage2, fit_d0=per_region, grey=grey,
                                sys_pct=sys_pct, tau=tau).assign(level='cell'))
@@ -925,6 +1142,8 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
     rows['resid_sigma'] = (rows['pct'] - rows['model_pct']) / np.hypot(rows['pct_err'], sys_pct)
     keep = ['filter', 'sca', 'cell_x', 'cell_y', 'epoch', 'ref_epoch', 'mjd', 'mjd_ref',
             'n_stars', 'pct', 'pct_err', 'rate_nm_day', 'd0_nm', 'model_pct', 'resid_sigma']
+    if grouped:
+        keep.insert(4, 'color_group')
     rows[keep].to_csv(out('ice_model.csv'), index=False, float_format='%.5f')
     _log(f'wrote {out("ice_model.csv")}')
 
@@ -967,7 +1186,13 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
                    if substrate == 'spline' else
                    f'vacuum | ice | {len(coat.layers)}-layer A/R coating | HgCdTe')
                   + '; normal incidence; band average over the stpsf throughput '
-                  f'({n_own} SCAs with their own), flat F_nu'),
+                  f'({n_own} SCAs with their own), '
+                  + ({'bb': 'blackbody spectra', 'stars': 'median star SEDs'}.get(sed, '')
+                     + (' per colour group' if grouped else '') if seds else 'flat F_nu')),
+        'sed': sed, 'sed_filters': list(sed_filters) if sed == 'bb' else None,
+        'sed_temp_k': {str(k): v for k, v in seds.items()} if sed == 'bb' else {},
+        'sed_stars': sed_info,
+        'color_groups': sorted(int(v) for v in set(rows['sed'])) if grouped else None,
         'substrate': substrate, 'n_knots': n_knots if substrate == 'spline' else None,
         'sys_pct_auto': sys_auto,
         'n_ice': n_ice, 'coating': g['coating'], 'r0_max_pct': 100.0 * r0_max,
@@ -992,6 +1217,25 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
     print('change per day of ice growth at the field rate (%): '
           + ', '.join(f'{f} {v:+.3f}' for f, v in per_day.items()))
 
+    if grouped:
+        # Data vs model colour slope: reddest - bluest group, field, per filter x epoch.
+        fg = rows[(rows['sca'] == 0) & (rows['cell_x'] < 0)]
+        lo, hi = int(fg['sed'].min()), int(fg['sed'].max())
+        piv = fg.pivot_table(index=['filter', 'epoch', 'mjd'], columns='sed',
+                             values=['pct', 'pct_err', 'model_pct'], aggfunc='first')
+        cs = pd.DataFrame({
+            'red_minus_blue_pct': piv[('pct', hi)] - piv[('pct', lo)],
+            'err_pct': np.hypot(piv[('pct_err', hi)], piv[('pct_err', lo)]),
+            'model_pct': piv[('model_pct', hi)] - piv[('model_pct', lo)]}).reset_index()
+        cs = cs.sort_values(['filter', 'mjd'])
+        cs.to_csv(out('ice_color.csv'), index=False, float_format='%.5f')
+        _log(f'wrote {out("ice_color.csv")}')
+        print(f'colour group {hi} - {lo} (field), data vs model (%):')
+        print(cs.to_string(index=False, float_format=lambda v: f'{v:+.3f}'))
+        plot_color(fg, summary, out('ice_color.png'), title=title)
+        # ice_fit.png: one group (the middle one), so each SCA has one curve
+        mid = sorted(set(rows['sed']))[len(set(rows['sed'])) // 2]
+        rows = rows[rows['sed'] == mid]
     plot_fit(rows, allr, summary, coat, model, out('ice_fit.png'), title=title)
     plot_rate_map(allr[allr['level'] == 'sca'], 4096, out('ice_rate_scas.png'),
                   title=f'{title}: ice growth rate per SCA')
@@ -1014,9 +1258,10 @@ def predict_rows(rows, model, coat, grey=None, tau=None):
     r = rows['rate_nm_day'].to_numpy(float)
     dref = rows['d0_nm'].to_numpy(float)
     d = dref + r * grow_dt(rows['mjd'].to_numpy(float) - rows['mjd_ref'].to_numpy(float), tau)
-    out = np.array([model.change_pct(f, a, b, coat, s)
-                    for f, a, b, s in zip(rows['filter'].str.upper(), d, dref,
-                                          rows['sca'].astype(int))])
+    sed = rows['sed'].astype(int) if 'sed' in rows else np.zeros(len(rows), int)
+    out = np.array([model.change_pct(f, a, b, coat, s, e)
+                    for f, a, b, s, e in zip(rows['filter'].str.upper(), d, dref,
+                                             rows['sca'].astype(int), sed)])
     if grey:
         out = out + rows['epoch'].map(grey).fillna(0.0).to_numpy(float)
     return out
@@ -1060,8 +1305,9 @@ def plot_fit(rows, rates, summary, coat, model, path, *, title=''):
             tt = np.linspace(float(g['mjd_ref'].iloc[0]), t_end, 40)
             r = float(g['rate_nm_day'].iloc[0])
             tref, dref = float(g['mjd_ref'].iloc[0]), float(g['d0_nm'].iloc[0])
+            e = int(g['sed'].iloc[0]) if 'sed' in g else 0
             m = [model.change_pct(f, dref + r * float(grow_dt(x - tref, summary['tau_days'])),
-                                  dref, coat, s) for x in tt]
+                                  dref, coat, s, e) for x in tt]
             ax.plot(tt - t0, m, '-' if s == 0 else '--', color=c, lw=1.4 if s == 0 else 0.9,
                     zorder=4)
             if grey:
@@ -1145,6 +1391,51 @@ def plot_fit(rows, rates, summary, coat, model, path, *, title=''):
               if summary.get('tau_days') else ''))
     cp._finish(fig, plt, path, f'{title}: ice model fit ({sub})', legend=cp._legend(plt, items),
                ncol=min(8, len(items)))
+
+
+def plot_color(fg, summary, path, *, title=''):
+    """Per filter: the field's change per colour group vs time (points) with the
+    model at the epochs (lines), and the reddest - bluest difference."""
+    import matplotlib
+    import matplotlib.pyplot as plt
+    import roman_catalog_plots as cp
+    filters = [f for f in PIVOT_UM if f in set(fg['filter'].str.upper())]
+    groups = sorted(int(v) for v in set(fg['sed']))
+    cmap = matplotlib.colormaps['coolwarm']
+    col = {k: cmap(i / max(1, len(groups) - 1)) for i, k in enumerate(groups)}
+    temps = summary.get('sed_temp_k') or {}
+    n = 2 * len(filters)
+    fig, axes = cp._grid(plt, n, panel=(3.4, 2.7), ncols=4)
+    t0 = float(fg['mjd_ref'].min())
+    for i, f in enumerate(filters):
+        ax, ad = axes[2 * i], axes[2 * i + 1]
+        t = fg[fg['filter'].str.upper() == f]
+        for k in groups:
+            g = t[t['sed'] == k].sort_values('mjd')
+            lab = f'group {k}' + (f' ({temps[str(k)]:.0f} K)' if str(k) in temps else '')
+            ax.errorbar(g['mjd'] - t0, g['pct'], g['pct_err'], fmt='o', ms=3, color=col[k],
+                        capsize=0, lw=1, label=lab)
+            ax.plot(g['mjd'] - t0, g['model_pct'], '-', color=col[k], lw=1)
+        lo, hi = t[t['sed'] == groups[0]].set_index('epoch'), t[t['sed'] == groups[-1]].set_index('epoch')
+        ep = lo.index.intersection(hi.index)
+        x = lo.loc[ep, 'mjd'] - t0
+        o = np.argsort(x.to_numpy())
+        ad.errorbar(x.to_numpy()[o], (hi.loc[ep, 'pct'] - lo.loc[ep, 'pct']).to_numpy()[o],
+                    np.hypot(hi.loc[ep, 'pct_err'], lo.loc[ep, 'pct_err']).to_numpy()[o],
+                    fmt='s', ms=4, color=cp._INK, capsize=0, lw=1, label='data')
+        ad.plot(x.to_numpy()[o], (hi.loc[ep, 'model_pct'] - lo.loc[ep, 'model_pct']).to_numpy()[o],
+                '-', color='#e5a039', lw=1.4, label='model')
+        ax.set_title(f'{f}: change per colour group', fontsize=9)
+        ad.set_title(f'{f}: group {groups[-1]} - {groups[0]}', fontsize=9)
+        for a in (ax, ad):
+            a.axhline(0, color=cp._TEXT, lw=0.6)
+            a.set_xlabel('days since reference', fontsize=8)
+        ax.set_ylabel('change (%)', fontsize=8)
+        if i == 0:
+            ax.legend(fontsize=7, labelcolor=cp._TEXT, frameon=False)
+            ad.legend(fontsize=7, labelcolor=cp._TEXT, frameon=False)
+    cp._finish(fig, plt, path, f'{title}: ice model per stellar colour group (field; '
+                               'points data, lines model)')
 
 
 def plot_rate_map(rates, cell, path, *, title, value='rate_nm_day'):
@@ -1267,13 +1558,91 @@ def add_ice_args(ap, prefix='--ice-'):
                          '1 - QE x (1 - err)')
     ap.add_argument(f'{prefix}smooth', dest='ice_smooth', type=float, default=0.0,
                     help='Weight of a second-difference penalty on the spline knots (0 = none)')
+    ap.add_argument(f'{prefix}joint', dest='ice_joint', choices=('sca', 'cells'), default='sca',
+                    help='Points of the stage-1 joint fit: sca = the per-SCA averages; cells = '
+                         'every cell (one rate per cell; needs a trend with --cell). With '
+                         'roman-ice --scas N: that SCA alone, with its own r0')
     ap.add_argument(f'{prefix}growth', dest='ice_growth', choices=('linear', 'sqrt'),
                     default='linear',
                     help='linear = constant rate; sqrt = rate slowing as '
                          'sqrt(tau / (tau + t - t_ref)) (diffusion-limited), one fitted tau')
+    ap.add_argument(f'{prefix}start', dest='ice_start', action='append', default=[],
+                    metavar='FIT_JSON',
+                    help='--ice-substrate spline: also start stage 1 from the knots of this '
+                         'earlier ice_fit.json (repeatable); the lowest chi2 is kept')
+    ap.add_argument(f'{prefix}sed', dest='ice_sed', choices=('flat', 'bb', 'stars'),
+                    default='flat',
+                    help='Star spectrum in the band averages: flat = flat F_nu; bb = a '
+                         "blackbody of the stars' colour; stars = the stars' median SED from "
+                         "roman-trend's star_colors.csv (F146 left out). Per colour group when "
+                         "the table is roman-trend's {prefix}_trend_color.csv")
+    ap.add_argument(f'{prefix}star-colors', dest='ice_star_colors', default=None,
+                    metavar='CSV',
+                    help="--ice-sed stars: roman-trend's {prefix}_star_colors.csv (default: "
+                         'next to the trend table / in the output folder)')
+    ap.add_argument(f'{prefix}sed-color', dest='ice_sed_color', type=float, default=None,
+                    help='--ice-sed bb without colour groups: AB colour of the stars '
+                         '(default: the median of the colour groups\' medians)')
+    ap.add_argument(f'{prefix}sed-filters', dest='ice_sed_filters', default=None,
+                    metavar='F1-F2',
+                    help='Filters of that colour (default: from the colour groups\' labels)')
+    ap.add_argument(f'{prefix}color-groups', dest='ice_color_groups', default=None,
+                    metavar='CSV',
+                    help="roman-trend's {prefix}_color_groups.csv (default: next to the "
+                         'trend table / in the output folder)')
 
 
-def run_from_args(tr, out, args, *, title='', cell=None):
+def read_spline_start(path):
+    """Knot vector (re, im interleaved) of a spline ice_fit.json."""
+    import json
+    with open(path) as fh:
+        knots = json.load(fh)['coating']['knots']
+    return np.array([v for k in knots for v in (k['re'], k['im'])], float)
+
+
+def read_color_groups(path):
+    """({group: median colour}, (f1, f2)) from roman-trend's color_groups.csv;
+    the filters from its labels ('F062 - F213 < 1.85'), None when not WFI filters."""
+    import re
+    import pandas as pd
+    g = pd.read_csv(path)
+    m = re.match(r'\s*(F\d{3})\s*-\s*(F\d{3})', str(g['label'].iloc[0]), re.I)
+    filters = (m.group(1).upper(), m.group(2).upper()) if m else None
+    return {int(k): float(v) for k, v in zip(g['color_group'], g['color_median'])}, filters
+
+
+def sed_from_args(args, candidates):
+    """run() keywords for --ice-sed; candidates = roman-trend {prefix}_ paths
+    (prefix + 'color_groups.csv' / 'star_colors.csv') to try."""
+    sed = getattr(args, 'ice_sed', 'flat')
+
+    def find(given, name):
+        return given or next((c + name for c in candidates if os.path.exists(c + name)), None)
+    if sed == 'stars':
+        path = find(args.ice_star_colors, 'star_colors.csv')
+        if path is None:
+            raise SystemExit("[roman_ice] --ice-sed stars: no roman-trend star_colors.csv "
+                             'found (--ice-star-colors)')
+        return dict(sed='stars', sed_stars=path)
+    if sed != 'bb':
+        return {}
+    path = find(args.ice_color_groups, 'color_groups.csv')
+    colors, filters = read_color_groups(path) if path else ({}, None)
+    if args.ice_sed_filters:
+        filters = tuple(f.strip().upper() for f in args.ice_sed_filters.split('-'))
+    if not filters:
+        raise SystemExit('[roman_ice] --ice-sed bb: give --ice-sed-filters F1-F2 (the colour '
+                         'groups are not in WFI filters, or no color_groups.csv found)')
+    color = args.ice_sed_color
+    if color is None and colors:
+        color = float(np.median(list(colors.values())))
+    if path:
+        _log(f'colour groups from {path}')
+    return dict(sed='bb', sed_colors=colors, sed_color=color, sed_filters=filters)
+
+
+def run_from_args(tr, out, args, *, title='', cell=None, color_groups=()):
+    """color_groups: path prefixes ('DIR/{prefix}_') of roman-trend's colour files."""
     coat = args.ice_coating
     cap = getattr(args, 'ice_max_r0_lambda', 100 * R0_LAM_MAX) / 100.0
     if getattr(args, 'ice_qe', None):
@@ -1291,7 +1660,9 @@ def run_from_args(tr, out, args, *, title='', cell=None):
                substrate=getattr(args, 'ice_substrate', 'coating'),
                growth=getattr(args, 'ice_growth', 'linear'),
                n_knots=getattr(args, 'ice_knots', 8), smooth=getattr(args, 'ice_smooth', 0.0),
-               r0_lam_max=cap)
+               r0_lam_max=cap, joint=getattr(args, 'ice_joint', 'sca'),
+               starts=[read_spline_start(p) for p in getattr(args, 'ice_start', [])],
+               **sed_from_args(args, list(color_groups) + [out('')]))
 
 
 def build_parser():
@@ -1335,7 +1706,13 @@ def main(argv=None):
     cell = args.cell
     if cell is None and (tr['cell_x'] >= 0).any():
         _log('the table has cells; give --cell for the cell map')
-    return 0 if run_from_args(tr, out, args, title=name, cell=cell) is not None else 1
+    # roman-trend's colour groups next to the table: {prefix}_trend[_color].csv
+    # -> {prefix}_color_groups.csv
+    import re
+    prefix = re.sub(r'_trend(_color)?\.csv$', '', base)
+    near = os.path.join(os.path.dirname(os.path.abspath(args.trend_csv)), f'{prefix}_')
+    return 0 if run_from_args(tr, out, args, title=name, cell=cell,
+                              color_groups=[near]) is not None else 1
 
 
 if __name__ == '__main__':
