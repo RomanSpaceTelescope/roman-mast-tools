@@ -1141,11 +1141,12 @@ memory makes it rebuild the pool one worker smaller and retry what was left.
 
 ## `roman-zoo-label` — Mark Galaxies in the Zoo and Feed It Back
 
-`roman-phot` also writes `zoo/{exp_label}_zoo.html`: the zoo as one web page
-(stamps inside), plus a tab of what the screens took out and a tab of
-borderline point sources. Click stamps to mark them artifact, star, galaxy or
-unsure; save with "Download labels" or run the page under `roman-zoo-label
-serve`, which saves every click next to the page.
+`roman-phot` also writes `zoo/{exp_label}_zoo.html`: every extended source of
+the exposure as one web page (stamps inside), plus a tab of what the screens
+took out and a tab of borderline point sources. Click stamps to mark them
+artifact, star, galaxy or unsure; save with "Download labels" or run the page
+under `roman-zoo-label serve`, which saves every click next to the page.
+Right-click a stamp to see what SIMBAD knows at that position.
 
 ```bash
 roman-zoo-label serve /data/phot                       # label in the browser, saved as you click
