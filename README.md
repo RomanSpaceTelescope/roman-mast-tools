@@ -2210,6 +2210,7 @@ which command made a folder. Setup, sizing and retries:
 | `roman-catalog-force` | Forced aperture + ePSF photometry of every catalog source in every covering exposure (re-streams once), filling the gaps | [program-tools](docs/reference/program-tools.md) |
 | `roman-catalog-plots` | Diagnostic plots of that catalog: Hess, colour-colour, counts, depth, repeatability, Gaia | [program-tools](docs/reference/program-tools.md) |
 | `roman-trend` | Repeatability and epoch-to-epoch photometric trends for revisited fields | [program-tools](docs/reference/program-tools.md) |
+| `roman-dia` | Transient / variability search by detection in difference images of repeated pointings (M13 time series): candidates, light curves, vetoes, injections | [transients](docs/reference/transients.md) |
 | `roman-sky` | All programs in an output root on one all-sky map (PNG + interactive HTML) | [program-tools](docs/reference/program-tools.md) |
 | `roman-ext-vet` | Flag extended sources that are detector features, persistence or deblending artifacts | [program-tools](docs/reference/program-tools.md) |
 | `roman-zoo-force` | Cutouts and forced fluxes at chosen positions in every exposure that covers them | [program-tools](docs/reference/program-tools.md) |
