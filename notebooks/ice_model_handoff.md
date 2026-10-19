@@ -290,6 +290,215 @@ reports growth by convention.
    group (star_colors.csv) → F146 zeropoint off in the catalog; tell the user.
    Submitted 17623-17626 (spline + QE + sys auto, `s3-nexus/01043/analysis/ice_fits/ep34_sed/`):
    field_stars (plain trend, field SED), groups_stars, groups_bb, groups_flat (control).
+   Results 17623-17626 (EP3+EP4, spline + QE + sys auto):
+
+   | run | field nm/d | floor | mean R0 | F062 colour term g3−g1 at P4/P5, data vs model |
+   |---|---|---|---|---|
+   | field_stars (plain trend, field SED) | 6.96 ± 0.22 | 0.45 % | 5.7 % | — |
+   | groups_stars (measured SEDs) | 7.37 ± 0.13 | 0.48 % | 5.5 % | +1.20/+1.11 vs +1.96/+2.50 % (P2, P3, EP4 P1 match; F087 matches) |
+   | groups_flat (control) | 3.72 ± 0.07 | 0.56 % | 9.0 % | model 0 by construction |
+   | groups_bb | (job 17625 still running at writing) | 0.52 % | | |
+
+   SEDs matter: with flat SEDs the colour groups pull the rate to 3.7 nm/d;
+   with measured SEDs it is 7.4, close to the plain field fit. The model now
+   produces the colour term with the right sign and timing, but overshoots it
+   in F062 at P4-P5 by ~2×.
+
+## Public RCS ice model (car-190, 2026-10-19)
+
+`~/RST_commissioning/activities/car-190-rcs-spectro-trending/ice_response_model.py`
++ `ice_response_core.py`; release v1
+`/mnt/smdc-rom-com-ops/rrn-ops/activities/car-190-rcs-spectro-trending/ice_response_model/v1/ice_response_model_v1.h5`
+(released 2026-10-19T19:42Z). Fitted to 205 RCS epochs 2026-09-12 → 10-14 in two
+episodes (decon between hours 271 and 310 = 2026-09-23/25); 1043 EP3 P1 (MJD
+61311.24 = 2026-09-27) is in episode 2, EP3 P6 is 18 h after its last epoch,
+EP4 P1 3.5 d after it (extrapolated at the last rate block).
+
+Physics vs roman_ice:
+
+| | public model | roman_ice |
+|---|---|---|
+| film | same Airy formula, S(d)/S(0) with absorption term (κ = 0 in v1) | thin-film characteristic matrix, normal incidence (equivalent for one layer) |
+| ice n | n(λ) 1.242 (0.48 µm) → 1.207 (2.35 µm), vacuum-ice Fresnel b ≈ −0.10 | constant 1.29 |
+| angle | cos θ 0.963-0.985 per superpixel, chromatic Snell (n_ref 1.25) | none |
+| substrate r0 | complex, per 64×64-px superpixel: mean + 6 SVD modes on a 1 nm grid 475-2350 nm | shared spline (8 knots), or per SCA |
+| growth | per superpixel amplitude × 9 shared rate blocks (piecewise linear), per-episode offset | linear (or sqrt) per SCA/cell |
+| gray | per-decon achromatic step (one, at episode 2 start) | optional grey per epoch |
+| constraints | RCS LED bands at 622, 845, 1032, 1260, 1482, 1658 nm (`led_lambda_nm` attr) | the 8 WFI filters through stars |
+
+So the public model has no RCS constraint redward of ~1.7 µm: F184/F213 are
+extrapolations of the modes there.
+
+Comparison (`s3-nexus/01043/analysis/ice_fits/compare_public_model.py TREND OUT`
+→ `public_model/public_vs_trend.csv`, `public_model_scas.csv`): public model
+band-averaged with the per-SCA stpsf throughput (flat F_nu), mean over a 16×16
+sample of reportable superpixels per SCA, change since EP3 P1 at each trend
+epoch's own MJD, vs the user's EP3+EP4 trend (segment 1, no cells). No fitting.
+
+- Public rates during EP3: 9.7-11.7 nm/d physical (median ~10.8), thickness at
+  EP3 P1 33-39 nm, grown 170-206 nm by EP4 P1. Gradient: SCAs 1, 10 fastest
+  (11.7, 11.6), 12, 6, 18, 3 slowest (9.7-9.9): the same top-row-fast /
+  bottom-row-slow pattern our shared-r0 cell maps showed.
+- Field medians (data vs public model, %, EP4 P1): F062 −2.51/−1.67, F087
+  4.55/5.23, F106 −1.19/−1.09, F129 4.20/3.96, F146 0.97/0.90, F158 2.13/2.51,
+  F184 −2.06/−2.46, F213 −2.68/−4.40. Shapes over time match in every band,
+  including the F062 rise-and-fall (public peak at P4 1.68 vs data 1.00).
+- Per SCA × epoch: corr 0.95-1.00 in F087-F213, 0.70 in F062; rms resid
+  F106/F129/F146 0.12-0.14 %, F158 0.21, F184 0.32, F087 0.37, F213 1.02, F062 1.24 %.
+- Growth scale (`public_model_scale.py`, d − d(P1) × k, 0.45 % floor): best k 0.90
+  overall (chi2 1433 / 864 points; k = 1: 1589, chi2r 1.84 with zero free
+  parameters, better than our own shared-r0 fits). Per filter: F062 1.06, F087
+  0.90, F106 0.94, F129 1.00, F146 1.06, F158 0.94, F184 0.74, F213 0.62; without
+  F062/F213 0.92. Per SCA 0.76-1.02, SCA 18 1.24.
+
+- Figures (`plot_public_model.py public_model`): `public_vs_trend_field.png`
+  (per filter, SCA-median data + 16-84 % band vs model k = 1 and k = 0.90),
+  `public_vs_trend_scas.png` (filter × SCA grid with rms), `public_scale_k.png`
+  (best k per SCA, chi2(k) per filter). By eye: F129/F158 lines through the
+  points; F062 last epoch (EP4 P1, extrapolated 3.5 d past the release) is
+  0.85 % below; F184 data flatten after day 10 while the model keeps falling;
+  F213 data at ~60 % of the model throughout; F087 model ~0.6 % high late.
+
+SED-weighted comparison (2026-10-19). The numbers above are for a flat F_nu
+source. Scripts now take roman-trend's `01043_aper_dumo_star_colors.csv` as a
+3rd argument (`public_model_common.py`: band weight × the stars' median SED,
+roman_ice's `PivotSED`; all stars for the plain trend, 31635 stars, per colour
+group for `*_trend_color.csv`). Outputs `public_model_sed/` (plain trend) and
+`public_model_sed_groups/` (3 colour groups, + `public_color_term.{csv,png}`);
+`public_model/` stays the flat version.
+
+| | flat F_nu | star SED (field) | star SED (3 groups) |
+|---|---|---|---|
+| chi2r at k = 1 (0.45 % floor) | 1.84 | 1.12 | 1.15 |
+| best k all / without F062, F213 | 0.90 / 0.92 | 0.92 / 1.04 | 0.92 / 1.02 |
+| rms resid F062 / F087 / F146 / F213 (%) | 1.24 / 0.37 / 0.13 / 1.02 | 0.64 / 0.29 / 0.23 / 1.03 | 0.59-0.85 / 0.19-0.26 / 0.22-0.24 / 1.03 |
+| corr F062 | 0.70 | 0.94 | 0.87-0.94 |
+| best k per colour group | | | 0.94 / 0.94 / 0.90 |
+
+- With the SED the public growth needs no scaling outside F062/F213
+  (k 1.02-1.04): the stars confirm the public rate (~10.8 nm/d) in 0.8-1.7 µm.
+- F062 field (data / model): P4 1.00 / 1.87, P6 −1.37 / −2.28, EP4 P1 −2.51 / −3.09
+  → the model's quarter-wave turnover is still too strong in F062.
+- F087 now right late (EP4 P1 4.55 / 4.50) but low mid-way (P5 2.52 / 1.90).
+- F146 gets worse with the SED (0.97 / 0.68 at EP4 P1, best k 1.2). F146 is
+  not in the SED pivots (catalog zeropoint problem) but spans F106-F184, so
+  its weight comes from the interpolated SED. Not understood.
+- F184/F213 unchanged (the red SED is nearly flat in F_nu there): the misfit
+  belongs to the public model's red r0 (no LED there), not the weighting.
+- Colour term group 3 − 1 (`public_color_term.png`): the model has the right
+  sign and shape in F062, F087, F106, but F062 is ~½ of the data (P4 0.58 vs
+  1.39 %, P5 0.80 vs 1.38 %); F087 matches (P5 −0.74 vs −0.84); F129+ are
+  ≤ 0.1 % in both (noise level). The blue end of the public r0 changes too
+  slowly with λ to give the full F062 colour term.
+
+Reading:
+- CONSISTENT: the stars confirm the public model in 0.8-1.7 µm, with no
+  tuning, to ~0.1-0.2 % rms. The ~10 nm/d is right (flat F_nu: × 0.9-0.95;
+  with the star SEDs × 1.02-1.04 outside F062/F213); our 6-7.4 nm/d is low. In optical thickness n·d our 7.4 × 1.29 =
+  9.5 vs their ~9.7 × 1.22 = 11.9 nm/d: n accounts for ~5 %, the rest is the
+  phase-rate degeneracy of r0 that our star-only fit cannot break (see
+  "PHASE" above) and that the RCS spectra pin.
+- F184/F213 overpredicted by 1.3-1.6×: outside the RCS LED range; the stars
+  constrain r0 there and the public model doesn't. Worth reporting to the
+  car-190 authors (the stars could add a red constraint).
+- F062: overshoot at P4 and undershoot at EP4 P1: timing of the quarter-wave
+  turnover, sensitive to the stellar SED (flat F_nu used here; the stars are red,
+  colour term up to 1.2 % at P4) and the blue r0.
+- Next: (a) use the public r0 (per superpixel, phase included) as a fixed
+  substrate in roman-ice and fit only rates → star-based rate map in the
+  same frame; (b) [done, above] measured star SEDs: F062 better, F213 unchanged;
+  (c) per-SCA k map vs the public rate map (SCA 18 at 1.24).
+
+   Money plot: `plot_public_model.py` → `public_money.png` (per filter: SCA
+   dots + median data, model line, residual panel with SCA 16-84 % band and
+   rms) in `public_model/`, `public_model_sed/`, `public_model_sed_groups/`.
+
+   Per-SCA gray on top of the public model (`public_model_gray.py IN OUT
+   epoch|linear`; model' = (1+P)(1+g) − 1, g fitted on F087-F184 only with
+   weight 1/(err² + 0.1²), applied to all bands; star-SED version as input →
+   `public_model_sed_gray_epoch/`, `public_model_sed_gray_linear/`, same plots
+   + `public_gray.csv`):
+
+   | rms resid (% of flux) | F062 | F087 | F106 | F129 | F146 | F158 | F184 | F213 | chi2r |
+   |---|---|---|---|---|---|---|---|---|---|
+   | no gray | 0.64 | 0.29 | 0.12 | 0.13 | 0.23 | 0.15 | 0.34 | 1.03 | 1.08 |
+   | gray per SCA × epoch | 0.67 | 0.18 | 0.17 | 0.15 | 0.12 | 0.11 | 0.22 | 0.93 | 0.89 |
+   | linear gray per SCA | 0.65 | 0.21 | 0.17 | 0.15 | 0.13 | 0.13 | 0.24 | 0.94 | 0.90 |
+
+   - Gray per SCA × epoch: ≤ 0.1 % through P4, then a step between P4
+     (10-02) and P5 (10-07), roughly flat after: SCAs 6 +0.50, 3 +0.41, 9 +0.35,
+     12 +0.28, 15 +0.22 % (bottom row), 1/4/7/10/13/16 −0.1 to 0 %. Linear
+     version: 3, 6, 9, 12 at +0.016 to +0.029 %/day (± 0.0015).
+   - Not purely gray: it helps F087, F146, F184 (and F158) but makes F106/F129
+     worse (0.12 → 0.17), and the per-filter scatter around each SCA × epoch
+     gray is 0.12 %. F087/F146/F184 want more positive offset than
+     F106/F129: an alternating, ice-like pattern. So part of it is less ice
+     on those SCAs than the public model says (cf. their slower public rates),
+     not just a zeropoint.
+   - To check: what changed between 10-02 and 10-07. The public model's rate
+     block boundary at hour 500.6 = 2026-10-02 ~22:00 UTC falls in that
+     gap (shared multipliers 1.009 → 0.929), as does whatever the step is.
+
+   `public_money_scas.png` (every folder): per filter, one residual line per
+   SCA. Star-SED version: the SCAs fan out between P4 (day 5) and P5 (day 10)
+   and keep that order after. In F129/F158/F184, 3, 6, 9 jump up (+0.3 to
+   +0.85 %) and 10, 13, 16 down (−0.15 to −0.35 %). The SCA order differs
+   from band to band, so not pure gray. F213: every SCA climbs steadily, with
+   SCA 18 the flattest.
+
+## Plan: real SEDs for the 1043 stars (not started, 2026-10-19)
+
+Why: the band weight today is a median SED per colour group built from our
+own 7 Roman magnitudes (log-linear between pivots). F062/F087 are the bands
+where the SED matters and where the ice term disagrees most. The interpolation
+is crude inside a band, and F146 (no pivot) got worse with it. A real
+spectrum per star gives each star its own weight, so the model can be compared
+star by star (or binned by Teff) instead of over 3 broad groups.
+
+Sources, cheapest first (all public, cross-matched through the Gaia DR3
+source_id roman-catalog already stores):
+1. **Gaia DR3 XP sampled spectra** (BP/RP, 336-1020 nm, `gaiaxpy.calibrate`
+   or the `xp_sampled_mean_spectrum` table / Datalink, on 2 nm sampling in
+   W m⁻² nm⁻¹). These cover F062 and F087 directly and most of F106. They are
+   only published for G ≲ 17.65, so they won't reach the faint end. Check the
+   count first: how many trend stars have `has_xp_sampled`.
+2. **Gaia DR3 astrophysical parameters** (`gaiadr3.astrophysical_parameters`:
+   GSP-Phot teff/logg/mh/ag, distance) for every star with XP, used to choose
+   a model atmosphere.
+3. **2MASS J/H/Ks** (`gaiadr3.tmass_psc_xsc_best_neighbour`) for G ≲ 16, as a
+   check on the red end (F129-F213). Also UKIDSS/VISTA if the field is
+   covered, which needs checking.
+4. **Model atmospheres**: BOSZ or PHOENIX (via stsynphot / `$PYSYN_CDBS`, or
+   the STScI grids) at the GSP-Phot parameters × Fitzpatrick extinction at
+   A0. Scale each to the star's Roman magnitudes (fit the scale only, with
+   per-filter residuals as a check, F146 included: this also tests the F146
+   zeropoint). This gives a 0.48-2.35 µm spectrum per star, the range the
+   public model needs.
+
+Steps:
+- a. List the trend stars (the point sources in
+  `01043_aper_dumo_detections.csv` used by roman-trend) with
+  `gaia_source_id`; count XP / GSP-Phot / 2MASS coverage per magnitude bin.
+- b. Pull XP spectra and APs (astroquery.gaia, batches ≤ 5000 ids, cached
+  next to the catalog in `analysis/seds/`).
+- c. Per star: model spectrum from the APs, scaled to the Roman mags; where
+  there's XP, check it against the model below 1 µm. Flag bad fits (χ²,
+  binaries, M dwarfs where GSP-Phot is unreliable).
+- d. Synthetic Roman colours from the spectra vs the catalog colours (per
+  filter offset = zeropoint check, F146 especially).
+- e. Ice comparison with per-star weights: either a per-star weighted model
+  averaged over the same stars roman-trend averages (needs per-star
+  changes: re-run roman-trend's per-star step, or bin stars by Teff into
+  ~6 groups with `--color-edges` on Teff), or `--ice-sed` from these
+  spectra in roman_ice (new option `--ice-sed file:SEDS.h5`).
+- f. Re-run compare_public_model / public_model_scale and the colour-term
+  plot: does F062's 2× colour-term deficit and F146 close?
+
+Costs and limits: XP ~ 30 kB per star, so ~0.5 GB for ~15k stars. Network
+access to the Gaia archive is needed (check from the compute nodes).
+GSP-Phot Teff has known biases for reddened stars. The faint stars (G > 17.6)
+have no XP and stay on the Roman-colour SED.
+
 3. [ ] Compare per filter × epoch field residuals with PSF/zeropoint changes in
    `01043_aper_dumo_repeat_exposures.csv` (per exposure, not per SCA:
    zp_offset_mmag, epsf_ee80, psf_flux_scale) — aperture-correction drift vs ice.

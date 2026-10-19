@@ -621,9 +621,11 @@ HEATMAP_PITCH_EDGES = np.arange(-37.0, 37.5, 1.0)
 HEATMAP_ROLL_EDGES = np.arange(-16.0, 16.5, 1.0)
 
 
-def plot_attitude_heatmap(ax: plt.Axes, pitch, roll, value, label: str) -> None:
-    """Median `value` per pitch x roll cell (log colour scale, own colorbar),
-    with the attitude limits drawn as in roman-sky's sky_pitch_roll.png."""
+def plot_attitude_heatmap(ax: plt.Axes, pitch, roll, value, program,
+                          marker_map: dict[str, str], label: str) -> None:
+    """Median `value` per program and pitch x roll cell (log colour scale,
+    own colorbar; marker = program, as in the scatter figure), with the
+    attitude limits drawn as in roman-sky's sky_pitch_roll.png."""
     from matplotlib.colors import LogNorm
 
     pitch, roll, value = (np.asarray(a, float) for a in (pitch, roll, value))
@@ -640,23 +642,24 @@ def plot_attitude_heatmap(ax: plt.Axes, pitch, roll, value, label: str) -> None:
                 ha="center", va="center", color="#777", fontsize=9)
         return
     p, r, v = pitch[ok], roll[ok], value[ok]
+    prog = np.asarray(program, dtype=object)[ok]
     ip = np.clip(np.digitize(p, HEATMAP_PITCH_EDGES) - 1, 0, len(HEATMAP_PITCH_EDGES) - 2)
     ir = np.clip(np.digitize(r, HEATMAP_ROLL_EDGES) - 1, 0, len(HEATMAP_ROLL_EDGES) - 2)
-    grid = np.full((len(HEATMAP_ROLL_EDGES) - 1, len(HEATMAP_PITCH_EDGES) - 1), np.nan)
-    cells = pd.DataFrame({"ir": ir, "ip": ip, "v": v}).groupby(["ir", "ip"])["v"].median()
-    for (j, i), m in cells.items():
-        grid[j, i] = m
-    lo, hi = np.nanmin(grid), np.nanmax(grid)
+    cells = (pd.DataFrame({"prog": prog, "ir": ir, "ip": ip, "v": v})
+               .groupby(["prog", "ir", "ip"], as_index=False)["v"].median())
+    lo, hi = cells["v"].min(), cells["v"].max()
     if hi <= lo:
         lo, hi = lo / 1.05, hi * 1.05
-    # One square marker per occupied cell, larger than the cell: exposures
-    # sit at a few isolated attitudes, which 1° pixels would draw as specks.
-    jj, ii = np.nonzero(np.isfinite(grid))
+    norm = LogNorm(lo, hi)
+    # One marker per occupied cell, larger than the cell: exposures sit at a
+    # few isolated attitudes, which 1° pixels would draw as specks.
     pc = 0.5 * (HEATMAP_PITCH_EDGES[:-1] + HEATMAP_PITCH_EDGES[1:])
     rc = 0.5 * (HEATMAP_ROLL_EDGES[:-1] + HEATMAP_ROLL_EDGES[1:])
-    mesh = ax.scatter(pc[ii], rc[jj], c=grid[jj, ii], marker="s", s=55,
-                      cmap="viridis", norm=LogNorm(lo, hi),
-                      edgecolors="k", linewidths=0.3, zorder=2)
+    for pr, c in cells.groupby("prog"):
+        mesh = ax.scatter(pc[c["ip"]], rc[c["ir"]], c=c["v"], s=60,
+                          marker=program_marker(pr, marker_map),
+                          cmap="viridis", norm=norm,
+                          edgecolors="k", linewidths=0.4, alpha=0.9, zorder=2)
     cb = ax.figure.colorbar(mesh, ax=ax, pad=0.02, fraction=0.05)
     cb.set_label(label, fontsize=8)
     cb.ax.tick_params(labelsize=7, which="both")
@@ -734,7 +737,7 @@ def plot_mjysr_ratio(
 
 
 def plot_heatmap_grid(fig, spec, df: pd.DataFrame, filters: list[str],
-                      models: list[str]) -> None:
+                      models: list[str], marker_map: dict[str, str]) -> None:
     """Pitch x roll heatmaps in `spec`: a row per filter; columns = median
     DN/s/pix, then measured / predicted sky for each model (zodipy leaves
     F213 out, as its scatter rows do)."""
@@ -756,7 +759,8 @@ def plot_heatmap_grid(fig, spec, df: pd.DataFrame, filters: list[str],
                 if m == "zodi" and filt.lower() == "f213":
                     d = d.iloc[:0]
                 vals = d["ratio"]
-            plot_attitude_heatmap(ax, d["pitch_deg"], d["roll_deg"], vals, cb_label)
+            plot_attitude_heatmap(ax, d["pitch_deg"], d["roll_deg"], vals,
+                                  d["program"], marker_map, cb_label)
             ax.tick_params(labelsize=8)
             if i == 0:
                 ax.set_title(f"{title}: median per 1° pitch x roll cell",
@@ -882,12 +886,11 @@ def build_figure(
             )
             program_handles.append(h)
 
-    # Place legends in the right margin, beside the scatter rows (anchored
-    # to the roll panel, so the heatmaps below don't move them)
-    leg = ax_roll.legend(
+    # Place legends in right margin
+    fig.legend(
         handles=program_handles,
-        loc="upper left",
-        bbox_to_anchor=(1.03, 1.1),
+        loc="upper right",
+        bbox_to_anchor=(0.99, 0.95),
         title="Program",
         fontsize=9,
         title_fontsize=10,
@@ -895,11 +898,10 @@ def build_figure(
         framealpha=0.95,
     )
 
-    ax_roll.add_artist(leg)
-    ax_roll.legend(
+    fig.legend(
         handles=filter_handles,
-        loc="upper left",
-        bbox_to_anchor=(1.03, 0.0) if models else (1.03, 0.6),
+        loc="upper right",
+        bbox_to_anchor=(0.99, 0.58),
         title="Filter",
         fontsize=9,
         title_fontsize=10,
@@ -917,10 +919,11 @@ def build_figure(
     plt.close(fig)
 
     build_heatmap_figure(df, outpath.with_name(outpath.stem + "_heatmaps.png"),
-                         models, filter_order)
+                         models, marker_map, program_handles, filter_order)
 
 
 def build_heatmap_figure(df: pd.DataFrame, outpath: Path, models: list[str],
+                         marker_map: dict[str, str], program_handles: list,
                          filter_order: list[str] = ROMAN_FILTER_ORDER) -> None:
     """Pitch x roll heatmaps (a row per filter; DN/s/pix, then measured /
     each prediction), laid out like roman-sky's sky_pitch_roll.png."""
@@ -930,7 +933,10 @@ def build_heatmap_figure(df: pd.DataFrame, outpath: Path, models: list[str],
     fig = plt.figure(figsize=(5 * (1 + len(models)), height))
     fig.patch.set_facecolor("#f8f8f8")
     plot_heatmap_grid(fig, fig.add_gridspec(1, 1, top=1 - 0.6 / height)[0],
-                      df, filters, models)
+                      df, filters, models, marker_map)
+    fig.legend(handles=program_handles, loc="upper left",
+               bbox_to_anchor=(0.91, 1 - 0.6 / height), title="Program",
+               fontsize=9, title_fontsize=10, frameon=True, framealpha=0.95)
     fig.suptitle("WFI background vs. attitude, per filter "
                  "(dash-dot box: |pitch| ≤ 36°, |roll| ≤ 15°)",
                  fontsize=12, y=0.995)
