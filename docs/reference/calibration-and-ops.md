@@ -1,6 +1,6 @@
-# Calibration and operations: `roman-l1-batch`, `roman-lolo`, `roman-flat`, `roman-cmdlog`, `roman-s3-check`
+# Calibration and operations: `roman-l1-batch`, `roman-lolo`, `roman-flat`, `roman-cmdlog`, `roman-phot-digest`, `roman-s3-check`
 
-Five tools that sit around the main data tools rather than on top of them:
+Six tools that sit around the main data tools rather than on top of them:
 
 | You want to... | Tool |
 | --- | --- |
@@ -8,6 +8,7 @@ Five tools that sit around the main data tools rather than on top of them:
 | measure count-rate non-linearity from lamp-on / lamp-off pairs (1024 pass 27) | [`roman-lolo`](#roman-lolo-count-rate-non-linearity-from-lamp-on--lamp-off) |
 | measure RCS flat and dark levels per SCA in DN/s and e/s (1051 RCS tuning) | [`roman-flat`](#roman-flat-rcs-flat-and-dark-levels-per-sca) |
 | find out which command made a file, and re-run it | [`roman-cmdlog`](#roman-cmdlog-what-was-run-and-what-it-wrote) |
+| see which programs roman-phot processed since you last looked, or load that into PostgreSQL | [`roman-phot-digest`](#roman-phot-digest-what-roman-phot-processed) |
 | understand what S3 traffic costs on AWS, and why | [`roman-s3-check`](#roman-s3-check-s3-traffic-costs) |
 
 Batch runs on SLURM in general: [slurm/README.md](../../slurm/README.md).
@@ -512,6 +513,127 @@ roman-cmdlog --full                            # every output, code version, hos
 - After pulling a version that adds a module, re-run `pip install -e .` in
   every environment, or every tool fails with
   `No module named 'roman_cmdlog'` (or the new module).
+
+---
+
+## `roman-phot-digest`: what roman-phot processed
+
+`roman-phot` (and `roman-phot-batch`, which runs it) adds one record per
+exposure when the exposure is finished, or when it fails. No flags needed.
+Each record is one flat row with fixed fields, so the same data reads as a
+short summary or loads into a database:
+
+- **Central digest** `~/.roman-mast-tools/roman_phot_digest.jsonl` (next to
+  [`commands.jsonl`](#roman-cmdlog-what-was-run-and-what-it-wrote); another
+  file with `ROMAN_PHOT_DIGEST=FILE`), one JSON line per exposure.
+- **`{exp_label}_digest.json` in the exposure folder**: the same record, so
+  a shared output root (S3 included) carries its own history. `--scan ROOT`
+  reads these, and rebuilds a record from the summary, metadata, errors and
+  timing files for folders written before the digest existed.
+
+```bash
+roman-phot-digest                          # programs processed since you last looked
+roman-phot-digest --by exposure            # one line per exposure
+roman-phot-digest --since 7d --status partial,failed   # what went wrong this week
+roman-phot-digest --scan $ROMAN_PHOT_OUTPUT_ROOT --since all   # + everything in an output root
+roman-phot-digest --format csv > digest.csv            # flat table, header first
+roman-phot-digest --format sql | psql -d roman         # create the table if needed, insert new rows
+```
+
+The text view looks like this (one line per program; exposures re-run into
+the same folder count once, with the newest result). Real output, from test
+folders on the development machine (the 01062 runs measured the sky only,
+hence no sources):
+
+```
+roman-phot so far: 17 exposure(s) in 2 program(s), 5 with problems (1 earlier run(s) of the same exposures not counted)
+
+program  exposures  ok  partial  failed  filters                                  SCAs ok/failed  point  extended  first (UTC)       last (UTC)
+01043    12         11  1        0       F062 F087 F106 F129 F146 F158 F184 F213  148/1           8,369  1,466     2026-10-02 16:00  2026-10-18 22:42
+01062    5          1   3        1       F062 F087 F158 F184                      60/30           0      0         2026-10-02 17:07  2026-10-02 17:47
+
+Problems:
+  partial  01062  0106201001001005001_0001_f158  2026-10-02 17:07  SCA(s) 3 failed
+  failed   01062  0106201002001005001_0001_f158  2026-10-02 17:07  no SCAs completed successfully (first error: BrokenProcessPool: ...)
+  partial  01062  0106201001001007001_0001_f087  2026-10-02 17:34  SCA(s) 13,14,15,16,17,18 failed
+  partial  01062  0106201001001006001_0001_f184  2026-10-02 17:47  SCA(s) 14,15,16,17,18 failed
+  partial  01043  0104303001001004001_0001_f158  2026-10-05 07:20  SCA(s) 11 failed
+```
+
+"Since you last looked" is the time of your previous text view: each text
+view moves that mark to now (`--no-mark` doesn't). The first time, it shows
+everything. The CSV, JSON and SQL outputs never move it and default to the
+whole history.
+
+| Option | What it means |
+| --- | --- |
+| `--since WHEN` | `last` (text default), `all` (default for csv/jsonl/sql), `24h`, `7d`, `90m`, or a date/time (`2026-10-15`, `2026-10-15T08:00`; local time unless it ends in `Z`) |
+| `--program LIST` | Only these programs (`1043,1062`) |
+| `--status LIST` | Only `ok`, `partial` (some SCAs failed) and/or `failed` (no catalog) |
+| `--by program\|exposure` | Text view: one line per program (default) or per exposure |
+| `--format text\|jsonl\|csv\|sql` | Summary, or every record as JSON lines, CSV, or PostgreSQL statements |
+| `--latest` | csv/jsonl/sql: only the newest record per exposure folder (default: every run) |
+| `--scan DIR ...` | Also read output folders (a root, a program folder or one exposure folder) |
+| `--no-log` | With `--scan`: leave out the central digest |
+| `--log FILE` | Read another digest file |
+| `--schema` | Print only the PostgreSQL `CREATE TABLE` |
+| `--table NAME` | Table name for `--format sql` / `--schema` (default `roman_phot_digest`) |
+| `--no-mark` | Text view: keep your "last looked" mark where it is |
+
+### The record (one row per exposure per run)
+
+| Field | What it means |
+| --- | --- |
+| `record_id` | Unique key: the `roman-cmdlog` run id + the exposure label |
+| `recorded_utc` | When the exposure finished or failed |
+| `status` | `ok`, `partial` (some SCAs failed), `failed` (no catalog) |
+| `program`, `visit_id`, `exposure`, `exp_label`, `filter` | Which exposure |
+| `exposure_start`, `ra_deg`, `dec_deg`, `pa_v3_deg` | When and where it was taken (V1 pointing) |
+| `input_mode` | `mast`, `l2` (`--l2-dir`), `uri`, `stack`, `mosaic` |
+| `n_scas`, `n_scas_failed`, `failed_scas`, `n_stage_errors` | SCAs with a catalog, SCAs that failed (and which), non-fatal per-SCA errors |
+| `n_sources`, `n_point`, `n_extended`, `n_bright_stars`, `n_artifact` | Catalog sizes, summed over SCAs |
+| `bkg_level_median`, `epsf_fwhm_median`, `depth_psf_median` | Median over SCAs: sky (MJy/sr), ePSF FWHM (pixels), 5σ ePSF depth (AB) |
+| `wall_s` | Photometry + catalog time for the exposure (seconds) |
+| `out_dir` | The exposure's output folder |
+| `user_name`, `host`, `slurm_job`, `run_id`, `tool`, `command` | Who ran what, where (`run_id` finds the run in `roman-cmdlog --json`) |
+| `code_version`, `code_commit`, `code_branch`, `code_modified_files` | Which code (and how many files had uncommitted changes) |
+| `error` | Why it failed |
+| `source` | `live` (written by the run) or `scan` (rebuilt from an older folder) |
+| `schema_version` | Record layout version (1) |
+
+### Into PostgreSQL
+
+`--format sql` writes `CREATE TABLE IF NOT EXISTS roman_phot_digest (...)`
+(with column types and comments) and one
+`INSERT ... ON CONFLICT (record_id) DO NOTHING` per record, so loading the
+whole digest again only adds the new rows. Pipe it into `psql`, or make the
+table once (`--schema`) and copy the CSV:
+
+```bash
+roman-phot-digest --schema | psql -d roman
+roman-phot-digest --format csv > digest.csv
+psql -d roman -c "\copy roman_phot_digest FROM 'digest.csv' CSV HEADER"   # fails on rows already loaded: use --format sql to top up
+```
+
+A scanned record (`source = scan`) has no run id, so its `record_id` is
+`scan:<folder>:<time>`; the same folder scanned again gets the same id.
+
+### Things to know
+
+- The digest is written only by `roman-phot` / `roman-phot-batch`. Other
+  tools are in the [command log](#roman-cmdlog-what-was-run-and-what-it-wrote).
+- `roman-phot --remake-mosaics` and `--image-mosaic`-only runs make no
+  catalog and add no record.
+- Many SLURM tasks append to one digest file, each record in one locked
+  write (as the command log). If the home folder is not shared between
+  nodes, each node has its own digest: use the folder records
+  (`--scan ROOT`) for the full picture.
+- A record is about 1.1 KB. Writing it takes under 10 ms; it never
+  stops the photometry (a problem prints one warning).
+- `partial` counts SCAs listed in `errors.json` that have no row in the
+  summary. Scanning an old folder, an `errors.json` older than that run is
+  ignored.
+- `roman-phot-digest` itself is not in the command log (like `roman-cmdlog`).
 
 ---
 

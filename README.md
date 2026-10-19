@@ -2155,6 +2155,7 @@ slurm/submit_groups.sh roman-mosaic --program 1084 --filter F158   # one task pe
 slurm/submit_epsf_lib.sh LIB                           # ePSF library, one task per (filter, SCA)
 slurm/submit_l1.sh --program 1024                      # romancal L1 → L2, one task per SCA file
 roman-cmdlog --failed                                  # what failed, where, with SLURM job ids
+roman-phot-digest                                      # programs/exposures done since you last looked
 ```
 
 Every `roman-*` command logs what it ran and what it wrote to
@@ -2197,6 +2198,7 @@ which command made a folder. Setup, sizing and retries:
 | `roman-lolo` | Count-rate non-linearity from lamp-on / lamp-off L2 | [calibration-and-ops](docs/reference/calibration-and-ops.md) |
 | `roman-flat` | RCS flat and dark levels per SCA in DN/s and e/s (CRDS gain), masked pixels, one CSV row per exposure | [calibration-and-ops](docs/reference/calibration-and-ops.md) |
 | `roman-cmdlog` | What was run, where, and what it wrote | [calibration-and-ops](docs/reference/calibration-and-ops.md) |
+| `roman-phot-digest` | Which programs and exposures roman-phot processed since you last looked; CSV / PostgreSQL export | [calibration-and-ops](docs/reference/calibration-and-ops.md#roman-phot-digest-what-roman-phot-processed) |
 | `roman-s3-check` | Where this machine's S3 traffic goes and what it costs | [calibration-and-ops](docs/reference/calibration-and-ops.md) |
 | `roman-telem` | Engineering DB telemetry: query, save, plot, CAR bands, RCS ice monitor | [telemetry](docs/reference/telemetry.md) |
 | `python -m roman_telem_plot` | Re-plot a saved telemetry CSV | [telemetry](docs/reference/telemetry.md) |

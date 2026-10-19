@@ -80,6 +80,7 @@ if 'ipykernel' not in sys.modules:   # keep a notebook's inline backend
 import numpy as np
 
 import roman_cmdlog
+import roman_phot_digest
 
 # ---------------------------------------------------------------------------
 # WFI focal-plane constants
@@ -5352,6 +5353,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
     Returns a _PendingExposure whose finish() waits for the PNG renders and
     writes {exp_label}_timing.json. Raises NoResultsError if every SCA failed.
     """
+    t_started = time.time()
     exp_label, exp_title, program = _exposure_names(job)
     program_dir = os.path.join(output_root, program)
     out_dir = os.path.join(program_dir, _job_subdir(job), exp_label)
@@ -5459,6 +5461,10 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
     timer.freeze()
 
     def finalize(renders, errors, render_wait_s):
+        # One line per exposure in the roman-phot digest (roman-phot-digest).
+        roman_phot_digest.record_exposure(
+            out_dir, exp_label, program=program, input_mode=_input_mode(job, missions),
+            wall_s=timer.as_dict()['total_wall_s'], started=t_started, quiet=args.quiet)
         if args.no_timing:
             return
         extra = {'render_wait_s': render_wait_s}
@@ -5471,6 +5477,26 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
             print(f'[roman_phot] timing -> {p(f"{exp_label}_timing.json")}', file=sys.stderr)
 
     return _PendingExposure(futures, finalize)
+
+
+def _input_mode(job, missions=None):
+    if job.exp is not None:
+        return 'l2' if getattr(missions, 'is_local', False) else 'mast'
+    return ('stack' if job.stack_dir is not None else
+            'mosaic' if job.mosaic_dir is not None else 'uri')
+
+
+def _record_failed(job, label, error, output_root, missions=None, started=None):
+    """A failed exposure's line in the roman-phot digest."""
+    try:
+        out_dir, _ = exposure_output_dir(job, output_root)
+        program = _exposure_names(job)[2]
+    except Exception:
+        out_dir = program = None
+    roman_phot_digest.record_failure(
+        label, error, program=program, out_dir=out_dir,
+        input_mode=_input_mode(job, missions), started=started,
+        wall_s=time.time() - started if started else None)
 
 
 def run_exposures(args, jobs, *, output_root=None, missions=None):
@@ -5495,6 +5521,8 @@ def run_exposures(args, jobs, *, output_root=None, missions=None):
         pool = start_worker_pool(n_workers, quiet=args.quiet)
     except RuntimeError as exc:
         print(f'[roman_phot] ERROR: {exc}', file=sys.stderr)
+        for job, label in zip(jobs, labels):
+            _record_failed(job, label, f'no worker pool ({exc})', output_root, missions)
         return labels
 
     # A dead worker (OOM kill, /dev/shm wiped) breaks the whole pool; without
@@ -5517,6 +5545,7 @@ def run_exposures(args, jobs, *, output_root=None, missions=None):
     try:
         for i, (job, label) in enumerate(zip(jobs, labels)):
             current = None
+            t_job = time.time()
             for attempt in (1, 2):
                 try:
                     current = process_exposure(
@@ -5533,6 +5562,7 @@ def run_exposures(args, jobs, *, output_root=None, missions=None):
                 if not _pool_is_broken(pool):
                     print(f'[roman_phot] ERROR: {label}: {err}', file=sys.stderr)
                     failed.append(label)
+                    _record_failed(job, label, err, output_root, missions, t_job)
                     break
                 print(f'[roman_phot] WARNING: {label}: worker pool broke ({err}); '
                       f'rebuilding', file=sys.stderr)
@@ -5542,11 +5572,15 @@ def run_exposures(args, jobs, *, output_root=None, missions=None):
                 if attempt == 2:
                     print(f'[roman_phot] ERROR: {label}: {err}', file=sys.stderr)
                     failed.append(label)
+                    _record_failed(job, label, err, output_root, missions, t_job)
             if pool is None:
                 rest = labels[i:]
                 print(f'[roman_phot] ERROR: worker pool unusable; giving up on '
                       f'{len(rest)} remaining exposure(s)', file=sys.stderr)
                 failed.extend(rest)
+                for j, lab in zip(jobs[i:], rest):
+                    _record_failed(j, lab, f'worker pool unusable ({err})', output_root,
+                                   missions, t_job if j is job else None)
                 break
             if pending is not None:
                 pending.finish()

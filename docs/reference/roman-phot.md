@@ -115,6 +115,7 @@ Every file in the folder starts with `{exp_label}_`:
 | `psf_fit.csv` | when the PSF fit ran | How well the ePSF fits this exposure's stars, per SCA zone ([epsf-library.md](epsf-library.md#fit-quality-in-every-run)) |
 | `timing.json` | unless `--no-timing` | Wall time, CPU and peak memory per stage, per SCA and for the exposure; `render_errors`. Written last: it marks the exposure as done |
 | `errors.json` | if an SCA or stage failed | Which SCA, which stage, the error |
+| `digest.json` | always (unless `ROMAN_PHOT_DIGEST=0`) | This exposure's line in the [roman-phot digest](calibration-and-ops.md#roman-phot-digest-what-roman-phot-processed): status, SCAs done/failed, source counts, who/where/when |
 | `sca{NN}_epsf.fits`, `epsf_mosaic.png` | unless `--no-epsf` | Effective PSF per SCA |
 | `overlays/…_sca{NN}_overlay.png` | image mosaic on | Each SCA at full resolution with its sources drawn |
 | `zoo/…_extended_zoo_pNN.png` | image mosaic on, unless `--no-zoo` | A stamp of every extended source, brightest first, 400 per page |
