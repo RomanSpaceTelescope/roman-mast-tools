@@ -2205,6 +2205,7 @@ which command made a folder. Setup, sizing and retries:
 | `roman-rbt` | Predicted total sky (STScI Roman Background Tool: zodi + galactic + thermal) | [roman-phot](docs/reference/roman-phot.md#predicted-total-sky-roman-rbt) |
 | `roman-epsf-lib` | Build and check a 9-zone ePSF library per filter and SCA | [epsf-library](docs/reference/epsf-library.md) |
 | `roman-epsf-lib-batch` | The library build as a SLURM array | [epsf-library](docs/reference/epsf-library.md) |
+| `roman-psf-grating` | Faint grating spectra (60°/240° and 0°/180° streaks) in the wings of saturated stars: per-star and per-SCA spectra, radius scale per filter | [psf-grating](docs/reference/psf-grating.md) |
 | `roman-phot-batch` | `roman-phot` over many exposures as a SLURM array | [program-tools](docs/reference/program-tools.md), [slurm/README.md](slurm/README.md) |
 | `roman-catalog` | Merge a program's catalogs into one source list with Roman IDs and Gaia names | [program-tools](docs/reference/program-tools.md) |
 | `roman-catalog-force` | Forced aperture + ePSF photometry of every catalog source in every covering exposure (re-streams once), filling the gaps | [program-tools](docs/reference/program-tools.md) |
