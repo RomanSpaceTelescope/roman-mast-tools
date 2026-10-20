@@ -401,6 +401,35 @@ roman-ice 01043/analysis/trend_cell7_ee/01043_aper_dumo_trend.csv --cell 1024 --
 
 Outputs in `ice_fits/cell7_ee/`. Results: pending.
 
+## 6. Measured star SEDs and the RCS LEDs (issue #165)
+
+The band averages need the stars' spectrum inside each band, and F062/F087
+are where it matters. `roman-seds` builds one per star from public surveys
+through the Gaia match (Gaia XP 0.40–0.95 µm, PS1, 2MASS, AllWISE; Roman
+magnitudes where nothing else), and `--ice-sed measured` uses the trend
+stars' own spectra (per colour group) instead of the median Roman-colour SED:
+
+```bash
+pip install -e .[seds]          # gaiaxpy: XP for every star with XP coefficients
+roman-seds 01043 --stars 01043/analysis/trend_ep3_ep4_dumo/01043_aper_dumo_star_colors.csv
+roman-ice 01043/analysis/trend_ep3_ep4_dumo/01043_aper_dumo_trend_color.csv \
+    --ice-prior ice_response_model_v1.h5 --ice-sed measured \
+    --ice-seds 01043/analysis/seds/01043_seds.npz --ice-sys-pct auto
+# stars vs the RCS LED ratios (car-190 digests, on rrn-ops)
+roman-ice-rcs 01043/analysis/trend_ep3_ep4_dumo/01043_aper_dumo_trend.csv \
+    /mnt/smdc-rom-com-ops/rrn-ops/activities/car-190-rcs-spectro-trending/rcs_trend_v4/digests/digests_v4_10_17_26
+```
+
+Coverage is the limit: XP stops at G ≈ 17.65 and 2MASS at J ≈ 16–17. In
+the SCA 1 + 10 test set (old catalog, 4 filters) 34 of 4,612 trend stars
+have XP and 21 have 2MASS; 512 more get PS1 in the optical. Gaia XP comes
+from the DataLink service at 50 stars per request and ~2–5 s per star
+(cached), so the whole field takes tens of minutes.
+
+`{prefix}_sed_sources.csv` also checks the Roman zeropoints independently
+(catalog − synthetic magnitude from the SED, where the SED at that band
+does not come from Roman): F146 against 2MASS J/H.
+
 ## Things to know
 
 - Exposures 2 and 3 only, and SCAs 1 and 10. A whole run (8 filters × 4

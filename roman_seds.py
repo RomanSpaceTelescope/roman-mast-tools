@@ -12,7 +12,8 @@ F087, where the ice term depends most on the SED.
 Sources per star (all through the Gaia archive, one TAP query per survey with
 the source_ids uploaded; cached in OUT/cache/):
 
-    Gaia DR3 XP spectra   BP/RP mean spectra, 336-1020 nm (used 400-1000 nm),
+    Gaia DR3 XP spectra   BP/RP mean spectra, 336-1020 nm (used 400-950 nm,
+                          gaiaxpy with truncation: faint spectra ring without),
                           G <~ 17.65. With gaiaxpy installed every star with
                           XP coefficients (has_xp_continuous), else only the
                           ones with archive-sampled spectra (has_xp_sampled,
@@ -27,7 +28,7 @@ the source_ids uploaded; cached in OUT/cache/):
 Each star's SED is built from two pieces, log F_nu linear in log lambda
 between the points:
 
-    optical (< 1 um)  XP spectrum, else PS1, else Roman F062/F087
+    optical (< 1 um)  XP spectrum (to 0.95 um), else PS1, else Roman F062/F087
     near-IR (> 1 um)  2MASS (+ W1) when at least 2 of J/H/Ks are good,
                       else Roman F106-F213
 
@@ -61,6 +62,7 @@ band, so every star counts once as in the trend's median.
 """
 
 import argparse
+import glob
 import io
 import os
 import sys
@@ -74,7 +76,7 @@ import roman_cmdlog
 AB_UJY = 23.9                    # AB mag of 1 uJy
 # F_nu [uJy] = F_lambda [W m^-2 nm^-1] x lambda_nm^2 x 1e-9 / c x 1e32
 FLAM_NM_TO_UJY = 1e-9 / 2.99792458e8 * 1e32
-XP_UM = (0.400, 1.000)           # XP range used (the ends are noisy)
+XP_UM = (0.400, 0.950)           # XP range used (the ends are noisy; the red edge turns up)
 XP_GRID_NM = np.arange(336.0, 1021.0, 2.0)
 XP_MIN_SNR = 3.0
 # common SED grid: 2 nm through the XP range, 10 nm in the near-IR
@@ -135,8 +137,9 @@ def read_catalog(path, stars=None, classes=('star',)):
     keep = lambda c: (c in ('roman_source_id', 'gaia_source_id', 'class', 'ra', 'dec')  # noqa: E731
                       or (c[:1] == 'f' and (c.endswith('_mag') or c.endswith('_mag_err'))
                           and c.split('_')[0][1:].isdigit()))
-    if head is not None:
-        t = pd.read_csv(cat, usecols=[c for c in head if keep(c)], comment='#')
+    if head is not None:        # source_ids as text: 19 digits don't survive float64
+        t = pd.read_csv(cat, usecols=[c for c in head if keep(c)], comment='#',
+                        dtype={'gaia_source_id': str, 'roman_source_id': str})
     else:
         from astropy.table import Table
         tt = Table.read(cat)
@@ -150,9 +153,10 @@ def read_catalog(path, stars=None, classes=('star',)):
         t = t[t['class'].isin(classes)]
         _log(f'{len(t)} of {n0} catalog sources with class {"/".join(classes)}')
     t = t.reset_index(drop=True)
-    gid = pd.to_numeric(t.get('gaia_source_id'), errors='coerce') if 'gaia_source_id' in t \
-        else pd.Series(np.nan, index=t.index)
-    t['gaia_source_id'] = gid.astype('Int64')
+    t['gaia_source_id'] = pd.array(
+        [int(v) if str(v).strip().isdigit() else None
+         for v in (t['gaia_source_id'] if 'gaia_source_id' in t else [None] * len(t))],
+        dtype='Int64')
     return t, cat, out
 
 
@@ -263,28 +267,32 @@ def xp_spectra(gaia, cache_dir, *, batch=50, mode='auto', workers=4):
     os.makedirs(xp_dir, exist_ok=True)
     kind = 'XP_CONTINUOUS' if use_cont else 'XP_SAMPLED'
     t0 = time.time()
-    chunks = [ids[i:i + batch] for i in range(0, len(ids), batch)]
-    paths = [os.path.join(xp_dir, f'{kind.lower()}_{c[0]}_{c[-1]}_{len(c)}.npz') for c in chunks]
-    todo = [(c, p) for c, p in zip(chunks, paths) if not os.path.exists(p)]
+    # cache: one npz per downloaded batch (+ the ids asked for, found or not)
+    out, asked = {}, set()
+    for p in sorted(glob.glob(os.path.join(xp_dir, f'{kind.lower()}_*.npz'))):
+        z = np.load(p)
+        asked.update(int(v) for v in (z['requested'] if 'requested' in z else z['source_id']))
+        for sid, f, e in zip(z['source_id'], z['flux'], z['flux_error']):
+            out[int(sid)] = (f, e)
+    need = np.array([i for i in ids if int(i) not in asked], np.int64)
+    todo = [need[i:i + batch] for i in range(0, len(need), batch)]
     if todo:
-        _log(f'XP {kind.lower()}: {len(ids)} stars, {len(todo)} of {len(chunks)} batches to '
-             f'download ({workers} at a time; ~2-5 s per star, cached per batch)')
+        _log(f'XP {kind.lower()}: {len(ids)} stars, {len(need)} to download in {len(todo)} '
+             f'batches ({workers} at a time; ~2-5 s per star, cached)')
 
-    def fetch(cp):            # network in threads; gaiaxpy in this thread only
-        c, p = cp
-        return p, _datalink(c, kind)
+    def fetch(c):             # network in threads; gaiaxpy in this thread only
+        return c, _datalink(c, kind)
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max(1, workers)) as ex:
-        for k, (p, raw) in enumerate(ex.map(fetch, todo)):
+        for k, (c, raw) in enumerate(ex.map(fetch, todo)):
+            p = os.path.join(xp_dir, f'{kind.lower()}_{c[0]}_{c[-1]}_{len(c)}.npz')
             sid, flux, err = _calibrate(raw, xp_dir, p) if use_cont else _sampled(raw)
-            np.savez_compressed(p, source_id=sid, flux=flux, flux_error=err)
+            np.savez_compressed(p, source_id=sid, flux=flux, flux_error=err, requested=c)
+            for i, f, e in zip(sid, flux, err):
+                out[int(i)] = (f, e)
             _log(f'XP {kind.lower()}: batch {k + 1} of {len(todo)} ({time.time() - t0:.0f} s)')
-    out = {}
-    for p in paths:
-        z = np.load(p)
-        for s, f, e in zip(z['source_id'], z['flux'], z['flux_error']):
-            out[int(s)] = (f, e)
-    return out
+    keep = set(int(i) for i in ids)
+    return {k: v for k, v in out.items() if k in keep}
 
 
 def _calibrate(raw, tmp_dir, tag):
@@ -296,7 +304,12 @@ def _calibrate(raw, tmp_dir, tag):
         fh.write(texts[0])
         for t in texts[1:]:
             fh.write(t.split(b'\n', 1)[1])
-    df, _ = calibrate(path, sampling=XP_GRID_NM, save_file=False)
+    # truncation drops the poorly constrained basis functions: no ringing in
+    # faint (G ~ 17.5) spectra
+    df, _ = calibrate(path, sampling=XP_GRID_NM, truncation=True, save_file=False)
+    import gzip
+    with open(path, 'rb') as fh, gzip.open(tag[:-4] + '.csv.gz', 'wb') as gz:
+        gz.write(fh.read())          # the coefficients, to recalibrate offline
     os.remove(path)
     return (df['source_id'].to_numpy(np.int64), np.vstack(df['flux'].to_numpy()),
             np.vstack(df['flux_error'].to_numpy()))
@@ -475,8 +488,13 @@ def build_all(cat, arch, xp, filters=None):
 # ---------------------------------------------------------------------------
 
 def plot_seds(t, logf, path, *, title=''):
-    import matplotlib
     import matplotlib.pyplot as plt
+    # importing gaiaxpy turns on text.usetex (needs a LaTeX install)
+    with plt.rc_context({'text.usetex': False}):
+        _plot_seds(plt, t, logf, path, title=title)
+
+
+def _plot_seds(plt, t, logf, path, *, title=''):
     import roman_catalog_plots as cp
     import roman_ice
     fig, axes = cp._grid(plt, 3, panel=(5.2, 3.8), ncols=3)
@@ -546,7 +564,6 @@ def plot_seds(t, logf, path, *, title=''):
     fig.tight_layout()
     fig.savefig(path, dpi=130)
     plt.close(fig)
-    del matplotlib
 
 
 # ---------------------------------------------------------------------------

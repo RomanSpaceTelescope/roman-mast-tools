@@ -692,7 +692,7 @@ Gaia-archive TAP query per survey with the ids uploaded, cached in
 
 | Source | What it gives | Used for |
 | --- | --- | --- |
-| Gaia DR3 XP | BP/RP mean spectrum 0.40–1.00 µm, G ≲ 17.65 | the optical part |
+| Gaia DR3 XP | BP/RP mean spectrum, used 0.40–0.95 µm (the red edge turns up), G ≲ 17.65; gaiaxpy with truncation (faint spectra ring without) | the optical part |
 | Pan-STARRS1 grizy | AB photometry | optical part when there is no XP |
 | 2MASS J, H, Ks (+ AllWISE W1) | Vega → AB (+0.91, +1.39, +1.85; W1 +2.699), error < 0.1 mag | near-IR part, when ≥ 2 of J/H/Ks are good |
 | Roman catalog `{f}_mag` | AB, F146 left out | whatever part has nothing else; shifted onto the other part's scale |
