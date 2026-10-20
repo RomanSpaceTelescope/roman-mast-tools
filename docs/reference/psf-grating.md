@@ -113,33 +113,34 @@ roman-psf-grating --replot --out-dir grating_1043
 
 ## Results: 1043 EP3 pass 1, exposure 2 (2026-10-20)
 
-All 8 filters, 18 SCAs (144 files): 10,288 saturated stars, 9,540 usable.
-Feature A at SNR ≥ 3 in 2,865 of them, feature B in 2,010; from 769 / 464
-in F062 down to 63 / 70 in F213.
+All 8 filters, 18 SCAs (144 files): 10,288 saturated stars, 9,541 usable.
+Feature A at SNR ≥ 3 in 2,859 of them, feature B in 2,119; from 768 / 463
+in F062 down to 57 / 68 in F213.
 
 - **Feature A follows r = k λ.** Its red edge sits on one line through
-  the origin from F062 (80 px) to F213 (≈ 250 px): k = 105–109 px/µm in
-  F062, F087, F106, F129, F158, F184, F213 (F146, the wide filter, 103);
-  weighted mean 107.1 ± 0.1 px/µm.
+  the origin from F062 (80 px) to F213 (≈ 247 px): k = 104.8–107.3 px/µm
+  in F062, F087, F106, F129, F158, F184, F213 (F146, the wide filter,
+  101.5); weighted mean 105.9 ± 0.2 px/µm (filter-to-filter scatter 1.8).
 - **A has a tail inward.** The streak starts well inside k × the band's
   blue edge (F106: from ≈ 60 px, not 100). In every filter from F087 to
-  F213 the inner part fits the filter band at k ≈ 73–77 px/µm: a second,
+  F213 the inner part fits the filter band at k ≈ 70–77 px/µm: a second,
   weaker component (0.7 × the main k), or a spread of grating periods.
 - **Feature B** is weaker (about a third of A in F062), broader, and its
-  red edge is noisier: k ≈ 120–129 in F062–F158, ≈ 105 in F146/F184/F213.
+  red edge is noisier: k ≈ 118–125 in F062–F184, 104 in F213, 98 in F146.
   It runs along the detector rows (0°/180°); narrow peaks at fixed radii
   (≈ 135, 190, 300 px) in several filters look like something else.
 - **Field dependence.** A's in-band strength in F062 is 12–14 halo units
   on most SCAs, but 5–8 on SCAs 4, 6, 12, 18 (and 9–10 on 10, 17).
-- **Angles.** On the stacks: A1 60.6° ± 0.5, A2 240.7° ± 0.5 (93 of 144
+- **Angles.** On the stacks: A1 60.6° ± 0.5, A2 240.7° ± 0.5 (92–93 of 144
   SCA files measured), B1 0.0° ± 0.6, B2 180.1° ± 0.6 (about 40).
 - **Checked on a synthetic image** with streaks injected at k = 104 and
   120: recovered k = 104.1 and 120.3, amplitudes within 10 %.
 
 ## Things to know
 
-- Reading is the slow part: ~2 s per SCA file from page cache, ~15 s from
-  disk, ~30 s from MAST. Measuring is ~1 s per file.
+- Reading is the slow part: the 144 files took 5 min from page cache and
+  45 min from local disk here (2 threads); expect ~30 s per file from MAST.
+  Peak memory 1.7 GB with `--workers 2`.
 - Bright stars carry the signal: the SCA mean is an inverse-variance mean,
   so on SCAs where the brightest stars sit near other bright stars it can
   be noisy (F158 SCAs 1, 6, 14). Capping the weights made every SCA worse.
