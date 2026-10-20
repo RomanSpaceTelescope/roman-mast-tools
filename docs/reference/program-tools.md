@@ -433,6 +433,9 @@ roman-trend /data/phot/01043 --flux aper_dumo --ice --cell 1024   # ice growth r
 | `--color-edges C1,C2,...` | | Group edges instead (in the colour's AB scale) |
 | `--max-color-err` | 0.05 | Stars need a colour error below this for the colour plots |
 | `--min-stars` | 10 | Fewest stars per filter, epoch and region for a trend point |
+| `--sources FILE` | all | Only these stars: a CSV with a `roman_source_id` column, or one id per line (`#` comments). E.g. "clean" stars: ≥ 7 bands, a Gaia match, class star (from `{prefix}_star_colors.csv`) |
+| `--ee-correct` | off | Put every exposure × SCA on its filter/SCA's median PSF: fluxes × median EE / the exposure's own ePSF EE inside `--ee-radius` (from `{exp}_sca{NN}_epsf.fits` in the exposure folders). Needed when the PSF changes between epochs: `roman-phot`'s aperture radius is fixed and its aperture correction is a static STPSF model, so a sharper PSF reads brighter (1043 EP3 P4 → P5: up to ±0.4 % per SCA). Detections from an SCA without an ePSF file are dropped |
+| `--ee-radius PX` | 3.75 | `roman-phot`'s aperture radius in pixels (2.5 × `--fwhm` 1.5) |
 | `--out-dir` | `PROGRAM/analysis/trend` | Output folder |
 | `--name`, `--title` | catalog prefix | File prefix, plot title prefix |
 
@@ -472,6 +475,7 @@ the repeatability with every exposure is printed to the log.
 | `{prefix}_trend_vs_color.png` | Each star's change vs its colour, per filter: medians in 8 equal-size colour bins per epoch, the straight-line fit dashed, the last epoch's stars as dots |
 | `{prefix}_trend_color_mag.csv`, `.png` | Change per colour group and 0.5-mag bin of the reference-epoch magnitude; the plot shows each filter's last epoch. Groups apart at the same magnitude = colour; groups that slope together = magnitude |
 | `{prefix}_color_slope.csv`, `.png` | The colour term: slope of change vs colour (% and mmag per mag of colour) per filter and epoch, whole field and per SCA, from a colour-only fit and a fit with a magnitude term (`mag_slope_mmag`) |
+| `{prefix}_ee_corr.csv` | `--ee-correct`: per exposure and SCA, the ePSF's EE at `--ee-radius` (`ee`), the filter/SCA median (`ee_ref`) and the flux factor applied |
 | `{prefix}_ice_*` | `--ice`: the ice model fit (see below) |
 
 Changes are in % of flux, positive = brighter, so ice shows up as a growing
@@ -579,7 +583,70 @@ the whole field and one per `--cell` cell.
 | `--ice-layers 1\|2` | 1 | Layers of the fitted coating |
 | `--ice-substrate-n` | 3.5 | Index of the detector under the coating |
 | `--ice-max-r0` | 10 | Largest mean reflectance (%) of the bare coating over the eight WFI bands (a steep penalty, nearly a hard limit; 0 = none). Detector QE leaves no room for a coating that reflects much; without the limit the fit can trade a thick, strongly reflecting layer against the rates |
-| `--ice-sys-pct` | 0 | Error (%) added to every trend point |
+| `--ice-sys-pct PCT\|auto` | 0 | Error (%) added to every trend point; `auto` = the floor that brings the joint fit to χ²r = 1 (refits up to 4 times) |
+| `--ice-growth linear\|sqrt` | `linear` | `sqrt`: the rate slows as √(τ / (τ + t − t_ref)), one fitted τ |
+
+What is under the ice (`--ice-substrate`). The phase of the substrate's
+reflectance r0(λ) sets how much each band changes for added ice, and it
+trades against the rate; stars alone pin it only through the curvature of
+the trend.
+
+| Option | Default | What it means |
+| --- | --- | --- |
+| `--ice-substrate coating\|free\|spline` | `coating` | `coating`: the thin-film A/R stack above. `free`: one fitted reflectance and phase per filter. `spline`: a smooth complex r0(λ) at `--ice-knots`, band-averaged. `free` and `spline` are shared by every SCA and set d0 = 0 (ice already there is part of r0, so only the growth since the reference is measured) |
+| `--ice-knots` | 8 | Spline knots, evenly in log λ over 0.45–2.4 µm |
+| `--ice-max-r0-lambda` | 15 | Spline: largest bare reflectance (%) at any wavelength (soft limit) |
+| `--ice-qe ECSV`, `--ice-qe-err` | –, 5 | Spline: also cap R0(λ) at 1 − QE × (1 − err) of the median detector in a measured QE table (an upper bound only: internal losses are unknown) |
+| `--ice-smooth` | 0 | Spline: weight of a second-difference penalty on the knots |
+| `--ice-joint sca\|cells` | `sca` | Stage-1 points: per-SCA averages, or every cell (one rate per cell; needs a `--cell` trend). With `--scas N`: that SCA alone, with its own r0 |
+| `--ice-start FIT_JSON` | | Spline: also start stage 1 from an earlier fit's knots (repeatable); lowest χ² kept |
+
+The stars' spectra (`--ice-sed`). The band averages are photon-weighted by
+the source spectrum, and 1043's stars are red (F062 − F213 1.1–3.0 AB):
+
+| Option | Default | What it means |
+| --- | --- | --- |
+| `--ice-sed flat\|bb\|stars` | `flat` | `flat`: flat F_ν. `bb`: a blackbody of the stars' colour. `stars`: the stars' median SED from roman-trend's `{prefix}_star_colors.csv` (log F_ν linear in log λ between pivots, F146 left out). On a `{prefix}_trend_color.csv` every colour group gets its own SED and they share the rates |
+| `--ice-star-colors`, `--ice-color-groups` | next to the trend | roman-trend's star colour / colour group tables |
+| `--ice-sed-color`, `--ice-sed-filters` | from the groups | `bb` without colour groups: the colour and its filters |
+
+#### The public RCS ice model as a prior (`--ice-prior H5`)
+
+The car-190 RCS ice response model (`ice_response_model_v1.h5`, fitted to
+RCS LED spectra) gives, per 64 × 64-px superpixel, the substrate r0(λ) with
+its phase and the ice thickness d(t). `--ice-prior` fits the stars with it
+instead of the thin-film stack: per SCA (or cell with `--cell`) a growth
+scale k on the public d(t) (rate = k × the public rate) and a small complex
+spline correction δr0 at `--ice-knots`, with a Gaussian prior δ = 0 ± σ.
+It uses the public model's own physics at normal incidence (its ice index
+n(λ), its rate blocks).
+
+| Option | Default | What it means |
+| --- | --- | --- |
+| `--ice-prior H5` | off | The release file; the code comes from `--ice-prior-code` (default `$ICE_RESPONSE_DIR`, else the car-190 activity folder) |
+| `--ice-prior-sigma IN[,OUT]` | 0.01,0.1 | Prior σ on Re/Im of δr0 inside / outside the LED range 0.6–1.7 µm (0 = public r0 fixed, k only) |
+| `--ice-prior-gray` | off | Also one achromatic offset per epoch and region |
+| `--ice-prior-holdout SPEC,...` | | Leave these points out of the fit and predict them: epoch labels (`"EP4 P1"`) or filters (`F213`). Not with a held-out epoch and `--ice-prior-gray` |
+| `--ice-prior-band-scale F[=S],...` | | Multiply these bands' predicted change by one scale shared by every region: `F213` = fitted, `F213=0.6` = fixed. A fitted band's points set its scale only, not k (k comes from the other bands), alternating until the scales settle. 1043 EP3+EP4: F184 ≈ 0.84, F213 ≈ 0.60 (the public model overpredicts outside the LED range). `band_scale` in the fit json; `model_unscaled` column |
+| `--ice-prior-sample N` | 16 | Superpixels sampled per SCA side (of 64; 8 is enough for cells) |
+
+| File | What it shows |
+| --- | --- |
+| `{prefix}_iceprior_fit.png` | Per filter: field median data, public model as is and refit vs time; field and per-region residuals |
+| `{prefix}_iceprior_spectrum.png`, `.csv` | Change vs wavelength at the last epoch: monochromatic refit (line) and public as is (dashed), measured (squares), band model (rings); field (median over regions) + one panel per SCA |
+| `{prefix}_iceprior_spectrum_resid.png` | The same, data − band model of the refit only |
+| `{prefix}_iceprior_rates.csv` | Per region: k, rate (nm/day over the trend span), public rate, χ², gray offsets |
+| `{prefix}_iceprior_model.csv` | Every trend point: data, refit, public as is, residual, `held_out` |
+| `{prefix}_iceprior_r0.csv` | δr0 at the knots, public and fitted R0 at the knots and per band |
+| `{prefix}_iceprior_fit.json` | Settings, floor, k and rate medians, rms residual per filter (refit, public as is, held-out points) |
+
+`roman_ice_prior.replot(FIT_DIR, TREND_CSV, star_colors=...)` redraws the
+spectrum plots of a finished fit folder (~10 s, no refit).
+
+A good refit is not a test: with 17 parameters per SCA for 48 points, a
+loose prior outside the LED range and an automatic floor, the refit
+residuals come out at ~0.1 % by construction. Hold points out
+(`--ice-prior-holdout`) to see how well the model predicts.
 
 | File | What it shows |
 | --- | --- |

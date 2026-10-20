@@ -97,9 +97,11 @@ before blaming the detectors:
   exposure time. Only the CRDS context (0072 vs 0074), the CRDS and PRD
   versions and the processing date differ.
 - Not the aperture: aperture and ePSF fluxes, on data and on data + dumo,
-  give the same changes. (`roman-phot` sets the aperture at 2.5 × the
-  measured FWHM and, without `stpsf`, does no aperture correction. The
-  FWHM varies by a few % between passes, yet the ePSF fluxes agree.)
+  give the same changes. (The ePSF fluxes are tied to the aperture fluxes
+  per SCA and exposure by `psf_flux_scale`, so this is not an independent
+  check of the PSF: see section 5. `roman-phot`'s aperture radius is fixed,
+  2.5 × `--fwhm` = 3.75 px, and its aperture correction is a static STPSF
+  model, so a PSF change between epochs does move the aperture fluxes.)
 - The sky moves the same way: roman-phot's background level rose 5–7 % in
   F087 and fell ~1.7 % in F213 between P1 and P5. That points at
   throughput, not at the stars.
@@ -198,6 +200,206 @@ filter and epoch, median 73):
   fixed. They are right for cell-to-cell differences, not for the absolute
   rate (in the joint fit the rates are up to 50 % correlated with the
   coating, d0 and grey offsets).
+
+## 5. EP3 + EP4, all 18 SCAs, with the public RCS model as a prior
+
+Run 2026-10-19/20 on the EP3 + EP4 catalog (`roman-catalog --select EP3
+--select EP4 --exclude "EP4 O1"`), all SCAs, EP3 P1 → EP4 P1 (20.1 days).
+EP4 P2 is at another roll, so it is its own segment with no ice information.
+
+```bash
+# the trend (no cells), F062 exposure 1 of EP3 left out
+roman-trend 01043/catalog_ep3_ep4 --flux aper_dumo --drop-exposures F062:1:EP3 \
+    --drop-exposures "EP4 O1" --out-dir 01043/analysis/trend_ep3_ep4_dumo
+# the public RCS model as prior, star SEDs, automatic floor
+T=01043/analysis/trend_ep3_ep4_dumo
+roman-ice $T/01043_aper_dumo_trend.csv --ice-prior ice_response_model_v1.h5 \
+    --ice-sed stars --ice-star-colors $T/01043_aper_dumo_star_colors.csv --ice-sys-pct auto
+```
+
+### Our own substrate models can't pin the rate
+
+With r0 fitted to the stars alone (shared by every SCA), the field rate
+depends on the substrate model: 5.8 nm/day (`free`), 6.2 (`spline` + QE
+cap), 6.9 (`spline`, 15 % cap), with a 0.42–0.45 % error floor. The rate
+trades against the phase of r0, which the QE (an amplitude bound) doesn't
+fix. With r0 per SCA the floor halves (0.20 %), but five SCAs fall to a
+second, slow branch (3.5–5 nm/day with higher |r0|). Flat F_ν vs the
+stars' own SEDs matters too: fitted per colour group with flat SEDs the
+rate drops to 3.7 nm/day; with the measured SEDs it is 7.4.
+
+### The public RCS model
+
+The public model, evaluated with no fitting (per-SCA throughput, star SEDs),
+already matches the stars in 0.8–1.7 µm to 0.12–0.15 % rms (F106, F129,
+F158; χ²r 1.12 at a 0.45 % floor). Its rate over EP3 P1 → EP4 P1 is
+~9.2 nm/day (~10.8 at the start, slowing down). It is off where the RCS LEDs
+don't reach: F213 1.0 % rms, F184 0.34 %, and F062 0.64 %.
+
+Fitted with it as a prior (per SCA: k and δr0):
+
+| run | floor | k median (range) | rate median, nm/day | rms per filter, F062 … F213 (%) |
+|---|---|---|---|---|
+| public as is | — | 1 | ~9.2 | 0.64 / 0.29 / 0.12 / 0.13 / 0.23 / 0.15 / 0.34 / 1.03 |
+| public r0 fixed (k only) | 0.42 % | 0.88 (0.83–1.06) | 8.1 | 0.48 / 0.46 / 0.18 / 0.19 / 0.27 / 0.23 / 0.29 / 0.82 |
+| **k + δr0** | **0.085 %** | **1.00 (0.97–1.03)** | **9.3** | 0.10 / 0.05 / 0.05 / 0.05 / 0.12 / 0.07 / 0.10 / 0.14 |
+| + gray per epoch | 0.070 % | 0.99 | 9.2 | 0.07 / 0.05 / 0.05 / 0.05 / 0.12 / 0.06 / 0.06 / 0.09 |
+| per 1024-px cell | 0.053 % | 0.995 (5–95 %: 0.955–1.041) | 9.2 (8.2–10.1) | |
+
+- The stars agree with the public growth (k = 1.00 ± 0.02) once r0 may
+  change a little. Per-SCA rates 8.5–10.2 nm/day, fastest on SCAs 1, 10,
+  slowest on 6, 12, 15, as in the public map.
+- The stars' r0 change is all outside the LED range: R0 at 2.4 µm 6.1 →
+  1.5 %, F213 band 4.3 → 1.65 %. This is the red constraint the RCS lacks.
+- What the prior fit still misses: half of the F062 colour term (reddest
+  minus bluest third at P4: data 1.39 %, refit 0.65 %). A smooth r0 can't
+  make it while fitting the field, so it is probably not (all) ice.
+
+### A PSF step between P4 and P5, not ice
+
+The gray offsets show a per-SCA step between P4 (10-02) and P5 (10-07),
+flat after: +0.48 % on SCA 6, +0.29 % on 9, +0.28 % on 3, −0.38 % on 13,
+−0.35 % on 16, −0.30 % on 10; ~0 over the field. At the same time the PSF
+gets sharper in every filter (`fwhm_psf` −0.11 to −0.21 px, `epsf_ee50`
+−0.04 to −0.11 px; P1–P4 change ≤ 0.05 px). Per SCA, the gray step follows
+the PSF change: correlation −0.81 (FWHM), −0.87 (EE50), −0.90 (EE80). The
+SCAs that sharpen most (3, 6, 9) read brighter. The F146 field excess
+(+0.12–0.14 % from P5) tracks it at r = −0.98.
+
+Cause: `roman-phot`'s aperture radius is fixed (2.5 × `--fwhm` = 3.75 px),
+and its aperture correction is a static STPSF model per filter and SCA, so a
+sharper PSF puts more light inside the aperture. The ePSF fluxes don't
+escape it: `psf_flux_scale` ties them to the aperture fluxes per SCA and
+exposure. `roman-trend --ee-correct` puts each exposure × SCA on the median
+PSF using the exposure's own ePSF EE at 3.75 px.
+
+### Clean stars and the EE correction
+
+Clean stars = in ≥ 7 bands, a Gaia match, class star: 8,755 of 56,552
+trend stars (`--sources`). Gaia G 17.7–21; 4,697 / 1,484 / 422 in the three
+colour groups of the 6,603 with all 8 bands (Gaia favours blue stars).
+
+```bash
+roman-trend 01043/catalog_ep3_ep4 --flux aper_dumo --drop-exposures F062:1:EP3 \
+    --drop-exposures "EP4 O1" --sources clean7_sources.csv --ee-correct \
+    --out-dir 01043/analysis/trend_clean7/ee
+```
+
+| run (prior, star SEDs, auto floor) | floor | rate median | gray step SCA 3 / 6 / 9 / 16, spread over SCAs | public as is: F146 / F184 / F213 rms |
+|---|---|---|---|---|
+| all stars | 0.085 % | 9.29 | +0.28 / +0.48 / +0.29 / −0.35, 0.23 % | 0.21 / 0.34 / 1.10 % |
+| clean stars | 0.076 % | 9.26 | +0.36 / +0.58 / +0.41 / −0.18, 0.20 % | 0.21 / 0.32 / 1.09 % |
+| clean + `--ee-correct` | 0.057 % | 9.21 | +0.09 / +0.37 / +0.12 / −0.19, 0.13 % | 0.14 / 0.23 / 0.76 % |
+
+- The EE correction takes out most of the step on SCAs 3 and 9, about a
+  third on SCA 6, and none on SCA 16. EE factors: median 1.000, 98 % within
+  −0.5 / +1.3 %; the largest (up to +10.5 %) are all exposure 1 of the EP3
+  P6 F062 visit, which `F062:1:EP3` drops anyway. F129 and F158 public-as-is
+  rms get slightly worse (0.13 → 0.16, 0.16 → 0.20 %).
+- In F062 the clean stars fit worse than all stars (refit rms 0.49 %,
+  0.37 % with the EE correction, vs 0.10 %): mostly blue stars, so the
+  same colour-dependent F062 effect.
+
+### Leave-one-out
+
+`--ice-prior-holdout` leaves an epoch, a filter, or every epoch after a pass
+out of the fit and predicts it. Runs: each of EP3 P2–P6 and EP4 P1, each
+filter, and forecasts from P3, P4, P5 (`ice_fits/ep34_holdout/`, summary by
+`ice_fits/holdout_summary.py`). rms over SCAs of data − prediction on the
+held-out points only (%):
+
+| held out | F062 | F087 | F106 | F129 | F146 | F158 | F184 | F213 | all |
+|---|---|---|---|---|---|---|---|---|---|
+| public as is (no fit) | 0.71 | 0.19 | 0.12 | 0.14 | 0.21 | 0.17 | 0.34 | 1.10 | 0.18 |
+| one epoch, refit | 0.19 | 0.08 | 0.07 | 0.07 | 0.13 | 0.11 | 0.16 | 0.23 | 0.10 |
+| one filter, refit | 0.63 | 0.22 | 0.24 | 0.14 | 0.15 | 0.16 | 0.25 | 0.29 | 0.19 |
+| forecast from P3/P4/P5, refit | 0.64 | 0.28 | 0.20 | 0.24 | 0.35 | 0.51 | 0.76 | 1.01 | 0.34 |
+| same epochs, public as is | 0.86 | 0.22 | 0.16 | 0.17 | 0.27 | 0.22 | 0.44 | 1.49 | 0.28 |
+
+- Interpolating in time works: an epoch left out is predicted to 0.07–0.13 %
+  in F087–F158, better than the public model in every band.
+- A filter left out is predicted about as well as the public model does it
+  (F213 0.29 vs 1.10 %: the stars' red correction carries from F184).
+- Forecasting is worse than the public model alone. k stays at 1.00–1.05,
+  but the loose red knots don't extrapolate: the predicted F213 field
+  change at EP4 P1 is off by +1.21 (from P3), +0.60 (P4), −0.92 % (P5),
+  public +1.69 %; F184 by up to −0.49 %. The forecasts also have to cross the
+  P4 → P5 PSF step (or, from P5, fit one side of it).
+- So far: for a correction at any time, the public d(t) and k ≈ 1 hold;
+  the per-SCA δr0 needs either a tighter red prior or one δr0 shared by every
+  SCA before it can be extrapolated.
+
+### Is an r0 correction needed at all?
+
+Inside the LED range the public r0 alone is already at 0.12–0.15 %
+(F106, F129, F158). The k-only fit over all eight bands gave k = 0.88 only
+because F062/F184/F213 pulled it. The test: k only (`--ice-prior-sigma 0`),
+fitted on F087–F158, with F062, F184, F213 always held out (predicted from k
+and the public r0), plus the same epoch / filter / forecast hold-outs:
+
+```bash
+roman-ice $T/01043_aper_dumo_trend.csv --ice-prior ice_response_model_v1.h5 --ice-prior-sigma 0 \
+    --ice-sed stars --ice-sys-pct auto --ice-prior-holdout "F062,F184,F213,EP3 P6,EP4 P1"   # forecast from P5
+```
+
+Runs in `ice_fits/ep34_konly/` (1–2 min each). rms over SCAs of data −
+prediction on the points each run held out (%):
+
+| | k (median) | epoch held out | filter held out (F087–F158) | forecast from P3 / P4 / P5 | F062 / F184 / F213, always held out |
+|---|---|---|---|---|---|
+| k only, F087–F158 | 1.00 (0.98–1.03) | 0.15 | 0.20 | 0.29 / 0.25 / 0.21 | 0.73 / 0.35 / 1.12 |
+| public as is (k = 1) | 1 | 0.16 | 0.17 | 0.20 / 0.22 / 0.22 | 0.71 / 0.34 / 1.10 |
+| k + δr0 (all bands, earlier) | 1.00 | 0.10 | 0.16 | 0.33 / 0.29 / 0.39 | forecast 0.79 / 0.41 / 1.05 (from P3) … 0.50 / 1.22 / 1.26 (from P5) |
+
+- **k = 1 without any r0 correction.** Fitted on the LED-range bands
+  alone, the stars' growth scale is 1.001 for the whole set and 0.98–1.03
+  whatever is held out. The public d(t) needs no tuning.
+- **Fitting k adds nothing to prediction.** Inside F087–F158 the k-only
+  predictions are the public model's own, to ~0.03 %. The public model as
+  is predicts these bands to 0.15–0.22 %, at any time.
+- **The red bands are off by a fixed per-band scale**, data ≈ s × public
+  change, the same at every epoch:
+
+| | F062 | F087 | F106 | F129 | F146 | F158 | F184 | F213 |
+|---|---|---|---|---|---|---|---|---|
+| s, all epochs, field | 0.73 | 1.02 | 1.07 | 0.97 | 1.23 | 0.92 | 0.84 | 0.60 |
+| rms, public as is | 0.71 | 0.19 | 0.12 | 0.14 | 0.21 | 0.17 | 0.34 | 1.10 |
+| rms, × s (field) | 0.51 | 0.18 | 0.11 | 0.12 | 0.18 | 0.13 | 0.20 | 0.33 |
+| rms, × s per SCA | 0.41 | 0.14 | 0.07 | 0.06 | 0.13 | 0.10 | 0.10 | 0.15 |
+| forecast × s from P3 / P4 / P5 | 0.79 / 0.81 / 0.61 | 0.54 / 0.41 / 0.41 | 0.13 / 0.15 / 0.16 | 0.14 / 0.20 / 0.19 | 0.61 / 0.66 / 0.22 | 0.23 / 0.24 / 0.20 | 0.27 / 0.29 / 0.23 | 0.53 / 0.55 / 0.42 |
+| forecast, public as is | 0.84 / 0.85 / 0.92 | 0.22 / 0.23 / 0.20 | 0.14 / 0.16 / 0.17 | 0.16 / 0.18 / 0.16 | 0.25 / 0.28 / 0.28 | 0.20 / 0.24 / 0.24 | 0.41 / 0.47 / 0.46 | 1.34 / 1.53 / 1.69 |
+
+  F213's scale is stable (0.71 / 0.68 / 0.59 fitted to P3 / P4 / P5) and
+  forecasts 3× better than the public model; F184 (0.89 / 0.87 / 0.85)
+  1.6× better. In F087 and F146 the change is small early on, so a scale
+  fitted to the first days is wrong (F146 0.24 from P3) and makes things
+  worse: leave them at 1. F062 doesn't follow a scale (forecast 0.6–0.8 %
+  either way): not (only) ice.
+- **The recipe so far, for a correction at any time:** the public model as
+  is in F087–F158; × 0.84 in F184 and × 0.60 in F213 (1043 EP3+EP4, all
+  stars, star SEDs); F062 unexplained at the 0.5–0.8 % level. That is
+  2 numbers instead of 17 per SCA. `--ice-prior-band-scale F184,F213`
+  fits them (k from the other bands only).
+- **Use the star SEDs.** With flat F_ν (no `--ice-sed stars`) k reads
+  ~12 % low (SCA 3: 0.93 vs 1.06).
+
+### Per cell (running)
+
+Is k = 1 cell by cell, i.e. is the public model's map of the rate right
+inside each SCA? 1024-px cells, the 45,033 stars seen in ≥ 7 bands (class
+star, no Gaia needed; ~70 per cell, filter and epoch), `--ee-correct`; k
+only, F184/F213 scaled, F062 held out; full fit, each epoch held out and
+forecasts from P3/P4/P5, and the same per SCA:
+
+```bash
+roman-trend 01043/catalog_ep3_ep4 --flux aper_dumo --drop-exposures F062:1:EP3 --drop-exposures "EP4 O1" \
+    --sources seven_band_sources.csv --ee-correct --cell 1024 --out-dir 01043/analysis/trend_cell7_ee
+roman-ice 01043/analysis/trend_cell7_ee/01043_aper_dumo_trend.csv --cell 1024 --ice-prior-sample 8 \
+    --ice-prior ice_response_model_v1.h5 --ice-prior-sigma 0 --ice-sed stars --ice-sys-pct auto \
+    --ice-prior-band-scale F184,F213 --ice-prior-holdout F062
+```
+
+Outputs in `ice_fits/cell7_ee/`. Results: pending.
 
 ## Things to know
 

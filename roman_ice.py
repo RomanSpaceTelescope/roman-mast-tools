@@ -1590,6 +1590,31 @@ def add_ice_args(ap, prefix='--ice-'):
                     metavar='CSV',
                     help="roman-trend's {prefix}_color_groups.csv (default: next to the "
                          'trend table / in the output folder)')
+    ap.add_argument(f'{prefix}prior', dest='ice_prior', default=None, metavar='H5',
+                    help='Fit with the car-190 RCS ice response model (release h5) as a prior '
+                         'instead of the thin-film stack: per SCA (or cell) a growth scale on '
+                         'its thickness curve + a spline correction to its r0 (roman_ice_prior; '
+                         'uses --ice-knots, --ice-sed, --ice-sys-pct)')
+    ap.add_argument(f'{prefix}prior-sigma', dest='ice_prior_sigma', default='0.01,0.1',
+                    metavar='IN[,OUT]',
+                    help='--ice-prior: prior sigma on Re/Im of the r0 correction at a knot, '
+                         'inside / outside the RCS LED range 0.6-1.7 um (0 = public r0 fixed)')
+    ap.add_argument(f'{prefix}prior-gray', dest='ice_prior_gray', action='store_true',
+                    help='--ice-prior: also one achromatic offset per epoch and region')
+    ap.add_argument(f'{prefix}prior-holdout', dest='ice_prior_holdout', default=None,
+                    metavar='EPOCH|FILTER,...',
+                    help="--ice-prior: leave these trend points out of the fit and predict them "
+                         "('EP4 P1', 'F213'; held_out column in the model table)")
+    ap.add_argument(f'{prefix}prior-band-scale', dest='ice_prior_band_scale', default=None,
+                    metavar='F[=S],...',
+                    help="--ice-prior: multiply these bands' predicted change by one scale "
+                         "shared by every region: F213 = fitted, F213=0.6 = fixed (1043: the "
+                         "public model overpredicts F184/F213, outside the LED range)")
+    ap.add_argument(f'{prefix}prior-sample', dest='ice_prior_sample', type=int, default=16,
+                    help='--ice-prior: superpixels sampled per SCA side (of 64)')
+    ap.add_argument(f'{prefix}prior-code', dest='ice_prior_code', default=None, metavar='DIR',
+                    help='--ice-prior: folder with ice_response_model.py + ice_response_core.py '
+                         '(default $ICE_RESPONSE_DIR, else the car-190 activity folder)')
 
 
 def read_spline_start(path):
@@ -1643,6 +1668,16 @@ def sed_from_args(args, candidates):
 
 def run_from_args(tr, out, args, *, title='', cell=None, color_groups=()):
     """color_groups: path prefixes ('DIR/{prefix}_') of roman-trend's colour files."""
+    if getattr(args, 'ice_prior', None):
+        import roman_ice_prior
+        return roman_ice_prior.run(
+            tr, out, h5=args.ice_prior, code_dir=args.ice_prior_code, cell=cell,
+            n_knots=args.ice_knots, sigma=roman_ice_prior.parse_sigma(args.ice_prior_sigma),
+            fit_gray=args.ice_prior_gray, sys_pct=args.ice_sys_pct,
+            sample=args.ice_prior_sample, title=title,
+            holdout=getattr(args, 'ice_prior_holdout', None),
+            band_scale=getattr(args, 'ice_prior_band_scale', None),
+            **sed_from_args(args, list(color_groups) + [out('')]))
     coat = args.ice_coating
     cap = getattr(args, 'ice_max_r0_lambda', 100 * R0_LAM_MAX) / 100.0
     if getattr(args, 'ice_qe', None):

@@ -61,6 +61,34 @@ def load_public(h5, code_dir=None):
     return IceResponseModel(h5), core
 
 
+def parse_band_scale(spec):
+    """'F184,F213=0.6' -> ({'f184': None, 'f213': 0.6}): None = fitted."""
+    out = {}
+    for tok in [t.strip() for t in (spec or '').split(',') if t.strip()]:
+        f, _, v = tok.partition('=')
+        out[f.strip().lower()] = float(v) if v else None
+    return out
+
+
+def fit_band_scales(regs, fits, fitted, floor):
+    """One scale per fitted band over every region: weighted least squares
+    of data on the unscaled model (fit rows only)."""
+    out = {}
+    for f in fitted:
+        num = den = 0.0
+        for (_, _, _, reg), fr in zip(regs, fits):
+            r = reg.rows
+            m = _fit_rows(r) & (r['filter'] == f).to_numpy()
+            if not m.any():
+                continue
+            w = 1 / (r['pct_err'].to_numpy(float)[m] ** 2 + floor ** 2)
+            mu = fr['model_unscaled'][m]
+            num += float(np.sum(w * r['pct'].to_numpy(float)[m] * mu))
+            den += float(np.sum(w * mu * mu))
+        out[f] = num / den if den > 0 else 1.0
+    return out
+
+
 def parse_sigma(spec):
     v = [float(x) for x in str(spec).split(',')]
     return (v[0], v[0]) if len(v) == 1 else (v[0], v[1])
@@ -92,7 +120,7 @@ class Region:
 
     def __init__(self, pm, core, rows, sca, box, seds, n_knots, sample):
         self.rows = rows.reset_index(drop=True)
-        self.core = core
+        self.core, self.pm = core, pm
         x0, x1, y0, y1 = box
         step = max((x1 - x0) // sample, pm.superpixel_px)
         gx, gy = np.meshgrid(np.arange(x0 + step // 2, x1, step), np.arange(y0 + step // 2, y1, step))
@@ -136,8 +164,27 @@ class Region:
         self.epochs = sorted(set(self.rows['epoch']) - {self.rows['ref_epoch'].iloc[0]},
                              key=lambda e: self.rows.loc[self.rows.epoch == e, 'mjd'].min())
 
-    def predict(self, k, delta, gray=None):
-        """% change per row of self.rows."""
+    def spectrum(self, k, delta, lam_um, mjd_ref, mjd_last):
+        """Monochromatic % change between mjd_ref and mjd_last at lam_um
+        (inside the public model's range), mean over the region's superpixels."""
+        pm, core = self.pm, self.core
+        lam = lam_um * 1e3
+        r0 = core.reflectance(pm._amp[self.sp], pm.wavelength_nm, pm._mean, pm._modes, lam)
+        r = r0 + (roman_ice.spline_basis(len(delta), lam_um) @ delta)[None, :]
+        n_l, kap, b_l = core.optics_at(pm.wavelength_nm, pm._n, pm._kappa, pm._b, lam)
+        kw, ka = core.wavenumbers(lam, n_l, kap, np.ones(1), pm._n_ref, False)
+        d = core.thickness(pm.hours(_mjd_utc(np.array([mjd_ref, mjd_last]))), pm._log_a[self.sp],
+                           pm._d_off[self.sp], pm._t_epoch, pm._episode, pm._blocks, pm._mult,
+                           pm._tau, pm._offset_episodes)
+        d = d[:, :1] + k * (d - d[:, :1])
+        S = core.film_response(r, kw[0], ka[0], np.broadcast_to(b_l, r.shape), d)
+        return 100 * (np.mean(S[:, :, 1] / S[:, :, 0], axis=0) - 1), \
+            float(np.median(d[:, 0])), float(np.median(d[:, 1]))
+
+    def predict(self, k, delta, gray=None, scaled=True):
+        """% change per row of self.rows; scaled: × the band scales in
+        self.scale (filter -> s; --ice-prior-band-scale), else the public
+        model's own change."""
         out = np.zeros(len(self.rows))
         for f, B in self.bands.items():
             r = B['r0'] + (B['basis'] @ delta)[None, :]
@@ -151,14 +198,41 @@ class Region:
                 idx = np.flatnonzero(sel)
                 pos = [B['epochs'].index(e) for e in self.rows.loc[sel, 'epoch']]
                 out[idx] = ch[pos]
+        out = out - 1
+        if scaled and getattr(self, 'scale', None):
+            out = out * self.rows['filter'].map(self.scale).fillna(1.0).to_numpy(float)
         if gray is not None:
             gmap = dict(zip(self.epochs, gray))
-            out = out * (1 + np.array([gmap.get(e, 0.0) for e in self.rows['epoch']]))
-        return (out - 1) * 100
+            out = (1 + out) * (1 + np.array([gmap.get(e, 0.0) for e in self.rows['epoch']])) - 1
+        return out * 100
 
 
 def knot_um(n_knots):
     return np.geomspace(roman_ice.SPLINE_UM[1], roman_ice.SPLINE_UM[0], n_knots)
+
+
+def _fit_rows(rows, skip_filters=()):
+    """Rows the fit uses: not the reference epoch, not held out, not in
+    skip_filters (bands whose scale is fitted: they set their scale, not k)."""
+    use = (rows['epoch'] != rows['ref_epoch']).to_numpy().copy()
+    if 'held_out' in rows:
+        use &= ~rows['held_out'].to_numpy(bool)
+    if len(skip_filters):
+        use &= ~rows['filter'].isin(list(skip_filters)).to_numpy()
+    return use
+
+
+def holdout_mask(tr, spec):
+    """Rows matching any comma-separated token of spec: an epoch label
+    ('EP4 P1') or a filter ('F213')."""
+    m = np.zeros(len(tr), bool)
+    for tok in [t.strip() for t in (spec or '').split(',') if t.strip()]:
+        hit = (tr['epoch'] == tok) | (tr['filter'].str.lower() == tok.lower())
+        if not hit.any():
+            raise SystemExit(f'[roman_ice_prior] --ice-prior-holdout {tok!r} matches no epoch '
+                             f'or filter')
+        m |= hit.to_numpy()
+    return m
 
 
 def fit_region(reg, n_knots, sigma, fit_gray, sys_pct):
@@ -169,8 +243,8 @@ def fit_region(reg, n_knots, sigma, fit_gray, sys_pct):
     fixed_delta = np.all(sig <= 0)
     n_g = len(reg.epochs) if fit_gray else 0
     y = reg.rows['pct'].to_numpy(float)
-    e = np.hypot(reg.rows['pct_err'].to_numpy(float), sys_pct)
-    use = (reg.rows['epoch'] != reg.rows['ref_epoch']).to_numpy()
+    use = _fit_rows(reg.rows, getattr(reg, 'scale_fitted', ()))
+    e = np.where(use, np.hypot(reg.rows['pct_err'].to_numpy(float), sys_pct), 1.0)   # ref rows: 0
 
     def unpack(p):
         k = p[0]
@@ -205,9 +279,12 @@ def fit_region(reg, n_knots, sigma, fit_gray, sys_pct):
     except np.linalg.LinAlgError:
         err = np.full(p0.size, np.nan)
     k, delta, g = unpack(sol.x)
+    # for the --ice-sys-pct auto floor: data points less the parameters without a prior
+    dof_data = max(n_data - 1 - n_g, 1)
     return dict(p=sol.x, err=err, k=k, k_err=err[0], delta=delta, gray=g, chi2=chi2_data,
-                n=n_data, dof=dof, chi2r=chi2r, model=reg.predict(k, delta, g),
-                model_public=reg.predict(1.0, np.zeros(n_knots, complex), None),
+                n=n_data, dof=dof, dof_data=dof_data, chi2r=chi2r, model=reg.predict(k, delta, g),
+                model_public=reg.predict(1.0, np.zeros(n_knots, complex), None, scaled=False),
+                model_unscaled=reg.predict(k, delta, g, scaled=False),
                 sigma=sig)
 
 
@@ -238,7 +315,7 @@ def band_r0(reg, delta):
 
 def run(tr, out, *, h5=None, code_dir=None, cell=None, n_knots=8, sigma=SIGMA_DEFAULT,
         fit_gray=False, sys_pct=0.0, sed='flat', sed_stars=None, sample=SAMPLE_DEFAULT,
-        title=''):
+        title='', holdout=None, band_scale=None):
     import pandas as pd
     pm, core = load_public(h5, code_dir)
     _log(f'{pm!r}')
@@ -246,6 +323,13 @@ def run(tr, out, *, h5=None, code_dir=None, cell=None, n_knots=8, sigma=SIGMA_DE
     if 'segment' in tr:
         tr = tr[tr['segment'] == 1]
     tr['group'] = tr['color_group'].astype(int) if 'color_group' in tr else 0
+    tr['held_out'] = holdout_mask(tr, holdout)
+    if tr['held_out'].any():
+        if fit_gray and tr.groupby('epoch')['held_out'].all().any():
+            raise SystemExit('[roman_ice_prior] --ice-prior-gray with a held-out epoch: its '
+                             'gray offset has no data')
+        _log(f'holding out {int(tr["held_out"].sum())} of {len(tr)} trend points '
+             f'({holdout}): predicted, not fitted')
     seds = _seds(tr, sed, sed_stars)
     t_last = (np.datetime64(core._datetime64_utc(pm.t_last_utc)) - np.datetime64('1858-11-17')) \
         / np.timedelta64(1, 'D')
@@ -259,15 +343,32 @@ def run(tr, out, *, h5=None, code_dir=None, cell=None, n_knots=8, sigma=SIGMA_DE
             for sca, cx, cy, d, box in _regions(tr, cell)]
     _log(f'{len(regs)} regions, {n_knots} knots, prior sigma {sigma[0]:g} inside '
          f'{LED_UM[0]}-{LED_UM[1]} um / {sigma[1]:g} outside, gray {fit_gray}, SED {sed}')
+    scales = parse_band_scale(band_scale)
+    fitted = [f for f, v in scales.items() if v is None]
+    cur = {f: (1.0 if v is None else v) for f, v in scales.items()}
     for it in range(4 if auto else 1):
-        fits = [fit_region(reg, n_knots, sigma, fit_gray, floor) for _, _, _, reg in regs]
+        for j in range(6 if fitted else 1):
+            for _, _, _, reg in regs:
+                reg.scale, reg.scale_fitted = cur, fitted
+            fits = [fit_region(reg, n_knots, sigma, fit_gray, floor) for _, _, _, reg in regs]
+            if not fitted:
+                break
+            new_s = fit_band_scales(regs, fits, fitted, floor)
+            _log('band scales: ' + ', '.join(f'{f.upper()} {v:.4f}' for f, v in new_s.items()))
+            done = all(abs(new_s[f] - cur[f]) < 1e-3 for f in fitted)
+            cur = {**cur, **new_s}
+            if done:
+                break
         if not auto:
             break
-        res = np.concatenate([(f['model'] - reg.rows['pct'].to_numpy())[reg.rows['epoch'] != reg.rows['ref_epoch']]
+        res = np.concatenate([(f['model'] - reg.rows['pct'].to_numpy())[_fit_rows(reg.rows)]
                               for f, (_, _, _, reg) in zip(fits, regs)])
-        err = np.concatenate([reg.rows['pct_err'].to_numpy()[reg.rows['epoch'] != reg.rows['ref_epoch']]
+        err = np.concatenate([reg.rows['pct_err'].to_numpy()[_fit_rows(reg.rows)]
                               for _, _, _, reg in regs])
-        dof = sum(f['dof'] for f in fits)
+        dof = sum(f['dof_data'] for f in fits)
+        if fitted:      # the scaled bands' rows are in res too, less one per scale
+            dof += sum(int((_fit_rows(reg.rows) & reg.rows['filter'].isin(fitted).to_numpy())
+                           .sum()) for _, _, _, reg in regs) - len(fitted)
         new = roman_ice.sys_floor(res, err, dof)
         _log(f'sys-pct auto, pass {it + 1}: floor {floor:.3f} -> {new:.3f} %')
         if abs(new - floor) < 0.005:
@@ -290,7 +391,7 @@ def run(tr, out, *, h5=None, code_dir=None, cell=None, n_knots=8, sigma=SIGMA_DE
             group=rr['group'], filter=rr['filter'], sca=sca, cell_x=cx, cell_y=cy,
             epoch=rr['epoch'], mjd=rr['mjd'], data_pct=rr['pct'], data_err=rr['pct_err'],
             model_pct=f['model'], resid_pct=rr['pct'].to_numpy() - f['model'],
-            model_public_pct=f['model_public'], sed=sed,
+            model_public_pct=f['model_public'], sed=sed, held_out=rr['held_out'].to_numpy(),
             model_label='public model v1 as prior, refit to the stars')))
         # public r0 at the knots: mean over the region's superpixels
         pm_r0k = core.reflectance(pm._amp[reg.sp], pm.wavelength_nm, pm._mean, pm._modes,
@@ -313,7 +414,8 @@ def run(tr, out, *, h5=None, code_dir=None, cell=None, n_knots=8, sigma=SIGMA_DE
     rates.to_csv(out('iceprior_rates.csv'), index=False)
     model.to_csv(out('iceprior_model.csv'), index=False)
     r0.to_csv(out('iceprior_r0.csv'), index=False)
-    ok = model['epoch'] != tr['ref_epoch'].iloc[0]
+    ok = (model['epoch'] != tr['ref_epoch'].iloc[0]) & ~model['held_out']
+    ho = model[model['held_out'] & (model['epoch'] != tr['ref_epoch'].iloc[0])]
     rms = lambda c: model[ok].groupby('filter')[c].apply(lambda v: float(np.sqrt(np.mean(v ** 2))))  # noqa: E731
     summary = dict(
         h5=str(pm.path), release=pm.version, n_knots=n_knots, sigma_in=sigma[0],
@@ -324,11 +426,28 @@ def run(tr, out, *, h5=None, code_dir=None, cell=None, n_knots=8, sigma=SIGMA_DE
         rms_resid_pct=rms('resid_pct').round(4).to_dict(),
         rms_resid_public_pct=(model[ok].assign(x=model['data_pct'] - model['model_public_pct'])
                               .groupby('filter').x.apply(lambda v: float(np.sqrt(np.mean(v ** 2))))
-                              .round(4).to_dict()))
+                              .round(4).to_dict()),
+        holdout=holdout or '',
+        band_scale={f.upper(): round(float(v), 5) for f, v in cur.items()},
+        band_scale_fitted=[f.upper() for f in fitted],
+        rms_heldout_pct=(ho.groupby('filter')['resid_pct'].apply(
+            lambda v: float(np.sqrt(np.mean(v ** 2)))).round(4).to_dict()),
+        rms_heldout_public_pct=(ho.assign(x=ho['data_pct'] - ho['model_public_pct'])
+                                .groupby('filter').x.apply(lambda v: float(np.sqrt(np.mean(v ** 2))))
+                                .round(4).to_dict()))
+    if len(ho):
+        print('held-out rms (% of flux), public as is -> refit prediction:')
+        print(pd.DataFrame({'public': summary['rms_heldout_public_pct'],
+                            'refit': summary['rms_heldout_pct']}).round(3).to_string())
     with open(out('iceprior_fit.json'), 'w') as fh:
         json.dump(summary, fh, indent=1)
     plot_fit(model, rates, out('iceprior_fit.png'), title=title, ref=tr['ref_epoch'].iloc[0])
-    for p in ('rates.csv', 'model.csv', 'r0.csv', 'fit.json', 'fit.png'):
+    spec = spectra(pm, regs, [(f['k'], f['delta']) for f in fits])
+    spec.to_csv(out('iceprior_spectrum.csv'), index=False, float_format='%.5f')
+    plot_spectrum(model, spec, out('iceprior_spectrum.png'), title=title)
+    plot_spectrum_resid(model, out('iceprior_spectrum_resid.png'), title=title)
+    for p in ('rates.csv', 'model.csv', 'r0.csv', 'fit.json', 'fit.png', 'spectrum.csv',
+              'spectrum.png', 'spectrum_resid.png'):
         _log(f'wrote {out("iceprior_" + p)}')
     with pd.option_context('display.width', 200):
         print(rates.round(4).to_string(index=False))
@@ -338,6 +457,174 @@ def run(tr, out, *, h5=None, code_dir=None, cell=None, n_knots=8, sigma=SIGMA_DE
     print(f"k median {summary['k_median']:.3f}, rate median {summary['rate_median']:.2f} nm/day, "
           f"chi2r {summary['chi2r_total']:.2f} (floor {floor:.3f} %)")
     return summary
+
+
+def spectra(pm, regs, params, step_um=0.005):
+    """Per region: monochromatic % change from the reference to the last epoch,
+    refit (k, delta) and public as is, on a 5 nm grid over the public range."""
+    import pandas as pd
+    lo, hi = pm.wavelength_nm[0] / 1e3, pm.wavelength_nm[-1] / 1e3
+    lam = np.clip(np.arange(lo, hi + step_um / 2, step_um), lo, hi)
+    out = []
+    for (sca, cx, cy, reg), (k, delta) in zip(regs, params):
+        rr = reg.rows
+        t_ref = float(rr.loc[rr['epoch'] == rr['ref_epoch'], 'mjd'].min())
+        t_last = float(rr['mjd'].max())
+        fit, d0, d1 = reg.spectrum(k, delta, lam, t_ref, t_last)
+        pub, _, _ = reg.spectrum(1.0, np.zeros_like(delta), lam, t_ref, t_last)
+        out.append(pd.DataFrame(dict(sca=sca, cell_x=cx, cell_y=cy, lam_um=lam, pct_fit=fit,
+                                     pct_public=pub, d_ref_nm=d0, d_last_nm=d1,
+                                     days=t_last - t_ref)))
+    return pd.concat(out, ignore_index=True)
+
+
+def _spectrum_panel(ax, sp, last, *, label=True, fs=9):
+    ax.plot(sp.lam_um, sp.pct_public, '--', color='0.55', lw=0.9, label='public as is')
+    ax.plot(sp.lam_um, sp.pct_fit, '-', color='0.15', lw=1.1, label='monochromatic')
+    for a in last.itertuples():
+        x = roman_ice.PIVOT_UM[a.filter.upper()]
+        ax.errorbar(x, a.data, a.err, fmt='s', color='C0', ms=4, capsize=2, zorder=5)
+        ax.plot(x, a.model, 'o', mfc='none', color='#e5a039', ms=8, mew=1.3, zorder=6)
+    ax.axhline(0, color='k', lw=0.6)
+    ax.grid(alpha=0.3)
+    if label:
+        ax.text(0.03, 0.04, 'line: monochromatic (dashed: public as is)\nsquare: measured\n'
+                'ring: band model', transform=ax.transAxes, fontsize=fs - 1, va='bottom')
+
+
+def _last_points(d):
+    """Per filter at its last epoch: median data / model and data error over rows."""
+    last = d[d['mjd'] == d.groupby('filter')['mjd'].transform('max')]
+    return last.groupby('filter').agg(data=('data_pct', 'median'), model=('model_pct', 'median'),
+                                      err=('data_err', 'median')).reset_index()
+
+
+def plot_spectrum(model, spec, path, *, title=''):
+    """Change vs wavelength at the last epoch: field (median over regions) and,
+    for per-SCA fits, one panel per SCA."""
+    import matplotlib.pyplot as plt
+    per_sca = (spec['cell_x'] < 0).all()
+    scas = sorted(spec['sca'].unique()) if per_sca else []
+    ncol = 6
+    nrow = 1 + -(-len(scas) // ncol)
+    fig = plt.figure(figsize=(2.6 * ncol, 3.2 + 2.2 * (nrow - 1)))
+    gs = fig.add_gridspec(nrow, ncol, height_ratios=[1.6] + [1] * (nrow - 1))
+    ax = fig.add_subplot(gs[0, 1:ncol - 1])
+    field = spec.groupby('lam_um')[['pct_fit', 'pct_public']].median().reset_index()
+    _spectrum_panel(ax, field, _last_points(model))
+    d0, d1, days = (spec.groupby(['sca', 'cell_x', 'cell_y']).first()[c].median()
+                    for c in ('d_ref_nm', 'd_last_nm', 'days'))
+    ax.set_title(f'field (median over {spec.groupby(["sca", "cell_x", "cell_y"]).ngroups} '
+                 f'regions): ice {d0:.1f} -> {d1:.1f} nm in {days:.1f} d', fontsize=10)
+    ax.set_xlabel('wavelength (um)', fontsize=9)
+    ax.set_ylabel('change at last epoch (%)', fontsize=9)
+    lims = ax.get_ylim()
+    for i, s in enumerate(scas):
+        a = fig.add_subplot(gs[1 + i // ncol, i % ncol])
+        sp = spec[spec['sca'] == s]
+        _spectrum_panel(a, sp, _last_points(model[model['sca'] == s]), label=False)
+        a.set_ylim(lims)
+        a.set_title(f'WFI{s:02d}: {sp.d_ref_nm.iloc[0]:.0f} -> {sp.d_last_nm.iloc[0]:.0f} nm',
+                    fontsize=8)
+        a.tick_params(labelsize=7)
+    fig.suptitle(f'{title}: change vs wavelength at the last epoch (public model as prior)',
+                 fontsize=11)
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+def plot_spectrum_resid(model, path, *, title=''):
+    """Data − band model of the refit vs wavelength at the last epoch, field
+    (median over regions) + one panel per SCA."""
+    import matplotlib.pyplot as plt
+
+    def pts(d):
+        last = d[d['mjd'] == d.groupby('filter')['mjd'].transform('max')]
+        return last.groupby('filter').agg(res=('resid_pct', 'median'),
+                                          err=('data_err', 'median')).reset_index()
+
+    def panel(ax, p, fs=9):
+        x = np.array([roman_ice.PIVOT_UM[f.upper()] for f in p['filter']])
+        ax.errorbar(x, p['res'], p['err'], fmt='s', color='C0', ms=4, capsize=2)
+        ax.axhline(0, color='k', lw=0.6)
+        ax.grid(alpha=0.3)
+        ax.set_xlim(0.45, 2.35)
+        ax.text(0.03, 0.04, f'rms {np.sqrt(np.mean(p["res"] ** 2)):.2f} %',
+                transform=ax.transAxes, fontsize=fs - 1, va='bottom')
+
+    def lim(ps):
+        v = np.concatenate([np.abs(np.r_[p['res'] + p['err'], p['res'] - p['err']]) for p in ps])
+        return max(0.1, float(np.nanmax(v))) * 1.15
+
+    per_sca = (model['cell_x'] < 0).all()
+    scas = sorted(model['sca'].unique()) if per_sca else []
+    ncol = 6
+    nrow = 1 + -(-len(scas) // ncol)
+    fig = plt.figure(figsize=(2.6 * ncol, 3.2 + 2.2 * (nrow - 1)))
+    gs = fig.add_gridspec(nrow, ncol, height_ratios=[1.6] + [1] * (nrow - 1))
+    ax = fig.add_subplot(gs[0, 1:ncol - 1])
+    field = pts(model)
+    panel(ax, field)
+    ax.set_ylim(-lim([field]), lim([field]))
+    ax.set_title(f'field (median over {model.groupby(["sca", "cell_x", "cell_y"]).ngroups} '
+                 f'regions)', fontsize=10)
+    ax.set_xlabel('wavelength (um)', fontsize=9)
+    ax.set_ylabel('data − band model\nat last epoch (%)', fontsize=9)
+    allp = [pts(model[model['sca'] == s]) for s in scas]
+    yl = lim(allp) if allp else None
+    for i, (s, p) in enumerate(zip(scas, allp)):
+        a = fig.add_subplot(gs[1 + i // ncol, i % ncol])
+        panel(a, p, fs=8)
+        a.set_ylim(-yl, yl)
+        a.set_title(f'WFI{s:02d}', fontsize=8)
+        a.tick_params(labelsize=7)
+    fig.suptitle(f'{title}: refit residuals vs wavelength at the last epoch '
+                 f'(public model as prior)', fontsize=11)
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+def replot(fit_dir, trend_csv, *, h5=None, code_dir=None, star_colors=None, sample=None):
+    """iceprior_spectrum.{csv,png} for a finished fit folder (k from the rates,
+    delta from the r0 knots; settings from the fit json), no refit."""
+    import glob
+    import pandas as pd
+    js = glob.glob(os.path.join(fit_dir, '*_iceprior_fit.json'))[0]
+    prefix = js[:-len('fit.json')]
+    with open(js) as fh:
+        summ = json.load(fh)
+    pm, core = load_public(h5 or summ['h5'], code_dir)
+    rates = pd.read_csv(prefix + 'rates.csv')
+    r0 = pd.read_csv(prefix + 'r0.csv')
+    model = pd.read_csv(prefix + 'model.csv')
+    tr = pd.read_csv(trend_csv)
+    if 'segment' in tr:
+        tr = tr[tr['segment'] == 1]
+    tr['group'] = tr['color_group'].astype(int) if 'color_group' in tr else 0
+    seds = _seds(tr, summ.get('sed', 'flat'), star_colors)
+    cell = (rates['cell_x'] >= 0).any()
+    n_knots = int(summ['n_knots'])
+    sample = sample or (8 if cell else SAMPLE_DEFAULT)
+    cellpx = None
+    if cell:
+        cellpx = 4096 // int(tr.loc[tr['cell_x'] >= 0, 'cell_x'].max() + 1)
+    regs, params = [], []
+    for sca, cx, cy, d, box in _regions(tr, cellpx):
+        r = rates[(rates.sca == sca) & (rates.cell_x == cx) & (rates.cell_y == cy)]
+        kn = r0[(r0.sca == sca) & (r0.cell_x == cx) & (r0.cell_y == cy) & (r0.kind == 'knot')]
+        if r.empty or len(kn) != n_knots:
+            continue
+        regs.append((sca, cx, cy, Region(pm, core, d, sca, box, seds, n_knots, sample)))
+        params.append((float(r['k'].iloc[0]),
+                       kn['delta_re'].to_numpy() + 1j * kn['delta_im'].to_numpy()))
+    spec = spectra(pm, regs, params)
+    spec.to_csv(prefix + 'spectrum.csv', index=False, float_format='%.5f')
+    title = os.path.basename(prefix).rstrip('_').replace('_iceprior', '')
+    plot_spectrum(model, spec, prefix + 'spectrum.png', title=title)
+    plot_spectrum_resid(model, prefix + 'spectrum_resid.png', title=title)
+    _log(f'wrote {prefix}spectrum.csv, {prefix}spectrum.png, {prefix}spectrum_resid.png')
 
 
 def plot_fit(model, rates, path, *, title='', ref='EP3 P1'):

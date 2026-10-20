@@ -446,6 +446,165 @@ Reading:
    from band to band, so not pure gray. F213: every SCA climbs steadily, with
    SCA 18 the flattest.
 
+## Public model as a prior: `roman-ice --ice-prior H5` (2026-10-19)
+
+New module `roman_ice_prior.py` (in pyproject py-modules, installed), from
+roman_ice's `run_from_args` when `--ice-prior` is given (so roman-trend --ice
+too). Uses the car-190 code (`--ice-prior-code`, `$ICE_RESPONSE_DIR`, default
+the activity folder) and the public model's own physics at normal incidence.
+Per region (SCA, or cell with --cell): growth scale k on the public d(t) (keeps
+its rate blocks), complex spline δr0 at `--ice-knots` (8, log λ 0.45-2.4 µm)
+with prior 0 ± σ, `--ice-prior-sigma IN,OUT` (0.01 inside the LED range
+0.6-1.7 µm, 0.1 outside; 0 = public r0 fixed, k only), optional
+`--ice-prior-gray` (offset per epoch), `--ice-sed stars`, `--ice-sys-pct
+auto` (dof = points − k − gray). `--ice-prior-sample` superpixels per SCA side
+(16; 8 for cells). Outputs `{prefix}_iceprior_{rates,model,r0}.csv`, `_fit.json`,
+`_fit.png` (data / public as is / refit + field and per-region residuals).
+`public_rate_nm_day` = the public mean rate over the trend span (EP3 P1 →
+EP4 P1, ~8.5 nm/d; its EP3-start rate was ~10.8, the blocks slow down).
+
+2-SCA test (/tmp/iceprior_test, SCAs 3 + 18, sample 8, no floor, 20 s): k
+1.008 ± 0.048 / 1.015 ± 0.019; rms per filter public → refit: F062 1.00 →
+0.07, F087 0.25 → 0.06, F184 0.47 → 0.10, F213 1.10 → 0.16 %; chi2r 9.3 / 3.0.
+
+Submitted (outputs/logs `s3-nexus/01043/analysis/ice_fits/ep34_prior/`):
+17689 stars, 17690 stars_sys, 17691 stars_gray_sys, 17692 fixed_sys (σ 0),
+17693 loose_sys (σ 0.03,0.1), 17694 groups_sys (colour-group trend),
+17696 cells_sys (cell1024 trend, mem-med).
+
+Results (all per SCA, star SEDs, 8 knots; rms in % of flux):
+
+| run | floor | chi2r | k median (range) | rate nm/d median | rms F062 / F087 / F106 / F129 / F146 / F158 / F184 / F213 |
+|---|---|---|---|---|---|
+| public as is (no fit) | — | — | 1 | ~9.2 | 0.64 / 0.29 / 0.12 / 0.13 / 0.23 / 0.15 / 0.34 / 1.03 |
+| fixed_sys (σ 0, k only) | 0.42 % | 0.98 | 0.88 (0.83-1.06) | 8.12 | 0.48 / 0.46 / 0.18 / 0.19 / 0.27 / 0.23 / 0.29 / 0.82 |
+| stars (no floor) | — | 8.55 | 1.003 | 9.42 | |
+| **stars_sys** | **0.085 %** | 1.04 | **0.996 (0.97-1.03)** | **9.29** | 0.10 / 0.05 / 0.05 / 0.05 / 0.12 / 0.07 / 0.10 / 0.14 |
+| loose_sys (σ_in 0.03) | 0.082 % | 1.01 | 0.996 | 9.23 | |
+| stars_gray_sys | 0.070 % | 1.02 | 0.988 | 9.24 | 0.07 / 0.05 / 0.05 / 0.05 / 0.12 / 0.06 / 0.06 / 0.09 |
+| groups_sys (3 colour groups) | 0.104 % | 0.97 | 0.956 (0.93-0.99) | 9.00 | 0.34 / 0.08 / 0.06 / 0.07 / 0.12 / 0.08 / 0.11 / 0.15 |
+
+- The floor goes from 0.42-0.45 % (shared r0, our own fits and the public r0
+  fixed) and 0.20 % (per-SCA free r0) to **0.085 %**. With the RCS phase
+  pinned, a small per-SCA r0 correction fits every band to ~0.05-0.14 %.
+- **k = 1.00 ± 0.02**: the stars confirm the public growth exactly once the
+  r0 can adjust (k only, with the public r0 fixed, gives 0.88: k was making
+  up for the r0 error). Per-SCA rates 8.5-10.2 nm/d (± 0.15-0.3) over EP3 P1 →
+  EP4 P1, same gradient as the public map (1, 10 fastest; 6, 12, 15 slowest).
+  The answer to "realistic rate" is **~9.3 nm/d on average over the 20 days,
+  ~10.8 at the start, slowing down** (public rate blocks).
+- The stars' r0 change, median over SCAs: inside the LED range |δ| ≤ 0.007
+  (R0 at the knots 0.7-1.5 µm unchanged to 0.1 %). Red end: R0 at 2.4 µm
+  6.1 → 1.5 %, 1.89 µm 2.9 → 1.7 %; band R0 F213 4.3 → 1.65 %, F184 2.9 →
+  1.8 %. This is the red constraint the RCS lacks: worth sending to car-190.
+  Blue: R0 at 0.57 µm 20 → 31 % (Re/Im δ 0.07/0.10, under the loose prior)
+  and band F062 15.3 → 16.5 %. Under the QE cap there (1 − QE ≈ 30 %), but
+  the blue knot is the least trustworthy part.
+- Gray (stars_gray_sys): the P4→P5 step again, even with the r0 free: SCAs
+  6 +0.47, 9 +0.34/+0.23, 3 +0.28/+0.24 %; 13, 16, 10 −0.39 to −0.44 %; then
+  flat. Sizes as in the gray run without the prior, so the stars'
+  r0 correction doesn't make it go away. Something achromatic changed per
+  SCA between 10-02 and 10-07 (zeropoint? a public-model rate block?).
+  To check against the exposures (step 3 below).
+- fit.png (stars_sys): field residuals ≤ 0.1 % everywhere except F146
+  (+0.14 % from day 10, the same on every SCA: F146 weighting / zeropoint,
+  F146 isn't in the SED pivots). The per-SCA residuals in F062, F184, F213 move
+  together epoch by epoch (all +0.1-0.25 % at day 10, −0.1 to −0.3 % at day
+  5): a common-mode per-epoch term; the gray run takes part of it out.
+- Colour groups: still half the F062 colour term (group 3 − 1 at P4: data
+  1.39, refit 0.65, public 0.58 %; P5 1.38 / 0.51 / 0.78). A smooth r0 can't
+  make it while fitting the field: the F062 colour term is probably not (all)
+  ice. Candidates: colour-dependent PSF / aperture correction in F062, or the
+  pivot SEDs being too crude inside F062 (real SEDs plan below). F087 matches.
+- Cells (17696, cell1024 trend, 288 cells, sample 8, `cells_sys/`): floor
+  **0.053 %**, chi2r 1.01 (cell chi2r median 0.92, 5-95 % 0.56-1.81).
+  k median 0.995, 5-95 % 0.955-1.041 (min 0.918, max 1.073; none off by > 0.1),
+  k_err ~0.03. Rate median 9.23 nm/d, 5-95 % 8.2-10.1 (± 0.27), corr 0.92 with
+  the public per-cell rate. Within-SCA std: rate 0.24 nm/d (public 0.20), k
+  0.02, i.e. the stars see the public within-SCA structure and add ~0.15 nm/d.
+  Per SCA (cell median): 1 10.2, 10 9.8, 4 9.8 … 6 8.5, 15 8.35 nm/d. k map
+  (`01043_aper_dumo_iceprior_cells_k.png`, made with roman_ice.plot_rate_map,
+  whose colourbar label still says "error of the ice growth rate (nm/day)": a
+  label bug for value='k'; `_cells_rate_nm_day.png` is right): k ≈ 1.03-1.05 on
+  the bottom edges of WFI12/03/09 and most of WFI18, 0.95-0.97 on WFI13, 15,
+  16: a few % on top of the public map, smooth over the focal plane.
+
+Spectrum plot (2026-10-20): `{prefix}_iceprior_spectrum.{png,csv}`, written
+by every prior run (`spectra` / `plot_spectrum`; `Region.spectrum` = the
+public film response at one λ with the fitted k and δr0, mean over the
+region's superpixels, reference → last epoch). Field panel (median over
+regions: smears fringes, the SCAs have different d) + one panel per SCA,
+line = refit monochromatic, dashed = public as is, squares = data, rings =
+band model. Finished folders: `roman_ice_prior.replot(FIT_DIR, TREND_CSV,
+star_colors=...)` (k from rates.csv, δ from r0.csv knots; ~10 s). Done for
+`ep34_prior/stars_sys`.
+
+Why the refit residuals look so small: 17 params / 48 points per SCA, the
+prior is loose (0.1) outside 0.6-1.7 µm (F062 blue, F184, F213: where the
+public model is % off), and the auto floor forces chi2r = 1. The real
+test is prediction. `--ice-prior-holdout 'EP4 P1'|F213|...` (roman_ice_prior
+`holdout_mask`, `_fit_rows`; `held_out` column in model.csv,
+`rms_heldout*_pct` in fit.json). Leave-one-out jobs 17715-17731 (stars SED,
+sys auto, no gray; `ice_fits/ep34_holdout/`): ep_* (each of EP3 P2-P6, EP4
+P1), f_* (each filter), fc_P3/P4/P5 (fit up to that pass, forecast the
+rest). Collector: `ice_fits/holdout_summary.py ep34_holdout` →
+holdout_points.csv, holdout_summary.{csv,png}.
+RESULTS (all 17 done): held-out rms refit / public: one epoch 0.10 / 0.18 %,
+one filter 0.19 / 0.18, forecast 0.34 / 0.28 (worse). Forecast k 1.054
+(P3), 1.002 (P4), 0.998 (P5): fine; the red knots aren't: F213 field bias at
+EP4 P1 +1.21 / +0.60 / −0.92 % (public +1.69), F184 down to −0.49. Floors
+0 / 0.024 / 0.049 % with fewer points (overweights the short fits). F158
+reads −0.23 to −0.33 % at EP4 P1 in every forecast and in public as is
+(common: PSF?). Next: tighter red prior or one δr0 shared by all SCAs, then
+re-run fc_*; table in docs/workflows/ice.md §5.
+
+DO WE NEED δr0? (2026-10-20) Inside the LED range the public r0 alone is
+0.12-0.15 % (F106/F129/F158) and forecasts to 0.16-0.22 %; the k-only fit
+over all bands (k 0.88) was biased by F062/F184/F213. Test: k only
+(`--ice-prior-sigma 0`), fitted on F087-F158, F062/F184/F213 ALWAYS held out
+(predicted from k + public r0), + the usual hold-outs. Jobs 17733-17747 →
+`ice_fits/ep34_konly/{base,ep_*,f_*,fc_*}` (holdout_summary.py now also
+reads `base`). If the red bands then need only a constant per-band offset,
+skip δr0; else one δr0 shared by the whole focal plane (new code). Then
+cells (1024, ≥ 7 bands no Gaia = 45,033 stars, --ee-correct, maybe
+--max-mag-err 0.04).
+RESULTS (2026-10-20, all 15 done): k 1.001 (base), 0.98-1.03 in every
+hold-out; floor 0.14-0.17 %. Held-out rms in F087-F158: k-only = public as
+is to ~0.03 % (epoch 0.15 vs 0.16, filter 0.20 vs 0.17, forecast 0.25 vs
+0.22): fitting k adds nothing. Red bands predicted at the public's own
+errors (F062 0.73, F184 0.35, F213 1.12). Per-band scale on the public
+change (data ≈ s·public, field): s F062 0.73, F087 1.02, F106 1.07, F129
+0.97, F146 1.23, F158 0.92, F184 0.84, F213 0.60; F213 rms 1.10 → 0.33
+(0.15 per SCA), F184 0.34 → 0.20. Forecast with s fitted to P3/P4/P5: F213
+s 0.71/0.68/0.59, rms 0.53/0.55/0.42 vs public 1.34/1.53/1.69; F184 s
+0.89/0.87/0.85, 0.27/0.29/0.23 vs 0.41-0.47. F087/F146 s unstable early
+(F146 0.24 from P3): keep 1. F062 not a scale. RECIPE: public as is +
+F184 × 0.84 + F213 × 0.60; F062 open. Computed ad hoc from
+ep34_konly/base model.csv. Tables in docs/workflows/ice.md §5.
+CODE: `--ice-prior-band-scale F184,F213[=S]` (`parse_band_scale`,
+`fit_band_scales`, `Region.scale` / `scale_fitted`; fitted bands' rows
+leave the k fit (`_fit_rows(skip_filters)`), alternate k ↔ scales ≤ 6×,
+floor dof counts their rows; `model_unscaled` column, `band_scale` in json).
+Test SCAs 3+18: k 1.065/1.025 = base; without --ice-sed stars k 0.93: flat
+SED biases k ~12 % low.
+CELL RUNS (2026-10-20): `trend_cell7_ee/` (job 17748: 45,033 stars ≥ 7
+bands class star no Gaia, `seven_band_sources.csv`, --ee-correct, --cell
+1024), then 17749-17762 → `ice_fits/cell7_ee/{sca_base, cell_base,
+cell_ep_*, cell_fc_P3/4/5, sca_fc_P3/4/5}` (k only, F184/F213 scale fitted,
+F062 held out, sample 8 for cells). Question: k ≈ 1 per cell?
+
+Clean-star results (17709-17714, `ice_fits/clean7/`; all three spectrum
+plots per folder): floor 0.085 (all stars) → 0.076 (clean) → 0.057 %
+(clean + EE); rate 9.2-9.3 throughout; gray-step spread over SCAs 0.23 →
+0.20 → 0.13 % (SCA 3 +0.36 → +0.09, 9 +0.41 → +0.12, 6 +0.58 → +0.37, 16
+unchanged −0.19). Public as is with EE: F146 0.21 → 0.14, F184 0.32 → 0.23,
+F213 1.09 → 0.76 %, but F129/F158 0.13 → 0.16 / 0.16 → 0.20 %. Clean stars
+are worse in F062 (refit 0.49 %, 0.37 with EE, vs 0.10 all stars): mostly
+blue → the colour-dependent F062 effect. EE factor max 1.105 = exposure 1 of
+EP3 P6 F062 (dropped anyway). Documented in docs/workflows/ice.md section 5
+and docs/reference/program-tools.md (roman-trend --sources/--ee-correct,
+roman-ice substrate/SED/prior options).
+
 ## Plan: real SEDs for the 1043 stars (not started, 2026-10-19)
 
 Why: the band weight today is a median SED per colour group built from our
@@ -502,6 +661,58 @@ have no XP and stay on the Roman-colour SED.
 3. [ ] Compare per filter × epoch field residuals with PSF/zeropoint changes in
    `01043_aper_dumo_repeat_exposures.csv` (per exposure, not per SCA:
    zp_offset_mmag, epsf_ee80, psf_flux_scale) — aperture-correction drift vs ice.
+   [~] Field level done (2026-10-20, `trend_ep3_ep4_dumo/..._repeat_exposures.csv`
+   vs `ep34_prior/stars_sys` field residuals, median over SCAs):
+   - PSF STEP between P4 (MJD 61316.4, 10-02) and P5 (61321.2, 10-07) in EVERY
+     filter, flat after: fwhm_psf −0.11 (F184) to −0.21 px (F158) vs P1,
+     epsf_ee50 −0.04 to −0.11 px, ee80 −0.02 to −0.06 px. P1-P4 change ≤ 0.05 px.
+     Same window as the per-SCA gray step → focus/PSF change, not ice.
+   - zp_offset (within-visit) and psf_flux_scale flat (≤ 0.005); bkg drifts
+     slowly (F087 +0.013 MJy/sr), no step.
+   - Field residual vs ΔPSF: no overall correlation (r ≈ −0.1 to −0.2), the
+     field gray step is ~0 (median over SCAs −0.006 %). EXCEPT F146: residual
+     0.01 → 0.12-0.14 % at P5+, r = −0.98 with Δee50/Δfwhm: the F146 excess
+     is the PSF step, not the SED/zeropoint.
+   - Gray step (stars_gray_sys, mean P5-EP4P1 − mean P2-P4) per SCA: +0.48 (6),
+     +0.29 (9), +0.28 (3), +0.14 (12); −0.38 (13), −0.35 (16), −0.30 (10),
+     −0.21 (14), −0.15 (4, 11): sums to ~0 over the field, so a focal-plane
+     PATTERN of the PSF change (aperture correction changes differently per
+     SCA), as expected from a focus/tilt change.
+   - Per SCA (2026-10-20; roman-phot `exposures/{exp}/{exp}_summary.csv` of
+     every kept exposure, median per filter × SCA × epoch →
+     `analysis/ice_fits/psf_per_sca_epoch.csv`): PSF step (P5-EP4P1 − P2-P4,
+     median over filters) vs the gray step: corr −0.81 (fwhm_psf), −0.87
+     (epsf_ee50), −0.90 (epsf_ee80); slope −6.7 %/px EE50, −11 %/px EE80.
+     SCAs 3, 6, 9 sharpen most (fwhm −0.18, ee50 −0.11 px) and get brighter
+     (+0.28-0.48 %); 13, 16, 7 hardly change (−0.02 to −0.06 px) and read
+     −0.35 to −0.38 % against the field. CONFIRMED: the gray step is the PSF
+     (focus) change through a fixed aperture correction, not ice.
+     Per filter × SCA the residual step of stars_sys (no gray) also tracks
+     Δfwhm in F106/F158/F184/F213 (r −0.7 to −0.8), weakly in F062/F087/F129/F146.
+   - WHY (code, 2026-10-20): roman-phot's aperture radius is fixed, 2.5 ×
+     `--fwhm` (default 1.5 → 3.75 px; the measured FWHM is reset after
+     classification, `roman_pointext_demo.py` finally block), annulus
+     10-15 × 1.5 px. ap_corr = 1/EE(r_ap) from a STATIC STPSF model per
+     filter/SCA (`roman_photometry.make_aperture_correction`, 3x3 grid,
+     disk-cached). So the correction never follows the real PSF: a sharper
+     PSF puts more light inside 3.75 px and reads brighter.
+     The ePSF flux won't avoid it: `psf_flux_scale` ties the ePSF flux to
+     the aperture `flux_corrected` per SCA and exposure (roman_phot.py ~952).
+   - DONE (2026-10-20, roman_trend.py): `--ee-correct [--ee-radius 3.75]`
+     = flux × median EE / own-ePSF EE(r_ap) per exposure × SCA
+     (`ee_corrections`, `{prefix}_ee_corr.csv`; no ePSF file → detections
+     dropped), and `--sources FILE` (roman_source_id list). F158 check: EE(3.75)
+     SCA 6 0.8648 → 0.8681 at P5+ (+0.38 %), SCA 13 −0.1 %, within-visit std
+     0.1 %: explains ~0.5 of the 0.86 % gray-step difference between them.
+     CLEAN STARS: ≥ 7 bands + Gaia + class star = 8755
+     (`analysis/trend_clean7/clean7_sources.csv`). Jobs: trend 17709 plain
+     (`trend_clean7/plain`), 17712 `--ee-correct` (`trend_clean7/ee`); prior
+     fits (stars SED, sys auto, ± gray) 17710/17711 and 17713/17714 →
+     `ice_fits/clean7/{plain,ee}_{sys,gray_sys}`.
+   - Other ways to correct the trend before the ice fit: per SCA × epoch
+     aperture-correction change (from the ePSF EE at the aperture radius, or
+     a regression on Δee80), or use the ePSF flux (`--flux psf_dumo`), which
+     follows the PSF, and refit (expect the gray term to drop out).
 4. [ ] `--ice-joint cells` (user request): stage 1 on the 288 cell points
    (shared r0 + one rate per cell) instead of the 18 SCA averages; use
    least_squares `jac_sparsity` (each rate touches only its cell's rows) to

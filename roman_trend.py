@@ -2156,6 +2156,16 @@ def build_parser():
     ap.add_argument('--no-psf-cut', action='store_true',
                     help='No ePSF quality cut at all (also keeps failed/extrapolated fits and '
                          'aperture-fallback fluxes)')
+    ap.add_argument('--sources', default=None, metavar='FILE',
+                    help='Only these stars: a CSV with a roman_source_id column, or one id '
+                         'per line')
+    ap.add_argument('--ee-correct', action='store_true',
+                    help="Scale each exposure/SCA's fluxes by median EE / its own ePSF's EE "
+                         "inside --ee-radius (roman-phot's fixed aperture + static STPSF "
+                         "ap_corr don't follow PSF changes); needs the *_epsf.fits files")
+    ap.add_argument('--ee-radius', type=float, default=3.75, metavar='PX',
+                    help="roman-phot's aperture radius in pixels (2.5 x --fwhm 1.5; "
+                         "default: %(default)s)")
     ap.add_argument('--filter', default=None, help='Filters, e.g. F158,F213 (default: all)')
     ap.add_argument('--scas', default=None, help='SCAs to use, e.g. 1,10 (default: all)')
     ap.add_argument('--kinds', default='point',
@@ -2220,6 +2230,74 @@ def build_parser():
                           'filter, the growth rate per SCA, for the field and per --cell')
     roman_ice.add_ice_args(ice)
     return ap
+
+
+def read_sources(path):
+    """roman_source_ids from a file: a CSV with a roman_source_id column, or
+    one id per line ('#' comments)."""
+    import pandas as pd
+    with open(path) as fh:
+        first = fh.readline()
+    if 'roman_source_id' in first.split(','):
+        return set(pd.read_csv(path, usecols=['roman_source_id'])['roman_source_id'].astype(str))
+    with open(path) as fh:
+        return {s.strip() for s in fh if s.strip() and not s.startswith('#')}
+
+
+def epsf_ee(path, radius):
+    """Fraction of a roman-phot ePSF ({exp}_sca{NN}_epsf.fits, oversampled,
+    sum / OVERSAMP² = 1) inside `radius` native pixels of its centre."""
+    from astropy.io import fits
+    from photutils.aperture import CircularAperture
+    with fits.open(path) as h:
+        img = np.asarray(h[0].data, float)
+        os_ = int(h[0].header.get('OVERSAMP', 1))
+    c = ((img.shape[1] - 1) / 2, (img.shape[0] - 1) / 2)
+    s = CircularAperture(c, radius * os_).do_photometry(np.nan_to_num(img), method='exact')[0][0]
+    return s / os_ ** 2
+
+
+def ee_corrections(df, det_path, radius, *, workers=16, quiet=False):
+    """Per (exp_label, sca): EE(radius) of that exposure's own ePSF and the
+    factor ee_ref / ee, ee_ref = median over the filter and SCA's exposures.
+
+    roman-phot's aperture is a fixed radius (2.5 × --fwhm) and its ap_corr a
+    static STPSF EE, so a focus change (1043: FWHM −0.1 to −0.2 px between
+    EP3 P4 and P5) changes the measured flux; this puts each exposure on the
+    filter/SCA's median PSF. NaN factor = no ePSF file."""
+    import pandas as pd
+    from concurrent.futures import ThreadPoolExecutor
+    prog = os.path.dirname(table_layout(det_path)[2])
+    keys = df[['exp_label', 'sca', 'filter']].drop_duplicates().itertuples(index=False)
+    keys = list(keys)
+
+    def one(k):
+        p = os.path.join(prog, 'exposures', k.exp_label,
+                         f'{k.exp_label}_sca{int(k.sca):02d}_epsf.fits')
+        return epsf_ee(p, radius) if os.path.exists(p) else np.nan
+    with ThreadPoolExecutor(workers) as pool:        # network mounts: latency-bound
+        ee = list(pool.map(one, keys))
+    t = pd.DataFrame(keys).assign(ee=ee)
+    t['ee_ref'] = t.groupby(['filter', 'sca'])['ee'].transform('median')
+    t['factor'] = t['ee_ref'] / t['ee']
+    if not quiet:
+        _log(f'EE({radius:g} px) from {int(t["ee"].notna().sum())} of {len(t)} exposure/SCA '
+             f'ePSFs; factor {np.nanmin(t["factor"]):.4f}-{np.nanmax(t["factor"]):.4f}, '
+             f'{int(t["ee"].isna().sum())} without an ePSF (their detections are dropped)')
+    return t
+
+
+def apply_ee_correction(df, corr):
+    """Fluxes × the (exp_label, sca) factor; detections without one dropped."""
+    f = df[['exp_label', 'sca']].merge(corr[['exp_label', 'sca', 'factor']],
+                                       on=['exp_label', 'sca'], how='left')['factor'].to_numpy()
+    ok = np.isfinite(f)
+    df = df[ok].reset_index(drop=True)
+    f = f[ok]
+    df['flux'] = df['flux'] * f
+    df['flux_err'] = df['flux_err'] * f
+    df['mag'] = AB_UJY_ZP - 2.5 * np.log10(df['flux'])
+    return df
 
 
 def color_spec_on(spec):
@@ -2339,7 +2417,17 @@ def main(argv=None):
     scas = [int(s) for s in args.scas.split(',')] if args.scas else None
     df = load_detections(det_path, exposures=exp_path, filters=filters, kinds=kinds, scas=scas,
                          epoch_by=args.epoch_by, flux=args.flux)
+    if args.sources:
+        keep = read_sources(args.sources)
+        n0 = len(df)
+        df = df[df['roman_source_id'].astype(str).isin(keep)].reset_index(drop=True)
+        _log(f'--sources: {len(keep)} ids, {df["roman_source_id"].nunique()} found; '
+             f'{len(df)} of {n0} detections kept')
     df, psf_cut = apply_psf_cut(df, det_path, args)
+    ee_corr = None
+    if args.ee_correct and not df.empty:
+        ee_corr = ee_corrections(df, det_path, args.ee_radius)
+        df = apply_ee_correction(df, ee_corr)
     if df.empty:
         _log('no detections left after the selection')
         return 1
@@ -2348,6 +2436,9 @@ def main(argv=None):
     if psf_cut is not None:
         psf_cut.to_csv(out('psf_cut.csv'), index=False)
         _log(f'wrote {out("psf_cut.csv")}')
+    if ee_corr is not None:
+        ee_corr.to_csv(out('ee_corr.csv'), index=False, float_format='%.6f')
+        _log(f'wrote {out("ee_corr.csv")}')
 
     ep = epochs_table(df)
     _log('epochs:\n' + ep.to_string(index=False))
