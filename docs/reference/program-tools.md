@@ -8,6 +8,7 @@ exposures, or read what it wrote for many exposures and combine them:
 | [`roman-catalog`](#roman-catalog-one-catalog-per-program) | One source catalog per program: cross-matched on the sky, Roman source IDs, Gaia DR3 names, fluxes per exposure and per filter |
 | [`roman-catalog-force`](#roman-catalog-force-fill-the-catalogs-gaps-with-forced-photometry) | After `roman-catalog`: re-streams each covering SCA once and measures every catalog source (aperture + ePSF) in every exposure that covers it, detected there or not |
 | [`roman-catalog-plots`](#roman-catalog-plots-diagnostic-plots-for-a-program-catalog) | Standard plots and a per-filter summary of that catalog: Hess and color-color diagrams, counts, depth, repeatability, a Gaia zeropoint check |
+| [`roman-seds`](#roman-seds-measured-star-seds) | Measured SEDs of a catalog's stars (Gaia XP, 2MASS, PS1, AllWISE through the Gaia match) for the ice model's band averages, and an independent zeropoint check |
 | [`roman-trend`](#roman-trend-photometry-trends-over-epochs) | For fields that are revisited (the 1043 ice monitor): how well back-to-back exposures repeat, and how each filter's flux changes from epoch to epoch; `--ice` (or `roman-ice`) fits an ice-growth model to it |
 | [`roman-sky`](#roman-sky-where-every-program-points-on-the-sky) | All programs in an output folder on one all-sky map |
 | [`roman-ext-vet`](#roman-ext-vet-flag-extended-source-artifacts-across-exposures) | Flags extended sources that are detector features, persistence, transients or deblending artifacts, using the other exposures |
@@ -606,9 +607,30 @@ the source spectrum, and 1043's stars are red (F062 − F213 1.1–3.0 AB):
 
 | Option | Default | What it means |
 | --- | --- | --- |
-| `--ice-sed flat\|bb\|stars` | `flat` | `flat`: flat F_ν. `bb`: a blackbody of the stars' colour. `stars`: the stars' median SED from roman-trend's `{prefix}_star_colors.csv` (log F_ν linear in log λ between pivots, F146 left out). On a `{prefix}_trend_color.csv` every colour group gets its own SED and they share the rates |
+| `--ice-sed flat\|bb\|stars\|measured` | `flat` | `flat`: flat F_ν. `bb`: a blackbody of the stars' colour. `stars`: the stars' median SED from roman-trend's `{prefix}_star_colors.csv` (log F_ν linear in log λ between pivots, F146 left out). `measured`: the mean of the trend stars' own SEDs from [`roman-seds`](#roman-seds-measured-star-seds) (`--ice-seds`), each normalized inside the band so every star counts once; a trend star without one gets its own Roman-magnitude SED. On a `{prefix}_trend_color.csv` every colour group gets its own SED and they share the rates. Also used by `--ice-prior` |
+| `--ice-seds NPZ` | | `--ice-sed measured`: roman-seds' `{prefix}_seds.npz`. The trend's stars (and colour groups) come from `{prefix}_star_colors.csv`; without it every star in the file |
 | `--ice-star-colors`, `--ice-color-groups` | next to the trend | roman-trend's star colour / colour group tables |
 | `--ice-sed-color`, `--ice-sed-filters` | from the groups | `bb` without colour groups: the colour and its filters |
+
+#### Stars vs the RCS LEDs (`roman-ice-rcs`)
+
+`roman-ice-rcs TREND.csv DIGESTS` sets the per-SCA star change next to the
+car-190 RCS LED flux ratios (`time_series_SCA<n>.ecsv` from
+`make_sca_digests.py`, on rrn-ops under
+`activities/car-190-rcs-spectro-trending/rcs_trend_v4/digests/digests_v4_<date>/`).
+Each LED series is re-referenced to the trend's reference epoch and read at
+the trend epochs (linear in time; epochs more than `--max-gap-h` 12 h from
+an RCS epoch are left out). LED1–6 (624, 853, 1039, 1270, 1481, 1670 nm) go
+with F062, F087, F106, F129, F158, F184. Writes `{prefix}_rcs.csv` (every
+SCA × filter × epoch), `{prefix}_rcs_slopes.csv` (per filter: slope of star
+vs LED change, correlation, rms difference) and `{prefix}_rcs.png`.
+`--column tgcorr` uses `LED<k>_tgcorr` (temperature gain corrected).
+
+An LED is monochromatic and a filter a band average over the stars' SED,
+so with a few hundred nm of ice they need not agree in F062; the LEDs also
+carry per-SCA grey steps the stars don't (ACM bridges, the 2026-10-06 MCE
+side swap), which bias the slope: compare colours before grey. Tested on
+synthetic digests only (the digests are not on this machine).
 
 #### The public RCS ice model as a prior (`--ice-prior H5`)
 
@@ -658,6 +680,52 @@ residuals come out at ~0.1 % by construction. Hold points out
 | `{prefix}_ice_rate_scas.png` | Rate per SCA on the focal plane |
 | `{prefix}_ice_rate_cells.png`, `_err.png` | Rate per cell and its error on the focal plane (`--cell`) |
 | `{prefix}_ice_d0_cells.png` | Ice at the reference epoch per cell (`--ice-d0 fit-region`) |
+
+## `roman-seds`: measured star SEDs
+
+`roman-seds PROGRAM_DIR` (or a `*_catalog.csv`) builds a spectrum for every
+catalog star (`class` star, or the ones in `--stars CSV`, e.g. roman-trend's
+`{prefix}_star_colors.csv`) for `roman-ice --ice-sed measured`. Everything
+comes through the star's Gaia DR3 `source_id` (from roman-catalog), one
+Gaia-archive TAP query per survey with the ids uploaded, cached in
+`OUT/cache/`:
+
+| Source | What it gives | Used for |
+| --- | --- | --- |
+| Gaia DR3 XP | BP/RP mean spectrum 0.40–1.00 µm, G ≲ 17.65 | the optical part |
+| Pan-STARRS1 grizy | AB photometry | optical part when there is no XP |
+| 2MASS J, H, Ks (+ AllWISE W1) | Vega → AB (+0.91, +1.39, +1.85; W1 +2.699), error < 0.1 mag | near-IR part, when ≥ 2 of J/H/Ks are good |
+| Roman catalog `{f}_mag` | AB, F146 left out | whatever part has nothing else; shifted onto the other part's scale |
+| Gaia GSP-Phot | Teff, log g, [M/H], A_G, distance | diagnostics only |
+
+Each SED is log F_ν linear in log λ through the points (XP at 2 nm), on
+0.38–2.50 µm. XP spectra come from the Gaia DataLink service: anonymously
+at most 50 stars per request and ~2–5 s per star, so `--xp-workers` (4)
+requests run at a time and every batch is cached. With
+[gaiaxpy](https://gaia-dpci.github.io/GaiaXPy-website/) installed
+(`pip install -e .[seds]`) every star with XP coefficients gets a spectrum;
+without it only the archive-sampled ones, a small bright subset (none of
+the trend stars in the 1043 SCA 1 + 10 test set).
+
+| Option | Default | What it means |
+| --- | --- | --- |
+| `--stars CSV` | class star | Only stars whose `roman_source_id` is in this CSV |
+| `--xp auto\|continuous\|sampled\|none` | `auto` | XP spectra: `continuous` needs gaiaxpy; `auto` uses it when installed |
+| `--xp-batch`, `--xp-workers` | 50, 4 | Stars per DataLink request, requests at a time |
+| `--refresh` | off | Ask the archive again instead of the cache |
+| `--out-dir` | `PROGRAM/analysis/seds` | |
+
+| File | What it holds |
+| --- | --- |
+| `{prefix}_seds.npz` | `lam_um`, `roman_source_id`, `gaia_source_id`, `logfnu` (log10 F_ν in µJy, star × λ), `optical` / `nir` (which source each part came from) |
+| `{prefix}_sed_sources.csv` | Per star: the survey photometry, GSP-Phot parameters, `optical`, `nir`, `roman_shift`, synthetic Roman magnitudes from the SED (`syn_{f}`) and catalog − synthetic (`dmag_{f}`) |
+| `{prefix}_seds.png` | Sources per magnitude, median SED per colour third, the zeropoint check |
+
+The zeropoint check: where the SED in a band does not come from Roman
+(`indep_{f}`: XP/PS1 for F062/F087, 2MASS for F106 and redder, F146
+included), catalog − synthetic is an independent check of the Roman
+zeropoint. On the old 1043 SCA 1 + 10 test catalog (made with the zp 27.5
+fallback) it reads +2.2 mag in every band, as it should.
 
 Things to know about the ice model:
 

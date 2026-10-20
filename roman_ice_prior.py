@@ -99,9 +99,19 @@ def _mjd_utc(mjd):
             + (np.asarray(mjd, float) * 86400e6).astype('timedelta64[us]'))
 
 
-def _seds(rows, sed, star_colors):
-    """{group: PivotSED or None}: 0 = all stars, else the colour group's median."""
+def _seds(rows, sed, star_colors, sed_file=None):
+    """{group: PivotSED, CompositeSED or None}: 0 = all stars, else the colour
+    group's median (stars) or mean of measured SEDs (measured)."""
     groups = sorted(set(rows['group']))
+    if sed == 'measured':
+        by, info = roman_ice.measured_seds(sed_file, star_colors)
+        missing = [g for g in groups if g not in by]
+        if missing:
+            raise SystemExit(f'[roman_ice_prior] --ice-sed measured: no stars for group(s) {missing}')
+        _log('measured SEDs from ' + str(sed_file) + ': ' + '; '.join(
+            f'{g}: {info[g]["n_stars"]} stars, {info[g]["n_measured"]} measured '
+            f'({info[g]["n_xp"]} Gaia XP)' for g in groups))
+        return {g: by[g] for g in groups}
     if sed != 'stars':
         return {g: None for g in groups}
     import pandas as pd
@@ -314,7 +324,8 @@ def band_r0(reg, delta):
 
 
 def run(tr, out, *, h5=None, code_dir=None, cell=None, n_knots=8, sigma=SIGMA_DEFAULT,
-        fit_gray=False, sys_pct=0.0, sed='flat', sed_stars=None, sample=SAMPLE_DEFAULT,
+        fit_gray=False, sys_pct=0.0, sed='flat', sed_stars=None, sed_file=None,
+        sample=SAMPLE_DEFAULT,
         title='', holdout=None, band_scale=None):
     import pandas as pd
     pm, core = load_public(h5, code_dir)
@@ -330,7 +341,7 @@ def run(tr, out, *, h5=None, code_dir=None, cell=None, n_knots=8, sigma=SIGMA_DE
                              'gray offset has no data')
         _log(f'holding out {int(tr["held_out"].sum())} of {len(tr)} trend points '
              f'({holdout}): predicted, not fitted')
-    seds = _seds(tr, sed, sed_stars)
+    seds = _seds(tr, sed, sed_stars, sed_file)
     t_last = (np.datetime64(core._datetime64_utc(pm.t_last_utc)) - np.datetime64('1858-11-17')) \
         / np.timedelta64(1, 'D')
     late = tr.loc[tr['mjd'] > t_last, 'epoch'].unique()
@@ -419,7 +430,8 @@ def run(tr, out, *, h5=None, code_dir=None, cell=None, n_knots=8, sigma=SIGMA_DE
     rms = lambda c: model[ok].groupby('filter')[c].apply(lambda v: float(np.sqrt(np.mean(v ** 2))))  # noqa: E731
     summary = dict(
         h5=str(pm.path), release=pm.version, n_knots=n_knots, sigma_in=sigma[0],
-        sigma_out=sigma[1], led_um=LED_UM, gray=fit_gray, sed=sed, sys_pct=floor,
+        sigma_out=sigma[1], led_um=LED_UM, gray=fit_gray, sed=sed, sed_file=sed_file,
+        sys_pct=floor,
         sys_pct_auto=auto, normal_incidence=True, n_regions=len(regs),
         k_median=float(rates['k'].median()), rate_median=float(rates['rate_nm_day'].median()),
         chi2r_total=float(rates['chi2'].sum() / sum(f['dof'] for f in fits)),
@@ -586,7 +598,8 @@ def plot_spectrum_resid(model, path, *, title=''):
     plt.close(fig)
 
 
-def replot(fit_dir, trend_csv, *, h5=None, code_dir=None, star_colors=None, sample=None):
+def replot(fit_dir, trend_csv, *, h5=None, code_dir=None, star_colors=None, sample=None,
+           sed_file=None):
     """iceprior_spectrum.{csv,png} for a finished fit folder (k from the rates,
     delta from the r0 knots; settings from the fit json), no refit."""
     import glob
@@ -603,7 +616,7 @@ def replot(fit_dir, trend_csv, *, h5=None, code_dir=None, star_colors=None, samp
     if 'segment' in tr:
         tr = tr[tr['segment'] == 1]
     tr['group'] = tr['color_group'].astype(int) if 'color_group' in tr else 0
-    seds = _seds(tr, summ.get('sed', 'flat'), star_colors)
+    seds = _seds(tr, summ.get('sed', 'flat'), star_colors, sed_file or summ.get('sed_file'))
     cell = (rates['cell_x'] >= 0).any()
     n_knots = int(summ['n_knots'])
     sample = sample or (8 if cell else SAMPLE_DEFAULT)

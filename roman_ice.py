@@ -278,6 +278,84 @@ def star_seds(path, filters=SED_FILTERS):
     return seds, info
 
 
+class CompositeSED:
+    """Mean spectrum of many stars for the band averages (--ice-sed measured):
+    each star's F_nu is normalized to its mean over the wavelengths asked for
+    (one band's grid), so every star counts once in every band, as in
+    roman-trend's median over stars. logf: log10 F_nu, one row per star, on lam_um."""
+
+    def __init__(self, lam_um, logf):
+        self.lam = np.asarray(lam_um, float)
+        self.logf = np.asarray(logf, float)
+        self._cache = {}
+
+    def __len__(self):
+        return len(self.logf)
+
+    def __call__(self, lam_um):
+        lam = np.asarray(lam_um, float)
+        key = (lam.size, float(lam[0]), float(lam[-1]))
+        if key not in self._cache:
+            j = np.clip(np.searchsorted(self.lam, lam) - 1, 0, self.lam.size - 2)
+            t = np.clip((lam - self.lam[j]) / (self.lam[j + 1] - self.lam[j]), 0.0, 1.0)
+            acc = np.zeros(lam.size)
+            for i in range(0, len(self.logf), 2000):      # bounded memory
+                y = self.logf[i:i + 2000]
+                F = 10.0 ** (y[:, j] * (1 - t) + y[:, j + 1] * t)
+                acc += (F / F.mean(axis=1, keepdims=True)).sum(axis=0)
+            self._cache[key] = acc / len(self.logf)
+        return self._cache[key]
+
+
+def measured_seds(seds_path, star_colors=None, filters=SED_FILTERS):
+    """({0: all stars, group: that colour group's stars} -> CompositeSED, info)
+    from roman-seds' {prefix}_seds.npz. With roman-trend's star_colors.csv only
+    the trend's stars are used, by colour group; a trend star without a
+    measured SED gets its own Roman-magnitude spectrum (PivotSED)."""
+    import pandas as pd
+    import roman_seds
+    lam, index, logf, optical, nir = roman_seds.load_seds(seds_path)
+    if star_colors is None:
+        return ({0: CompositeSED(lam, logf)},
+                {0: dict(n_stars=len(logf), n_measured=len(logf),
+                         n_xp=int(np.sum(optical == 'xp')), n_2mass=int(np.sum(nir == '2mass')))})
+    s = pd.read_csv(star_colors)
+    s['roman_source_id'] = s['roman_source_id'].astype(str)
+    if 'color_group' not in s:
+        s['color_group'] = 0
+    fs = [f for f in filters if f'mag_{f.lower()}' in s and f in PIVOT_UM]
+    rows, piv = [], []
+    for sid, mags in zip(s['roman_source_id'], s[[f'mag_{f.lower()}' for f in fs]].to_numpy(float)):
+        i = index.get(sid)
+        if i is not None:
+            rows.append(logf[i])
+            piv.append(False)
+            continue
+        ok = np.isfinite(mags)
+        if ok.sum() < 2:
+            rows.append(np.full(lam.size, np.nan))
+        else:
+            sed = PivotSED([PIVOT_UM[f] for f, k in zip(fs, ok) if k], mags[ok])
+            rows.append(np.log10(sed(lam)))
+        piv.append(True)
+    L = np.array(rows)
+    piv = np.array(piv)
+    good = np.isfinite(L).all(axis=1)
+    src_opt = np.array([optical[index[x]] if x in index else 'roman' for x in s['roman_source_id']])
+    src_nir = np.array([nir[index[x]] if x in index else 'roman' for x in s['roman_source_id']])
+    seds, info = {}, {}
+    grp = s['color_group'].to_numpy(int)
+    for g in [0] + sorted(set(grp[grp > 0])):
+        m = good & ((grp == g) if g else np.ones(len(s), bool))
+        if not m.any():
+            continue
+        seds[int(g)] = CompositeSED(lam, L[m])
+        info[int(g)] = dict(n_stars=int(m.sum()), n_measured=int((m & ~piv).sum()),
+                            n_xp=int((m & (src_opt == 'xp')).sum()),
+                            n_2mass=int((m & (src_nir == '2mass')).sum()))
+    return seds, info
+
+
 def bb_color(f1, f2, temp):
     """Synthetic AB colour f1 - f2 of a blackbody (photon-counting bands)."""
     def mean_fnu(f):
@@ -950,7 +1028,7 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
         n_sub=N_SUB, n_layers=1, fit_grey=False, sys_pct=0.0, r0_max=R0_MAX,
         substrate='coating', growth='linear', n_knots=8, smooth=0.0,
         r0_lam_max=R0_LAM_MAX, joint='sca', starts=(), sed='flat', sed_colors=None,
-        sed_color=None, sed_filters=None, sed_stars=None):
+        sed_color=None, sed_filters=None, sed_stars=None, sed_file=None):
     """The ice fit on a roman-trend trend table; writes the outputs (out(name) ->
     path) and returns the fit dict. fit_d0: False (d0 fixed), 'global' (one
     for every SCA) or 'region' (one per SCA, and per cell / for the field in
@@ -966,7 +1044,9 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
     F_nu: per colour group (roman-trend's trend_color table, sed_colors =
     {group: median colour}; the groups share every rate) or, without groups,
     sed_color. sed 'stars': the median star SED (per colour group, or of all
-    stars) from roman-trend's star_colors.csv (sed_stars)."""
+    stars) from roman-trend's star_colors.csv (sed_stars). sed 'measured': the
+    mean of the trend stars' own spectra from roman-seds (sed_file; per colour
+    group, star_colors = sed_stars)."""
     import pandas as pd
     free = substrate in ('free', 'spline')
     if free and coating is not None:
@@ -1025,6 +1105,22 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
                  f'{k}: {info[k][0]} stars, ' + ' '.join(f'{f} {v:+.2f}'
                                                        for f, v in info[k][1].items())
                  for k in seds))
+    elif sed == 'measured':
+        if not sed_file:
+            raise SystemExit("[roman_ice] --ice-sed measured needs roman-seds' "
+                             '{prefix}_seds.npz (--ice-seds)')
+        by_group, info = measured_seds(sed_file, sed_stars)
+        keys = sorted(set(rows['sed'])) if grouped else [0]
+        missing = [k for k in keys if k not in by_group]
+        if missing:
+            raise SystemExit(f'[roman_ice] --ice-sed measured: no stars for group(s) {missing}')
+        seds = {k: by_group[k] for k in keys}
+        sed_info = {str(k): info[k] for k in keys}
+        _log(f'spectra: mean of the stars\' measured SEDs from {sed_file}'
+             + (f' (trend stars from {sed_stars})' if sed_stars else ' (every star in it)') + ': '
+             + '; '.join(f'{k}: {info[k]["n_stars"]} stars, {info[k]["n_measured"]} from '
+                         f'roman-seds ({info[k]["n_xp"]} Gaia XP, {info[k]["n_2mass"]} 2MASS)'
+                         for k in keys))
     elif grouped:
         _log('colour groups with flat F_nu spectra: every group gets the same model '
              '(--ice-sed bb for their own)')
@@ -1187,11 +1283,12 @@ def run(tr, out, *, title='', cell=None, n_ice=N_ICE, d0=0.0, fit_d0=False, coat
                    f'vacuum | ice | {len(coat.layers)}-layer A/R coating | HgCdTe')
                   + '; normal incidence; band average over the stpsf throughput '
                   f'({n_own} SCAs with their own), '
-                  + ({'bb': 'blackbody spectra', 'stars': 'median star SEDs'}.get(sed, '')
+                  + ({'bb': 'blackbody spectra', 'stars': 'median star SEDs',
+                      'measured': 'measured star SEDs (roman-seds)'}.get(sed, '')
                      + (' per colour group' if grouped else '') if seds else 'flat F_nu')),
         'sed': sed, 'sed_filters': list(sed_filters) if sed == 'bb' else None,
         'sed_temp_k': {str(k): v for k, v in seds.items()} if sed == 'bb' else {},
-        'sed_stars': sed_info,
+        'sed_stars': sed_info, 'sed_file': sed_file,
         'color_groups': sorted(int(v) for v in set(rows['sed'])) if grouped else None,
         'substrate': substrate, 'n_knots': n_knots if substrate == 'spline' else None,
         'sys_pct_auto': sys_auto,
@@ -1570,12 +1667,18 @@ def add_ice_args(ap, prefix='--ice-'):
                     metavar='FIT_JSON',
                     help='--ice-substrate spline: also start stage 1 from the knots of this '
                          'earlier ice_fit.json (repeatable); the lowest chi2 is kept')
-    ap.add_argument(f'{prefix}sed', dest='ice_sed', choices=('flat', 'bb', 'stars'),
+    ap.add_argument(f'{prefix}sed', dest='ice_sed', choices=('flat', 'bb', 'stars', 'measured'),
                     default='flat',
                     help='Star spectrum in the band averages: flat = flat F_nu; bb = a '
                          "blackbody of the stars' colour; stars = the stars' median SED from "
-                         "roman-trend's star_colors.csv (F146 left out). Per colour group when "
-                         "the table is roman-trend's {prefix}_trend_color.csv")
+                         "roman-trend's star_colors.csv (F146 left out); measured = the mean "
+                         "of the trend stars' own SEDs from roman-seds (--ice-seds; Gaia XP, "
+                         "2MASS, ...). Per colour group when the table is roman-trend's "
+                         "{prefix}_trend_color.csv")
+    ap.add_argument(f'{prefix}seds', dest='ice_seds', default=None, metavar='NPZ',
+                    help="--ice-sed measured: roman-seds' {prefix}_seds.npz (the trend's "
+                         'stars are picked with star_colors.csv when found, see '
+                         '--ice-star-colors; without it every star in the file)')
     ap.add_argument(f'{prefix}star-colors', dest='ice_star_colors', default=None,
                     metavar='CSV',
                     help="--ice-sed stars: roman-trend's {prefix}_star_colors.csv (default: "
@@ -1649,6 +1752,15 @@ def sed_from_args(args, candidates):
             raise SystemExit("[roman_ice] --ice-sed stars: no roman-trend star_colors.csv "
                              'found (--ice-star-colors)')
         return dict(sed='stars', sed_stars=path)
+    if sed == 'measured':
+        if not getattr(args, 'ice_seds', None):
+            raise SystemExit("[roman_ice] --ice-sed measured: give roman-seds' {prefix}_seds.npz "
+                             '(--ice-seds)')
+        path = find(args.ice_star_colors, 'star_colors.csv')
+        if path is None:
+            _log('--ice-sed measured: no roman-trend star_colors.csv found: every star in '
+                 f'{args.ice_seds} is used')
+        return dict(sed='measured', sed_stars=path, sed_file=args.ice_seds)
     if sed != 'bb':
         return {}
     path = find(args.ice_color_groups, 'color_groups.csv')
