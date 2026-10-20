@@ -32,6 +32,10 @@ between the points:
     near-IR (> 1 um)  2MASS (+ W1) when at least 2 of J/H/Ks are good,
                       else Roman F106-F213
 
+A Roman part that can't be put on the other part's scale (no Roman band
+inside the other part) is dropped and the other part extrapolated
+(piece 'extrap').
+
 Every piece is absolute (AB), but the Roman magnitudes can carry zeropoint
 errors (the fallback zp 27.5, F146), so when Roman fills one piece and the
 other piece is independent, the Roman points are shifted by the median
@@ -417,8 +421,13 @@ def build_sed(row, xp=None, filters=None):
                 opt_y = opt_y + shift
             else:
                 nir_y = nir_y + shift
-    x = np.concatenate([opt_x, nir_x]) if len(nir_x) else np.asarray(opt_x)
-    y = np.concatenate([opt_y, nir_y]) if len(nir_x) else np.asarray(opt_y)
+        else:       # can't be put on the same scale: extrapolate the measured part
+            if opt == 'roman':
+                opt, opt_x, opt_y = 'extrap', np.array([]), np.array([])
+            else:
+                nir, nir_x, nir_y = 'extrap', np.array([]), np.array([])
+    x = np.concatenate([np.asarray(opt_x, float), np.asarray(nir_x, float)])
+    y = np.concatenate([np.asarray(opt_y, float), np.asarray(nir_y, float)])
     if len(x) < 2:
         return None, opt, nir, shift
     o = np.argsort(x, kind='stable')
@@ -479,7 +488,7 @@ def build_all(cat, arch, xp, filters=None):
         t[f'dmag_{f.lower()}'] = t[f'{f.lower()}_mag'] - s
         piece = np.array([band_source(o, n, f) for o, n in zip(opt, nir)])
         # F146 sits between pivots of either piece: independent when the near-IR is
-        t[f'indep_{f.lower()}'] = ok & ~np.isin(piece, ('roman', 'none'))
+        t[f'indep_{f.lower()}'] = ok & ~np.isin(piece, ('roman', 'none', 'extrap'))
     return t, logf
 
 
