@@ -4,8 +4,9 @@ roman_telem_cars.py
 Load the CAR (Commissioning Activity Report) summary CSV and expose it as
 CARSpan objects with CAR metadata and program assignment.
 
-CSV columns (no header, or with a header — auto-detected):
-    CAR_Number, CAR_Name, APT_Program, Start_UTC, Duration
+CSV columns, matched by header name (extract_car_info.py output, extra columns ignored):
+    CAR_Number, CAR_Name, APT_Program, Start_Time_UTC (or Start_UTC), Duration
+Without a header, the first five columns are read in that order.
 
 Expected formats:
   - Start_UTC: ISO 8601 format (e.g. "2026-08-30T11:26:00") or blank for unscheduled CARs
@@ -103,6 +104,34 @@ def _parse_program(v: str) -> Optional[int]:
         return None
 
 
+_CANON_COLUMNS = {
+    "carnumber": "car_number",
+    "carname": "car_name",
+    "aptprogram": "apt_program",
+    "startutc": "start_utc",
+    "starttimeutc": "start_utc",
+    "duration": "duration",
+}
+_POSITIONAL_COLUMNS = ["car_number", "car_name", "apt_program", "start_utc", "duration"]
+
+
+def _read_car_table(path: str) -> pd.DataFrame:
+    """Read the CAR CSV by header name (extract_car_info.py layout), else positionally."""
+    df = pd.read_csv(path, dtype=str, keep_default_na=False)
+    canon = {c: _CANON_COLUMNS.get(re.sub(r"[^a-z]", "", c.lower())) for c in df.columns}
+    if "start_utc" in canon.values():
+        df = df.rename(columns={c: v for c, v in canon.items() if v})
+        return df.reindex(columns=_POSITIONAL_COLUMNS, fill_value="")
+
+    df = pd.read_csv(path, header=None, names=_POSITIONAL_COLUMNS)
+    # If the first row's start_utc doesn't parse as a timestamp, treat it as a header.
+    try:
+        pd.Timestamp(df.iloc[0]["start_utc"])
+    except Exception:
+        df = df.iloc[1:].reset_index(drop=True)
+    return df
+
+
 def load_car_spans(
     path: str,
     *,
@@ -148,17 +177,7 @@ def load_car_spans(
         ts = pd.Timestamp(ts)
         return ts.tz_localize("UTC") if ts.tz is None else ts.tz_convert("UTC")
 
-    # Read with no assumed header; detect if first row is header-ish.
-    df = pd.read_csv(path, header=None,
-                     names=["car_number", "car_name",
-                            "apt_program", "start_utc", "duration"])
-
-    # If the first row's start_utc doesn't parse as a timestamp, treat it as a header
-    # and drop it.
-    try:
-        pd.Timestamp(df.iloc[0]["start_utc"])
-    except Exception:
-        df = df.iloc[1:].reset_index(drop=True)
+    df = _read_car_table(path)
 
     spans: List[CARSpan] = []
     n_skipped_no_start = 0
