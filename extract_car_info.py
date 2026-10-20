@@ -237,9 +237,6 @@ def parse_spreadsheet(filepath, year=2026, sheet=None):
         if not car['Start_Time_UTC'] and car['_planned_start']:
             car['Start_Time_UTC'] = car['_planned_start']
             car['Start_Source'] = 'planned'
-        if not car['Start_Time_UTC']:
-            print(f"Warning: No start time found for {car['CAR_Number']} "
-                  f"(row {car['_row']})")
         cars.append({k: v for k, v in car.items() if not k.startswith('_')})
 
     for row in ws.iter_rows(min_row=1):
@@ -314,7 +311,23 @@ def parse_spreadsheet(filepath, year=2026, sheet=None):
                 current['APT_Program'] = apt
 
     finalize(current)
+    _approximate_missing_starts(cars)
     return cars
+
+
+def _approximate_missing_starts(cars):
+    """Give undated CARs the start of the nearest dated CAR earlier in CAST order
+    (or the first dated CAR, for leading rows)."""
+    dated = [i for i, c in enumerate(cars) if c['Start_Time_UTC']]
+    if not dated:
+        return
+    for i, car in enumerate(cars):
+        if car['Start_Time_UTC']:
+            continue
+        earlier = [j for j in dated if j < i]
+        ref = cars[earlier[-1]] if earlier else cars[dated[0]]
+        car['Start_Time_UTC'] = ref['Start_Time_UTC']
+        car['Start_Source'] = 'approx'
 
 
 def format_output_table(cars):
