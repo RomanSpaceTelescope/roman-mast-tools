@@ -118,7 +118,20 @@ _POSITIONAL_COLUMNS = ["car_number", "car_name", "apt_program", "start_utc", "du
 def _read_car_table(path: str) -> pd.DataFrame:
     """Read the CAR CSV by header name (extract_car_info.py layout), else positionally."""
     df = pd.read_csv(path, dtype=str, keep_default_na=False)
-    canon = {c: _CANON_COLUMNS.get(re.sub(r"[^a-z]", "", c.lower())) for c in df.columns}
+    norm = {c: re.sub(r"[^a-z]", "", c.lower()) for c in df.columns}
+    if "timeutc" in norm.values() and "type" in norm.values():
+        df = df[df[[c for c, n in norm.items() if n == "type"][0]] == "CAR"]
+        cols = {n: c for c, n in norm.items()}
+        out = pd.DataFrame({
+            "car_number": df[cols["id"]],
+            "car_name": df[cols["name"]],
+            "apt_program": df[cols["detail"]].str.extract(r"APT\s*(\d+)", expand=False).fillna(""),
+            "start_utc": df[cols["timeutc"]],
+            "duration": df[cols["duration"]],
+        })
+        return out.reset_index(drop=True)
+
+    canon = {c: _CANON_COLUMNS.get(norm[c]) for c in df.columns}
     if "start_utc" in canon.values():
         df = df.rename(columns={c: v for c, v in canon.items() if v})
         return df.reindex(columns=_POSITIONAL_COLUMNS, fill_value="")
