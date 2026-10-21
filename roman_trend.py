@@ -677,7 +677,9 @@ def drop_spec_mask(df, spec):
         raise SystemExit(f'[roman_trend] bad exposure spec {spec!r}: use N, FILTER:N, '
                          f'FILTER:N:EPOCH, a visit_id or an exp_label') from None
     if len(parts) == 3:
-        m &= df['epoch'] == parts[2]
+        # 'EP3' = every EP3 pass ('EP3 P1', ...), 'EP3 P2' = that pass only
+        ep = df['epoch'].astype(str)
+        m &= (ep == parts[2]) | ep.str.startswith(parts[2] + ' ')
     return m.to_numpy()
 
 
@@ -2192,10 +2194,11 @@ def build_parser():
                     help='Stars in the trend need an epoch-mean mag error below this')
     ap.add_argument('--floor-err', type=float, default=0.01,
                     help='Repeatability floor from stars with visit-mean mag error below this')
-    ap.add_argument('--drop-exposures', default=None, metavar='SPEC,...',
-                    help='Leave these exposures out (repeatability and trend): N = exposure N '
-                         'of every visit, FILTER:N = exposure N of that filter (e.g. F062:1), '
-                         "FILTER:N:EPOCH (e.g. 'F062:1:EP3 P2'), a visit_id, an exp_label, or "
+    ap.add_argument('--drop-exposures', action='append', default=None, metavar='SPEC,...',
+                    help='Leave these exposures out (repeatability and trend; repeatable): '
+                         'N = exposure N of every visit, FILTER:N = exposure N of that filter '
+                         "(e.g. F062:1), FILTER:N:EPOCH (e.g. 'F062:1:EP3 P2', or 'F062:1:EP3' "
+                         'for every EP3 pass), a visit_id, an exp_label, or '
                          "a visit spec like roman-catalog --exclude ('EP4 O1')")
     ap.add_argument('--drop-list', default=None, metavar='FILE',
                     help='Text file of more --drop-exposures specs, one per line (# comments)')
@@ -2446,7 +2449,7 @@ def main(argv=None):
     # Exposures to leave out: the user's specs, then (on what is left) the
     # zeropoint outliers. They leave the repeatability statistics and the
     # trend; the exposure zeropoint table and plot keep them, marked.
-    specs = [s for s in (args.drop_exposures or '').split(',') if s.strip()]
+    specs = [s for a in (args.drop_exposures or []) for s in a.split(',') if s.strip()]
     if args.drop_list:
         specs += read_drop_list(args.drop_list)
     dropped = {}

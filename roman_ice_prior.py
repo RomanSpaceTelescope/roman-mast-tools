@@ -250,7 +250,9 @@ def fit_region(reg, n_knots, sigma, fit_gray, sys_pct):
     lam_k = knot_um(n_knots)
     inside = (lam_k >= LED_UM[0]) & (lam_k <= LED_UM[1])
     sig = np.where(inside, sigma[0], sigma[1])
-    fixed_delta = np.all(sig <= 0)
+    free = sig > 0                       # knots with σ = 0 keep δr0 = 0
+    n_free = int(free.sum())
+    fixed_delta = n_free == 0
     n_g = len(reg.epochs) if fit_gray else 0
     y = reg.rows['pct'].to_numpy(float)
     use = _fit_rows(reg.rows, getattr(reg, 'scale_fitted', ()))
@@ -262,8 +264,9 @@ def fit_region(reg, n_knots, sigma, fit_gray, sys_pct):
             delta = np.zeros(n_knots, complex)
             g = p[1:1 + n_g]
         else:
-            delta = p[1:1 + n_knots] + 1j * p[1 + n_knots:1 + 2 * n_knots]
-            g = p[1 + 2 * n_knots:]
+            delta = np.zeros(n_knots, complex)
+            delta[free] = p[1:1 + n_free] + 1j * p[1 + n_free:1 + 2 * n_free]
+            g = p[1 + 2 * n_free:]
         return k, delta, (g / 100 if n_g else None)
 
     def resid(p):
@@ -272,16 +275,16 @@ def fit_region(reg, n_knots, sigma, fit_gray, sys_pct):
         r = ((y - m) / e)[use]
         if fixed_delta:
             return r
-        return np.concatenate([r, delta.real / sig, delta.imag / sig])
+        return np.concatenate([r, delta.real[free] / sig[free], delta.imag[free] / sig[free]])
 
-    p0 = np.concatenate([[1.0], np.zeros(0 if fixed_delta else 2 * n_knots), np.zeros(n_g)])
+    p0 = np.concatenate([[1.0], np.zeros(2 * n_free), np.zeros(n_g)])
     lo = np.full(p0.size, -np.inf)
     hi = np.full(p0.size, np.inf)
     lo[0], hi[0] = K_BOUNDS
     sol = least_squares(resid, p0, bounds=(lo, hi), x_scale='jac')
     n_data = int(use.sum())
     chi2_data = float(np.sum(resid(sol.x)[:n_data] ** 2))
-    dof = max(n_data - p0.size + (0 if fixed_delta else 2 * n_knots), 1)   # prior = data
+    dof = max(n_data - p0.size + 2 * n_free, 1)   # prior = data
     chi2r = chi2_data / dof
     try:
         cov = np.linalg.inv(sol.jac.T @ sol.jac) * max(1.0, chi2r)

@@ -592,6 +592,156 @@ bands class star no Gaia, `seven_band_sources.csv`, --ee-correct, --cell
 1024), then 17749-17762 → `ice_fits/cell7_ee/{sca_base, cell_base,
 cell_ep_*, cell_fc_P3/4/5, sca_fc_P3/4/5}` (k only, F184/F213 scale fitted,
 F062 held out, sample 8 for cells). Question: k ≈ 1 per cell?
+RESULTS (2026-10-20, all 15 done; fit.json numbers, holdout_summary.py's
+per-run table came out empty for the cell_* / sca_* names, needs a fix):
+- cell_base: 288 cells, k median 0.979 (5-95 % 0.91-1.045, min 0.86, max
+  1.14), k_err ~0.02, rate 9.14 nm/d (8.1-10.1); within-SCA k std 0.01-0.04
+  except SCA 3 (0.07). SCA 16 lowest (k 0.90), 13 0.95, 4 0.96. floor 0.17 %,
+  chi2r 0.87. Band scales F184 0.90, F213 0.74 (all-star k-only: 0.84/0.60;
+  clean stars + EE pull them toward 1).
+- sca_base: k 0.982 (0.90-1.03), rate 9.19, floor 0.16 %, same scales.
+- Fit rms cell vs public as is: F213 0.31 vs 0.79, F158 0.19 vs 0.27, F184
+  0.24 vs 0.29; F087/F106/F146 equal (~0.2). F062 held out: 0.90 vs 0.93
+  (cells), 0.79 vs 0.83 (SCA): F062 still unexplained.
+- Leave-one-epoch-out (cells): held-out rms = public to ~0.02 % in
+  F087-F158 for P2-P4; F213 always much better (0.15-0.44 vs 0.16-1.33),
+  F158 better late (EP4 P1 0.29 vs 0.42). k stable 0.970-0.983, scales
+  F184 0.90-0.92, F213 0.73-0.74 in every hold-out.
+- Forecasts: from P4 and P5 fine (k 0.96-1.00); FROM P3 BAD: k 1.12 (cell) /
+  1.14 (SCA), F213 scale 0.57, held-out F087 1.07, F158 1.31, F129 0.76 %
+  vs public 0.27/0.31/0.24. Through P3 (~day 3) the k/scale aren't pinned;
+  the public d(t) alone forecasts better. Floor shrinks with fewer points
+  (0.04 % at P3) and overweights the short fit.
+- Answer: k ≈ 1 per cell at the 2-4 % level (median 0.98, a few % below the
+  public growth), no cell off by > 0.14; the stars' cell map mostly
+  reproduces the public map with a mild low-k patch on SCAs 13/16.
+ISSUE #165 merged into master locally (fast-forward to 11dadad, not
+pushed; `pip install -e .[seds]`). Submitted 2026-10-20:
+- 17837 `roman-seds` catalog_ep3_ep4 for all 56,552 EP3+EP4 trend stars
+  (star_colors; cell7_ee's 45k are a subset) → `analysis/seds/`, log
+  `analysis/seds.log` (first line = Gaia reachability from the node).
+- 17838-17841 `roman-ice-rcs` (digests_v4_10_17_26), trend_ep3_ep4_dumo and
+  trend_cell7_ee, LED and `--column tgcorr` → `analysis/rcs/<trend>[_tgcorr]/`.
+- afterok 17837: 17842 sca_base, 17843 cell_base (= cell7_ee commands with
+  `--ice-sed measured --ice-seds analysis/seds/01043_seds.npz`), 17844
+  groups_sys (ep34_prior/groups_sys + measured: F062 colour term) →
+  `ice_fits/measured_sed/`.
+RCS RESULTS (17838-17841, 21 s each; tgcorr = LED to 1e-4, no difference):
+digests end MJD 61329.59 (10-16), so EP4 P1 has no LED within 12 h: n = 90
+= 18 SCAs × 5 epochs (P2-P6), no test past the v1 release. Star vs LED
+per SCA × epoch (cell7_ee trend): F087 slope 0.58 corr 0.99, F106 0.46 /
+0.87, F129 0.84 / 1.00, F158 0.48 / 0.91. Slope < 1 = band average over a
+fringe vs a monochromatic LED (the public model does that conversion and
+fits); the high corr says the per-SCA ordering of the change is the same in
+stars and LEDs: the SCA-to-SCA rate differences are real ice. F062: LED1
+(624 nm) −10 to −16 % vs the band +1 → −2 %: no direct comparison (corr
+−0.24). F184: LED6 (1670 nm, blue edge of F184) flat at 0 to −1 % after
+day 5 while the stars keep falling to −2/−3 %: the LED doesn't see F184's
+red part, consistent with the public model being unconstrained there.
+BUG (fixed, uncommitted, roman_trend.py): `--drop-exposures` was not
+repeatable (the 2nd flag replaced the 1st) and `FILTER:N:EPOCH` needed the
+exact epoch. trend_cell7_ee was run with `--drop-exposures F062:1:EP3
+--drop-exposures 'EP4 O1'` → nothing dropped, F062 exposure 1 kept in
+every EP3 pass (F062 err 0.55 %, 8.7 % at EP3 P6). Now append + 'EP3' =
+every EP3 pass. Only F062 affected (held out in every cell7_ee fit; its
+F062 held-out 0.90 % is wrong). Re-run 17849 → `trend_cell7_ee_v2/`, then
+17850/17851 stars-SED sca/cell base → `ice_fits/cell7_ee_v2/`, 17852 rcs,
+17853/17854 measured-SED sca/cell (also afterok seds, now 17848 on mem-lg;
+17837/17842/17843 cancelled; 17844 groups re-pointed to 17848).
+RCS plot redrawn: `analysis/rcs/plot_rcs_diff.py RCS_CSV` →
+`*_rcs_diff.{png,csv}` (field median on twin axes + SCA − median scatter).
+EP3+EP4 trend, SCA-to-SCA differences stars vs LED: F087 slope 0.61 corr
+0.96, F106 0.82/0.97, F129 0.69/0.95, F158 0.64/0.81, F184 0.35/0.47, F062
+−0.11/−0.52. Star SCA spread 0.3-0.9 %, LED 0.4-1.5 %.
+V2 RESULTS (2026-10-20, 17848-17854 done; 17844 groups_sys still running):
+- trend_cell7_ee_v2: drop fix works ("dropped 6 exposure(s)" = F062 exp 1
+  of EP3 P1-P6). F062 held-out rms 0.90 → 0.80 % (cells, public 0.82),
+  0.79 → 0.71 (SCA, public 0.73): still no better than public as is.
+  Every other number unchanged (k 0.979 cells / 0.982 SCA, rate 9.14 /
+  9.19, scales F184 0.90 F213 0.735, floor 0.17 / 0.16 %).
+- RCS on v2: only F062 changes (slope −0.06 → −0.03, corr −0.24 → −0.19).
+- roman-seds (17848, 14 min): 56,411 of 56,552 stars got an SED, but only
+  13,031 have a Gaia id; optical piece = Roman 43,884, PS1 12,181, XP 344;
+  near-IR = Roman 56,054, 2MASS 313. So "measured" ≈ the Roman pivot SED
+  for ~80 % of stars. catalog − synthetic (indep stars): F062 +0.64 (MAD
+  0.11, N 12,470), F087 +0.34, F106 +0.40, F129 +0.37, F146 +1.57, F158
+  +0.42, F184 +0.02, F213 +0.10 mag (N ~260-300 in the near-IR). Offsets of
+  0.3-0.6 mag are too large for zeropoints alone: check the synthetic
+  normalisation (F_nu units / AB zero) before reading them as catalog
+  errors; F146 is still ~1.2 mag worse than its neighbours (cf. CATALOG ISSUE).
+- measured-SED fits (`ice_fits/measured_sed/`, v2 trend): sca k 0.977
+  (0.89-1.02), rate 9.15, floor 0.158 %, chi2r 0.84; cells k 0.975
+  (5-95 % 0.907-1.037), rate 9.08, floor 0.168 %; scales F184 0.905, F213
+  0.74; F062 held out 0.71 (SCA) / 0.82 % (cells) vs public 0.73 / 0.83.
+  Versus stars SED: k −0.005, floor −0.005 %, F062 unchanged. Expected,
+  given how few stars have a non-Roman optical piece.
+- 17844 groups_sys measured (13 min): k 0.958, rate 8.98, floor 0.100 %
+  (stars SED 0.104), refit rms F062 0.32 / F213 0.15 %. F062 colour term
+  g3 − g1 (median over SCAs, data / refit / public): P4 1.39 / 0.77 / 0.77
+  (stars SED 0.65 / 0.58), P5 1.38 / 0.62 / 1.01 (0.51 / 0.78), P6 0.27 /
+  −0.28. Measured SEDs close ~15 % of the gap; still ~½ of the data at P4,
+  and P6 has the wrong sign. F087 matches (P5 −0.84 / −0.86). Conclusion
+  stands: the F062 colour term is mostly not ice (or not the SED weighting).
+- Focal-plane residual maps: `ice_fits/plot_resid_mpa.py FIT_DIR [EPOCH]` →
+  `FIT_DIR/resid_mpa/` (RdBu_r, one range per filter; roman_phot
+  make_bkg_mosaic_png got `cmap=`/`vlim=`, uncommitted). Residuals are per
+  SCA blocks (F062 WFI18 −3 %, F087 WFI06 +1 %, F184 WFI14 +0.8 %).
+- F062 IN THE FIT (user: LED1 at 624 nm constrains it; held out so far only
+  because k-only over all bands gave k 0.88). Jobs 17858-17863 →
+  `ice_fits/f062_in/{sca,cell}_{konly,scale,dr0blue}` (v2 trend, measured
+  SEDs, no holdout): konly = k only; scale = + F062 band scale; dr0blue =
+  `--ice-prior-sigma 0,0.1` (δr0 only outside 0.6-1.7 µm: blue + red knots,
+  red band scales kept, may trade with them). Read: does k move from 0.98,
+  does F062 rms / colour term improve?
+  F062-IN RESULTS (2026-10-20; konly + scale done, dr0blue crashed):
+
+  | run | k median | rate nm/d | floor | chi2r | F062 rms fit / public | scales F062 / F184 / F213 |
+  |---|---|---|---|---|---|---|
+  | sca_konly | 0.947 | 8.72 | 0.27 % | 1.13 | 0.61 / 0.73 | — / 0.92 / 0.76 |
+  | cell_konly | 0.946 | 8.80 | 0.27 % | 1.08 | 0.71 / 0.83 | — / 0.92 / 0.76 |
+  | sca_scale | 0.977 | 9.15 | 0.24 % | 0.38 | 0.57 / 0.73 | 0.735 / 0.91 / 0.74 |
+  | cell_scale | 0.975 | 9.10 | 0.23 % | 0.53 | 0.67 / 0.83 | 0.705 / 0.90 / 0.74 |
+
+  - With F062 in the k fit, k falls 0.98 → 0.95 (F062 pulls it, as the
+    old all-band k 0.88 did); F087 gets worse than public (0.25 vs 0.15 SCA).
+    One F062 band scale (~0.72, = the k-only all-star 0.73) restores k
+    0.977 and the F184/F213 scales: F062 behaves like a band scale
+    on the public change, but its rms stays 0.57-0.67 % (the per-SCA /
+    colour part is not a scale).
+  - scale runs: chi2r 0.38 / 0.53 at the auto floor. The floor is set on
+    dof_data, but rows of scale-fitted bands are left out of the k fit and
+    the totals: chi2r_total probably uses a different row count. To check
+    before quoting floors for band-scale runs.
+  - BUG (fixed, uncommitted, roman_ice_prior.fit_region): a zero σ for
+    only some knots (`--ice-prior-sigma 0,0.1`) gave 0/0 = NaN in the prior
+    term ("Residuals are not finite"). Now δr0 is fitted only at knots
+    with σ > 0. 2-SCA test (3+18, sample 8, /tmp/dr0blue_test): k 0.991,
+    F062 rms 0.07 %, floor 0.11 %, but the red δr0 trades with the band
+    scales (F184 1.07, F213 1.18 vs 0.91/0.74): drop the band scale when
+    the red knots are free. Resubmitted 17867 sca_dr0blue, 17868
+    cell_dr0blue (mem-lg), same folders.
+- ZEROPOINT BUG (2026-10-20, fixed, uncommitted, roman_phot.py
+  `_phot_sca_core`): the MJy/sr zeropoint (`kw` with `zp_ab_mjysr`, 014d995,
+  Oct 12) was built but `phot_kwargs` passed on (merges of the dumo and
+  zoo-label branches, 065656c / dde66d3, put it back) → CRDS DN/s zp on
+  MJy/sr data: every L2 roman-phot magnitude/µJy faint by
+  −2.5 log10(PHOTMJSR): F062 +0.69, F087 +0.39, F106 +0.43, F129 +0.42,
+  F146 +1.66, F158 +0.45, F184 −0.01, F213 −0.06 mag. Found from 2MASS
+  (1,100-1,200 AAA bright stars: +0.36/+0.30/+1.54/+0.29/0.00/−0.15 in
+  F106/F129/F146/F158/F184/F213) and roman-seds' catalog − synthetic (same
+  pattern); raw aperture flux = 0.658 × own aperture sum on the L2 image
+  (F158 SCA 3, PHOTMJSR 0.659); own 10-30 px apertures agree with 2MASS H.
+  Explains the "F146 catalog issue". Ice trends unaffected (ratios; PHOTMJSR
+  constant in time); backgrounds unaffected (fitted on the DN/s copy).
+  Fixed run on SCA 3: zp_ab 25.803 → 25.350. That test overwrote
+  exposures/0104303004001004001_0001_f158 with SCA 3 only (roman-phot ignored
+  ROMAN_PHOT_OUTPUT_ROOT=/tmp/...). Rerun of all 1043 roman-phot submitted
+  (`slurm/submit.sh --program 1043 --reprocess`, PARTITION=cpun-2xlg, same
+  options as before: --crowdphot auto --gaia --epsf-lib-add), then
+  roman-catalog catalog_ep3_ep4 (afterok report). Trends/ice fits will need
+  re-running only if absolute mags matter (seds Roman pieces, star_colors).
+- Next: fix holdout_summary.py
+  for the cell_*/sca_* names; check the roman-seds synthetic offsets.
 
 Clean-star results (17709-17714, `ice_fits/clean7/`; all three spectrum
 plots per folder): floor 0.085 (all stars) → 0.076 (clean) → 0.057 %
@@ -722,3 +872,22 @@ have no XP and stay on the Roman-colour SED.
 6. [ ] Ideas not started: quadratic growth (acceleration), RCS LED photodiode
    trends as a monochromatic constraint (roman_telem_ice), `--flux aper` vs
    `aper_dumo` comparison.
+
+## Clean re-run on the fixed photometry (2026-10-20)
+
+- roman-phot rerun of all 323 1043 exposures done (17876-17898, no failures;
+  "missing" in timing_report = no timing files only). zp_ab SCA 3 F158 25.350.
+- AB check (`analysis/ab_check/`, all-star SEDs in `analysis/seds_allstars/`,
+  `--xp none`): the per-filter offsets are gone (F146 +1.31 → −0.14), but all
+  bands are 0.15-0.19 mag bright vs Gaia/2MASS and vs synthetic (grey; aper =
+  psf to 0.001). Next suspect: ap_corr to total flux. Kepler-style CMD in
+  `ab_check/field_cmd_kepler_style.png`.
+- New folder `analysis/clean/` (README there): trend → seds → ice_prior
+  {sca,cell}_{konly,scale,dr0blue}, jobs 17952-17959,
+  `clean/scripts/submit_clean.sh`; Hess diagrams `clean/hess_*.png`.
+- CLEAN RESULTS (all done): trend unchanged (≤ 0.003 %), but k drops with the
+  fixed-zp measured SEDs: sca_konly 0.947 → 0.919 (8.72 → 8.49 nm/d),
+  scale 0.977 → 0.943, dr0blue 0.970 → 0.957; cells the same. Test
+  (`clean/tests/`): clean trend + pre-fix SEDs = old k exactly, so it is the
+  SED shape (Roman near-IR pieces). dr0blue fits F146/F158 better (0.07/0.10 %
+  SCA). Table: `clean/ice_prior/compare_before_after.csv`, README.

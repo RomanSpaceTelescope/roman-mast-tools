@@ -1236,7 +1236,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                     kw = dict(kw, epsf_lib_add=False)
                 pts_phot, ext_phot, diag = _run_pointext_photometry(
                     data, err, dq, detector, filter_name, start_time, pixel_area,
-                    phot_kwargs, timer=timer, dumo=dumo, wcs_hdr=wcs_hdr,
+                    kw, timer=timer, dumo=dumo, wcs_hdr=wcs_hdr,
                 )
                 bkg_model = diag.pop('bkg_model', None)
                 diag.pop('intermediates', None)
@@ -2754,11 +2754,13 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
 def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
                         pct_lo=2, pct_hi=98, stretch_mode='symmetric',
                         ra=None, dec=None, exp_start=None, pitch=None, roll=None, quiet=False,
-                        unit='MJy/sr', dpi=None, cbar_label=None, note=None):
+                        unit='MJy/sr', dpi=None, cbar_label=None, note=None,
+                        cmap=None, vlim=None):
     """Render a WFI focal-plane background mosaic and save to a PNG.
 
     cbar_label overrides the colour-bar label; note is a line of text in the
-    lower-left corner (e.g. the predicted zodi level).
+    lower-left corner (e.g. the predicted zodi level). cmap overrides viridis;
+    vlim fixes the symmetric stretch at ±vlim.
 
     Parameters
     ----------
@@ -2833,13 +2835,13 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
         vmin = np.percentile(all_vals, pct_lo)
         vmax = np.percentile(all_vals, pct_hi)
         norm = mcolors.Normalize(vmin=vmin, vmax=vmax)
-        cmap = 'viridis'
+        cmap = cmap or 'viridis'
         cbar_label = cbar_label or f'Background level ({unit})'
     else:
         # Symmetric around zero (viridis)
-        abs_lim = max(abs(np.percentile(all_vals, pct_lo)), abs(np.percentile(all_vals, pct_hi)))
+        abs_lim = vlim or max(abs(np.percentile(all_vals, pct_lo)), abs(np.percentile(all_vals, pct_hi)))
         norm = mcolors.Normalize(vmin=-abs_lim, vmax=abs_lim)
-        cmap = 'viridis'
+        cmap = cmap or 'viridis'
         cbar_label = cbar_label or f'Background residual ({unit})'
 
     aspect = (x_hi - x_lo) / (y_hi - y_lo)
