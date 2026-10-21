@@ -130,8 +130,9 @@ def crds_context():
     return _CONTEXT['roman']
 
 
-def crds_references(detector, filter_name, start_time, reftypes=('epsf', 'area')):
+def crds_references(detector, filter_name, start_time, reftypes=('epsf', 'area'), context=None):
     """{reftype: local path} for one SCA, downloading into $CRDS_PATH if needed.
+    context: a CRDS context (e.g. 'roman_0067.pmap'); default crds_context().
 
     Downloads go to a temporary name and are renamed into place, so parallel
     workers fetching the same ~180 MB ePSF don't read a half-written file.
@@ -140,7 +141,7 @@ def crds_references(detector, filter_name, start_time, reftypes=('epsf', 'area')
               'ROMAN.META.INSTRUMENT.DETECTOR': str(detector).upper(),
               'ROMAN.META.INSTRUMENT.OPTICAL_ELEMENT': str(filter_name).upper(),
               'ROMAN.META.EXPOSURE.START_TIME': str(start_time).replace('T', ' ')}
-    best = _crds_rpc('get_best_references', crds_context(), header, list(reftypes))
+    best = _crds_rpc('get_best_references', context or crds_context(), header, list(reftypes))
     root = Path(os.path.expanduser(os.environ.get('CRDS_PATH') or CRDS_PATH_DEFAULT))
     refdir = root / 'references' / 'roman' / 'wfi'
     refdir.mkdir(parents=True, exist_ok=True)
