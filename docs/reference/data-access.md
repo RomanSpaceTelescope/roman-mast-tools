@@ -71,7 +71,7 @@ and `roman-color` take these. `roman-view-sca` has its own, shorter set
 | `--visit-id ID` | Full 19-digit visit ID, or a wildcard such as `01062010010010*` (pass 1 of 1062). The most reliable way to pin a visit. |
 | `--exclude-visit-id PATTERNS` | Drop exposures whose visit ID matches any of these comma-separated wildcards, e.g. `'0105501001001003*'` (observation 3 of 1055). Applied after the MAST query, so it works with `--detector`, and with `--l2-dir`. |
 | `--program N` | APT program |
-| `--execution-plan`, `--pass`, `--segment`, `--observation`, `--visit` | The visit-ID fields one at a time |
+| `--execution-plan`, `--pass`, `--segment`, `--observation`, `--visit` | The visit-ID fields one at a time. `--execution-plan` also takes several plans, e.g. `3,5`: the program is queried once and the other plans are dropped afterwards (costs more rows, so check the 5000-row cap on big programs) |
 | `--exposure N` | Exposure number inside the visit (MAST filters on it) |
 | `--filter F158` | Optical element (alias of `--optical-element`) |
 | `--no-dark` | Drop darks. Ignored when `--filter` is set. |

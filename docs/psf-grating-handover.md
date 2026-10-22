@@ -66,3 +66,13 @@ there when finished.
 4. Not started, stopped by the user: halo-removed version of the 1087 F146 SCA 3 overlay
    (round ring-median model vs round + harmonics m ≤ 6).
 5. Normalise by the star's total flux (catalogue / Gaia) instead of the halo before fitting p.
+
+## 2026-10-22: `roman-grating-spec` (new tool, uncommitted)
+
+- `roman_grating_spec.py` + docs/reference/grating-spec.md: clean spectrum of one star from a
+  roman-psf-grating run (trace fit, optimal extraction, robust median, template × λ^−2 comparison).
+- Cause of the gaps/steps in 1028 `brightest_star_bg_compare.png`: hot/warm pixels in the ~1.4 px
+  streak (strip mean × width), same radii in all undithered exposures; strips 0.3–2.5 px off the trace.
+- 1028 EP14 P17 SCA01 F129 (11 UMi) vs IRTF K4−III HD 207991: A ∝ λ^−2.55, B ∝ λ^−3.45 overall.
+  Output: `s3-nexus/01028/analysis/psf_grating_p17_sca01_side/spec/`.
+- Next: same on other filters (does A follow λ^−2 from F062 to F213?) and on stars of other colours.

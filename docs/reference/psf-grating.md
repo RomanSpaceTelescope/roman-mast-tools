@@ -17,7 +17,8 @@ measures k.
 | B1 | 0° ("3 o'clock") | B |
 | B2 | 180° (its mirror) | B |
 
-Back to the [docs index](../README.md).
+Back to the [docs index](../README.md). For one bright star, the clean
+spectrum and the template comparison: [grating-spec.md](grating-spec.md).
 
 ---
 
