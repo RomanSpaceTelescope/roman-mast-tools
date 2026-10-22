@@ -235,6 +235,58 @@ the streaks start at the PSF centre); 8 brightest Gaia stars in s3-nexus
 (G 2.7–5.0): shifts 0.1–6.5 px, line scatter 0.12–1.3 px; 1083 F213
 (G 4.7): A arms from ±5 px off the strip to centred.
 
+### The outer streaks: 1028 calibration and 1043 rerun (issue #175, 2026-10-22)
+
+The streaks studied above (k ≈ 105) are an inner feature. The ones that
+are clean spectra on a bright star sit about 3.5× further out (Maxime
+Rizzo, 1028 F129). Steps:
+
+```bash
+# 1. calibrate on 1028 EP14 P17 SCA 1 (11 UMi, F129, 24 exposures)
+roman-asdf --program 1028 --execution-plan 14 --pass 17 --scas 1 --output-root L2ROOT
+roman-psf-grating --l2-dir L2ROOT/01028/l2 --program 1028 --scas 1 --r-min 200 \
+    --angles 60.7,240.7,0,180 --no-fit-angles --bg-mode side --width 5 --bg-in 8 --bg-out 12 \
+    --traces --out-dir g1028_p17_sca01
+# 2. 1043 EP3 pass 1 exposure 2, all filters, same strip; r-min scaled per filter
+roman-psf-grating --l2-dir L2ROOT/01043/l2 --program 1043 --exposure 2 --r-min-frac 0.47 \
+    --angles 60.7,240.7,0,180 --no-fit-angles --bg-mode side --width 5 --bg-in 8 --bg-out 12 \
+    --traces 3 --workers 1 --out-dir g1043_ep3p1e2
+```
+
+- **1028 F129:** A between r = 421.7 and 542.9 px, B between 664.4 and
+  856.1 px (half-level edges, ±0.02–0.06 px over the 996 star × exposure
+  rows). Both edges give the same k: A 373.2 (blue) / 374.4 (red) px/µm,
+  B 588.0 / 590.4. So r = k λ through the origin, and in every filter A
+  lies at 374 × the band and B at 590 × the band: F062 A 184–285 px,
+  B 290–450; F213 A 739–866, B 1166–1368. `--r-min 200` on F129 is
+  0.47 × k_A × its blue edge, hence `--r-min-frac 0.47` for all filters
+  (F062 from 86 px, F213 from 346 px).
+- **1043 A, one exposure per filter** (144 files, 10,153 saturated
+  stars): found where 1028 puts it in F062, F087, F106 and F129. Both
+  edges are at k = 372–389 px/µm. In-band level over the off-band level
+  is 14–27σ (robust). F146 to F213 show nothing (≤ 1.5σ).
+- **1043 B:** not detected in any filter. Its all-SCA mean is dominated
+  by narrow peaks at the same radius in several filters (r ≈ 690 px on
+  the B arms in F087, F106, F129 and F146), so they are not grating light.
+- **Why the red filters fail: the angle.** On the brightest star (SCA 17,
+  2,060 saturated px in F087) the A streak sits 3 px off the 60.7° line
+  at r ≈ 330 px (F087) and about 5 px off at r ≈ 600 px (F158), on both
+  arms. That is about −0.5°. With a ±5 px strip, a 0.5° error loses the
+  streak beyond r ≈ 600 px, which is F158 to F213. The per-SCA angles
+  measured on the inner feature (−1…+1.7° across the focal plane) say the
+  same. A fit with 8 stars per SCA on F087 alone was not significant
+  (1–3σ), and the stacked images are too small (±300 px) for the outer
+  radii.
+- **Projecting out other filters (1-D prototype, not in the tool).** Per
+  star and arm, the target filter's profile minus a least-squares
+  combination of the same star's profiles in filters with no A or B
+  light at those radii, fitted off band. On 1043 this did not lower the
+  per-star in-band scatter (F087 A 2.67 → 2.61 halo units, F129 A
+  3.26 → 3.37). It also took 10–65 % of the in-band level with it. Each
+  filter's r grid starts at its own inner radius, so most targets have
+  no clean reference covering their window. A 2-D version on the images
+  is the better test (see the PR).
+
 ## Things to know
 
 - Reading is the slow part: the 144 files took 5 min from page cache and

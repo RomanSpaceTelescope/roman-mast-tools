@@ -1333,6 +1333,8 @@ def report(out_dir, args):
         d = load_npz(os.path.join(out_dir, p))
         data[d['filter']] = d
         combos[d['filter']] = prepare(d)
+        d['path'] = os.path.join(out_dir, p)
+        del d['flux'], d['err']     # in combos (halo units); --traces reads them again
     # dispersion: half-level edges and k per feature and filter (all SCAs)
     disp_rows, k_feat, ranges = [], {}, {}
     for feat in FEATURES:
@@ -1448,6 +1450,8 @@ def write_traces(path, d, c, k_feat, ranges, star_rows, min_snr=0.0):
     feature SNR >= min_snr."""
     import gzip
     filt = d['filter']
+    if 'flux' not in d:
+        d = dict(d, **{k: v for k, v in load_npz(d['path']).items() if k in ('flux', 'err')})
     angles = {(f['sca'], f['label']): f['angles'] for f in d['files']}
     srows = [s for s in star_rows if s['filter'] == filt]
     r = c['r']
