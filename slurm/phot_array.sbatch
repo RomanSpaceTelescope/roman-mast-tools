@@ -5,9 +5,10 @@
 # Sizing (crowded simulated field, 2026-09 measurements): one worker per
 # SCA peaks at ~2 GB and takes 60-90 s of one core, so 18 CPUs finish an
 # exposure in roughly the slowest SCA's time. Keep ~3 GB/CPU.
+# Crowded fields / CrowdPhot (2026-10, 1019 F213) OOM-killed at 60G: ~6 GB/CPU.
 #SBATCH --job-name=roman-phot
 #SBATCH --cpus-per-task=18
-#SBATCH --mem=60G
+#SBATCH --mem=120G
 #SBATCH --time=04:00:00
 #SBATCH --requeue
 set -euo pipefail
