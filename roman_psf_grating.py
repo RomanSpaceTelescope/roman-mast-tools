@@ -139,12 +139,14 @@ def band(filt):
     return float(lo), float(hi), piv
 
 
-def r_grid(filt, k=K_DEFAULT, r_max=None, r_min=None, k_out=None):
+def r_grid(filt, k=K_DEFAULT, r_max=None, r_min=None, k_out=None, r_min_frac=None):
     """Radii (px, 1-px steps) extracted for a filter: R_RANGE around the band
     at the starting k (k_out for the outer end: the larger feature k), inside
-    R_LIMITS; r_max (px) extends the outer end, r_min (px) sets the inner one."""
+    R_LIMITS; r_max (px) extends the outer end, r_min (px) sets the inner one,
+    r_min_frac replaces R_RANGE[0] (inner end = r_min_frac x k x the blue edge,
+    so it scales with the filter)."""
     lo, hi, _ = band(filt)
-    r0 = max(R_LIMITS[0], int(np.floor(R_RANGE[0] * k * lo)))
+    r0 = max(R_LIMITS[0], int(np.floor((r_min_frac or R_RANGE[0]) * k * lo)))
     r1 = int(np.ceil(R_RANGE[1] * (k_out or k) * hi))
     r1 = min(max(R_LIMITS[1], int(r_max or 0)), max(r1, int(r_max or 0)))
     if r_min:
@@ -487,7 +489,8 @@ def measure_file(data, dq, *, filt, sca, label, cfg, star_png=None, check_png=No
     import warnings
     k = cfg['k']
     kf = {feat: start_k(cfg, feat) for feat in FEATURES}
-    r = r_grid(filt, min(kf.values()), cfg.get('r_max'), cfg.get('r_min'), max(kf.values()))
+    r = r_grid(filt, min(kf.values()), cfg.get('r_max'), cfg.get('r_min'), max(kf.values()),
+               cfg.get('r_min_frac'))
     lo, hi, piv = band(filt)
     good = (np.isfinite(data) & ((dq & cfg['bad_bits']) == 0)).astype(np.float32)
     img = np.where(good > 0, data, 0.0).astype(np.float32)
@@ -1025,7 +1028,8 @@ def angle_report(out_dir, sca_angles, per_file, base):
 def _config(args):
     cfg = {'min_sat': args.min_sat, 'width': args.width, 'bg_in': args.bg_in,
            'bg_out': args.bg_out, 'bg_mode': args.bg_mode, 'bg_box': args.bg_box,
-           'k': args.k, 'k_b': args.k_b, 'r_max': args.r_max, 'r_min': args.r_min, 'bad_bits': _bad_bits(),
+           'k': args.k, 'k_b': args.k_b, 'r_max': args.r_max, 'r_min': args.r_min,
+           'r_min_frac': args.r_min_frac, 'bad_bits': _bad_bits(),
            'star_plots': args.star_plots, 'check_plots': args.check_plots, 'halo_term': args.halo_term,
            'spike_center_min': args.spike_center_min,
            'check_at': [tuple(float(v) for v in xy.split(',')) for xy in (args.check_at or [])], 'angles': dict(ARMS),
@@ -1418,11 +1422,75 @@ def report(out_dir, args):
                                   'lam_um': r[j] / k_feat[nm], 'mean': mean[j],
                                   'err': err[j], 'median': med[j], 'n': int(n[j])})
     _write_csv(os.path.join(out_dir, 'grating_stars.csv'), star_rows)
+    if getattr(args, 'traces', None) is not None:
+        for filt, c in combos.items():
+            write_traces(os.path.join(out_dir, 'traces', f'grating_traces_{filt}.csv.gz'),
+                         data[filt], c, k_feat, ranges, star_rows, args.traces)
     _write_csv(os.path.join(out_dir, 'grating_sca_summary.csv'), sca_rows)
     _write_csv(os.path.join(out_dir, 'grating_sca_spectra.csv'), spec_rows)
     _write_csv(os.path.join(out_dir, 'grating_dispersion.csv'), disp_rows)
     make_plots(out_dir, data, combos, k_feat, disp_rows, sca_rows, ranges)
     _print_summary(sca_rows, k_feat)
+
+
+TRACE_MARGIN = 0.25     # trace table: radii this x the feature width beyond its edges
+TRACE_COLS = ('label', 'filter', 'sca', 'star', 'x_star', 'y_star', 'n_sat', 'halo', 'sky',
+              'arm', 'feature', 'angle_deg', 'r_px', 'lam_um', 'in_band', 'x_sca', 'y_sca',
+              'flux', 'err', 'flux_halo', 'err_halo', 'clipped')
+
+
+def write_traces(path, d, c, k_feat, ranges, star_rows, min_snr=0.0):
+    """One row per star x arm x radius around each feature (its edges ±
+    TRACE_MARGIN x its width): star centre and trace point in 0-based SCA
+    pixels (x = column), λ = r / k, the strip flux (DN/s per radial px,
+    background subtracted) and its error, the same in halo units, and
+    whether the SCA-mean clip dropped the bin. Only used arms of stars whose
+    feature SNR >= min_snr."""
+    import gzip
+    filt = d['filter']
+    angles = {(f['sca'], f['label']): f['angles'] for f in d['files']}
+    srows = [s for s in star_rows if s['filter'] == filt]
+    r = c['r']
+    n = 0
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with gzip.open(path + '.tmp', 'wt', newline='') as fh:
+        w = csv.writer(fh)
+        w.writerow(TRACE_COLS)
+        for feat, arms in FEATURES.items():
+            r0, r1 = ranges[(filt, feat)]
+            pad = TRACE_MARGIN * (r1 - r0)
+            win = np.flatnonzero((r >= r0 - pad) & (r <= r1 + pad))
+            if not win.size:
+                continue
+            lam = r[win] / k_feat[feat]
+            inb = ((r[win] >= r0) & (r[win] <= r1)).astype(int)
+            for i, rw in enumerate(c['rows']):
+                snr = srows[i].get(f'snr_{feat}') if i < len(srows) else None
+                if min_snr and not (snr is not None and np.isfinite(snr) and snr >= min_snr):
+                    continue
+                for arm in arms:
+                    a = list(ARMS).index(arm)
+                    if not c['use'][i, a]:
+                        continue
+                    f, e = d['flux'][i, a, win], d['err'][i, a, win]
+                    fin = np.isfinite(f)
+                    if not fin.any():
+                        continue
+                    phi = float(angles.get((rw['sca'], rw['label']), ARMS).get(arm, ARMS[arm]))
+                    ux, uy = np.cos(np.radians(phi)), np.sin(np.radians(phi))
+                    xs, ys = rw['x'] + r[win] * ux, rw['y'] + r[win] * uy
+                    halo = float(rw['halo']) if rw['halo'] is not None else np.nan
+                    clipped = fin & ~np.isfinite(c['nf'][i, a, win])
+                    head = [rw['label'], filt, rw['sca'], rw['star'], rw['x'], rw['y'],
+                            rw['n_sat'], _fmt(halo), _fmt(rw['sky']), arm, feat, round(phi, 3)]
+                    for j in np.flatnonzero(fin):
+                        w.writerow(head + [int(r[win][j]), round(float(lam[j]), 5), int(inb[j]),
+                                           round(float(xs[j]), 2), round(float(ys[j]), 2),
+                                           _fmt(f[j]), _fmt(e[j]), _fmt(f[j] / halo),
+                                           _fmt(e[j] / halo), int(clipped[j])])
+                        n += 1
+    os.replace(path + '.tmp', path)
+    _log(f'wrote {path} ({n} rows)')
 
 
 def _k0(args, feat):
@@ -2291,6 +2359,10 @@ def main(argv=None):
                     help=f'Starting radius scale of feature B, px per µm (default {K_DEFAULT_B})')
     ap.add_argument('--r-min', type=float, default=None, metavar='PX',
                     help='Start every arm at this radius (px) instead of 0.4 x k x the blue edge')
+    ap.add_argument('--r-min-frac', type=float, default=None, metavar='F',
+                    help=f'Start each filter\'s arms at F x k x its blue half-max edge (default '
+                         f'{R_RANGE[0]}): an inner radius that scales with the filter, e.g. 0.85 to '
+                         'skip the inner k ~ 105 px/µm streaks (--r-min wins when both are given)')
     ap.add_argument('--angles', default=None, metavar='A1,A2,B1,B2',
                     help='Arm angles in deg, counter-clockwise from detector +x '
                          '(default ' + ','.join(f'{v:g}' for v in ARMS.values()) + ')')
@@ -2331,6 +2403,12 @@ def main(argv=None):
     ap.add_argument('--compare', nargs='+', metavar='DIR', default=None,
                     help='Compare finished runs (one per pass, in time order): spectra per SCA '
                          'per epoch, change from the first, strength vs epoch; writes to --out-dir')
+    ap.add_argument('--traces', type=float, nargs='?', const=0.0, default=None,
+                    metavar='MIN_SNR',
+                    help='Also write traces/grating_traces_{FILTER}.csv.gz: one row per star, arm '
+                         'and radius around each feature (star centre and trace point in SCA '
+                         'pixels, λ, flux and error in DN/s and halo units); only stars whose '
+                         'feature SNR >= MIN_SNR (default all used arms). Works with --replot')
     ap.add_argument('--replot', action='store_true',
                     help='Only combine + plot from the spectra_*.npz in --out-dir')
     args = ap.parse_args(argv)

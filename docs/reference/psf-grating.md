@@ -92,8 +92,10 @@ per output folder (stars are averaged over everything in the folder).
    from the pixel scatter in that box; the arm is dropped when < 60 % of
    the box is usable. `--bg-mode side` = the earlier per-radius median of
    side strips `--bg-in`…`--bg-out` px from the arm. The
-   radii run from 0.4 × k × the band's blue edge to 1.35 × k × its red edge
-   (k = `--k`, 107 by default), within 12–420 px.
+   radii run from 0.4 × k_A × the band's blue edge (`--r-min-frac` changes
+   the 0.4, `--r-min` sets a radius in px) to 1.35 × k_B × its red edge
+   (k_A = `--k`, 375 by default; k_B = `--k-b`, 592; both from the 1028 F129
+   calibration below), within 12–1500 px (`--r-max` goes further).
 3. **Halo units.** Each profile is divided by the star's halo level: the
    median of the annulus 20–30 px per µm of the filter pivot (F062:
    12.6–18.9 px, F213: 42–64 px), sky subtracted. Stars of different
@@ -140,7 +142,10 @@ per output folder (stars are averaged over everything in the folder).
 | `--halo-term` | none | Also subtract α × the star's halo profile (ring median − sky), α fitted per arm beyond 1.1 × k × the red edge (`red`) or also inside 0.9 × k × the blue edge (`outside`); `halo_alpha_*` in grating_stars.csv. Tested on one bright star (1054 F106): over-subtracts strongly inside r ≈ 60 px, so the light outside the band does not follow the halo shape |
 | `--bg-box` | 20 | Length (px) of the end-of-profile background box |
 | `--bg-in`, `--bg-out` | 5, 9 | Side strips for `--bg-mode side` (px from the arm) |
-| `--k` | 107 | Starting radius scale (px/µm): sets the radii extracted |
+| `--k`, `--k-b` | 375, 592 | Starting radius scale of features A and B (px/µm): set the radii extracted and the in-band windows. The 1043 runs before 2026-10-22 used 107 (the inner streaks) |
+| `--r-min-frac F` | 0.4 | Inner end of each filter's profiles = F × k_A × the filter's blue edge, so it scales with the filter. 0.47 = the `--r-min 200` used on 1028 F129, carried to the other filters |
+| `--r-min`, `--r-max` | | Inner / outer end in px, the same for every filter (`--r-min` wins over `--r-min-frac`) |
+| `--traces [MIN_SNR]` | off | Also write the per-star traces (see Outputs), for stars whose feature SNR ≥ MIN_SNR (default: every used arm). Works with `--replot` |
 | `--angles` | 60,240,0,180 | Arm angles A1,A2,B1,B2 (deg) |
 | `--check-plots` | 2 | Strip-check pages per SCA file in `check/` (stars spread over the brightest quarter; 0 = none) |
 | `--check-at X,Y` | | Also a check page for the saturated star nearest this detector position (repeatable) |
@@ -169,6 +174,7 @@ per output folder (stars are averaged over everything in the folder).
 | `stars/grating_{FILTER}_sca{NN}_stars.png` | The brightest stars one by one: residual stamp + the four arms vs r |
 | `grating_all_filters.png` | All-SCA mean per filter vs λ; divided by the filter throughput with a power law A λ^-p fitted over all filters; the ratio to that power law |
 | `grating_powerlaw.csv` | Per feature: A at 1 µm, p ± error, points used (from the throughput-divided curves, clipped) |
+| `traces/grating_traces_{FILTER}.csv.gz` | With `--traces`: one row per star × arm × radius, over each feature's edges ± 25 % of its width. Star: `label`, `sca`, `star`, `x_star`, `y_star` (0-based SCA pixels, x = column), `n_sat`, `halo` (DN/s), `sky`. Trace point: `arm`, `feature`, `angle_deg`, `r_px`, `lam_um` (= r / k of the run), `in_band`, `x_sca`, `y_sca`. Signal: `flux`, `err` (DN/s summed across the strip, background subtracted, per radial px), `flux_halo`, `err_halo` (÷ halo), `clipped` (1 = dropped from the SCA mean as an outlier) |
 | `grating_dispersion.png` | Feature edges (px) vs band edges (µm) with r = k λ, and the profiles with the edges marked |
 | `grating_stats.png` | Filter × SCA tables: saturated, usable, feature A / B at SNR ≥ 3 |
 
