@@ -268,15 +268,18 @@ roman-psf-grating --l2-dir L2ROOT/01043/l2 --program 1043 --exposure 2 --r-min-f
 - **1043 B:** not detected in any filter. Its all-SCA mean is dominated
   by narrow peaks at the same radius in several filters (r ≈ 690 px on
   the B arms in F087, F106, F129 and F146), so they are not grating light.
-- **Why the red filters fail: the angle.** On the brightest star (SCA 17,
-  2,060 saturated px in F087) the A streak sits 3 px off the 60.7° line
-  at r ≈ 330 px (F087) and about 5 px off at r ≈ 600 px (F158), on both
-  arms. That is about −0.5°. With a ±5 px strip, a 0.5° error loses the
-  streak beyond r ≈ 600 px, which is F158 to F213. The per-SCA angles
-  measured on the inner feature (−1…+1.7° across the focal plane) say the
-  same. A fit with 8 stars per SCA on F087 alone was not significant
-  (1–3σ), and the stacked images are too small (±300 px) for the outer
-  radii.
+- **Red filters: the angle is not the whole story.** On the brightest star
+  (SCA 17, 2,060 saturated px in F087) the A streak sits 3 px off the
+  60.7° line at r ≈ 330 px (F087) and about 5 px off at r ≈ 600 px
+  (F158), on both arms, about −0.5°. A ±5 px strip then starts to lose
+  it beyond r ≈ 600 px. But F158 rerun with a ±9 px strip (side
+  background 12–16 px) still shows nothing (−1.0σ against −1.1σ). So per
+  exposure the red filters are mostly short of signal: fewer saturated
+  stars (F184 778, F213 638 vs ~1,250), larger radii where each star's
+  light is spread thinner, and an efficiency that falls roughly as λ^−2.
+  Per-SCA angles at these radii are still worth fitting: a fit with 8
+  stars per SCA on F087 alone was not significant (1–3σ), and the
+  stacked images are too small (±300 px) to reach the outer radii.
 - **Projecting out other filters (1-D prototype, not in the tool).** Per
   star and arm, the target filter's profile minus a least-squares
   combination of the same star's profiles in filters with no A or B
