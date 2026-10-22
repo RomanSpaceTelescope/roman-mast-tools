@@ -2212,6 +2212,7 @@ which command made a folder. Setup, sizing and retries:
 | `roman-catalog-plots` | Diagnostic plots of that catalog: Hess, colour-colour, counts, depth, repeatability, Gaia | [program-tools](docs/reference/program-tools.md) |
 | `roman-trend` | Repeatability and epoch-to-epoch photometric trends for revisited fields | [program-tools](docs/reference/program-tools.md) |
 | `roman-sky` | All programs in an output root on one all-sky map (PNG + interactive HTML) | [program-tools](docs/reference/program-tools.md) |
+| `roman-stars` | Every good star in all programs of an output root: one star catalog, Gaia/2MASS/PS1 matches, CMDs, colour terms, zeropoint checks per program and SCA | [program-tools](docs/reference/program-tools.md#roman-stars-every-good-star-in-the-whole-output-tree) |
 | `roman-ext-vet` | Flag extended sources that are detector features, persistence or deblending artifacts | [program-tools](docs/reference/program-tools.md) |
 | `roman-zoo-force` | Cutouts and forced fluxes at chosen positions in every exposure that covers them | [program-tools](docs/reference/program-tools.md) |
 | `roman-zoo-align` | The same objects in the same grid in every exposure, plus difference zoos | [program-tools](docs/reference/program-tools.md) |
