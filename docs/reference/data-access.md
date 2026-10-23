@@ -1,4 +1,4 @@
-# Finding and streaming data: `roman-mast`, `roman-fits`, `roman-asdf`, `roman-metadata`, `roman-view-sca`
+# Finding and streaming data: `roman-mast`, `roman-fits`, `roman-asdf`, `roman-diff`/`roman-ratio`, `roman-metadata`, `roman-view-sca`
 
 These tools find Roman WFI exposures on MAST and stream them into
 memory, FITS files, DS9 or a metadata CSV. No bulk download: each SCA file
@@ -584,6 +584,126 @@ Things to know:
 - L3 coadds: a pass can have well over a thousand skycell tiles (1043
   pass 1: 1583). `--exposures`/`--scas` don't apply to them; narrow the
   search instead (`--filter`, `--observation`), and `--list` first.
+
+---
+
+## `roman-diff`, `roman-ratio`: A − B and A / B as ASDF
+
+Two selections, A and B, made with the same search flags, combined pixel
+by pixel: `roman-diff` writes A − B, `roman-ratio` writes A / B. Each side
+is one SCA or whole exposures, streamed from MAST or read from L2 files on
+disk. Use it to see what changed between two exposures (persistence,
+settling, a dark against a dark), how one pass of a monitor compares with
+the first, or how two SCAs compare.
+
+```bash
+# Exposure 2 minus exposure 1 of one visit, every SCA
+roman-diff --visit-id 0106201001001005001 --a "--exposures 2" --b "--exposures 1"
+
+# The same for two SCAs; show the pairs first
+roman-diff --visit-id 0106201001001005001 --scas 1,10 \
+    --a "--exposures 2" --b "--exposures 1" --list
+
+# SCA 7 of every 1043 EP3 pass over pass 1 (A = the shared selection)
+roman-ratio --program 1043 --execution-plan 3 --filter F213 --exposures 2 \
+    --scas 7 --b "--pass 1"
+
+# Two different SCAs of one exposure
+roman-diff --visit-id 0106201001001005001 --exposures 1 --a "--scas 1" --b "--scas 10"
+
+# A file on disk against MAST
+roman-diff --a /data/roman/01062/l2/r0106201001001005001_0002_wfi01_f158_cal.asdf \
+    --b "--visit-id 0106201001001005001 --exposures 1 --scas 1"
+```
+
+**Selecting A and B.** Flags outside `--a`/`--b` apply to both sides.
+`--a "..."` and `--b "..."` add flags for one side or override shared
+ones (quote them). Every `roman-mast` search flag works there, plus
+`--exposures` and `--scas` (filename numbers, as in `roman-fits`) and
+`--l2-dir`. A side written as a path (a `_cal.asdf`, a folder, a
+`cal_files.txt`) reads those local files. Without `--a`, A is the shared
+selection.
+
+- B must come down to one exposure (or one SCA file). Otherwise the tool
+  stops and lists what B matched.
+- A may match several exposures. Each one is compared with B, and B itself
+  is skipped. Each B file is read only once.
+- One SCA on each side: they are paired whatever their numbers. Otherwise
+  SCAs are paired by number, and SCAs on one side only are reported and
+  skipped.
+- Only L2 `_cal` images (`--kinds`/`--data-level` other than 2 are
+  refused).
+
+**Output.** `<output-root>/<program>/diff/<A>_minus_<B>/` (or
+`ratio/<A>_over_<B>/`). `<A>`/`<B>` are exposure labels as in roman-phot
+(`0106201001001005001_0002_f158`), plus `_wfiNN` when the two sides are
+different single SCAs. `<program>` is A's. `--output-root` (alias
+`--out-dir`) defaults to `$ROMAN_PHOT_OUTPUT_ROOT` (set in `env.sh`), else
+the current folder. One ASDF per SCA,
+`r..._wfi01_f158_minus_r..._wfi01_f158_diff.asdf`, ~170 MB.
+
+The file is a `roman_datamodels` ImageModel: A's file, with its metadata
+and WCS (so the result is on A's pixel grid), and these arrays:
+
+| Array | `roman-diff` | `roman-ratio` |
+| --- | --- | --- |
+| `data` | A − B | A / B (NaN where B = 0) |
+| `err` | √(eA² + eB²) | \|r\| √((eA/A)² + (eB/B)²) |
+| `var_poisson` (and `var_rnoise`, `var_flat` if present) | vA + vB | r² (vA/A² + vB/B²) |
+| `dumo` | dA − dB | (A + dA)/(B + dB) − r |
+| `dq` | dqA OR dqB | dqA OR dqB |
+| `chisq`, reference pixels | NaN / 0 (no meaning here) | NaN / 0 |
+
+`dumo` is chosen so that `data + dumo` is the same operation on the
+uniform-weight ramp fits (see `roman-phot`'s data + dumo). `meta.arithmetic`
+records the operation, both input files (name, visit, exposure, SCA,
+filter, start time, MAST or local), the DQ mask and the statistics. Ratio
+files have `meta.photometry.conversion_megajanskys` set to None (a ratio has
+no units). Any ASDF viewer (Pixel Clarity) or `roman_datamodels.open`
+reads the files.
+
+**Statistics.** Printed after each comparison and written to
+`<A>_minus_<B>_stats.csv` (all columns) and `_stats.txt` (the printed
+table) in the same folder. One row per SCA, plus `all` for an exposure (from
+every 16th good pixel of every SCA). Pixels count when they are finite and
+have none of the `--dq-mask` bits in A or B.
+
+| Column | What it means |
+| --- | --- |
+| `n_good`, `frac_good` (`good%`) | pixels used, and their fraction of the SCA |
+| `median`, `mean`, `std`, `min`, `max`, `p01` … `p99` | of the result |
+| `rstd` | robust scatter, 1.4826 × MAD |
+| `clip_mean`, `clip_std` | 3σ-clipped (5 iterations) |
+| `err_median` (`err_med`) | median propagated error |
+| `pull_rstd` (`pull`) | robust scatter of (value − median) / err: ~1 when the result is just noise, > 1 when something changed or the errors are too small |
+| `a_median`, `b_median` | A and B on the same pixels |
+
+| Option | What it means |
+| --- | --- |
+| `--a SPEC`, `--b SPEC` | the two selections (above). `--b` is required |
+| `--output-root DIR` | root folder (default `$ROMAN_PHOT_OUTPUT_ROOT`, else current folder) |
+| `--dq-mask BITS` | DQ bits left out of the statistics: `default` (`roman-fits`' stack bad bits: DO_NOT_USE, DEAD, HOT, WARM, … + SATURATED), `none`, `any`, or a number. The ASDF keeps every pixel |
+| `--workers N` | SCA pairs at a time (default 1; ~1.6 GB each) |
+| `--overwrite` | recompute results already on disk (by default they are read back and only their statistics recomputed) |
+| `--list` | show what A and B matched and the pairs, then stop |
+
+On this container (2026-10-23): one pair takes 3–4 s from local files and
+21–30 s from MAST (A and B stream at the same time), with a peak of
+1.5–1.8 GB. 1062 F158 exposure 2 − 1 (SCAs 1 and 10): median 0.0004 and
+−0.0002 DN/s on a 0.26 DN/s sky, `pull` 1.01 and 1.00. MAST and local inputs
+gave identical files. 1043 EP3 F213 SCA 7, passes 2–6 over pass 1: median
+ratio 1.005, 1.002, 0.990, 0.980, 0.980, `pull` 0.99–1.04.
+
+Things to know:
+
+- No reprojection: pixel (x, y) of A is combined with pixel (x, y) of B.
+  Between dithered or rolled exposures, stars leave residuals. Same-pointing
+  repeats, darks and flats are what this is for.
+- `err`, `var_*` and `dumo` are float16 in the L2 schema, so very large
+  ratio errors (B near 0) become inf.
+- The `all` row's A/B medians are NaN when some SCAs were read back from
+  disk (the inputs are not in the result file).
+- Re-running with other SCAs adds their rows to the same statistics CSV.
 
 ---
 
