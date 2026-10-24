@@ -195,6 +195,15 @@ sparse galaxy field):
 - **Augmenting works:** adding the two 1062 exposures and rebuilding grew
   zones from ~110 to 160–187 stars from 6 exposures, none flagged.
 
+## Results on 1059 (F158 SCAs 1 and 10, F062 SCA 10, 2026-10-24)
+
+The option sweep and the comparison with earlier ePSFs are in
+[workflows/epsf-1059.md](../workflows/epsf-1059.md). In short: 600 stars
+per zone at oversampling 4 with `--zone-smooth 1` fits held-out stars 2.5–5×
+better (χ²ᵣ) than roman-phot's per-exposure ePSF and halves to thirds the
+star-to-star flux scatter; dropping flagged stars (`--reject`) makes the
+wings worse.
+
 ## Many filters and SCAs: `--workers` or SLURM
 
 Each (filter, SCA) builds on its own in about half a minute to a minute, so

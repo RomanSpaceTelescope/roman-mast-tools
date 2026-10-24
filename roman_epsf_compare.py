@@ -429,11 +429,11 @@ def plot_zones(grid, path, *, title, half=6):
             a = cut[z]
             pk = a.max()
             if lim is None:
-                h = ax.imshow(np.clip(a / pk, 1e-4, None), origin='lower', cmap='inferno',
+                ax.imshow(np.clip(a / pk, 1e-4, None), origin='lower', cmap='inferno',
                               norm=LogNorm(1e-4, 1), interpolation='nearest')
             else:
                 d = a - med if k == 1 else a - gaussian_filter(a, 1.0)
-                h = ax.imshow(100 * d / pk, origin='lower', cmap='RdBu_r', vmin=-lim, vmax=lim,
+                ax.imshow(100 * d / pk, origin='lower', cmap='RdBu_r', vmin=-lim, vmax=lim,
                               interpolation='nearest')
             ax.set_xticks([]); ax.set_yticks([])
             if jz == L.GRID_N - 1 and iz == 1:
@@ -455,7 +455,7 @@ def plot_summary(zone_rows, names, path, *, title):
             ('flux_rstd_pct', 'flux / aperture rstd (%)'),
             ('zone_offset_pct', 'zone-to-zone flux spread (%)')]
     scas = sorted({r['sca'] for r in zone_rows})
-    fig, axs = plt.subplots(2, 3, figsize=(max(9, 1.0 * len(names) + 5), 6), squeeze=False)
+    fig, axs = plt.subplots(3, 2, figsize=(max(9, 0.32 * len(names) + 4), 10), squeeze=False)
     x = np.arange(len(names))
     for ax, (k, lab) in zip(axs.ravel(), keys):
         for sca in scas:
@@ -468,6 +468,8 @@ def plot_summary(zone_rows, names, path, *, title):
         ax.grid(alpha=0.2)
         if k == 'core_resid':
             ax.axhline(0, color='#888888', lw=0.6)
+        else:
+            ax.set_yscale('log')     # a few bad models would flatten the rest
     axs[0, 0].legend(fontsize=7)
     fig.suptitle(title, fontsize=10)
     fig.tight_layout()
