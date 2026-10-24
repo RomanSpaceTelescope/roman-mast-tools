@@ -54,6 +54,12 @@ blended), no ext_flag, not a bright star's neighbour (halo), at least
 fitted on their wings stay in (marked {f}_nsat, drawn separately in the
 comparison plots); --no-saturated drops them.
 
+Big roots: `roman-stars ROOT --count` prints the number of array tasks, then
+`sbatch --array=0-N slurm/run_tool.sbatch roman-stars ROOT --slurm-array` reads
+--chunk (50) exposures per task into OUT/cache/parts, and a last `roman-stars ROOT`
+(or the same sbatch job, after the array) matches them. Catalogs are read in
+500k-row chunks, so a 5 GB point-source CSV costs ~1 GB.
+
 Parallel: exposures are read by --workers processes; the sky is cut into
 --cell-deg cells (with a 1" margin) that are cross-matched by the same
 number of processes; Gaia cones (cached per 0.3 deg cell) run in
@@ -70,6 +76,7 @@ Usage
 """
 
 import argparse
+import glob
 import hashlib
 import json
 import os
@@ -185,48 +192,24 @@ def _num(t, col, fill=np.nan):
     return pd.to_numeric(t[col], errors='coerce').to_numpy(float)
 
 
-def read_exposure(job):
-    """(exposure record, detection arrays) after the cuts. Runs in a worker."""
-    import pandas as pd
-    prog, label, d, cuts = job
-    m = _LABEL_RE.match(label)
-    rec = {'program': prog, 'exp_label': label, 'visit_id': m['visit_id'],
-           'exposure': int(m['exposure']), 'filter': m['filter'], 'exp_start': '',
-           'gal_b': np.nan, 'n_read': 0, 'n_kept': 0, 'error': ''}
-    rec.update({f'cut_{r}': 0 for r in CUT_REASONS})
-    try:
-        s = _read(os.path.join(d, f'{label}_summary.csv'), {'sca', 'zp_ab', 'crowd_frac'})
-        zp = dict(zip(s['sca'].astype(int), _num(s, 'zp_ab')))
-        crowd = dict(zip(s['sca'].astype(int), _num(s, 'crowd_frac')))
-        meta = os.path.join(d, f'{label}_metadata.csv')
-        if os.path.exists(meta):
-            mt = _read(meta, {'exp_start', 'gal_b_deg'})
-            if len(mt):
-                rec['exp_start'] = str(mt['exp_start'].iloc[0]) if 'exp_start' in mt else ''
-                rec['gal_b'] = float(_num(mt, 'gal_b_deg')[0])
-        parts = []
-        for suffix in ('point_sources', 'bright_stars'):
-            p = os.path.join(d, f'{label}_{suffix}.csv')
-            if os.path.exists(p) and os.path.getsize(p) > 0:
-                t = _read(p, set(_READ_COLS))
-                if len(t):
-                    parts.append(t)
-        t = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
-    except Exception as e:          # one bad file must not stop a tree-wide sweep
-        rec['error'] = f'{type(e).__name__}: {e}'
-        return rec, None
-    n = len(t)
-    rec['n_read'] = n
-    rec['n_scas'] = len(zp)
-    rec['zp_fallback'] = bool(any(z == ZP_FALLBACK for z in zp.values()))
-    rec['crowded_scas'] = int(sum(c > CROWD_FRAC for c in crowd.values() if np.isfinite(c)))
-    if n == 0 or 'ra' not in t:
-        return rec, None
+CHUNK_ROWS = 500_000        # rows per pandas chunk: a 5 GB catalog never sits in memory whole
 
+
+def _read_chunks(path, cols):
+    import pandas as pd
+    return pd.read_csv(path, usecols=lambda c: c in cols, low_memory=False,
+                       chunksize=CHUNK_ROWS)
+
+
+def _cut_chunk(t, rec, zp, crowd, cuts):
+    """Apply the cuts to one table: (kept detection arrays or None, ok-position ra, dec).
+    Adds the per-reason counts to rec."""
+    n = len(t)
+    rec['n_read'] += n
+    if n == 0 or 'ra' not in t:
+        return None, np.empty(0), np.empty(0)
     ra, dec = _num(t, 'ra'), _num(t, 'dec')
     ok = np.isfinite(ra) & np.isfinite(dec)
-    rec['ra_c'] = float(np.median(ra[ok])) if ok.any() else np.nan
-    rec['dec_c'] = float(np.median(dec[ok])) if ok.any() else np.nan
     sca = np.nan_to_num(_num(t, 'sca', 0), nan=0).astype(int)
     mag, err = _num(t, 'mag_ab'), _num(t, 'mag_err')
     x, y = _num(t, 'x'), _num(t, 'y')
@@ -260,16 +243,62 @@ def read_exposure(job):
     keep = np.ones(n, bool)
     for r in CUT_REASONS:           # each detection counted under the first cut it fails
         fail = keep & ~tests[r]
-        rec[f'cut_{r}'] = int(fail.sum())
+        rec[f'cut_{r}'] += int(fail.sum())
         keep &= ~fail
-    rec['n_kept'] = int(keep.sum())
-    if not keep.any():
+    rec['n_kept'] += int(keep.sum())
+    det = None
+    if keep.any():
+        det = {'ra': ra[keep], 'dec': dec[keep], 'mag': mag[keep].astype(np.float32),
+               'err': err[keep].astype(np.float32), 'snr': snr[keep].astype(np.float32),
+               'sca': sca[keep].astype(np.int8), 'sat': sat[keep], 'zpfb': zpfb[keep],
+               'crowded': crowded[keep]}
+    return det, ra[ok].astype(np.float32), dec[ok].astype(np.float32)
+
+
+def read_exposure(job):
+    """(exposure record, detection arrays) after the cuts. Runs in a worker.
+
+    The catalogs are read in chunks of CHUNK_ROWS rows (some are > 5 GB)."""
+    import pandas as pd
+    prog, label, d, cuts = job
+    m = _LABEL_RE.match(label)
+    rec = {'program': prog, 'exp_label': label, 'visit_id': m['visit_id'],
+           'exposure': int(m['exposure']), 'filter': m['filter'], 'exp_start': '',
+           'gal_b': np.nan, 'n_read': 0, 'n_kept': 0, 'error': ''}
+    rec.update({f'cut_{r}': 0 for r in CUT_REASONS})
+    dets, ras, decs = [], [], []
+    try:
+        s = _read(os.path.join(d, f'{label}_summary.csv'), {'sca', 'zp_ab', 'crowd_frac'})
+        zp = dict(zip(s['sca'].astype(int), _num(s, 'zp_ab')))
+        crowd = dict(zip(s['sca'].astype(int), _num(s, 'crowd_frac')))
+        meta = os.path.join(d, f'{label}_metadata.csv')
+        if os.path.exists(meta):
+            mt = _read(meta, {'exp_start', 'gal_b_deg'})
+            if len(mt):
+                rec['exp_start'] = str(mt['exp_start'].iloc[0]) if 'exp_start' in mt else ''
+                rec['gal_b'] = float(_num(mt, 'gal_b_deg')[0])
+        rec['n_scas'] = len(zp)
+        rec['zp_fallback'] = bool(any(z == ZP_FALLBACK for z in zp.values()))
+        rec['crowded_scas'] = int(sum(c > CROWD_FRAC for c in crowd.values()
+                                      if np.isfinite(c)))
+        for suffix in ('point_sources', 'bright_stars'):
+            p = os.path.join(d, f'{label}_{suffix}.csv')
+            if os.path.exists(p) and os.path.getsize(p) > 0:
+                for t in _read_chunks(p, set(_READ_COLS)):
+                    det, ra, dec = _cut_chunk(t, rec, zp, crowd, cuts)
+                    ras.append(ra)
+                    decs.append(dec)
+                    if det is not None:
+                        dets.append(det)
+    except Exception as e:          # one bad file must not stop a tree-wide sweep
+        return dict(rec, error=f'{type(e).__name__}: {e}'), None
+    ra, dec = (np.concatenate(v) if v else np.empty(0) for v in (ras, decs))
+    if len(ra):
+        rec['ra_c'] = float(np.median(ra))
+        rec['dec_c'] = float(np.median(dec))
+    if not dets:
         return rec, None
-    det = {'ra': ra[keep], 'dec': dec[keep], 'mag': mag[keep].astype(np.float32),
-           'err': err[keep].astype(np.float32), 'snr': snr[keep].astype(np.float32),
-           'sca': sca[keep].astype(np.int8), 'sat': sat[keep], 'zpfb': zpfb[keep],
-           'crowded': crowded[keep]}
-    return rec, det
+    return rec, {k: np.concatenate([x[k] for x in dets]) for k in dets[0]}
 
 
 _DET_KEYS = ('ra', 'dec', 'mag', 'err', 'snr', 'sca', 'sat', 'zpfb', 'crowded')
@@ -291,10 +320,11 @@ def _load_cache(path, key):
         labels = [r['exp_label'] for r in recs]
         stamps = json.loads(str(z['stamps']))
         bounds = z['bounds']
+        arr = {k: z[k] for k in _DET_KEYS}      # NpzFile re-reads on every access
         out = {}
         for i, (lab, rec, st) in enumerate(zip(labels, recs, stamps)):
             a, b = bounds[i], bounds[i + 1]
-            det = {k: z[k][a:b] for k in _DET_KEYS} if b > a else None
+            det = {k: arr[k][a:b] for k in _DET_KEYS} if b > a else None
             out[lab] = (st, rec, det)
         return out
     except Exception as e:
@@ -317,7 +347,7 @@ def _save_cache(path, key, items):
 
 
 def collect(root, *, programs=None, filters=None, cuts=None, workers=8, threads=16,
-            cache_dir=None, after=None, before=None):
+            cache_dir=None, after=None, before=None, stage=None):
     """(exposure records, detection arrays with 'exp' = record index).
 
     Exposures are read by `workers` processes; each program's kept detections
@@ -338,8 +368,38 @@ def collect(root, *, programs=None, filters=None, cuts=None, workers=8, threads=
         os.makedirs(cache_dir, exist_ok=True)
         for prog in by_prog:
             cached[prog] = _load_cache(os.path.join(cache_dir, f'det_{prog}.npz'), key)
+        # exposures read by the SLURM array stage (--slurm-array) wait in parts/
+        for pf in sorted(glob.glob(os.path.join(cache_dir, 'parts', 'part_*.npz'))):
+            for label, item in _load_cache(pf, key).items():
+                cached.setdefault(item[1]['program'], {}).setdefault(label, item)
     todo = [(prog, label, d, cuts) for prog, label, d, st in jobs
             if cached.get(prog, {}).get(label, (None,))[0] != st]
+    if stage is not None:       # ('count', chunk) or ('task', chunk, k)
+        chunk = stage[1]
+        if stage[0] == 'count':
+            print(-(-len(todo) // chunk))
+            return None, None
+        mine = todo[stage[2] * chunk:(stage[2] + 1) * chunk]
+        _log(f'task {stage[2]}: {len(mine)} of {len(todo)} exposure(s) to read')
+        if not mine:
+            return None, None
+        stamps = {j[1]: j[3] for j in jobs}
+        items = []
+        for k, job in enumerate(mine):
+            rec, det = read_exposure(job)
+            if rec.get('error'):
+                _log(f'WARNING {rec["exp_label"]}: {rec["error"]}')
+            else:
+                items.append((stamps[job[1]], rec, det))
+            if (k + 1) % 10 == 0:
+                _log(f'  {k + 1}/{len(mine)} read ({time.time() - t0:.0f} s)')
+        pdir = os.path.join(cache_dir, 'parts')
+        os.makedirs(pdir, exist_ok=True)
+        name = hashlib.sha1(' '.join(j[1] for j in mine).encode()).hexdigest()[:12]
+        if items:
+            _save_cache(os.path.join(pdir, f'part_{name}.npz'), key, items)
+        _log(f'task {stage[2]} done: {len(items)} exposure(s) in {time.time() - t0:.0f} s')
+        return None, None
     _log(f'reading {len(todo)} exposure(s) with {workers} process(es) '
          f'({len(jobs) - len(todo)} from cache)')
     fresh = {}
@@ -1416,6 +1476,16 @@ def build_parser():
                    help='processes for reading and matching (default %(default)s)')
     g.add_argument('--io-threads', type=int, default=16,
                    help='threads listing/stat-ing exposure folders (default %(default)s)')
+    g.add_argument('--count', action='store_true',
+                   help='print the number of --slurm-array tasks needed (exposures not yet '
+                        'cached / --chunk) and exit')
+    g.add_argument('--slurm-array', action='store_true',
+                   help='read stage of a SLURM array: read exposures [K*chunk, (K+1)*chunk) '
+                        'of the uncached ones (K = $SLURM_ARRAY_TASK_ID or --task) into '
+                        'OUT/cache/parts and exit; a normal run afterwards finds them')
+    g.add_argument('--task', type=int, default=None, help='array task K (default: SLURM_ARRAY_TASK_ID)')
+    g.add_argument('--chunk', type=int, default=50,
+                   help='exposures per array task (default %(default)s)')
     g.add_argument('--no-cache', action='store_true',
                    help='re-read every exposure (default: reuse OUT/cache/)')
     g = p.add_argument_group('reference catalogs')
@@ -1451,11 +1521,21 @@ def main(argv=None):
     cuts = {'min_snr': args.min_snr, 'edge': args.edge, 'max_chi2r': args.max_chi2r,
             'saturated': not args.no_saturated, 'bs_neighbours': args.keep_bs_neighbours,
             'zp_fallback': not args.no_zp_fallback, 'crowded': not args.no_crowded}
+    stage = None
+    if args.count or args.slurm_array:
+        if args.no_cache:
+            raise SystemExit('[roman_stars] --count/--slurm-array need the cache')
+        k = args.task if args.task is not None else os.environ.get('SLURM_ARRAY_TASK_ID')
+        if args.slurm_array and k is None:
+            raise SystemExit('[roman_stars] --slurm-array: no --task or SLURM_ARRAY_TASK_ID')
+        stage = ('count', args.chunk) if args.count else ('task', args.chunk, int(k))
     recs, det = collect(root, programs=args.programs,
                         filters=args.filters.split(',') if args.filters else None,
                         cuts=cuts, workers=args.workers, threads=args.io_threads,
                         cache_dir=None if args.no_cache else cache,
-                        after=args.after, before=args.before)
+                        after=args.after, before=args.before, stage=stage)
+    if stage:
+        return
     if not len(det['ra']):
         raise SystemExit('[roman_stars] no good stellar detections found')
     filters = cp.filter_order(sorted({r['filter'] for r in recs}))

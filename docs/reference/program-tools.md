@@ -907,7 +907,17 @@ roman-stars /data/phot --programs 1043,1062 --filters F062,F158,F213
 roman-stars /data/phot --workers 16 --min-snr 20 --out-dir /data/phot/analysis/stars_snr20
 roman-stars /data/phot --no-gaia                # no network at all
 roman-stars /data/phot --only cmd,gaia,tmass    # only some plots
+
+# big roots: read on SLURM (one array task per --chunk exposures), then match
+N=$(roman-stars /data/phot --count)             # tasks needed (uncached exposures / --chunk 50)
+J=$(sbatch --parsable --array=0-$((N-1)) slurm/run_tool.sbatch roman-stars /data/phot --slurm-array)
+sbatch --dependency=afterany:$J --mem=100G --cpus-per-task=16 \
+    slurm/run_tool.sbatch roman-stars /data/phot --workers 16     # matching, Gaia, plots
 ```
+
+The array tasks write `analysis/stars/cache/parts/part_*.npz`; the final run
+reads them as if they were its own cache. A failed task is repaired by running
+`--count` again and re-submitting (only uncached exposures are counted).
 
 ### Which detections count as good stars
 
@@ -1027,7 +1037,9 @@ older roman-phot outputs that still use the zp_ab = 27.5 placeholder.
   hundreds of crowded exposures) is ~4.5 GB; use `--programs`,
   `--filters` or `--min-snr` to cut it down on a small machine. At most two
   cells per worker are queued, so matching adds little on top of that.
-- `--workers` processes each import numpy/pandas (~100 MB each).
+- `--workers` processes each import numpy/pandas (~100 MB each). Catalogs are
+  read in 500k-row chunks (the 1028 point-source CSVs are 5+ GB; reading them
+  whole killed a 15 GB login node), so one reader needs ~1 GB at most.
 - Only `exposures/<label>/` folders whose filter is F062–F213 are read.
   GRISM/PRISM/dark folders and `mosaic_phot/` are skipped.
 - Cross-program matching assumes the WCS of both programs is good. A
