@@ -4,6 +4,8 @@ If it exists, load the ~/env.sh and activate the roman-mast-tools conda environm
 
 When you find it pertinent, augment this markdown with links to lessons learned that may be useful in the future. 
 
+cd to the repo root before executing code in roman-mast-tools. The MAST token is in mast_api_token.txt and the config.ini sets where to save all outputs (typically, an S3 bucket)
+
 ## Issue routine (unattended)
 
 - `.claude/skills/mast-tools-issue/SKILL.md` — `/mast-tools-issue <N>`: work one GitHub issue end to end in `.claude/worktrees/issue-<N>`, push branch `issue-<N>`, open a PR (questions for the issue author go in the PR). The skill states what the routine may and may not do; those rules replace "ask first" / "OK in the current session" only while it runs.
