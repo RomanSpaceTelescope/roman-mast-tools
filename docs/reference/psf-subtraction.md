@@ -30,9 +30,9 @@ PSF changes over the field (spike angles differ by 0.5–3° per SCA, spikes
 are doubled with an SCA-dependent separation, the halo and grating streaks
 vary), and nothing models that to the accuracy needed close to a bright
 core. Ranking all library stars by how well their structure matches the
-target's picks the right ones (on 1043, 27 of the 30 references for an SCA
-10 star came from SCA 10 without being told), and the KLIP basis absorbs
-what is left.
+target's picks the closest ones (on a two-SCA test library, 27 of the 30
+references for an SCA 10 star came from SCA 10 without being told), and the
+KLIP basis absorbs what is left.
 
 Why the star's own model too: a library of one exposure rarely holds stars
 as bright as the brightest target, and a fainter reference scaled up 10–60×
@@ -178,7 +178,40 @@ Flux units: L2 data are MJy/sr, so a sum over pixels × pixel area (sr,
 
 ## Results on 1043 EP3 pass 1, exposure 2
 
-RESULTS_PLACEHOLDER
+Library: 1043 EP3 pass 1 exposure 2, F129 and F158, all 18 SCAs (40
+saturated stars per SCA file, 720 per filter, 4 s per file, 160 MB per
+filter). Targets: the 30 brightest stars of each filter (saturated radius
+7–33 px), `--r-out 100`, defaults otherwise; ~5 s per target.
+
+Median 5σ limit (AB mag) over the targets, ring median (no model) vs the
+best method per separation, and which method won:
+
+| Separation | F158 ring | F158 best | F129 ring | F129 best | Winner |
+| --- | --- | --- | --- | --- | --- |
+| 1–2" | 17.05 | 19.00 (+2.3) | 17.32 | 19.46 (+2.3) | KLIP (K = 20 mostly) |
+| 2–3" | 18.26 | 20.08 (+1.7) | 19.41 | 20.57 (+1.3) | KLIP |
+| 3–5" | 20.04 | 21.71 (+1.3) | 20.50 | 21.83 (+1.2) | KLIP / radial-ray, half each |
+| 5–8" | 21.53 | 22.91 (+1.4) | 22.01 | 23.16 (+1.3) | radial-ray model |
+| 8–11" | 22.61 | 23.57 (+0.7) | 22.88 | 23.54 (+0.5) | radial-ray model |
+
+- **References chosen:** median correlation 0.69 (F158) / 0.74 (F129);
+  6–7 of the 30 come from the target's own SCA (median), the rest from
+  others.
+- **Blind test** (80 fakes, 4 per target in the 20 brightest F158 targets,
+  19.5–23.5 mag at random positions, pipeline unaware): 37 of 40 fakes
+  > 0.3 mag brighter than the local 5σ limit found (S/N ≥ 5, all
+  `significant`), 9 of 14 within ±0.3 mag (≈ half, as a 5σ limit should
+  give), 2 of 26 fainter. Recovered − injected magnitude −0.01, robust σ 0.10.
+- **Candidates:** 7–8 significant off-spike candidates per target (median).
+  Of the 244 in F158, 109 are also found in F129 at the same sky position
+  (≤ 0.15", S/N ≥ 4), against 4 expected by chance (candidates rotated about
+  the star); 71 of the 117 with S/N > 10. Matched ones have F158 − F129 ≈
+  −0.13, like stars. Both filters were taken at the same pointing, so a
+  detector defect would repeat too; a dithered epoch is the real test.
+- **What changed on the way:** the reference noise cut, a strict cleaning
+  threshold and the self-model inside KLIP each lowered one number and hurt
+  the 5σ limit; one saturated detector blob (SCA 8, 637 px, no halo) was a
+  "target" until the wing check.
 
 ## Things to know
 
