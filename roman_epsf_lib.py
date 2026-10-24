@@ -297,14 +297,19 @@ def _epsf_stars(stamps, weights, t, rows):
 def build_sca(lib, filter_name, sca, *, max_stars=LIB_MAX_STARS_ZONE,
               min_stars=LIB_MIN_STARS_ZONE, oversampling=None,
               maxiters=roman_epsf.EPSF_MAXITERS, smoothing='quartic', out=None,
-              reject=None, quiet=False, **select):
+              reject=None, zone_smooth=0.0, quiet=False, **select):
     """Build and write the 9 zone ePSFs of one (filter, SCA). Returns
     (zone_rows, exposure_rows) for the report, or None if no stars.
     `out`: write the ePSFs under out/epsf instead of lib/epsf (the stars
     still come from lib), so builds with other options sit side by side.
     `reject`: also drop the stars that carry any of these
     roman_epsf_compare.star_flags flags under the first model ('neighbour',
-    'core_hit', 'masked_core'; 'outlier' is always applied)."""
+    'core_hit', 'masked_core'; 'outlier' is always applied).
+    `zone_smooth` > 0: each zone ePSF becomes the whole-SCA ePSF from up to
+    9 x max_stars stars plus the zone's own difference from it smoothed by a
+    Gaussian of this many oversampled cells. The zones keep their shape
+    (position dependence) but lose most of their noise, which on 1059 F158
+    set the star-to-star flux scatter (issue #182)."""
     from astropy.io import fits
     from astropy.table import Table
     got = read_star_files(lib, filter_name, sca, **select)
@@ -380,6 +385,19 @@ def build_sca(lib, filter_name, sca, *, max_stars=LIB_MAX_STARS_ZONE,
         use = new_use
         cube, info_z, src = _build(use, sca_rows, only=redo, prev=(cube, info_z, src))
         fitq = fit_stamps(EPSFGrid(np.array(cube), os_, nx, ny), stamps, weights, t)
+    n_mean = 0
+    if zone_smooth and zone_smooth > 0:
+        from scipy.ndimage import gaussian_filter
+        rows_all = _interleave(t, np.flatnonzero(~bad), GRID_N ** 2 * max_stars)
+        mean_arr, _ = roman_epsf.build_epsf_from_stars(
+            _epsf_stars(stamps, weights, t, rows_all), oversampling=os_, maxiters=maxiters,
+            smoothing_kernel=smoothing)
+        n_mean = len(rows_all)
+        for z in range(GRID_N ** 2):
+            a = mean_arr + gaussian_filter(np.asarray(cube[z], float) - mean_arr, zone_smooth)
+            cube[z] = a / a.sum() * os_ ** 2
+            info_z[z] = dict(info_z[z], **roman_epsf.epsf_metrics(cube[z], os_))
+        fitq = fit_stamps(EPSFGrid(np.array(cube), os_, nx, ny), stamps, weights, t)
     cube = np.array(cube)
     xn, yn = zone_nodes(nx), zone_nodes(ny)
     zones = Table()
@@ -405,6 +423,7 @@ def build_sca(lib, filter_name, sca, *, max_stars=LIB_MAX_STARS_ZONE,
                  ('OVERSAMP', os_), ('NX', nx), ('NY', ny), ('GRIDN', GRID_N),
                  ('NSTARS', int(sum(len(use[z]) for z in use))), ('NEXP', len(exps)),
                  ('MAXITERS', int(maxiters)), ('SMOOTH', str(smoothing)),
+                 ('ZSMOOTH', float(zone_smooth or 0)), ('NMEAN', int(n_mean)),
                  ('PROGRAMS', ','.join(sorted(set(t['program'])))),
                  ('BUILT', datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S'))):
         h[k] = v
@@ -824,6 +843,10 @@ def add_build_args(b):
                    choices=('neighbour', 'core_hit', 'masked_core'),
                    help='also drop stars with these roman-epsf-lib inspect flags under the first '
                         'model before the rebuild (default: only the residual outliers)')
+    b.add_argument('--zone-smooth', type=float, default=0.0, metavar='CELLS',
+                   help='each zone = the whole-SCA ePSF (from up to 9 x --max-stars stars) + '
+                        "the zone's difference from it smoothed by this many oversampled "
+                        'cells (Gaussian sigma; 1 is a good start). Default 0: off')
     b.add_argument('--out', metavar='DIR', default=None,
                    help='write the ePSFs and report to DIR/epsf and DIR/report instead of into '
                         'the library (stars still read from LIB): builds with other options '
@@ -843,6 +866,8 @@ def build_kwargs(args):
     sm = getattr(args, 'smoothing', 'quartic')
     if sm != 'quartic':
         kw['smoothing'] = None if sm == 'none' else sm
+    if getattr(args, 'zone_smooth', 0):
+        kw['zone_smooth'] = args.zone_smooth
     if getattr(args, 'reject', None):
         kw['reject'] = list(args.reject)
     if getattr(args, 'out', None):

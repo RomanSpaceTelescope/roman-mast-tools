@@ -343,6 +343,9 @@ def compare(stars_lib, specs, *, filter_name, scas, exposures=None, out, ref=Non
                       f'core {r["core_resid"]:+.4f}  wing {r["wing_resid"]:.4f}  '
                       f'flux rstd {r["flux_rstd_pct"]:.2f} %  zone spread '
                       f'{r["zone_offset_pct"]:.2f} %', file=sys.stderr)
+        if refm is not None and isinstance(refm, _Grid):
+            plot_zones(refm.grid, os.path.join(out, f'compare_{F}_sca{sca:02d}_{ref}_zones.png'),
+                       title=f'{F} SCA {sca:02d} {ref}')
         plot_resid(resid_ims, sca, names, os.path.join(out, f'compare_{F}_sca{sca:02d}_resid.png'),
                    title=f'{F} SCA {sca:02d}: median normalised residual of {int(common.sum())} '
                          f'held-out stars')
@@ -397,6 +400,46 @@ def plot_resid(ims, sca, names, path, *, title):
     axs[1, 0].set_ylabel('(data - model) / flux', fontsize=7)
     fig.colorbar(h, ax=axs[1, :].tolist(), fraction=0.02, pad=0.01)
     fig.suptitle(title + '; dotted = 7x7 fit box', fontsize=8.5)
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+
+
+def plot_zones(grid, path, *, title, half=6):
+    """A library's 9 zone ePSFs at full oversampling (zone 0 bottom-left):
+    log stretch; each zone minus the median of the 9 (how the PSF changes
+    over the SCA); and each zone minus itself smoothed by one oversampled
+    cell (cell-to-cell noise / checkerboard from too few stars per phase).
+    Linear rows in % of the zone's peak."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import LogNorm
+    from scipy.ndimage import gaussian_filter
+    _dark(plt)
+    cube, os_ = grid.cube, grid.oversampling
+    c, r = cube.shape[1] // 2, half * os_
+    cut = cube[:, c - r:c + r + 1, c - r:c + r + 1]
+    med = np.median(cut, axis=0)
+    fig = plt.figure(figsize=(11, 4.2))
+    rows = [('log', None), ('zone - median of zones', 3.0), ('high-pass (1 cell)', 1.0)]
+    for k, (lab, lim) in enumerate(rows):
+        for z in range(L.GRID_N ** 2):
+            iz, jz = z % L.GRID_N, z // L.GRID_N
+            ax = fig.add_axes([0.02 + k * 0.33 + iz * 0.098, 0.06 + jz * 0.28, 0.095, 0.27])
+            a = cut[z]
+            pk = a.max()
+            if lim is None:
+                h = ax.imshow(np.clip(a / pk, 1e-4, None), origin='lower', cmap='inferno',
+                              norm=LogNorm(1e-4, 1), interpolation='nearest')
+            else:
+                d = a - med if k == 1 else a - gaussian_filter(a, 1.0)
+                h = ax.imshow(100 * d / pk, origin='lower', cmap='RdBu_r', vmin=-lim, vmax=lim,
+                              interpolation='nearest')
+            ax.set_xticks([]); ax.set_yticks([])
+            if jz == L.GRID_N - 1 and iz == 1:
+                ax.set_title(lab + ('' if lim is None else f' (+-{lim:g} % of peak)'), fontsize=8)
+    fig.suptitle(f'{title}: zone ePSFs at x{os_} oversampling, central {2 * half + 1} native px',
+                 fontsize=9, y=0.995)
     fig.savefig(path, dpi=130)
     plt.close(fig)
 
