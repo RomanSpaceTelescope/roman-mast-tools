@@ -2395,8 +2395,10 @@ def add_list_data_args(parser):
                              'Mutually exclusive with --days.')
 
 
-def list_data_from_args(args):
-    """Build a DataResults from a parsed argparse Namespace (add_list_data_args)."""
+def list_data_from_args(args, missions=None):
+    """Build a DataResults from a parsed argparse Namespace (add_list_data_args).
+
+    `missions`: a logged-in session to reuse (several queries, one login)."""
     if getattr(args, 'quiet', False):
         globals()['VERBOSE'] = False
 
@@ -2438,6 +2440,7 @@ def list_data_from_args(args):
         start_date=getattr(args, 'start_date', None),
         l2_dir=getattr(args, 'l2_dir', None),
         exclude_visit_id=getattr(args, 'exclude_visit_id', None),
+        missions=missions,
     )
 
 

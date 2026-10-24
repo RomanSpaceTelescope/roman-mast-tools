@@ -25,6 +25,16 @@ MAST name, for ASDF viewers (Pixel Clarity) or for the other tools' --l2-dir.
     # Read them back without MAST
     roman-fits --l2-dir /data/roman/01062/l2 --list
 
+Or give roman-phot exposure folders (<root>/<program>/exposures/<exp_label>/,
+or a program folder for all of them): each exposure's files go into an l2/
+folder inside its own exposure folder.
+
+    # The 18 _cal.asdf of one roman-phot exposure, into its l2/ folder
+    roman-asdf /data/roman/01043/exposures/0104303001001001001_0002_f062
+
+    # Every F158 exposure roman-phot measured in 1062, SCAs 1 and 10
+    roman-asdf /data/roman/01062 --filter F158 --scas 1,10
+
 Files already on disk are skipped (--overwrite downloads them again). Each
 file goes to a `.part` file first and is renamed when complete, so an
 interrupted run leaves no half files under the final name. One _cal.asdf is
@@ -32,6 +42,7 @@ interrupted run leaves no half files under the final name. One _cal.asdf is
 """
 
 import argparse
+import fnmatch
 import os
 import re
 import sys
@@ -59,17 +70,22 @@ def level_dir(kind):
     return 'l1' if kind == 'uncal' else 'l2'
 
 
-def plan_files(filenames, root, *, exposures=None, scas=None):
+def plan_files(filenames, root, *, exposures=None, scas=None, dest_dirs=None):
     """[(filename, dest path)] for the MAST filenames to download.
 
     `exposures` / `scas` (sets of ints, None = all) select per-SCA files by
     the filename exposure number and SCA; coadd tiles have neither and are
     always kept. Duplicates (one fileSetName on several rows) are dropped.
+
+    `dest_dirs` ({(visit_id, exposure): folder}, e.g. from
+    `exposure_folders`): per-SCA files go to `<folder>/l2/` (`l1/` for
+    ramps) instead of `<root>/<program>/l2/`, and only files of those
+    exposures are kept (coadd tiles belong to no exposure: dropped).
     """
     from roman_mast import _classify_products
     kind_of = {fn: kind for kind, fns in _classify_products(filenames).items()
                for fn in fns}
-    out, seen = [], set()
+    out, seen, n_coadd = [], set(), 0
     for fn in filenames:
         if fn in seen:
             continue
@@ -82,6 +98,14 @@ def plan_files(filenames, root, *, exposures=None, scas=None):
             if scas and int(m.group('sca')) not in scas:
                 continue
             program = m.group('visit_id')[:5]
+            if dest_dirs is not None:
+                folder = dest_dirs.get((m.group('visit_id'), int(m.group('exposure'))))
+                if folder is None:
+                    continue
+        elif dest_dirs is not None:
+            if _COADD_FILE_RE.match(fn):
+                n_coadd += 1
+            continue
         else:
             m = _COADD_FILE_RE.match(fn)
             if not m:
@@ -92,7 +116,77 @@ def plan_files(filenames, root, *, exposures=None, scas=None):
             sub = 'l2' if _SCA_FILE_RE.match(fn) else 'l3'
         else:
             sub = level_dir(kind)
-        out.append((fn, os.path.join(root, program, sub, fn)))
+        if dest_dirs is not None:
+            out.append((fn, os.path.join(folder, sub, fn)))
+        else:
+            out.append((fn, os.path.join(root, program, sub, fn)))
+    if n_coadd:
+        _log(f'skipping {n_coadd} L3 coadd file(s): they belong to no single '
+             f'exposure (use the search flags and --output-root for them)')
+    return out
+
+
+# Search flags an exposure folder name can answer (its visit_id, exposure
+# and filter), as (args attribute, parse_visit_id field). The other search
+# flags make no sense for exposure folders and are refused.
+_FOLDER_FIELDS = (('program', 'program'), ('execution_plan', 'execution_plan'),
+                  ('pass_', 'pass'), ('segment', 'segment'),
+                  ('observation', 'observation'), ('visit', 'visit'))
+_NOT_WITH_FOLDERS = (('detector', '--detector (use --scas)'),
+                     ('exposure', '--exposure (use --exposures)'),
+                     ('exposure_type', '--exposure-type'), ('days', '--days'),
+                     ('start_date', '--start-date'),
+                     ('output_root', '--output-root (files go into each '
+                                     'exposure folder)'))
+
+
+def exposure_folders(paths, *, filters=None, program=None, execution_plan=None,
+                     pass_=None, segment=None, observation=None, visit=None,
+                     visit_id=None, exclude_visit_id=None, exposures=None,
+                     no_dark=False):
+    """{(visit_id, exposure): folder} for the roman-phot exposure folders
+    under `paths`.
+
+    Each path is an exposure folder (`<root>/<program>/exposures/<exp_label>/`,
+    exp_label = `{visit_id}_{exposure:04d}_{filter}`), a folder of them
+    (`exposures/`) or a program folder. The rest narrow the folders by their
+    name: `filters` (names, any case), `program` .. `visit` (an int, or a
+    tuple/set for execution plans), `visit_id` / `exclude_visit_id`
+    (comma-separated wildcards), `exposures` (set of ints), `no_dark`.
+    Raises ValueError for a path with no exposure folder in it.
+    """
+    from roman_catalog import _LABEL_RE, _exposure_dirs
+    from roman_mast import parse_visit_id
+    want = dict(program=program, execution_plan=execution_plan, pass_=pass_,
+                segment=segment, observation=observation, visit=visit)
+    filters = {f.lower() for f in filters} if filters else None
+    out = {}
+    for p in paths:
+        dirs = _exposure_dirs([os.path.expanduser(p)])
+        if not dirs:
+            raise ValueError(f'no roman-phot exposure folder in {p} (expected '
+                             f'<program>/exposures/<visit_id>_<exp>_<filter>/)')
+        for d in dirs:
+            m = _LABEL_RE.match(os.path.basename(d))
+            vid, exp = m['visit_id'], int(m['exposure'])
+            fields = parse_visit_id(vid)
+            if filters and m['filter'] not in filters:
+                continue
+            if no_dark and m['filter'] == 'dark':
+                continue
+            if exposures and exp not in exposures:
+                continue
+            if any(want[a] is not None and fields[f] not in
+                   (want[a] if isinstance(want[a], (tuple, set, list)) else {want[a]})
+                   for a, f in _FOLDER_FIELDS):
+                continue
+            if visit_id and not any(fnmatch.fnmatch(vid, w.strip())
+                                    for w in visit_id.split(',')):
+                continue
+            if exclude_visit_id and any(fnmatch.fnmatch(vid, w.strip())
+                                        for w in exclude_visit_id.split(',')):
+                continue
+            out[(vid, exp)] = os.path.abspath(d)
     return out
 
 
@@ -173,6 +267,26 @@ def _default_root():
     return os.environ.get('ROMAN_PHOT_OUTPUT_ROOT') or os.getcwd()
 
 
+def list_for_folders(args, dest_dirs):
+    """One MAST query per visit_id of `dest_dirs` (the full visit_id alone:
+    MAST ignores visit_id when exposure is also given). The other search
+    flags already chose the folders; `args` keeps the file flags (--kinds,
+    --data-level, --product-type, --server, ...). Returns the DataResults."""
+    import copy
+    from roman_mast import list_data_from_args
+    results, missions = [], None
+    for vid in sorted({v for v, _ in dest_dirs}):
+        a = copy.copy(args)
+        for name in ('program', 'execution_plan', 'pass_', 'segment', 'observation',
+                     'visit', 'exclude_visit_id', 'optical_element'):
+            setattr(a, name, None)
+        a.no_dark, a.visit_id = False, vid
+        res = list_data_from_args(a, missions=missions)
+        missions = res.missions
+        results.append(res)
+    return results
+
+
 @roman_cmdlog.logged('roman-asdf')
 def main(argv=None):
     from roman_mast import (add_list_data_args, list_data_from_args,
@@ -181,6 +295,12 @@ def main(argv=None):
         prog='roman-asdf', description=__doc__.split('\n\n')[0],
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog='\n\n'.join(__doc__.split('\n\n')[1:]))
+    ap.add_argument('exp_dirs', nargs='*', metavar='EXPOSURE_DIR',
+                    help='roman-phot exposure folder(s) '
+                         '(<root>/<program>/exposures/<exp_label>/), or a '
+                         'program folder for all its exposures: download '
+                         "each exposure's files into <folder>/l2/. The "
+                         'search flags then narrow the folders by name.')
     add_list_data_args(ap)
     ap.add_argument('--exposures', default=None,
                     help="Which exposures, by filename number (the 4-digit "
@@ -209,23 +329,58 @@ def main(argv=None):
     if args.l2_dir:
         ap.error('--l2-dir reads local files; roman-asdf downloads from MAST')
 
-    root = os.path.abspath(os.path.expanduser(args.output_root or _default_root()))
-    try:
-        res = list_data_from_args(args)
-    except ValueError as e:         # unknown --kinds, --days with --start-date
-        ap.error(str(e))
     exposures = set(parse_int_spec(args.exposures) or [])
     scas = set(parse_int_spec(args.scas) or [])
-    plan = plan_files(res.filenames, root, exposures=exposures, scas=scas)
+    if args.exp_dirs:
+        bad = [flag for name, flag in _NOT_WITH_FOLDERS if getattr(args, name)]
+        if bad:
+            ap.error(f"with exposure folders, drop {', '.join(bad)}")
+        try:
+            dest_dirs = exposure_folders(
+                args.exp_dirs, filters=(args.optical_element.split(',')
+                                        if args.optical_element else None),
+                program=args.program, execution_plan=args.execution_plan,
+                pass_=args.pass_, segment=args.segment,
+                observation=args.observation, visit=args.visit,
+                visit_id=args.visit_id, exclude_visit_id=args.exclude_visit_id,
+                exposures=exposures, no_dark=args.no_dark)
+        except ValueError as e:
+            ap.error(str(e))
+        if not dest_dirs:
+            print('\nNo exposure folder matches: nothing to download.')
+            return 1
+        _log(f'{len(dest_dirs)} exposure folder(s), '
+             f'{len({v for v, _ in dest_dirs})} visit(s)')
+        try:
+            results = list_for_folders(args, dest_dirs)
+        except ValueError as e:
+            ap.error(str(e))
+        plan = plan_files([fn for r in results for fn in r.filenames], None,
+                          scas=scas, dest_dirs=dest_dirs)
+        got = {os.path.dirname(os.path.dirname(d)) for _, d in plan}
+        for folder in sorted(dest_dirs.values()):
+            if folder not in got:
+                _log(f'  nothing on MAST for {os.path.basename(folder)}'
+                     + (f' SCAs {args.scas}' if scas else ''))
+    else:
+        root = os.path.abspath(os.path.expanduser(args.output_root or _default_root()))
+        try:
+            results = [list_data_from_args(args)]
+        except ValueError as e:     # unknown --kinds, --days with --start-date
+            ap.error(str(e))
+        plan = plan_files(results[0].filenames, root, exposures=exposures, scas=scas)
 
     if args.list:
-        print_summary(res, max_rows=args.max_rows)
+        for res in results:
+            print_summary(res, max_rows=args.max_rows)
     if not plan:
         print('\nNo files match: nothing to download.')
         return 1
     have = sum(os.path.exists(d) for _, d in plan)
     folders = sorted({os.path.dirname(d) for _, d in plan})
-    _log(f"{len(plan)} file(s) → {', '.join(folders)}"
+    _log(f"{len(plan)} file(s) → "
+         + (', '.join(folders) if len(folders) <= 3 else
+            f"{len(folders)} folders ({folders[0]}, ...)")
          + (f' ({have} already on disk)' if have else ''))
     if args.list:
         for fn, dest in plan:
@@ -233,7 +388,7 @@ def main(argv=None):
         return 0
 
     t0 = time.time()
-    rows = download_files(res.missions, plan, workers=args.workers,
+    rows = download_files(results[-1].missions, plan, workers=args.workers,
                           overwrite=args.overwrite)
     got = [r for r in rows if r['state'] == 'ok']
     gb = sum(r['bytes'] for r in got) / 1e9

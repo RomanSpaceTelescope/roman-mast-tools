@@ -555,6 +555,7 @@ recursively.
 
 | Option | What it means |
 | --- | --- |
+| `EXPOSURE_DIR ...` | roman-phot exposure folder(s), or a program folder: files go into each exposure folder's `l2/` ([below](#into-a-roman-phot-exposure-folder)) |
 | `--exposures N` | Exposures by filename number (`_NNNN_`): `1`, `1,3`, `1-4`. Default all |
 | `--scas N` | SCAs: `4`, `1-6`, `1,3,5`. Default all |
 | `--kinds K[,K]` | Which files per SCA (see `roman-mast --list-kinds`). Default `cal` |
@@ -584,6 +585,44 @@ Things to know:
 - L3 coadds: a pass can have well over a thousand skycell tiles (1043
   pass 1: 1583). `--exposures`/`--scas` don't apply to them; narrow the
   search instead (`--filter`, `--observation`), and `--list` first.
+
+### Into a `roman-phot` exposure folder
+
+Give `roman-phot` exposure folders instead of search flags, and each
+exposure's files go into an `l2/` folder inside its own exposure folder,
+next to the catalogs (`l1/` for `--kinds uncal`):
+
+```bash
+# All 18 _cal.asdf of one exposure → .../0104303001001001001_0002_f062/l2/
+roman-asdf /data/roman/01043/exposures/0104303001001001001_0002_f062
+
+# SCAs 1 and 2 only
+roman-asdf /data/roman/01043/exposures/0104303001001001001_0002_f062 --scas 1,2
+
+# Every F158 exposure roman-phot measured in 1062 (a program folder, or its
+# exposures/ folder, means all exposure folders in it)
+roman-asdf /data/roman/01062 --filter F158 --list
+
+# roman-phot again from the local files, no MAST
+roman-phot --l2-dir /data/roman/01043/exposures/0104303001001001001_0002_f062/l2 ...
+```
+
+The exposure is read from the folder name (`<visit_id>_<exposure>_<filter>`);
+there is one MAST query per visit. With a program folder, these search
+flags pick folders by their name: `--filter`, `--program`,
+`--execution-plan`, `--pass`, `--segment`, `--observation`, `--visit`,
+`--visit-id`, `--exclude-visit-id`, `--no-dark`, plus `--exposures`.
+`--detector` (use `--scas`), `--exposure` (use `--exposures`),
+`--exposure-type`, `--days`, `--start-date` and `--output-root` are refused.
+All 18 SCAs are downloaded, whichever ones roman-phot measured, unless
+`--scas` narrows them. L3 coadd tiles belong to no single exposure and are skipped.
+`--list` shows the whole visit (all its exposures) in the summary table; the
+file list below it is what would be downloaded. An exposure MAST has no L2
+for (e.g. made locally by `roman-l1-batch`) is reported as "nothing on MAST".
+
+On 1043 EP3 pass 1, exposure 2 F062 (2026-10-23, this container): SCAs 1
+and 2, 0.42 GB in 20 s with `--workers 2`; a rerun skips both, and
+`roman-fits --l2-dir <exposure>/l2 --list` finds the exposure.
 
 ---
 
