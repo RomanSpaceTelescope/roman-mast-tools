@@ -362,6 +362,7 @@ def run_filter(args, filt, read):
         _log(f'  read {i + 1}/{len(stars)} {s["label"]}')
     lo, hi, _ = g.band(filt)
     angles = cfg.get('angles', g.ARMS)
+    angles = {**angles, **(cfg.get('angles_by_sca') or {}).get(str(sca), {})}   # run made with --angles-file
     r_max = args.r_max or max(k.values()) * (hi + 0.25)
     r = np.arange(args.r_min, r_max, 1.0)
     tmpl = None
