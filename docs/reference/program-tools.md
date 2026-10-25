@@ -422,6 +422,7 @@ roman-trend /data/phot/01043 --flux aper_dumo --ice --cell 1024   # ice growth r
 | `--epoch-by` | `pass` | One epoch = a pass of the execution plan, one `visit`, or one UTC `day` |
 | `--ref-epoch` | `first` | Reference epoch: `first`, `mean` (each star's mean over all epochs) or a label such as `"EP3 P2"`. With several segments it must be in the first one, and `mean` is not allowed |
 | `--segments` | `auto` | Runs of epochs at one pointing and roll, trended separately and stitched (see below). `auto`: a new segment when an epoch's PA_V3 moves by more than `--pa-tol` or its V1 pointing by more than `--pointing-tol` from the segment's first epoch; `none`: one segment, as before; or the epochs that start a segment, e.g. `"EP4 P2"` or `"EP4 P2=EP4 P1"` (after `=`: the link epoch; default the epoch just before) |
+| `--stitch` | `region` | How a later segment is tied to the one before (see below). `region`: per filter and region (field, SCA, cell, colour group), shift the segment by the region's stitched change at the link epoch. `stars`: carry each star seen at the link on its own (its change since the new segment's first epoch + its own stitched change at the link); the field and per-SCA trends then use only the stars on both sides of the roll change (per SCA: those that stayed on it), and cells and `--region` boxes stay stitched by region |
 | `--pa-tol` | 0.1° | `--segments auto`: PA_V3 change that starts a segment |
 | `--pointing-tol` | 10" | `--segments auto`: V1 pointing change that starts a segment (1043 repeats to ~2" between plans) |
 | `--max-mag-err` | 0.02 | Stars in the trend need an epoch-mean mag error below this |
@@ -467,9 +468,9 @@ the repeatability with every exposure is printed to the log.
 | `{prefix}_repeat_mag.csv` | The same scatter per filter and 0.5 mag bin |
 | `{prefix}_repeat_visits.csv` | The same statistics per filter and visit (does repeatability change over time?) |
 | `{prefix}_repeat_exposures.csv`, `.png` | Each exposure's zeropoint vs its visit (median of its stars with error < 20 mmag), by exposure number, with `roman-phot`'s PSF width (`epsf_ee50`, `epsf_ee80`), PSF flux scale and background for that exposure |
-| `{prefix}_trend.csv`, `.png` | Median flux change of stars vs the reference epoch, per filter and epoch: whole field (`sca` 0), per SCA, per cell (`cell_x`, `cell_y` with `--cell`). Stitched (several segments): also `segment`, `seg_ref_epoch` (the segment's own reference), `link_epoch`, `link_mmag` and `link_err_mmag` (the offset added and its error), `seg_start_mjd`; the plot marks each segment start with a dotted line. A later segment's own reference epoch has no row: stitched, it would only repeat the link epoch's value and be counted twice by a fit |
+| `{prefix}_trend.csv`, `.png` | Median flux change of stars vs the reference epoch, per filter and epoch: whole field (`sca` 0), per SCA, per cell (`cell_x`, `cell_y` with `--cell`). Stitched (several segments): also `segment`, `seg_ref_epoch` (the segment's own reference), `link_epoch`, `link_mmag` and `link_err_mmag` (the offset added and its error; `--stitch stars`: the median of the stars' own offsets), `seg_start_mjd`, and with `--stitch stars` `stitch` (`stars` or `region`); the plot marks each segment start with a dotted line. A later segment's own reference epoch has no row: stitched, it would only repeat the link epoch's value and be counted twice by a fit. The plot draws it hollow |
 | `{prefix}_segments.csv` | Per epoch: start time, exposures, median PA_V3, its range within the epoch, V1 pointing, segment number, explicit link |
-| `{prefix}_segment_links.csv` | Per filter and later segment (only when stitched): link epoch, the segment's reference epoch, the whole-field offset added (`link_mmag`, `link_err_mmag`), and the same-star check across the link: stars seen on both sides (`n_common`, `n_same_sca`) and their median change (`cross_dmag_mmag`, `cross_err_mmag`, per-star `cross_scatter_mmag`) |
+| `{prefix}_segment_links.csv` | Per filter and later segment (only when stitched): link epoch, the segment's reference epoch, the whole-field offset added (`link_mmag`, `link_err_mmag`), and the same-star check across the link: stars seen on both sides (`n_common`, `n_same_sca`) and their median change (`cross_dmag_mmag`, `cross_err_mmag`, per-star `cross_scatter_mmag`); with `--stitch stars` also `n_seg_stars` (trend stars in the segment) and `n_carried` (those measured at the link, so carried on) |
 | `{prefix}_trend_cells_{filter}.png` | Focal-plane map of each cell's change at the last epoch minus the whole field's (needs `--cell`) |
 | `{prefix}_population.png` | The trend stars by colour group: colour histogram, colour-magnitude, colour-colour (stellar locus), Roman colour vs Gaia G − RP with a line fit, magnitudes of each group, stars per SCA |
 | `{prefix}_color_groups.csv` | Per colour group: colour range and median, trend stars and their median magnitude per filter, Gaia G − RP median, star fraction |
@@ -528,12 +529,33 @@ where they move. Then:
    group), every change in the new segment is shifted by that region's
    stitched change at the link epoch; the link's error adds in quadrature.
    A region with no point at the link epoch (too few stars there) has no
-   stitched points. Chains of segments stitch one after the other.
-   The new segment's first epoch itself gets no row: stitched, it equals
-   the link by construction. So the first pass at a new roll adds nothing
-   to the trend yet; the trend continues from the next pass at that roll.
+   stitched points. Chains of segments stitch one after the other, also
+   through a segment of a single epoch (the roll changed again right after
+   it).
+   The new segment's first epoch itself gets no row in `trend.csv`:
+   stitched, it equals the link by construction, and a fit would count it
+   twice. The plot draws it as a hollow marker so the line runs through
+   the roll change. So the first pass at a new roll adds no data yet;
+   the trend continues from the next pass at that roll.
 4. The colour diagnostics that work on single stars shift each star by its
    colour group's link on its SCA (else its SCA's).
+
+`--stitch stars` does step 3 star by star instead. In the new segment a
+star's change is its change since the segment's first epoch (same pixels)
+plus its own stitched change at the link epoch (the old pixels, back to
+the first reference). A star is never compared with itself at two detector
+positions, so the flat field cancels just as in `region` mode, but the
+whole-field trend now follows one set of stars through the roll change
+instead of two overlapping ones. Stars not measured at the link (they left
+the field, or are too faint there) drop out of the later segment; after
+several roll changes a star needs every link. Per SCA, only stars on that
+SCA at every link count (a star that changed SCA carries another SCA's
+history). Cells and `--region` boxes stay stitched by region, because a
+star moved ~1250 px is never in the same cell (`stitch` column: `stars` or
+`region`). Errors: the stars' scatter (it holds every epoch of each
+star's chain) ⊕ the zeropoint errors of the epoch, the segment's first
+epoch and each link and its reference. The colour diagnostics use the
+star chain directly.
 
 The stars seen on both sides of a link, wherever they fell, give a check
 that the stitch does not use: with the same throughput on both sides,
