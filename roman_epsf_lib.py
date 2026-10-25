@@ -296,9 +296,20 @@ def _epsf_stars(stamps, weights, t, rows):
 
 def build_sca(lib, filter_name, sca, *, max_stars=LIB_MAX_STARS_ZONE,
               min_stars=LIB_MIN_STARS_ZONE, oversampling=None,
-              maxiters=roman_epsf.EPSF_MAXITERS, quiet=False, **select):
+              maxiters=roman_epsf.EPSF_MAXITERS, smoothing='quartic', out=None,
+              reject=None, zone_smooth=0.0, quiet=False, **select):
     """Build and write the 9 zone ePSFs of one (filter, SCA). Returns
-    (zone_rows, exposure_rows) for the report, or None if no stars."""
+    (zone_rows, exposure_rows) for the report, or None if no stars.
+    `out`: write the ePSFs under out/epsf instead of lib/epsf (the stars
+    still come from lib), so builds with other options sit side by side.
+    `reject`: also drop the stars that carry any of these
+    roman_epsf_compare.star_flags flags under the first model ('neighbour',
+    'core_hit', 'masked_core'; 'outlier' is always applied).
+    `zone_smooth` > 0: each zone ePSF becomes the whole-SCA ePSF from up to
+    9 x max_stars stars plus the zone's own difference from it smoothed by a
+    Gaussian of this many oversampled cells. The zones keep their shape
+    (position dependence) but lose most of their noise, which on 1059 F158
+    set the star-to-star flux scatter (issue #182)."""
     from astropy.io import fits
     from astropy.table import Table
     got = read_star_files(lib, filter_name, sca, **select)
@@ -330,11 +341,12 @@ def build_sca(lib, filter_name, sca, *, max_stars=LIB_MAX_STARS_ZONE,
                 if sca_epsf is None:
                     sca_epsf = roman_epsf.build_epsf_from_stars(
                         _epsf_stars(stamps, weights, t, sca_rows), oversampling=os_,
-                        maxiters=maxiters)
+                        maxiters=maxiters, smoothing_kernel=smoothing)
                 arr, info, s = sca_epsf[0], sca_epsf[1], 'sca'
             else:
                 arr, info = roman_epsf.build_epsf_from_stars(
-                    _epsf_stars(stamps, weights, t, rows), oversampling=os_, maxiters=maxiters)
+                    _epsf_stars(stamps, weights, t, rows), oversampling=os_, maxiters=maxiters,
+                    smoothing_kernel=smoothing)
                 s = 'zone'
             if prev is None:
                 cube.append(arr), info_z.append(info), src.append(s)
@@ -354,6 +366,14 @@ def build_sca(lib, filter_name, sca, *, max_stars=LIB_MAX_STARS_ZONE,
         if m.any() and np.isfinite(sr[m]).any():
             lim = max(STAR_RESID_OUTLIER, OUTLIER_VS_MEDIAN * np.nanmedian(sr[m]))
             bad |= m & (sr > lim)
+    if reject:
+        import roman_epsf_compare
+        fl, _ = roman_epsf_compare.star_flags(
+            roman_epsf_compare.fit_model(roman_epsf_compare._Grid(EPSFGrid(np.array(cube), os_, nx, ny)),
+                                         stamps, weights, t),
+            stamps, weights, t, nx, ny)
+        want = set(reject)
+        bad |= np.array([bool(want & set(f.split(','))) for f in fl])
     redo = set()
     if bad.any():
         good = np.flatnonzero(~bad)
@@ -364,6 +384,19 @@ def build_sca(lib, filter_name, sca, *, max_stars=LIB_MAX_STARS_ZONE,
             redo |= {z for z in use if len(new_use[z]) < min_stars}
         use = new_use
         cube, info_z, src = _build(use, sca_rows, only=redo, prev=(cube, info_z, src))
+        fitq = fit_stamps(EPSFGrid(np.array(cube), os_, nx, ny), stamps, weights, t)
+    n_mean = 0
+    if zone_smooth and zone_smooth > 0:
+        from scipy.ndimage import gaussian_filter
+        rows_all = _interleave(t, np.flatnonzero(~bad), GRID_N ** 2 * max_stars)
+        mean_arr, _ = roman_epsf.build_epsf_from_stars(
+            _epsf_stars(stamps, weights, t, rows_all), oversampling=os_, maxiters=maxiters,
+            smoothing_kernel=smoothing)
+        n_mean = len(rows_all)
+        for z in range(GRID_N ** 2):
+            a = mean_arr + gaussian_filter(np.asarray(cube[z], float) - mean_arr, zone_smooth)
+            cube[z] = a / a.sum() * os_ ** 2
+            info_z[z] = dict(info_z[z], **roman_epsf.epsf_metrics(cube[z], os_))
         fitq = fit_stamps(EPSFGrid(np.array(cube), os_, nx, ny), stamps, weights, t)
     cube = np.array(cube)
     xn, yn = zone_nodes(nx), zone_nodes(ny)
@@ -389,13 +422,15 @@ def build_sca(lib, filter_name, sca, *, max_stars=LIB_MAX_STARS_ZONE,
     for k, v in (('FILTER', str(filter_name).upper()), ('SCA', int(sca)),
                  ('OVERSAMP', os_), ('NX', nx), ('NY', ny), ('GRIDN', GRID_N),
                  ('NSTARS', int(sum(len(use[z]) for z in use))), ('NEXP', len(exps)),
+                 ('MAXITERS', int(maxiters)), ('SMOOTH', str(smoothing)),
+                 ('ZSMOOTH', float(zone_smooth or 0)), ('NMEAN', int(n_mean)),
                  ('PROGRAMS', ','.join(sorted(set(t['program'])))),
                  ('BUILT', datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S'))):
         h[k] = v
     h['COMMENT'] = 'Cube: one oversampled ePSF per zone (row-major, 3x3 over the SCA);'
     h['COMMENT'] = 'each sums to OVERSAMP**2. ZONES: node positions, stars, fit quality.'
     h['COMMENT'] = 'EXPOSURES: the exposures the stars came from.'
-    out = epsf_path(lib, filter_name, sca)
+    out = epsf_path(out or lib, filter_name, sca)
     os.makedirs(os.path.dirname(out), exist_ok=True)
     fits.HDUList([fits.PrimaryHDU(cube.astype(np.float32), header=h),
                   fits.BinTableHDU(zones, name='ZONES'),
@@ -736,9 +771,11 @@ def build(lib, *, filters=None, scas=None, quiet=False, workers=1, **kw):
     """Rebuild every (filter, SCA) with star files in `lib` (or the subset
     given) and write the report. Returns {filter: {sca: (cube, os, zones)}}.
     `workers` > 1 builds that many (filter, SCA) pairs in parallel (same
-    output); roman-epsf-lib-batch spreads them over a SLURM array."""
+    output); roman-epsf-lib-batch spreads them over a SLURM array. With
+    kw['out'] the ePSFs and the report go there instead of into `lib`."""
     tasks = build_tasks(lib, filters=filters, scas=scas)
-    rdir = os.path.join(lib, 'report')
+    dest = kw.get('out') or lib
+    rdir = os.path.join(dest, 'report')
     os.makedirs(rdir, exist_ok=True)
     built_all, hist, done = {}, [], {}
     for i, ((f, sca), r) in enumerate(zip(tasks, _iter_builds(lib, tasks, quiet=quiet, kw=kw,
@@ -748,7 +785,7 @@ def build(lib, *, filters=None, scas=None, quiet=False, workers=1, **kw):
             hist.append(history_row(f, sca, r, kw))
         # Last SCA of a filter: write its report now (as soon as it's done).
         if (i + 1 == len(tasks) or tasks[i + 1][0] != f) and f in done:
-            built = write_report(lib, f, done.pop(f), quiet=quiet)
+            built = write_report(dest, f, done.pop(f), quiet=quiet)
             if built:
                 built_all[f] = built
     _write_csv(hist, os.path.join(rdir, 'history.csv'), append=True)
@@ -798,14 +835,44 @@ def add_build_args(b):
                    help='zones with fewer stars use the whole-SCA ePSF (default: %(default)s)')
     b.add_argument('--oversampling', type=int, default=None,
                    help='ePSF oversampling (default: from the star count, 2-4)')
+    b.add_argument('--maxiters', type=int, default=roman_epsf.EPSF_MAXITERS,
+                   help='EPSFBuilder iterations (default: %(default)s)')
+    b.add_argument('--smoothing', default='quartic', choices=('quartic', 'quadratic', 'none'),
+                   help="EPSFBuilder's smoothing kernel at each iteration (default: %(default)s)")
+    b.add_argument('--reject', nargs='+', default=None,
+                   choices=('neighbour', 'core_hit', 'masked_core'),
+                   help='also drop stars with these roman-epsf-lib inspect flags under the first '
+                        'model before the rebuild (default: only the residual outliers)')
+    b.add_argument('--zone-smooth', type=float, default=0.0, metavar='CELLS',
+                   help='each zone = the whole-SCA ePSF (from up to 9 x --max-stars stars) + '
+                        "the zone's difference from it smoothed by this many oversampled "
+                        'cells (Gaussian sigma; 1 is a good start). Default 0: off')
+    b.add_argument('--out', metavar='DIR', default=None,
+                   help='write the ePSFs and report to DIR/epsf and DIR/report instead of into '
+                        'the library (stars still read from LIB): builds with other options '
+                        'side by side, for roman-epsf-lib compare')
     b.add_argument('--quiet', action='store_true')
 
 
 def build_kwargs(args):
     """build_sca keyword arguments from add_build_args' options."""
-    return dict(programs=args.programs, exclude=args.exclude, since=args.since,
-                until=args.until, max_stars=args.max_stars, min_stars=args.min_stars,
-                oversampling=args.oversampling)
+    kw = dict(programs=args.programs, exclude=args.exclude, since=args.since,
+              until=args.until, max_stars=args.max_stars, min_stars=args.min_stars,
+              oversampling=args.oversampling)
+    # Only when not the default, so plan manifests / history rows of default
+    # builds read as before.
+    if getattr(args, 'maxiters', roman_epsf.EPSF_MAXITERS) != roman_epsf.EPSF_MAXITERS:
+        kw['maxiters'] = args.maxiters
+    sm = getattr(args, 'smoothing', 'quartic')
+    if sm != 'quartic':
+        kw['smoothing'] = None if sm == 'none' else sm
+    if getattr(args, 'zone_smooth', 0):
+        kw['zone_smooth'] = args.zone_smooth
+    if getattr(args, 'reject', None):
+        kw['reject'] = list(args.reject)
+    if getattr(args, 'out', None):
+        kw['out'] = args.out
+    return kw
 
 
 @roman_cmdlog.logged('roman-epsf-lib')
@@ -824,10 +891,85 @@ def main(argv=None):
                         'slurm/submit_epsf_lib.sh')
     s = sub.add_parser('status', help='List the stars collected and the ePSFs built')
     s.add_argument('lib')
+    c = sub.add_parser('compare', help='Fit several ePSF models to the same (held-out) library '
+                                       'stars and compare residuals, chi2 and photometry')
+    c.add_argument('lib', help='library whose saved stars are fitted')
+    c.add_argument('--model', action='append', required=True, metavar='NAME=SPEC',
+                   help='a model: NAME=LIB (library or build --out DIR), NAME=FILE.fits (one '
+                        'ePSF for the SCA, e.g. a roman-phot {exp}_scaNN_epsf.fits) or '
+                        'NAME=own:ROOT (each star\'s own exposure ePSF from roman-phot outputs '
+                        'under ROOT). Repeat; the summary plot keeps this order')
+    c.add_argument('--filter', required=True)
+    c.add_argument('--scas', nargs='+', type=int, required=True)
+    c.add_argument('--exposures', nargs='+', metavar='EXP',
+                   help='only stars from exposures whose label starts with these (the ones '
+                        'left out of the builds with build --exclude)')
+    c.add_argument('--programs', nargs='+', type=int)
+    c.add_argument('--ref', metavar='NAME', help='model the others\' shapes are differenced against')
+    c.add_argument('--snr-min', type=float, default=FIT_SNR_MIN,
+                   help='stars fitted (default: %(default)s)')
+    c.add_argument('--out', required=True, metavar='DIR')
+    c.add_argument('--quiet', action='store_true')
+    i = sub.add_parser('inspect', help='Contact sheets of every star of a build (data | '
+                                       'residual), worst first, with per-star artifact flags')
+    i.add_argument('lib', help='library whose saved stars are shown')
+    i.add_argument('--filter', required=True)
+    i.add_argument('--scas', nargs='+', type=int, required=True)
+    i.add_argument('--model', metavar='DIR', default=None,
+                   help='library or build --out DIR whose ePSFs fit the stars (default: LIB)')
+    i.add_argument('--programs', nargs='+', type=int)
+    i.add_argument('--exclude', nargs='+', metavar='EXP')
+    i.add_argument('--per-page', type=int, default=100)
+    i.add_argument('--max-pages', type=int, default=None,
+                   help='only the first (worst) N pages per SCA (default: all)')
+    i.add_argument('--out', metavar='DIR', default=None,
+                   help='default: MODEL/report/inspect')
+    i.add_argument('--quiet', action='store_true')
+    k = sub.add_parser('crds', help="Write the CRDS (STPSF) EPSF reference as a library, for "
+                                    "compare or roman-phot --epsf-lib")
+    k.add_argument('out', help='folder (gets epsf/FILTER/scaNN.fits)')
+    k.add_argument('--filters', nargs='+', required=True)
+    k.add_argument('--scas', nargs='+', type=int, required=True)
+    k.add_argument('--date', required=True, metavar='YYYY-MM-DDTHH:MM:SS',
+                   help='exposure start time the CRDS reference is chosen for')
+    k.add_argument('--spectral-type', default='G2V', choices=('A0V', 'G2V', 'M5V'))
+    k.add_argument('--defocus', type=int, default=0, choices=(0, 1, 2), help='waves of defocus')
+    k.add_argument('--no-pixel-integrate', action='store_true',
+                   help='keep the CRDS arrays as they are (not integrated over the native pixel)')
+    k.add_argument('--orient', default='none', choices=('none', 'rot180', 'flipx', 'flipy'),
+                   help='flip the reference stamps (its frame vs the L2 images was not checked)')
+    k.add_argument('--blur', type=float, default=0.0, metavar='SIGMA',
+                   help='Gaussian blur, sigma in native px (default: none)')
+    k.add_argument('--context', default=None, help='CRDS context (default: operational)')
     args = ap.parse_args(argv)
+    if args.cmd == 'crds':
+        import roman_epsf_compare
+        for f in args.filters:
+            roman_epsf_compare.crds_library(args.out, filter_name=f, scas=args.scas,
+                                            start_time=args.date, spectral=args.spectral_type,
+                                            defocus=args.defocus, context=args.context,
+                                            orient=args.orient, blur=args.blur,
+                                            pixel_integrate=not args.no_pixel_integrate)
+        return 0
     if args.cmd == 'status':
         status(args.lib)
         return 0
+    if args.cmd == 'compare':
+        import roman_epsf_compare
+        rows = roman_epsf_compare.compare(args.lib, args.model, filter_name=args.filter,
+                                          scas=args.scas, exposures=args.exposures,
+                                          out=args.out, ref=args.ref, snr_min=args.snr_min,
+                                          programs=args.programs, quiet=args.quiet)
+        return 0 if rows else 1
+    if args.cmd == 'inspect':
+        import roman_epsf_compare
+        ok = False
+        for sca in args.scas:
+            ok |= roman_epsf_compare.inspect(
+                args.lib, filter_name=args.filter, sca=sca, model_lib=args.model, out=args.out,
+                per_page=args.per_page, max_pages=args.max_pages, quiet=args.quiet,
+                programs=args.programs, exclude=args.exclude) is not None
+        return 0 if ok else 1
     built = build(args.lib, filters=args.filters, scas=args.scas, quiet=args.quiet,
                   workers=args.workers, **build_kwargs(args))
     if not built:

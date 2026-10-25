@@ -708,6 +708,13 @@ To add data later, run step 1 on the new exposures and step 2 again: the
 stars of every earlier run are kept in `LIB/stars/`. A run can use the
 library and add to it at once (`--epsf-lib LIB --epsf-lib-add LIB`).
 
+To choose build options, `roman-epsf-lib build LIB --out DIR ...` writes a
+build next to the library, `roman-epsf-lib compare` fits several builds (or
+roman-phot's per-exposure ePSFs, or the CRDS model from `roman-epsf-lib
+crds`) to the same held-out stars, and `roman-epsf-lib inspect` draws every
+star with its residual and flags the ones with neighbours or hits
+(docs/reference/epsf-library.md).
+
 With `--epsf-lib`, each star is fitted with the library ePSF interpolated
 to its position, and point sources are detected with the middle zone's
 ePSF as the smoothing kernel (a matched filter; the pass-1 threshold is

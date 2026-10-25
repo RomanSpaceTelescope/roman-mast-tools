@@ -65,11 +65,68 @@ finished library is then fitted to every star collected, for the report.
 | `--max-stars N` | 200 | Stars per zone, taken in turn from each exposure |
 | `--min-stars N` | 15 | Zones with fewer stars use the whole-SCA ePSF |
 | `--oversampling N` | 2–4 | ePSF oversampling (default: from the star count) |
+| `--maxiters N` | 5 | EPSFBuilder iterations |
+| `--smoothing K` | `quartic` | EPSFBuilder's smoothing kernel at each iteration: `quartic`, `quadratic` or `none` |
+| `--reject FLAG …` | | Also drop stars that `inspect` flags (`neighbour`, `core_hit`, `masked_core`) under the first model, then rebuild. Without it only the residual outliers go |
+| `--out DIR` | | Write the ePSFs and the report to `DIR/epsf` and `DIR/report` instead of into the library (the stars still come from `LIB`), so builds with different options sit side by side for `compare` |
 | `--workers N` | 1 | Build N (filter, SCA) pairs at once, one process each (~0.5–1 GB each) |
 | `--quiet` | | Less output |
 
 `roman-epsf-lib status LIB` lists, per filter and SCA, the exposures and
 stars collected, their programs, and when the ePSF was built.
+
+## Comparing ePSFs: `roman-epsf-lib compare`
+
+Fits several ePSF models to the same stars, the way roman-phot fits them
+(7x7 box, free position and flux), and reports how well each one does. Use
+stars from exposures that no build used (`build --exclude`), so the test is
+out of sample.
+
+```bash
+roman-epsf-lib compare LIB --filter F158 --scas 10 --exposures <held-out labels> \
+    --model new=BUILD_DIR --model old=OLD_LIB \
+    --model exposure=own:<roman-phot output folder> --ref new --out CMP
+```
+
+| Model spec | What it means |
+| --- | --- |
+| `NAME=DIR` | An ePSF library, or a `build --out DIR` |
+| `NAME=FILE.fits` | One ePSF for the whole SCA: a roman-phot `{exp}_scaNN_epsf.fits` (or a library cube file) |
+| `NAME=own:ROOT` | Each star's own exposure ePSF from the roman-phot outputs under `ROOT`: what roman-phot does without a library. This is in-sample (the exposure's ePSF was built from some of these stars) |
+
+Only stars that every model fits are used. Outputs in `CMP/`:
+
+| File / column | What it means |
+| --- | --- |
+| `compare_F_zones.csv` | One row per model × SCA × zone (zone −1 = whole SCA) |
+| `chi2r_med`, `resid_frac`, `core_resid` | As in `psf_fit.csv` (7x7 box) |
+| `wing_resid` | Summed \|median normalised residual\| over the rest of the 23x23 box, with the flux from the 7x7 fit: errors in the wings and halo |
+| `flux_rstd_pct` | Robust scatter (%) of ePSF flux / 4 px aperture flux over stars with SNR ≥ 200: what a wrong model costs star by star |
+| `zone_offset_pct` | Spread (%) of that ratio's median between zones: what a model without position dependence costs |
+| `compare_F_exposures.csv` | The same per held-out exposure |
+| `compare_F_shape.csv` | Per zone centre: EE50/EE80/ellipticity of the model, `neg_frac` (negative flux), and `diff_rms_pct` / `diff_max_pct`, the difference from the `--ref` model on the native pixel grid (% of its peak) |
+| `compare_F_summary.png` | The whole-SCA numbers per model, in the order given |
+| `compare_F_scaNN_resid.png` | Each model (log) and its median residual image over the held-out stars |
+
+## Looking at every star: `roman-epsf-lib inspect`
+
+```bash
+roman-epsf-lib inspect LIB --filter F158 --scas 10 [--model BUILD_DIR] [--max-pages 3]
+```
+
+Fits the built library to every star collected and draws contact sheets,
+100 stars per page, worst first: the stamp (asinh) and its residual
+(data − model) / flux at ±1 %. Flagged stars have a red frame. Writes
+`inspect_F_scaNN_pNN.png` and `inspect_F_scaNN_stars.csv` (per star: SNR,
+χ²ᵣ, summed residual, flag numbers) to `MODEL/report/inspect/`.
+
+| Flag | What it means |
+| --- | --- |
+| `outlier` | Summed \|residual\| in the 7x7 box above the build's own rejection limit (the build drops these) |
+| `neighbour` | A residual peak more than 3 px from the star above 6σ and above 1 % of the star's peak pixel: a companion, a diffraction spike or a cosmic ray in the stamp |
+| `core_hit` | A pixel within 3 px above 10σ on a star fitted 2× worse than its zone's median: a close double or a cosmic ray on the core |
+| `masked_core` | A masked pixel in the central 7x7 |
+| `fit_failed` | The fit did not converge |
 
 ## Outputs
 
@@ -137,6 +194,15 @@ sparse galaxy field):
   `--no-epsf-lib-detect` if that is too deep.
 - **Augmenting works:** adding the two 1062 exposures and rebuilding grew
   zones from ~110 to 160–187 stars from 6 exposures, none flagged.
+
+## Results on 1059 (F158 SCAs 1 and 10, F062 SCA 10, 2026-10-24)
+
+The option sweep and the comparison with earlier ePSFs are in
+[workflows/epsf-1059.md](../workflows/epsf-1059.md). In short: 600 stars
+per zone at oversampling 4 with `--zone-smooth 1` fits held-out stars 2.5–5×
+better (χ²ᵣ) than roman-phot's per-exposure ePSF and halves to thirds the
+star-to-star flux scatter; dropping flagged stars (`--reject`) makes the
+wings worse.
 
 ## Many filters and SCAs: `--workers` or SLURM
 
