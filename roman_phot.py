@@ -665,9 +665,22 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
         if phot_kwargs.get('epsf_lib_add') and fixes['stellar_locus']:
             with _stage(timer, 'epsf_lib_stars'):
                 try:
-                    import roman_epsf_lib
-                    diag['epsf_lib_stars'] = roman_epsf_lib.collect_stars(
+                    import roman_epsf, roman_epsf_lib
+                    lib_stars = roman_epsf_lib.collect_stars(
                         merged, bkgd['data_sub'], err, bkgd['full_bad'])
+                    # Bright-star stamps for the ePSF wings: masked like the
+                    # ePSF fit (DQ bad, hot, saturated + 1 px), not the 8 px zone.
+                    _bad = (bkgd['bad_mask'] if bkgd.get('hot_mask') is None
+                            else (bkgd['bad_mask'] | bkgd['hot_mask']))
+                    _mask, _sat = roman_epsf.psf_fit_mask(dq, _bad)
+                    wing = roman_epsf_lib.collect_wing_stars(
+                        merged, res['stars'] if fixes['bright_stars'] else None,
+                        bkgd['data_sub'], err, _mask, _sat)
+                    if wing is not None:
+                        if lib_stars is None:
+                            lib_stars = roman_epsf_lib.empty_stars(*bkgd['data_sub'].shape[::-1])
+                        lib_stars['wing'] = wing
+                    diag['epsf_lib_stars'] = lib_stars
                 except Exception as exc:
                     print(f'[roman_phot] WARNING: {detector}: ePSF-library stars failed: '
                           f'{type(exc).__name__}: {exc}', file=sys.stderr)
@@ -934,6 +947,9 @@ def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
     import roman_epsf_lib
     bad = bkgd['bad_mask'] if bkgd.get('hot_mask') is None else (bkgd['bad_mask'] | bkgd['hot_mask'])
     mask, saturated = roman_epsf.psf_fit_mask(dq, bad)
+    # A library ePSF with bright-star wings (roman_epsf_lib, issue #191):
+    # saturated stars are fitted in a box that grows with the saturated core.
+    sat_half_max = grid.half - 2 if grid is not None and grid.wings else None
     if grid is not None:
         psf_for = grid.at
     else:
@@ -946,7 +962,8 @@ def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
         fits_[name] = roman_epsf.psf_photometry(
             t['x'], t['y'], bkgd['data_sub'], err, mask, epsf_arr, oversampling,
             labels=t['source_id'] if 'source_id' in t.colnames else None, segm=segm_p,
-            saturated=saturated, recenter=(name == 'bright_star'), psf_for=psf_for)
+            saturated=saturated, recenter=(name == 'bright_star'), psf_for=psf_for,
+            sat_half_max=sat_half_max)
     if 'point' in fits_:
         r = fits_['point']
         scale, n_cal = roman_epsf.psf_flux_scale(pts_phot['flux_corrected'], pts_phot['snr'],
@@ -1011,7 +1028,8 @@ def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
             ru = roman_epsf.psf_photometry(
                 t['x'], t['y'], u_sub, err, mask, epsf_arr, oversampling,
                 labels=t['source_id'] if 'source_id' in t.colnames else None, segm=segm_p,
-                saturated=saturated, recenter=(name == 'bright_star'), psf_for=psf_for)
+                saturated=saturated, recenter=(name == 'bright_star'), psf_for=psf_for,
+                sat_half_max=sat_half_max)
             uok = ok & ru['ok'] & (ru['flux'] > 0)
             t['flux_psf_dumo'] = np.where(uok, ru['flux'], np.nan)
             t['flux_psf_dumo_err'] = np.where(uok, ru['flux_err'], np.nan)

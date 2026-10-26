@@ -216,6 +216,11 @@ PSF_N_ITER = 3              # position refinements before the final flux fit
 PSF_MAX_SHIFT = 1.5         # px from the catalogue centroid
 PSF_CHUNK = 20000           # stars per vectorised batch (memory)
 PSF_RECENTER_PIX = 8.0      # bright-star rows: start at a saturated cluster within this
+# With an ePSF that has bright-star wings (roman_epsf_lib, issue #191) the big
+# box grows with the saturated core: half = r_sat + PSF_SAT_RING px (r_sat =
+# sqrt(saturated px / pi)), up to the model's half-width - 2, so every star
+# keeps a ring of unsaturated wing as wide as the 25x25 box gives a small one.
+PSF_SAT_RING = PSF_FIT_HALF_SAT
 _DQ_SATURATED = 1 << 1
 
 
@@ -319,8 +324,9 @@ def _fit_box(data_sub, err, mask, x, y, labels, segm, psf, half, fit_bkg,
         chi2r = (w * (d - model) ** 2).sum(1) / np.maximum(npix - A.shape[-1], 1)
         masked = 1.0 - (p * use).sum(1) / p.sum(1)
     ok &= (npix >= 5) & np.isfinite(sol[:, 0])
+    bkg = sol[:, 1] if fit_bkg else np.zeros(len(x0))
     return dict(flux=sol[:, 0], flux_err=np.sqrt(cov[:, 0, 0]), x=x0, y=y0,
-                chi2r=chi2r, npix=npix, masked=masked, ok=ok)
+                chi2r=chi2r, npix=npix, masked=masked, ok=ok, bkg=bkg)
 
 
 def _recenter_on_saturation(x, y, saturated, radius=PSF_RECENTER_PIX):
@@ -349,9 +355,27 @@ def _recenter_on_saturation(x, y, saturated, radius=PSF_RECENTER_PIX):
     return x0, y0, moved
 
 
+def _saturated_radius(x, y, saturated, radius=PSF_RECENTER_PIX):
+    """sqrt(n / pi) of the saturated cluster (8-connected) nearest each
+    (x, y) within `radius` px, 0 where there is none."""
+    from scipy import ndimage
+    from scipy.spatial import cKDTree
+    r = np.zeros(len(x))
+    lab, n = ndimage.label(saturated, structure=np.ones((3, 3)))
+    if n == 0 or len(x) == 0:
+        return r
+    idx = np.arange(1, n + 1)
+    com = np.array(ndimage.center_of_mass(saturated, lab, idx))
+    npx = ndimage.sum(saturated, lab, idx)
+    d, i = cKDTree(np.column_stack([com[:, 1], com[:, 0]])).query(np.column_stack([x, y]))
+    near = d < radius
+    r[near] = np.sqrt(npx[i[near]] / np.pi)
+    return r
+
+
 def psf_photometry(x, y, data_sub, err, mask, epsf_arr, oversampling, *,
                    labels=None, segm=None, saturated=None, recenter=False, psf_for=None,
-                   fixed=False):
+                   fixed=False, sat_half_max=None):
     """ePSF flux of every star at (x, y), same model for bright and faint.
 
     A 7x7 box by default; when the core is saturated (a `saturated` pixel in
@@ -365,7 +389,9 @@ def psf_photometry(x, y, data_sub, err, mask, epsf_arr, oversampling, *,
     in the big box. `psf_for(x, y)`, when given, returns the model for the
     stars at (x, y) (a position-dependent library ePSF,
     roman_epsf_lib.EPSFGrid.at) and replaces epsf_arr. `fixed` fits the
-    flux only, at the given positions (forced photometry).
+    flux only, at the given positions (forced photometry). `sat_half_max`
+    (a model with bright-star wings, bigger than 25 px): the big box's half
+    width grows with the saturated core (r_sat + PSF_SAT_RING), up to this.
 
     Returns a dict of arrays: flux, flux_err, x, y, chi2r, npix, masked
     (fraction of the star's model flux on masked pixels), box, ok.
@@ -399,13 +425,19 @@ def psf_photometry(x, y, data_sub, err, mask, epsf_arr, oversampling, *,
         if saturated is not None:
             big &= _any_in_box(saturated, x[sl], y[sl], PSF_FIT_HALF)
         big = np.flatnonzero(big | moved[sl])
-        if len(big):
-            rb = _fit_box(data_sub, err, mask, x[sl][big], y[sl][big],
-                          None if sub_lab is None else sub_lab[big], seg,
-                          psf_for(x[sl][big], y[sl][big]), PSF_FIT_HALF_SAT, True, n_iter)
+        halves = np.full(len(big), PSF_FIT_HALF_SAT)
+        if len(big) and sat_half_max and saturated is not None:
+            rs = _saturated_radius(x[sl][big], y[sl][big], saturated)
+            halves = np.clip(np.ceil(rs).astype(int) + PSF_SAT_RING, PSF_FIT_HALF_SAT,
+                             max(int(sat_half_max), PSF_FIT_HALF_SAT))
+        for hv in np.unique(halves):
+            g = big[halves == hv]
+            rb = _fit_box(data_sub, err, mask, x[sl][g], y[sl][g],
+                          None if sub_lab is None else sub_lab[g], seg,
+                          psf_for(x[sl][g], y[sl][g]), int(hv), True, n_iter)
             for k in rb:
-                r[k][big] = rb[k]
-            r['box'][big] = 2 * PSF_FIT_HALF_SAT + 1
+                r[k][g] = rb[k]
+            r['box'][g] = 2 * int(hv) + 1
         for k in keys:
             out[k][sl] = r[k]
     return out
