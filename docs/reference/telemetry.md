@@ -429,7 +429,73 @@ come from `pitch_deg` / `roll_deg` in the metadata. Where those are empty
 they are computed with `roman_opup_tools` (as in `roman-sky`), from the
 metadata's V1 + `pa_v3_deg`. Without opup those exposures are left out.
 Outputs: `nea_pitch_roll_{stat}.png`, `nea_pitch_roll_{stat}.csv` (one row
-per axis and cell) and `nea_exposures.csv`.
+per axis and cell) and `nea_exposures.csv` (with each exposure's `element`
+and `period`, see below).
+
+#### Maps per category: `--split`
+
+Next to the total map, `map` also draws one map per category of exposure
+(issue #190):
+
+```bash
+# Default: by element, by date, and both crossed
+roman-nea map $ROMAN_PHOT_OUTPUT_ROOT
+# Also one map per filter and per program
+roman-nea map $ROMAN_PHOT_OUTPUT_ROOT --split element,date,element+date,filter,program
+# Three date periods instead of two
+roman-nea map $ROMAN_PHOT_OUTPUT_ROOT --split date --split-date 2026-09-20,2026-10-01
+# Total map only
+roman-nea map $ROMAN_PHOT_OUTPUT_ROOT --split none
+```
+
+| split | what it means |
+|---|---|
+| `element` | imaging (F062 … F213), grism, prism (from the filter in the exposure label) |
+| `date` | before / from each `--split-date` (UTC; default 2026-10-01, when filter guiding became available). An exposure starting exactly on a date goes to the later period. No start time → `no_date` |
+| `filter` | one map per filter, grism and prism included |
+| `program` | one map per program |
+| `A+B` | the two crossed, e.g. `element+date` = imaging before 2026-10-01, imaging from 2026-10-01, grism before, … |
+
+Default: `element,date,element+date`. Each category map uses the total
+map's pitch × roll grid and colour scale, so the maps compare cell by cell
+(the subtitle says "colour scale of all exposures"). A category with no
+exposure that has both the NEA and pitch/roll gets no map (logged).
+
+Extra outputs:
+
+- `by_<split>/nea_pitch_roll_{stat}_<category>.png`, e.g.
+  `by_element_date/nea_pitch_roll_median_prism_from_2026-10-01.png`.
+- `by_<split>/nea_pitch_roll_{stat}.csv`: the cells of all that split's
+  maps, with a leading `category` column.
+- `nea_categories.csv`: one row per split and category (+ `all`):
+  exposures, how many have the NEA, how many also have pitch/roll, and the
+  median, 10th and 90th percentile and maximum NEA per axis. The gap
+  between `n_exposures` and `n_nea` is the exposures without fine-guidance
+  telemetry.
+- `nea_categories.png`: cumulative distributions of the NEA per category
+  (one row per split, one column per axis, log scale; dashed grey = all
+  exposures). It uses every exposure with an NEA, with or without
+  pitch/roll.
+
+On 928 exposures over 17 programs (2026-10-26; the 656 of the previous
+section plus every grism/prism WFI01 exposure on MAST since 2026-09-20),
+565 with the NEA:
+
+| category | exposures (with NEA) | median NEA ε / δ / ζ (mas) | 90th percentile ε / δ / ζ (mas) |
+|---|---|---|---|
+| imaging, before 2026-10-01 | 285 (170) | 11.5 / 13.6 / 246 | 27 / 39 / 1490 |
+| imaging, from 2026-10-01 | 347 (304) | 10.8 / 10.4 / 134 | 16 / 17 / 354 |
+| grism, from 2026-10-01 | 100 (9) | 34.9 / 49.8 / 3870 | 43 / 117 / 8530 |
+| prism, from 2026-10-01 | 137 (82) | 22.4 / 36.6 / 775 | 31 / 58 / 1450 |
+
+- Imaging from 2026-10-01 is ~25 % better in δ and ~45 % in ζ at the
+  median, and the bad tail is gone (no exposure above 51 mas in ε).
+- Grism and prism guide 2–5× worse than imaging (from 2026-10-01) in ε and δ, and
+  6–30× in ζ.
+- No grism or prism exposure before 2026-10-01 has FAC telemetry, and only
+  9 of 100 grism exposures after it do (1022 on 10-04/05 and 1088 on 10-17
+  have none; imaging on 10-04 has none either). So the grism numbers come
+  from 1022 and 1033 on 10-22/23 alone.
 
 ### On real data (2026-10-26)
 

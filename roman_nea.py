@@ -27,7 +27,13 @@ CLI `roman-nea`:
                     from the metadata, else one MAST query per program.
     map ROOT        NEA vs pitch and roll over every exposure under an output
                     root: heat maps of the median NEA per pitch x roll cell,
-                    one panel per axis, + a CSV of the exposures.
+                    one panel per axis, + a CSV of the exposures. `--split`
+                    (issue #190) also draws one map per category: element
+                    (imaging / grism / prism), date (before / from
+                    2026-10-01, when filter guiding became available;
+                    `--split-date`), filter, program, or crossings such as
+                    element+date, on the total map's colour scale, + NEA
+                    distributions per category.
 """
 
 from __future__ import annotations
@@ -52,6 +58,11 @@ RAD_TO_MAS = (180.0 / np.pi) * 3600.0 * 1000.0
 # Columns roman-phot adds to the summary (every SCA row) and the metadata.
 NEA_COLUMNS = tuple(f'nea_{a}_mas' for a in NEA_AXES) + ('nea_n_samples',)
 SAMPLE_COLUMNS = ('time', 't_s') + tuple(f'{a}_mas' for a in NEA_AXES)
+# `roman-nea map --split` categories (issue #190). Filter guiding became
+# available on 2026-10-01 (UTC); before that date the guiding is different.
+SPLIT_KEYS = ('element', 'date', 'filter', 'program')
+DEFAULT_SPLITS = 'element,date,element+date'
+FILTER_GUIDING_DATE = '2026-10-01'
 
 
 def _log(msg):
@@ -485,29 +496,263 @@ def collect(paths, programs=None, fill_pitch_roll=True):
     return rows
 
 
+# ---------------------------------------------------------------------------
+# map --split: categories of exposures (issue #190)
+# ---------------------------------------------------------------------------
+
+ELEMENT_ORDER = ('imaging', 'grism', 'prism')
+
+
+def element_of(filt):
+    """'imaging' (F062 ... F213), 'grism' or 'prism' from the label's filter."""
+    f = str(filt or '').strip().upper()
+    if f in ('GRISM', 'PRISM'):
+        return f.lower()
+    return 'imaging' if f.startswith('F') else (f.lower() or 'unknown')
+
+
+def _time(t):
+    """An ISO time string (UTC) as datetime64[s]; NaT when empty/unreadable."""
+    t = str(t or '').strip().replace(' ', 'T').rstrip('Z')
+    try:
+        return np.datetime64(t).astype('datetime64[s]') if t else np.datetime64('NaT', 's')
+    except ValueError:
+        return np.datetime64('NaT', 's')
+
+
+def parse_split_dates(text):
+    """'2026-10-01[,2026-10-15T12:00,...]' -> sorted datetime64[s] bounds (UTC)."""
+    out = []
+    for t in str(text or '').split(','):
+        if t.strip():
+            d = _time(t)
+            if np.isnat(d):
+                raise ValueError(f'--split-date: cannot read {t.strip()!r}')
+            out.append(d)
+    return sorted(set(out))
+
+
+def _date_label(d):
+    s = str(d)
+    return s[:10] if s.endswith('T00:00:00') else s.replace(':', '')
+
+
+def period_of(start, dates):
+    """(index, label) of the period an exposure start falls in between the
+    `dates` bounds: 'before_D1', 'D1_to_D2', ..., 'from_Dn' (a start on a
+    bound goes to the later period); no start -> 'no_date' (last)."""
+    t = _time(start)
+    if np.isnat(t):
+        return len(dates) + 1, 'no_date'
+    if not dates:
+        return 0, 'all'
+    i = int(np.searchsorted(np.array(dates), t, side='right'))
+    lab = [_date_label(d) for d in dates]
+    if i == 0:
+        return 0, f'before_{lab[0]}'
+    if i == len(dates):
+        return i, f'from_{lab[-1]}'
+    return i, f'{lab[i - 1]}_to_{lab[i]}'
+
+
+def add_categories(rows, dates):
+    """Puts `element` and `period` on every record (in place)."""
+    for r in rows:
+        r['element'] = element_of(r.get('filter'))
+        r['_period_i'], r['period'] = period_of(r.get('exp_start'), dates)
+    return rows
+
+
+def parse_splits(text):
+    """'element,date,element+date' -> [('element',), ('date',),
+    ('element', 'date')]; 'none' or '' -> []."""
+    out = []
+    for spec in str(text or '').split(','):
+        spec = spec.strip().lower()
+        if not spec or spec == 'none':
+            continue
+        keys = tuple(k.strip() for k in spec.split('+'))
+        bad = [k for k in keys if k not in SPLIT_KEYS]
+        if bad:
+            raise ValueError(f'--split: unknown {", ".join(bad)} (use '
+                             f'{", ".join(SPLIT_KEYS)}, joined with + to cross them)')
+        if keys not in out:
+            out.append(keys)
+    return out
+
+
+def _cat_value(r, key):
+    return {'element': r.get('element'), 'date': r.get('period'),
+            'filter': str(r.get('filter', '')).lower(),
+            'program': f'{int(r["program"]):05d}'}[key]
+
+
+def _cat_rank(r, key):
+    if key == 'element':
+        e = r.get('element')
+        return (ELEMENT_ORDER.index(e) if e in ELEMENT_ORDER else len(ELEMENT_ORDER), e)
+    if key == 'date':
+        return (r.get('_period_i', 0), '')
+    if key == 'program':
+        return (int(r['program']), '')
+    f = str(r.get('filter', '')).upper()
+    return (0 if f.startswith('F') else 1, f)
+
+
+def split_name(keys):
+    return '_'.join(keys)
+
+
+def split_rows(rows, keys):
+    """{category: rows} for one split (a tuple of SPLIT_KEYS), in display
+    order; category = the values joined by '_' ('imaging_from_2026-10-01')."""
+    groups = {}
+    for r in rows:
+        groups.setdefault('_'.join(_cat_value(r, k) for k in keys), []).append(r)
+    return dict(sorted(groups.items(),
+                       key=lambda kv: tuple(_cat_rank(kv[1][0], k) for k in keys)))
+
+
+def category_label(r, keys):
+    """'imaging, from 2026-10-01' for titles and legends."""
+    return ', '.join(_cat_value(r, k).replace('_', ' ') for k in keys)
+
+
+def nea_quantiles(rows):
+    """{axis: (n, median, p10, p90, max)} over the exposures with an NEA."""
+    out = {}
+    for a in NEA_AXES:
+        v = np.array([r[f'nea_{a}_mas'] for r in rows], dtype=float)
+        v = v[np.isfinite(v)]
+        out[a] = ((len(v), *np.percentile(v, [50, 10, 90]), v.max()) if len(v)
+                  else (0, np.nan, np.nan, np.nan, np.nan))
+    return out
+
+
+def plot_categories(splits, total, out_path, *, title=None, quiet=False):
+    """Cumulative distributions of the NEA per category: one row per split,
+    one column per axis (ε, δ, ζ), all exposures with an NEA (with or
+    without pitch/roll), log x shared down each column, all exposures dashed
+    grey. `splits` = [(keys, {category: rows})]."""
+    import matplotlib
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import FuncFormatter
+    fg, bg = 'white', '#1a1a1a'
+    xlim = {}
+    for a in NEA_AXES:
+        v = np.array([r[f'nea_{a}_mas'] for r in total], dtype=float)
+        v = v[np.isfinite(v) & (v > 0)]
+        xlim[a] = ((np.percentile(v, 0.5) / 1.5, np.percentile(v, 99.5) * 1.5)
+                   if len(v) else (1.0, 10.0))
+
+    def cdf(ax, rows, **kw):
+        v = np.array([r[f'nea_{a}_mas'] for r in rows], dtype=float)
+        v = np.sort(v[np.isfinite(v) & (v > 0)])
+        if len(v):
+            ax.step(np.r_[v[0], v], np.r_[0, np.arange(1, len(v) + 1) / len(v)],
+                    where='post', **kw)
+        return len(v)
+
+    with matplotlib.rc_context({'font.family': 'serif',
+                                'font.serif': ['Times New Roman', 'Times', 'DejaVu Serif']}):
+        fig, axes = plt.subplots(len(splits), 3, figsize=(16, 3.4 * len(splits) + 0.8),
+                                 facecolor=bg, squeeze=False)
+        for row, (keys, groups) in zip(axes, splits):
+            cmap = plt.get_cmap('tab10' if len(groups) <= 10 else 'tab20')
+            for ax, a in zip(row, NEA_AXES):
+                ax.set_facecolor(bg)
+                cdf(ax, total, color='#999999', ls='--', lw=1.0, label='all')
+                for k, (cat, rows) in enumerate(groups.items()):
+                    q = nea_quantiles(rows)[a]
+                    if not q[0]:
+                        continue
+                    cdf(ax, rows, color=cmap(k % cmap.N), lw=1.3,
+                        label=f'{category_label(rows[0], keys)} ({q[0]}, {q[1]:.3g})')
+                ax.set_xscale('log')
+                ax.set_xlim(*xlim[a])
+                ax.set_ylim(0, 1.02)
+                ax.xaxis.set_major_formatter(FuncFormatter(lambda x, _: f'{x:g}'))
+                ax.set_xlabel(f'NEA {GREEK[a]} ({a}), mas', color=fg)
+                ax.set_ylabel('fraction of exposures', color=fg)
+                ax.set_title(f'by {" + ".join(keys)}: {GREEK[a]} ({a})', color=fg, fontsize=10)
+                ax.grid(color='#444444', lw=0.5)
+                ax.tick_params(colors=fg)
+                for sp in ax.spines.values():
+                    sp.set_color('#666666')
+                leg = ax.legend(fontsize=6 if len(groups) > 6 else 7, loc='lower right',
+                                facecolor=bg, edgecolor='#666666', title='(exposures, median)',
+                                title_fontsize=6)
+                for t in leg.get_texts():
+                    t.set_color(fg)
+                leg.get_title().set_color(fg)
+        # Title after the layout, in a fixed 0.6 in band (tight_layout's own
+        # suptitle room depends on the number of rows).
+        h = fig.get_figheight()
+        fig.tight_layout(rect=(0, 0, 1, 1 - 0.6 / h))
+        fig.suptitle(f'{title or "Roman WFI fine guidance NEA by category"}\n'
+                     f'cumulative fraction of exposures with an NEA (with or without '
+                     f'pitch/roll); dashed = all {len(total)}', color=fg, fontsize=11,
+                     y=1 - 0.08 / h, va='top')
+        fig.savefig(out_path, dpi=150, facecolor=bg)
+        plt.close(fig)
+    if not quiet:
+        _log(f'NEA distributions -> {out_path}')
+
+
+def color_limits(rows):
+    """Log colour limits per axis: 2-98th percentile of the exposures' NEA
+    (> 0). Badly guided exposures (1031 on 2026-09-23: zeta 1e5 mas) would
+    wash out the rest with the full range."""
+    lim = {}
+    for a in NEA_AXES:
+        v = np.array([r[f'nea_{a}_mas'] for r in rows], dtype=float)
+        pos = v[np.isfinite(v) & (v > 0)]
+        vmin, vmax = (np.percentile(pos, 2), np.percentile(pos, 98)) if len(pos) else (1.0, 10.0)
+        if not vmax > vmin:
+            vmin, vmax = vmin * 0.9 + 1e-3, vmin * 1.1 + 1e-2
+        lim[a] = (float(vmin), float(vmax))
+    return lim
+
+
+def _with_pitch_roll(rows):
+    return [r for r in rows if np.isfinite(r['pitch_deg']) and np.isfinite(r['roll_deg'])]
+
+
+def map_ranges(rows):
+    """Pitch and roll extent of a map: the field of regard, grown to whole
+    degrees around any exposure outside it."""
+    good = _with_pitch_roll(rows)
+    pitch = np.array([r['pitch_deg'] for r in good])
+    roll = np.array([r['roll_deg'] for r in good])
+    return ((min(-36.0, np.floor(pitch.min() if len(good) else -36)),
+             max(36.0, np.ceil(pitch.max() if len(good) else 36))),
+            (min(-15.0, np.floor(roll.min() if len(good) else -15)),
+             max(15.0, np.ceil(roll.max() if len(good) else 15))))
+
+
 def plot_map(rows, out_path, *, bin_deg=2.0, stat='median', min_n=1, title=None,
-             pitch_range=None, roll_range=None, quiet=False):
+             pitch_range=None, roll_range=None, limits=None, quiet=False):
     """Heat maps of the NEA per pitch x roll cell (`bin_deg`), one panel per
     axis (ε, δ, ζ), colour = `stat` (median/mean/max) of the exposures in the
     cell, text = count. Cells with < `min_n` exposures are left empty. The
     field of regard (|pitch| <= 36, |roll| <= 15) is outlined. Log colour
-    scale over the 2-98th percentile of the exposures: badly guided ones
-    (1031 on 2026-09-23: zeta 1e5 mas) would wash out the rest. Returns
+    scale over the 2-98th percentile of the exposures (`color_limits`), or
+    `limits` {axis: (vmin, vmax)} so category maps share the total's. Returns
     (pitch edges, roll edges, [(axis, cell values, counts)])."""
     import matplotlib
     import matplotlib.pyplot as plt
     from matplotlib.colors import LogNorm
     from matplotlib.ticker import FuncFormatter
-    good = [r for r in rows if np.isfinite(r['pitch_deg']) and np.isfinite(r['roll_deg'])]
+    good = _with_pitch_roll(rows)
     pitch = np.array([r['pitch_deg'] for r in good])
     roll = np.array([r['roll_deg'] for r in good])
-    lo_p, hi_p = pitch_range or (min(-36.0, np.floor(pitch.min() if len(good) else -36)),
-                                 max(36.0, np.ceil(pitch.max() if len(good) else 36)))
-    lo_r, hi_r = roll_range or (min(-15.0, np.floor(roll.min() if len(good) else -15)),
-                                max(15.0, np.ceil(roll.max() if len(good) else 15)))
+    auto_p, auto_r = map_ranges(good)
+    lo_p, hi_p = pitch_range or auto_p
+    lo_r, hi_r = roll_range or auto_r
     pe = np.arange(np.floor(lo_p / bin_deg) * bin_deg, hi_p + bin_deg, bin_deg)
     re_ = np.arange(np.floor(lo_r / bin_deg) * bin_deg, hi_r + bin_deg, bin_deg)
     fn = {'median': np.median, 'mean': np.mean, 'max': np.max}[stat]
+    lim = None if limits else color_limits(good)
     fg, bg = 'white', '#1a1a1a'
     grids = []
     with matplotlib.rc_context({'font.family': 'serif',
@@ -527,11 +772,7 @@ def plot_map(rows, out_path, *, bin_deg=2.0, stat='median', min_n=1, title=None,
                 img[i, j] = fn(v[ok][(ir == i) & (ip == j)])
             grids.append((a, img, cnt))
             ax.set_facecolor(bg)
-            pos = v[ok][v[ok] > 0]
-            vmin, vmax = ((np.percentile(pos, 2), np.percentile(pos, 98))
-                          if len(pos) else (1.0, 10.0))
-            if not vmax > vmin:
-                vmin, vmax = vmin * 0.9 + 1e-3, vmin * 1.1 + 1e-2
+            vmin, vmax = (limits or lim)[a]
             m = ax.pcolormesh(pe, re_, np.ma.masked_invalid(np.where(img > 0, img, np.nan)),
                               cmap='magma', norm=LogNorm(vmin=vmin, vmax=vmax),
                               shading='flat')
@@ -563,7 +804,8 @@ def plot_map(rows, out_path, *, bin_deg=2.0, stat='median', min_n=1, title=None,
                 sp.set_color('#666666')
         n_all = len(rows)
         sub = (f'{len(good)} of {n_all} exposures with pitch/roll, {bin_deg:g}° cells, '
-               f'numbers = exposures per cell; dashed = field of regard')
+               f'numbers = exposures per cell; dashed = field of regard'
+               + ('; colour scale of all exposures' if limits else ''))
         fig.suptitle(f'{title or "Roman WFI fine guidance NEA vs pitch and roll"}\n{sub}',
                      color=fg, fontsize=11)
         fig.tight_layout()
@@ -583,12 +825,19 @@ def write_rows_csv(rows, path, columns):
 
 
 def run_map(args):
+    try:
+        dates = parse_split_dates(args.split_date)
+        splits = parse_splits(args.split)
+    except ValueError as e:
+        _log(str(e))
+        return 2
     rows = collect(args.paths, args.programs, fill_pitch_roll=not args.no_opup)
     if not rows:
         _log('no roman-phot exposure folders found')
         return 1
+    add_categories(rows, dates)
     have_nea = [r for r in rows if np.isfinite(r['nea_epsilon_mas'])]
-    have_pr = [r for r in have_nea if np.isfinite(r['pitch_deg']) and np.isfinite(r['roll_deg'])]
+    have_pr = _with_pitch_roll(have_nea)
     _log(f'{len(rows)} exposures, {len(have_nea)} with the NEA, {len(have_pr)} of those '
          f'with pitch/roll')
     if len(have_nea) < len(rows):
@@ -601,24 +850,82 @@ def run_map(args):
     out_dir = args.out_dir or os.path.join(os.path.normpath(args.paths[0]), 'analysis', 'nea')
     os.makedirs(out_dir, exist_ok=True)
     cols = ['program', 'exp_label', 'filter', 'exp_start', 'pitch_deg', 'roll_deg',
-            'pitch_roll_from', 'pa_v3', *NEA_COLUMNS]
+            'pitch_roll_from', 'pa_v3', *NEA_COLUMNS, 'element', 'period']
     write_rows_csv(rows, os.path.join(out_dir, 'nea_exposures.csv'), cols)
     _log(f'exposures -> {os.path.join(out_dir, "nea_exposures.csv")}')
     if not have_pr:
         _log('nothing to map')
         return 1
     pe, re_, grids = plot_map(have_nea, os.path.join(out_dir, f'nea_pitch_roll_{args.stat}.png'),
-                     bin_deg=args.bin_deg, stat=args.stat, min_n=args.min_n,
-                     title=args.title)
+                              bin_deg=args.bin_deg, stat=args.stat, min_n=args.min_n,
+                              title=args.title)
     # The cells as a table too.
     with open(os.path.join(out_dir, f'nea_pitch_roll_{args.stat}.csv'), 'w', newline='') as f:
         w = csv.writer(f, lineterminator='\n')
         w.writerow(['axis', 'pitch_lo', 'pitch_hi', 'roll_lo', 'roll_hi', 'n', f'{args.stat}_mas'])
-        for a, img, cnt in grids:
-            for i, j in zip(*np.nonzero(cnt)):
-                w.writerow([a, _fmt(pe[j]), _fmt(pe[j + 1]), _fmt(re_[i]), _fmt(re_[i + 1]),
-                            int(cnt[i, j]), _fmt(img[i, j])])
+        _cell_rows(w, pe, re_, grids)
+    if splits:
+        run_splits(args, rows, have_nea, splits, out_dir)
     return 0
+
+
+def _cell_rows(w, pe, re_, grids, lead=()):
+    for a, img, cnt in grids:
+        for i, j in zip(*np.nonzero(cnt)):
+            w.writerow([*lead, a, _fmt(pe[j]), _fmt(pe[j + 1]), _fmt(re_[i]), _fmt(re_[i + 1]),
+                        int(cnt[i, j]), _fmt(img[i, j])])
+
+
+def run_splits(args, rows, have_nea, splits, out_dir):
+    """`map --split` (issue #190): per split, one map per category on the
+    total map's pitch/roll grid and colour scale (`by_<split>/`), the cells
+    of all of them in one CSV; then `nea_categories.csv` (counts + NEA
+    quantiles per category) and `nea_categories.png` (distributions)."""
+    limits = color_limits(_with_pitch_roll(have_nea))
+    p_range, r_range = map_ranges(have_nea)
+    base = args.title or 'Roman WFI fine guidance NEA vs pitch and roll'
+    summary, groups_all = [], []
+    q = nea_quantiles(rows)
+    summary.append(['all', 'all', len(rows), q['epsilon'][0], len(_with_pitch_roll(have_nea)),
+                    *[x for a in NEA_AXES for x in q[a][1:]]])
+    for keys in splits:
+        name = split_name(keys)
+        sub = os.path.join(out_dir, f'by_{name}')
+        os.makedirs(sub, exist_ok=True)
+        groups = split_rows(rows, keys)
+        groups_all.append((keys, groups))
+        with open(os.path.join(sub, f'nea_pitch_roll_{args.stat}.csv'), 'w', newline='') as f:
+            w = csv.writer(f, lineterminator='\n')
+            w.writerow(['category', 'axis', 'pitch_lo', 'pitch_hi', 'roll_lo', 'roll_hi', 'n',
+                        f'{args.stat}_mas'])
+            for cat, grows in groups.items():
+                nea = [r for r in grows if np.isfinite(r['nea_epsilon_mas'])]
+                n_pr = len(_with_pitch_roll(nea))
+                q = nea_quantiles(grows)
+                summary.append([name, cat, len(grows), q['epsilon'][0], n_pr,
+                                *[x for a in NEA_AXES for x in q[a][1:]]])
+                label = category_label(grows[0], keys)
+                if not n_pr:
+                    _log(f'by {name}: {label}: {len(grows)} exposure(s), none with the NEA and '
+                         f'pitch/roll: no map')
+                    continue
+                pe, re_, grids = plot_map(
+                    nea, os.path.join(sub, f'nea_pitch_roll_{args.stat}_{cat}.png'),
+                    bin_deg=args.bin_deg, stat=args.stat, min_n=args.min_n,
+                    title=f'{base}: {label}', pitch_range=p_range, roll_range=r_range,
+                    limits=limits, quiet=True)
+                _cell_rows(w, pe, re_, grids, lead=(cat,))
+                _log(f'by {name}: {label}: {n_pr} of {len(grows)} exposures mapped')
+        _log(f'by {name}: {len(groups)} categories -> {sub}')
+    path = os.path.join(out_dir, 'nea_categories.csv')
+    with open(path, 'w', newline='') as f:
+        w = csv.writer(f, lineterminator='\n')
+        w.writerow(['split', 'category', 'n_exposures', 'n_nea', 'n_pitch_roll',
+                    *[f'{a}_{s}_mas' for a in NEA_AXES for s in ('median', 'p10', 'p90', 'max')]])
+        for r in summary:
+            w.writerow([_fmt(x) for x in r])
+    _log(f'categories -> {path}')
+    plot_categories(groups_all, have_nea, os.path.join(out_dir, 'nea_categories.png'))
 
 
 # ---------------------------------------------------------------------------
@@ -634,6 +941,11 @@ examples:
   # NEA vs pitch and roll over all exposures -> ROOT/analysis/nea/
   roman-nea map $ROMAN_PHOT_OUTPUT_ROOT
   roman-nea map $ROMAN_PHOT_OUTPUT_ROOT --bin-deg 4 --stat max
+  # + maps per filter and per program; date periods split at two dates
+  roman-nea map $ROMAN_PHOT_OUTPUT_ROOT --split element,date,element+date,filter,program
+  roman-nea map $ROMAN_PHOT_OUTPUT_ROOT --split date --split-date 2026-09-20,2026-10-01
+  # total map only (as before issue #190)
+  roman-nea map $ROMAN_PHOT_OUTPUT_ROOT --split none
 """
 
 
@@ -666,6 +978,14 @@ def _build_parser():
     m.add_argument('--min-n', type=int, default=1, help='fewest exposures per cell (default 1)')
     m.add_argument('--no-opup', action='store_true',
                    help='do not compute missing pitch/roll with roman_opup_tools')
+    m.add_argument('--split', default=DEFAULT_SPLITS, metavar='SPLITS',
+                   help='also one map per category, comma-separated splits from '
+                        f'{", ".join(SPLIT_KEYS)} (element = imaging/grism/prism, date = '
+                        'periods between --split-date), "+" crosses two (element+date); '
+                        f'"none" = the total map only (default {DEFAULT_SPLITS})')
+    m.add_argument('--split-date', default=FILTER_GUIDING_DATE, metavar='DATES',
+                   help='comma-separated UTC dates/times bounding the date periods '
+                        f'(default {FILTER_GUIDING_DATE}: filter guiding available)')
     m.add_argument('--title', help='figure title')
     m.add_argument('--out-dir', help='default: <first PATH>/analysis/nea')
     return ap
