@@ -27,15 +27,27 @@ Usage
     roman-catalog /data/phot/01062 --execution-plan 1 --pass 1 --filter F158,F106
     # Several execution plans / passes at once (union), minus one visit:
     roman-catalog /data/phot/01043 --select EP3 --select "EP4 P1" --exclude "EP4 O1"
+    # A new pass went through roman-phot: add only its exposures (same selection):
+    roman-catalog /data/phot/01043 --update
 
     # Outputs (prefix = 5-digit program, or --name):
     #   {prefix}_catalog.csv      one row per source (wide)
     #   {prefix}_detections.csv   one row per detection, with its roman_source_id
     #   {prefix}_exposures.csv    per exposure: counts and astrometric offsets
     #                             vs the merged positions and vs Gaia (WCS check)
+    #   {prefix}_catalog_state.json   selection, settings, input file sizes/times
+    #                             (what --update starts from)
 
 Only merge exposures whose WCS is good: offsets larger than the match
 radius split one source into several. The exposures table shows this.
+
+--update adds to an existing catalog instead of rebuilding it. The old
+detections come from {prefix}_detections.*; only exposures that are new, or
+whose roman-phot files changed since (size/mtime, kept per exposure in
+{prefix}_catalog_state.json with the selection and settings), are read and
+matched against the sources already there, which keep their
+roman_source_id. Exposures no longer selected are removed. Everything per
+source (class, means, Gaia) is then recomputed as in a rebuild.
 
 When roman-phot also measured data + dumo (the uniform-weight ramp fit; its
 *_dumo columns), the catalog and the detections table carry four stellar
@@ -375,22 +387,31 @@ def _arcsec(chord):
     return np.degrees(2.0 * np.arcsin(np.clip(chord / 2.0, 0, 1))) * 3600.0
 
 
-def match_detections(xyz, exp, radius_arcsec, order=None):
+def match_detections(xyz, exp, radius_arcsec, order=None, src=None):
     """Source index for every detection.
 
     Exposures are added one at a time (deepest first unless `order` is given)
     against the running mean positions of the sources found so far. A source
     takes at most one detection per exposure, the closest; the others and
     anything farther than `radius_arcsec` start new sources.
+
+    `src`: source indices already known (0..n-1, -1 = not matched yet), e.g. an
+    existing catalog's detections (roman-catalog --update). They stay as they
+    are and seed the running means; only the unmatched detections are added,
+    exposure by exposure, and new sources are numbered from n.
     """
     from scipy.spatial import cKDTree
-    src = np.full(len(xyz), -1, np.int64)
-    sums = np.zeros((0, 3))
+    src = (np.full(len(xyz), -1, np.int64) if src is None
+           else np.array(src, np.int64, copy=True))
+    known = src >= 0
+    sums = np.zeros((int(src[known].max()) + 1 if known.any() else 0, 3))
+    np.add.at(sums, src[known], xyz[known])
     r = _chord(radius_arcsec)
     if order is None:
-        order = np.argsort(-np.bincount(exp), kind='stable')
+        order = np.argsort(-np.bincount(exp[~known], minlength=int(exp.max()) + 1
+                                        if len(exp) else 0), kind='stable')
     for e in order:
-        idx = np.flatnonzero(exp == e)
+        idx = np.flatnonzero((exp == e) & ~known)
         if len(idx) == 0:
             continue
         if len(sums):
@@ -427,6 +448,55 @@ def iau_names(ra, dec, prefix='ROMAN'):
         for i, k in zip(idx, np.arange(len(g)) - first):
             names[i] = f'{names[i]}{chr(ord("a") + k % 26)}'
     return names.astype(str)
+
+
+def _new_names(ra, dec, prefix, taken):
+    """iau_names() for sources added to an existing catalog: a name already
+    taken by an old source gets the next free a/b/c... suffix."""
+    names = iau_names(ra, dec, prefix).astype(object)
+    taken = set(taken)
+    clash = [i for i, n in enumerate(names) if n in taken]
+    taken.update(names)
+    for i in clash:
+        k = 0
+        while (f'{names[i]}{chr(ord("a") + k % 26)}{k // 26 or ""}') in taken:
+            k += 1
+        names[i] = f'{names[i]}{chr(ord("a") + k % 26)}{k // 26 or ""}'
+        taken.add(names[i])
+    return names
+
+
+def _cap_sources(peak, is_old, max_sources, limit):
+    """Sources that --max-sources keeps: (sorted indices, or None = all; the
+    peak-flux limit to store with the catalog).
+
+    A fresh build (`is_old` None) keeps the `max_sources` brightest by peak
+    per-filter flux; the limit is then the brightest peak it dropped. An
+    update keeps every source already in the catalog (`is_old`: their IDs and
+    histories are what an update preserves) and a new one if it is brighter
+    than the stored limit, as a rebuild would ('faintest_old': the faintest
+    old source's peak, for catalogs built before the limit was stored); with
+    no limit yet, the brightest new ones fill what is left of `max_sources`.
+    """
+    if is_old is None:
+        if not max_sources or len(peak) <= max_sources:
+            return None, limit
+        order = np.argsort(-peak, kind='stable')
+        return np.sort(order[:max_sources]), float(peak[order[max_sources]])
+    new = np.flatnonzero(~is_old)
+    if limit == 'faintest_old':
+        limit = float(peak[is_old].min()) if is_old.any() else None
+    if limit is not None:
+        keep_new = new[peak[new] > limit]
+    elif max_sources and len(peak) > max_sources:
+        order = new[np.argsort(-peak[new], kind='stable')]
+        budget = max(max_sources - int(is_old.sum()), 0)
+        keep_new, limit = order[:budget], float(peak[order[budget]])
+    else:
+        return None, limit
+    if len(keep_new) == len(new):
+        return None, limit
+    return np.sort(np.concatenate([np.flatnonzero(is_old), keep_new])), limit
 
 
 # ---------------------------------------------------------------------------
@@ -588,14 +658,23 @@ def _gaia_recovery(exps, det, src, gi, gra, gdec, gmag, cell_arcsec=30.0):
 
 def build_catalog(exps, det, *, match_radius=0.25, gaia=True, gaia_radius=0.3,
                   gaia_radius_bright=1.0, gaia_g_limit=21.0, gaia_cache_dir=None,
-                  id_prefix='ROMAN', max_sources=None, quiet=False):
-    """Cross-match the detections; return (catalog, detections, exposures) Tables."""
+                  id_prefix='ROMAN', max_sources=None, prior_src=None, prior_names=None,
+                  peak_flux_limit=None, state=None, quiet=False):
+    """Cross-match the detections; return (catalog, detections, exposures) Tables.
+
+    Updating an existing catalog (roman-catalog --update): `prior_src` is the
+    source index of each detection already in it (-1 for the new ones) and
+    `prior_names` those sources' roman_source_id, which they keep. New sources
+    get new names; `max_sources` / `peak_flux_limit` never drop an old source
+    (see _cap_sources). `state`, a dict, receives the peak_flux_limit to store.
+    """
     from astropy.table import MaskedColumn, Table
 
     t0 = time.time()
     xyz = _unit(det['ra'], det['dec'])
-    src = match_detections(xyz, det['exp'], match_radius)
+    src = match_detections(xyz, det['exp'], match_radius, src=prior_src)
     n_src = int(src.max()) + 1 if len(src) else 0
+    n_old = len(prior_names) if prior_names is not None else 0
     sums = np.zeros((n_src, 3))
     np.add.at(sums, src, xyz)
     s_ra, s_dec = _radec(sums)
@@ -603,7 +682,12 @@ def build_catalog(exps, det, *, match_radius=0.25, gaia=True, gaia_radius=0.3,
     sep = _arcsec(np.linalg.norm(xyz - s_xyz[src], axis=1))
     if not quiet:
         _log(f'matched {len(src)} detections from {len(exps)} exposures into {n_src} sources '
-             f'(r={match_radius}") in {time.time() - t0:.1f}s')
+             f'(r={match_radius}") in {time.time() - t0:.1f}s'
+             + (f'; {n_src - n_old} of them new' if prior_names is not None else ''))
+    if prior_names is not None:
+        names = np.empty(n_src, object)
+        names[:n_old] = prior_names
+        names[n_old:] = _new_names(s_ra[n_old:], s_dec[n_old:], id_prefix, set(prior_names))
 
     # Sort sources by Dec then RA so the catalog reads spatially.
     order = np.lexsort((s_ra, s_dec))
@@ -611,6 +695,7 @@ def build_catalog(exps, det, *, match_radius=0.25, gaia=True, gaia_radius=0.3,
     rank[order] = np.arange(n_src)
     src = rank[src]
     s_ra, s_dec, s_xyz = s_ra[order], s_dec[order], s_xyz[order]
+    is_old = (order < n_old)
 
     n_det = np.bincount(src, minlength=n_src)
     kind_n = np.bincount(src * len(KINDS) + det['kind'],
@@ -621,7 +706,8 @@ def build_catalog(exps, det, *, match_radius=0.25, gaia=True, gaia_radius=0.3,
         pos_rms = np.sqrt(np.bincount(src, sep ** 2, minlength=n_src) / np.maximum(n_det - 1, 1))
     pos_rms[n_det < 2] = np.nan
 
-    names = iau_names(s_ra, s_dec, id_prefix)
+    names = (iau_names(s_ra, s_dec, id_prefix) if prior_names is None
+             else names[order].astype(str))
     cat = Table()
     cat['roman_source_id'] = names
     cat['ra'] = s_ra
@@ -699,14 +785,15 @@ def build_catalog(exps, det, *, match_radius=0.25, gaia=True, gaia_radius=0.3,
 
     # Cap catalog size: keep the brightest N sources (by peak per-filter flux).
     # This dominates memory when the per-exposure flux columns are allocated.
-    if max_sources is not None and n_src > max_sources:
-        peak = np.full(n_src, -np.inf)
-        for f in dict.fromkeys(exp_filter):
-            fv = np.asarray(cat[f'{f}_flux'], float)
-            fv = np.where(np.isfinite(fv), fv, -np.inf)
-            peak = np.maximum(peak, fv)
-        keep_src = np.argsort(-peak, kind='stable')[:max_sources]
-        keep_src.sort()
+    peak = np.full(n_src, -np.inf)
+    for f in dict.fromkeys(exp_filter):
+        fv = np.asarray(cat[f'{f}_flux'], float)
+        peak = np.maximum(peak, np.where(np.isfinite(fv), fv, -np.inf))
+    keep_src, peak_flux_limit = _cap_sources(peak, is_old if prior_names is not None else None,
+                                             max_sources, peak_flux_limit)
+    if state is not None:
+        state['peak_flux_limit'] = peak_flux_limit
+    if keep_src is not None:
         new_idx = np.full(n_src, -1, np.int64)
         new_idx[keep_src] = np.arange(len(keep_src))
         # Subset detections to those pointing at kept sources, remap src.
@@ -731,7 +818,10 @@ def build_catalog(exps, det, *, match_radius=0.25, gaia=True, gaia_radius=0.3,
         has = has[keep_src]
         n_src = len(keep_src)
         if not quiet:
-            _log(f'kept brightest {n_src} sources (--max-sources)')
+            _log(f'kept {n_src} sources (--max-sources; brightest dropped peak flux '
+                 f'{peak_flux_limit:.4g} uJy)' if prior_names is None else
+                 f'kept {n_src} sources: every source already in the catalog and the new ones '
+                 f'brighter than {peak_flux_limit:.4g} uJy (--max-sources)')
 
     # Long-format detections, built now so we can free the big per-detection
     # arrays before allocating 2 * n_exp * n_src per-exposure columns.
@@ -846,6 +936,172 @@ def write_table(tbl, path, fmt, quiet=False):
 
 
 # ---------------------------------------------------------------------------
+# Updating an existing catalog (--update)
+# ---------------------------------------------------------------------------
+
+STATE_VERSION = 1
+# Exposure selection options, stored with the catalog so --update can reuse them.
+SELECTION_ARGS = ('filter', 'after', 'execution_plan', 'pass_', 'segment', 'observation',
+                  'visit', 'select', 'exclude')
+# Options that must not change between a catalog and its updates (None = default).
+FIXED_ARGS = (('match_radius', 0.25), ('id_prefix', 'ROMAN'), ('max_sources', 10000),
+              ('format', 'csv'))
+_FORMATS = ('csv', 'parquet', 'fits')
+
+
+def state_path(out_dir, name):
+    return os.path.join(out_dir, f'{name}_catalog_state.json')
+
+
+def exposure_fingerprint(e):
+    """[file, size, mtime_ns] of the roman-phot files a catalog reads for one
+    exposure (summary for the zeropoints, the three catalogs): re-running
+    roman-phot, or roman-phot-rezp, changes them."""
+    out = []
+    for suffix in ('summary', *(c[0] for c in _CATALOGS)):
+        try:
+            st = os.stat(os.path.join(e.path, f'{e.label}_{suffix}.csv'))
+        except OSError:
+            continue
+        out.append([suffix, st.st_size, st.st_mtime_ns])
+    return out
+
+
+def read_state(out_dir, name):
+    p = state_path(out_dir, name)
+    if not os.path.exists(p):
+        return None
+    import json
+    with open(p) as f:
+        return json.load(f)
+
+
+def write_state(out_dir, name, state):
+    import json
+    p = state_path(out_dir, name)
+    tmp = f'{p}.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(state, f, indent=1)
+    os.replace(tmp, p)
+
+
+def update_name(out_dir):
+    """Prefix of the one catalog in out_dir (its state file, else its
+    detections table), or None."""
+    for pattern, cut in (('*_catalog_state.json', '_catalog_state.json'),
+                         ('*_detections.*', '_detections.')):
+        hits = sorted({os.path.basename(h).split(cut)[0]
+                       for h in glob.glob(os.path.join(out_dir, pattern))})
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            raise SystemExit(f'[roman_catalog] several catalogs in {out_dir} '
+                             f'({", ".join(hits)}): pick one with --name')
+    return None
+
+
+def previous_catalog(out_dir, name, fmt=None):
+    """The catalog an --update adds to: ({column: array} detections, exposure labels) or
+    None when there is no catalog yet."""
+    fmts = [fmt] + [f for f in _FORMATS if f != fmt] if fmt else _FORMATS
+    det_path = next((p for p in (os.path.join(out_dir, f'{name}_detections.{f}') for f in fmts)
+                     if os.path.exists(p)), None)
+    exp_path = os.path.join(out_dir, f'{name}_exposures.csv')
+    if det_path is None:
+        if os.path.exists(os.path.join(out_dir, f'{name}_catalog.{fmt or "csv"}')):
+            raise SystemExit(f'[roman_catalog] {name}_catalog has no detections table (built with '
+                             f'--no-detections?): --update needs it; rebuild without --update')
+        return None
+    if not os.path.exists(exp_path):
+        raise SystemExit(f'[roman_catalog] {exp_path} is missing: rebuild without --update')
+    names = ['roman_source_id', 'exp_label', 'sca', 'kind', 'catalog_id', 'x', 'y', 'ra', 'dec',
+             'flux', 'flux_err', 'flux_method',
+             *(f'flux_{v}{e}' for v in PHOT_VARIANTS for e in ('', '_err'))]
+    t0 = time.time()
+    dets = _read_detections(det_path, names)
+    labels = [str(x) for x in _read_csv(exp_path, ['exp_label'])['exp_label']]
+    _log(f'existing catalog: {len(dets["ra"])} detections from {len(labels)} exposures '
+         f'({os.path.basename(det_path)}, read in {time.time() - t0:.1f}s)')
+    return dets, labels
+
+
+def _read_detections(path, names):
+    """{column: numpy array} of a detections table. pandas when it is there
+    (several times faster on a big CSV; round-trip float parsing, so the
+    numbers are the ones written), else astropy."""
+    try:
+        import pandas as pd
+    except ImportError:
+        pd = None
+    if pd is not None and path.endswith('.csv'):
+        text = ('roman_source_id', 'exp_label', 'kind', 'flux_method')
+        t = pd.read_csv(path, usecols=lambda c: c in names, float_precision='round_trip',
+                        dtype={c: str for c in text})
+        return {c: (t[c].fillna('') if c in text else t[c]).to_numpy() for c in t.columns}
+    from astropy.table import Table
+    t = _read_csv(path, names) if path.endswith('.csv') else Table.read(path)
+    return {c: t[c] for c in t.colnames if c in names}
+
+
+def detections_from_table(dets, exp_index):
+    """An existing detections table back as load_detections() arrays, for the
+    exposures in `exp_index` (label -> index in the new exposure list; others
+    are dropped). Also returns each row's roman_source_id."""
+    def _col(name, dtype=float, fill=np.nan):
+        c = dets[name]
+        c = np.asarray(c.filled(fill) if hasattr(c, 'filled') else c)
+        if dtype is not float and c.dtype.kind == 'f':      # pandas ints with a gap
+            c = np.where(np.isfinite(c), c, fill)
+        return c.astype(dtype)
+
+    lab, inv = np.unique(np.asarray(dets['exp_label']).astype(str), return_inverse=True)
+    exp = np.array([exp_index.get(x, -1) for x in lab], np.int32)[inv.ravel()]
+    keep = exp >= 0
+    kind_of = {k: i for i, k in enumerate(KINDS)}
+    det = {'exp': exp[keep],
+           'kind': _codes(_col('kind', str, '')[keep], kind_of, np.int8),
+           'sca': _col('sca', int, 0)[keep].astype(np.int8),
+           'id': _col('catalog_id', np.int64, -1)[keep]}
+    for k in ('x', 'y', 'ra', 'dec', 'flux', 'flux_err'):
+        det[k] = _col(k)[keep]
+    det['method'] = np.asarray(_col('flux_method', str, '')[keep], 'U4')
+    bright = det['kind'] == KINDS.index('bright_star')
+    det['usable'] = (np.isfinite(det['flux']) & np.isfinite(det['flux_err'])
+                     & (det['flux_err'] > 0) & ~(bright & (det['method'] != 'psf')))
+    if 'flux_aper' in dets:
+        for v in PHOT_VARIANTS:
+            f, fe = _col(f'flux_{v}')[keep], _col(f'flux_{v}_err')[keep]
+            det[f'flux_{v}'], det[f'flux_{v}_err'] = f, fe
+            det[f'usable_{v}'] = (np.isfinite(f) & np.isfinite(fe) & (fe > 0)
+                                  & ~(bright & v.startswith('aper')))
+    return det, np.asarray(dets['roman_source_id']).astype(str)[keep]
+
+
+def _codes(values, mapping, dtype):
+    u, inv = np.unique(values, return_inverse=True)
+    return np.array([mapping[x] for x in u], dtype)[inv.ravel()]
+
+
+def concat_detections(parts):
+    """Stack load_detections()-style dicts; a variant flux one part lacks is NaN there."""
+    parts = [p for p in parts if len(p.get('ra', ()))]
+    if not parts:
+        return {}
+    keys = list(dict.fromkeys(k for p in parts for k in p))
+    out = {}
+    for k in keys:
+        cols = []
+        for p in parts:
+            if k in p:
+                cols.append(p[k])
+            else:
+                n = len(p['ra'])
+                cols.append(np.zeros(n, bool) if k.startswith('usable') else np.full(n, np.nan))
+        out[k] = np.concatenate(cols)
+    return out
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -860,7 +1116,14 @@ def build_parser():
                     help='roman-phot program folder(s) ({output_root}/{program}), their '
                          'exposures/ folder, or individual exposure folders')
     ap.add_argument('--list', action='store_true',
-                    help='List the exposures that would be merged and exit')
+                    help='List the exposures that would be merged and exit (with --update: '
+                         'which are new, changed or dropped)')
+    ap.add_argument('--update', action='store_true',
+                    help='Add to the existing catalog in OUT_DIR instead of rebuilding it: only '
+                         'exposures that are new (or whose roman-phot files changed) are read '
+                         'and matched against the sources already there, which keep their '
+                         'roman_source_id. Selection options not given = the ones stored with '
+                         'the catalog. No catalog yet = a normal build')
     sel = ap.add_argument_group('exposure selection (visit_id fields; N, N-M, N,M,...)')
     sel.add_argument('--filter', default=None, help='Filters to keep, e.g. F158,F106')
     sel.add_argument('--after', default=None, metavar='ISO_DATE',
@@ -880,12 +1143,13 @@ def build_parser():
                           'repeatable), e.g. --exclude "EP4 O1" (the single F062 exposure '
                           'that opens each EP4 pass)')
     m = ap.add_argument_group('matching')
-    m.add_argument('--match-radius', type=float, default=0.25, metavar='ARCSEC',
-                   help='Detections closer than this are the same source (WFI pixel = 0.11")')
-    m.add_argument('--max-sources', type=int, default=10000, metavar='N',
+    m.add_argument('--match-radius', type=float, default=None, metavar='ARCSEC',
+                   help='Detections closer than this are the same source (WFI pixel = 0.11"; '
+                        'default 0.25)')
+    m.add_argument('--max-sources', type=int, default=None, metavar='N',
                    help='Keep only the N brightest sources (by peak per-filter flux); '
                         'caps memory when the per-exposure flux columns are allocated. '
-                        '0 = no limit.')
+                        '0 = no limit (default 10000)')
     m.add_argument('--no-gaia', dest='gaia', action='store_false', help='Skip the Gaia DR3 match')
     m.add_argument('--gaia-radius', type=float, default=0.3, metavar='ARCSEC')
     m.add_argument('--gaia-radius-bright', type=float, default=1.0, metavar='ARCSEC',
@@ -897,19 +1161,63 @@ def build_parser():
     o.add_argument('--out-dir', default=None,
                    help='Output folder (default: PATH/catalog for a program folder, else .)')
     o.add_argument('--name', default=None, help='File prefix (default: the 5-digit program)')
-    o.add_argument('--format', choices=['csv', 'fits', 'parquet'], default='csv')
-    o.add_argument('--id-prefix', default='ROMAN',
-                   help='Prefix of roman_source_id, e.g. "ROMAN J035012.34-491512.3"')
+    o.add_argument('--format', choices=['csv', 'fits', 'parquet'], default=None,
+                   help='Table format (default csv)')
+    o.add_argument('--id-prefix', default=None,
+                   help='Prefix of roman_source_id, e.g. "ROMAN J035012.34-491512.3" '
+                        '(default ROMAN)')
     o.add_argument('--no-detections', action='store_true',
                    help="Don't write the per-detection table")
     ap.add_argument('--quiet', action='store_true')
     return ap
 
 
+def _default_out_dir(paths):
+    p = paths[0]
+    return (os.path.join(p, 'catalog') if len(paths) == 1
+            and os.path.isdir(os.path.join(p, 'exposures')) else '.')
+
+
+def _resolve_settings(args, state):
+    """Fill the options left at None: from the stored catalog state when
+    updating (they must not change), else the defaults."""
+    for k, default in FIXED_ARGS:
+        given, stored = getattr(args, k), (state or {}).get(k)
+        if state is not None and given is not None and given != stored:
+            raise SystemExit(f'[roman_catalog] --{k.replace("_", "-")} {given} differs from the '
+                             f'catalog\'s ({stored}): rebuild without --update to change it')
+        setattr(args, k, given if given is not None else
+                stored if stored is not None else default)
+    if state is not None and args.gaia_cache_dir is None:
+        args.gaia_cache_dir = state.get('gaia_cache_dir')
+    if state is not None and not any(getattr(args, k) for k in SELECTION_ARGS):
+        for k in SELECTION_ARGS:
+            setattr(args, k, state.get('selection', {}).get(k))
+        if any(getattr(args, k) for k in SELECTION_ARGS):
+            _log('selection from the catalog: ' + ' '.join(
+                f'--{k.rstrip("_").replace("_", "-")} {v!r}'
+                for k in SELECTION_ARGS for v in (lambda x: x if isinstance(x, list) else [x])(
+                    getattr(args, k)) if v))
+
+
 @roman_cmdlog.logged('roman-catalog')
 def main(argv=None):
     from roman_mast import parse_int_spec
     args = build_parser().parse_args(argv)
+    out_dir = args.out_dir or _default_out_dir(args.paths)
+    state = prev = None
+    name = args.name
+    if args.update:
+        if args.no_detections:
+            raise SystemExit('[roman_catalog] --update keeps the detections table up to date; '
+                             'drop --no-detections')
+        name = name or (update_name(out_dir) if os.path.isdir(out_dir) else None)
+        if name:
+            state = read_state(out_dir, name)
+            if state and state.get('in_progress'):
+                raise SystemExit(f'[roman_catalog] the last write of {name} in {out_dir} did not '
+                                 f'finish: rebuild without --update')
+    _resolve_settings(args, state)
     spec = {k: (set(parse_int_spec(getattr(args, k))) if getattr(args, k) else None)
             for k in ('execution_plan', 'pass_', 'segment', 'observation', 'visit')}
     filters = [f.strip() for f in args.filter.split(',')] if args.filter else None
@@ -922,37 +1230,106 @@ def main(argv=None):
     if not exps:
         _log('no roman-phot exposure folders with catalogs found')
         return 1
+    programs = sorted({e.visit_id[:5] for e in exps})
+    name = name or (programs[0] if len(programs) == 1 else 'multi')
+
+    # --update: which exposures the catalog already has (unchanged), which to read.
+    fingerprints = {e.label: exposure_fingerprint(e) for e in exps}
+    status = {}
+    if args.update:
+        prev = previous_catalog(out_dir, name, args.format)
+        if prev is None:
+            _log(f'no catalog {name} in {out_dir} yet: building it')
+        else:
+            stored = (state or {}).get('exposures', {})
+            if state is None:
+                _log(f'{name} has no {os.path.basename(state_path(out_dir, name))} (built before '
+                     f'--update existed): its exposures are taken as unchanged')
+            for e in exps:
+                status[e.label] = ('new' if e.label not in prev[1] else
+                                   'changed' if state is not None
+                                   and stored.get(e.label) != fingerprints[e.label] else 'kept')
+            selected = set(status)
+            for lab in prev[1]:
+                if lab not in selected:
+                    status[lab] = 'dropped'
+            n = {k: sum(v == k for v in status.values())
+                 for k in ('kept', 'new', 'changed', 'dropped')}
+            _log(f'update: {n["kept"]} exposures kept, {n["new"]} new, {n["changed"]} changed '
+                 f'(roman-phot files differ: re-read), {n["dropped"]} dropped (no longer '
+                 f'selected or gone)')
+            if n['dropped']:
+                _log(f'WARNING {n["dropped"]} exposures of the catalog are left out now and their '
+                     f'detections removed; a selection given with --update replaces the stored '
+                     f'one, so give all of it to keep them (--list shows which)')
 
     if args.list:
         from roman_mast import parse_visit_id
         print(f'{"#":>3}  {"exp_label":<30} {"EP":>2} {"P":>3} {"O":>3} {"filter":<6} '
-              f'{"exp_start":<20} {"PA_V3":>7}  catalogs')
+              f'{"exp_start":<20} {"PA_V3":>7}  catalogs' + ('  update' if status else ''))
         for i, e in enumerate(sorted(exps, key=lambda e: (e.start or '', e.label)), 1):
             have = [c[1] for c in _CATALOGS
                     if os.path.exists(os.path.join(e.path, f'{e.label}_{c[0]}.csv'))]
             v = parse_visit_id(e.visit_id)
             print(f'{i:>3}  {e.label:<30} {v["execution_plan"]:>2} {v["pass"]:>3} '
                   f'{v["observation"]:>3} {e.filter.upper():<6} {(e.start or "?")[:19]:<20} '
-                  f'{e.pa_v3:>7.2f}  {",".join(have)}')
+                  f'{e.pa_v3:>7.2f}  {",".join(have)}'
+                  + (f'  {status[e.label]}' if status else ''))
+        for lab in sorted(k for k, v in status.items() if v == 'dropped'):
+            print(f'  -  {lab:<30} dropped from the catalog')
         pas = np.array([e.pa_v3 for e in exps])
         if np.isfinite(pas).any() and np.nanmax(pas) - np.nanmin(pas) > 0.1:
             _log(f'these exposures span PA_V3 {np.nanmin(pas):.2f}-{np.nanmax(pas):.2f} deg: '
                  f'roman-trend treats each roll as its own segment and stitches them')
         return 0
 
-    programs = sorted({e.visit_id[:5] for e in exps})
-    name = args.name or (programs[0] if len(programs) == 1 else 'multi')
-    out_dir = args.out_dir
-    if out_dir is None:
-        p = args.paths[0]
-        out_dir = (os.path.join(p, 'catalog') if len(args.paths) == 1
-                   and os.path.isdir(os.path.join(p, 'exposures')) else '.')
+    if prev is not None and state is not None and all(v == 'kept' for v in status.values()):
+        _log(f'{name} in {out_dir} is up to date: nothing written')
+        return 0
     os.makedirs(out_dir, exist_ok=True)
 
-    det = load_detections(exps, quiet=args.quiet)
-    if len(det['ra']) == 0:
+    prior = {}
+    if prev is not None:
+        reuse = {e.label: i for i, e in enumerate(exps) if status[e.label] == 'kept'}
+        old, old_ids = detections_from_table(prev[0], reuse)
+        read = [i for i, e in enumerate(exps) if status[e.label] != 'kept']
+        new = load_detections([exps[i] for i in read], quiet=args.quiet)
+        if len(new['ra']):
+            new['exp'] = np.asarray(read, np.int32)[new['exp']]
+        det = concat_detections([old, new])
+        names_old, src_old = np.unique(old_ids, return_inverse=True)
+        prior_src = np.concatenate([src_old.ravel(), np.full(len(new['ra']), -1, np.int64)])
+        if det:
+            # Rows in exposure order, as a rebuild writes them.
+            o = np.argsort(det['exp'], kind='stable')
+            det = {k: v[o] for k, v in det.items()}
+            prior_src = prior_src[o]
+        limit = (state or {}).get('peak_flux_limit')
+        if state is None and args.max_sources:
+            # Built before --update: whether --max-sources cut it isn't recorded.
+            if len(names_old) > args.max_sources:
+                _log(f'the catalog has {len(names_old)} sources, more than --max-sources '
+                     f'{args.max_sources}: it was built with a larger cap; no cap now')
+                args.max_sources = 0
+            elif len(names_old) == args.max_sources:
+                _log(f'the catalog has exactly --max-sources {args.max_sources} sources, so it '
+                     f'was probably cut: new sources must be brighter than its faintest')
+                limit = 'faintest_old'
+        prior = dict(prior_src=prior_src, prior_names=names_old, peak_flux_limit=limit)
+    else:
+        det = load_detections(exps, quiet=args.quiet)
+    if len(det.get('ra', ())) == 0:
         _log('no detections with sky positions')
         return 1
+
+    new_state = {'version': STATE_VERSION, 'tool': 'roman-catalog',
+                 'written': time.strftime('%Y-%m-%dT%H:%M:%S'), 'name': name,
+                 'paths': [os.path.abspath(p) for p in args.paths],
+                 'selection': {k: getattr(args, k) for k in SELECTION_ARGS},
+                 **{k: getattr(args, k) for k, _ in FIXED_ARGS},
+                 'gaia_cache_dir': (os.path.abspath(args.gaia_cache_dir)
+                                    if args.gaia_cache_dir else None),
+                 'peak_flux_limit': None, 'exposures': fingerprints}
     cat, dets, ex = build_catalog(
         exps, det, match_radius=args.match_radius, gaia=args.gaia,
         gaia_radius=args.gaia_radius, gaia_radius_bright=args.gaia_radius_bright,
@@ -960,14 +1337,19 @@ def main(argv=None):
         gaia_cache_dir=args.gaia_cache_dir or os.path.join(out_dir, 'gaia_cache'),
         id_prefix=args.id_prefix,
         max_sources=(args.max_sources if args.max_sources and args.max_sources > 0 else None),
-        quiet=args.quiet)
+        state=new_state, quiet=args.quiet, **prior)
 
+    # An update that dies half-way must not be taken for a finished catalog.
+    write_state(out_dir, name, {**new_state, 'in_progress': True})
     write_table(cat, os.path.join(out_dir, f'{name}_catalog.{args.format}'), args.format,
                 args.quiet)
     if not args.no_detections:
         write_table(dets, os.path.join(out_dir, f'{name}_detections.{args.format}'),
                     args.format, args.quiet)
     ex.write(os.path.join(out_dir, f'{name}_exposures.csv'), format='ascii.csv', overwrite=True)
+    if args.no_detections:
+        new_state['exposures'] = {}         # nothing for --update to start from
+    write_state(out_dir, name, new_state)
     if not args.quiet:
         n = len(cat)
         _log(f'{n} sources: {int((cat["class"] == "star").sum())} star, '
