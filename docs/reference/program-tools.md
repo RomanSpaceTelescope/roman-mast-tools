@@ -536,7 +536,7 @@ the repeatability with every exposure is printed to the log.
 | `{prefix}_repeat_vs_filter.png` | Repeatability vs filter: the back-to-back floor (one detection) and, with large dithers, the across-dither floor of one visit mean (raw and after the zeropoint model), each with what the errors predict; right panel the excess over the errors (quadrature) and the SCA zeropoint rms |
 | `{prefix}_dither_filters.csv` | With large dithers, per filter and epoch: visits, stars, `raw_*` and `model_*` floor (scatter of one visit mean, stars with error < `--floor-err`), `*_floor_expected_mmag`, `*_floor_excess_mmag`, `*_pull_sigma_faint`, `zp_rms_mmag` (SCA zeropoints), `cell_zp_rms_mmag`, `visit_rms_mmag` (visit terms), and the back-to-back floor for comparison |
 | `{prefix}_dither_mag.csv` | The same scatters per filter and 0.5 mag bin |
-| `{prefix}_dither_zp.csv`, `.png` | Per filter, epoch and unit (SCA, or `--dither-cell` cell): zeropoint in mmag (+ = the unit reads faint; mean zero over the units), bootstrap error, stars, and stars also seen on another unit (`n_linked`; fewer than `--min-stars` = no value) |
+| `{prefix}_dither_zp.csv`, `.png` | Per filter, epoch and unit (SCA, or `--dither-cell` cell): zeropoint in mmag (+ = the unit reads faint; mean zero over the units of its `group`), bootstrap error, stars, and stars also seen on another unit (`n_linked`; fewer than `--min-stars` = no value) |
 | `{prefix}_dither_zp_cells_{filter}.png` | `--dither-cell`: focal-plane map of the cell zeropoints |
 | `{prefix}_dither_visits.csv` | Per filter, epoch and visit: grey offset (mmag), error, stars, V1 pointing and PA_V3 |
 | `{prefix}_dither_repeat.png` | Visit mean minus the star's mean over visits vs magnitude (after the model), per filter, with the raw, model and expected ±1σ curves |
@@ -585,7 +585,12 @@ default) roman-trend also compares visits:
    mag = star + zeropoint(SCA, or `--dither-cell` cell) + grey offset(visit),
    clipped at 4σ, each visit mean weighted by 1 / (error² + 5 mmag²).
    Zeropoints are relative (mean zero over the units); only stars seen on two
-   units tie them together. What is left after the model is the
+   units tie them together. Units that no chain of stars connects form
+   separate groups (`group` column), each with its own zero. Offsets the data
+   can't separate are left empty with a warning. That happens when the only
+   links pass through visits that have their own grey term (e.g. three
+   pointings, each pair of SCAs seen together in one visit only); try
+   `--no-dither-visit-term` then. What is left after the model is the
    repeatability once the SCA (or cell) zeropoints are known.
 
 A back-to-back floor is the scatter of one detection. An across-dither
