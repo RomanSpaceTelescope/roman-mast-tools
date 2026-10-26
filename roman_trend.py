@@ -31,10 +31,13 @@ is trended against its own first epoch, then tied to the previous segment
 at a link epoch with the same throughput (by default the epoch just before:
 EP4 pass 1, taken back to back with pass 2): per filter and region (field,
 SCA, cell, colour group), the segment's changes are shifted by the
-region's change at the link epoch, and its error adds in quadrature. The
-stars on both sides of a link (on whatever SCA they fell) are compared too,
-as a check on the flat field ({prefix}_segment_links.csv); that number is
-not used.
+region's change at the link epoch, and its error adds in quadrature.
+--stitch stars carries each star through the link instead (its change
+since the new segment's first epoch + its own change at the link), so the
+whole-field and per-SCA trends follow the stars seen on both sides of the
+roll change (cells stay stitched by region). The stars on both sides of a
+link (on whatever SCA they fell) are compared too, as a check on the flat
+field ({prefix}_segment_links.csv); that number is not used.
 
 An exposure whose zeropoint is far off the rest of its visit (on 1043 the
 first exposure of the F062 visit, the first after the slew, is 50-90 mmag
@@ -118,6 +121,7 @@ Usage
     roman-trend /data/phot/01043 --psf-chi2r-clip 2.5     # harder ePSF quality cut
     roman-trend /data/phot/01043 --drop-exposures "EP4 O1"   # without EP4's F062 settling visit
     roman-trend /data/phot/01043 --segments "EP4 P2=EP4 P1"  # say where the roll changed
+    roman-trend /data/phot/01043 --stitch stars           # tie the rolls star by star
     roman-trend /data/phot/01043 --flux aper_dumo --ice --cell 1024   # ice growth rate maps
 
 The notebook notebooks/photometry_trending.ipynb drives the same functions
@@ -979,7 +983,7 @@ def _pct_from_mmag(t):
     return t
 
 
-def stitch_trend(tr, links, quiet=False):
+def stitch_trend(tr, links, quiet=False, keep_seg_ref=False):
     """Tie each later segment's trend rows (ref_epoch = the segment's own
     reference) to the stitched trend of the same filter and region at the link
     epoch: dmag_mmag += the link's dmag_mmag, dmag_err_mmag ⊕= its error.
@@ -987,9 +991,11 @@ def stitch_trend(tr, links, quiet=False):
     (sca, cell_x, cell_y, colour group, region). Rows whose region has no
     trend point at the link epoch are dropped. Adds segment, seg_ref_epoch,
     link_epoch, link_mmag, link_err_mmag, seg_start_mjd; ref_epoch becomes
-    segment 1's. A later segment's own reference epoch is left out: stitched,
-    it only repeats the link epoch's value, and a fit over time would count
-    that point twice."""
+    segment 1's. A later segment's own reference epoch is left out
+    (keep_seg_ref=False; without_seg_refs() does the same): stitched, it only
+    repeats the link epoch's value, and a fit over time would count that point
+    twice. It is still used as a link, so a segment of a single epoch (the
+    roll changed again right after) passes the stitch on."""
     import pandas as pd
     if links is None or tr.empty or links['segment'].nunique() < 2:
         return tr
@@ -1009,7 +1015,7 @@ def stitch_trend(tr, links, quiet=False):
             & (t['segment'] == 0)
         t.loc[m, 'segment'] = lk['segment']
         t.loc[m, 'ref_epoch'] = lk['ref_epoch']
-    out = []
+    out = []        # every stitched row, the segments' own reference epochs included
     n_drop = 0
     for _, lk in links.sort_values('segment').iterrows():
         rows = t[(t['filter'] == lk['filter']) & (t['segment'] == lk['segment'])]
@@ -1034,15 +1040,26 @@ def stitch_trend(tr, links, quiet=False):
         r['dmag_err_mmag'] = np.hypot(r['dmag_err_mmag'], r['_le'])
         at_ref = r['epoch'] == lk['seg_ref_epoch']
         r['seg_start_mjd'] = r.loc[at_ref, 'mjd'].median() if at_ref.any() else np.nan
-        out.append(_pct_from_mmag(r[~at_ref].drop(columns=['_l', '_le'])))
+        out.append(_pct_from_mmag(r.drop(columns=['_l', '_le'])))
     if n_drop and not quiet:
         _log(f'stitching: {n_drop} trend point(s) dropped (their filter/region has no '
              f'point at the link epoch)')
     t = pd.concat(out, ignore_index=True)
+    if not keep_seg_ref:
+        t = without_seg_refs(t)
     order = {f: i for i, f in enumerate(filter_order(t['filter'].unique()))}
     t = t.sort_values(['filter'] + region + ['epoch_key'],
                       key=lambda c: c.map(order) if c.name == 'filter' else c)
     return t.reset_index(drop=True)
+
+
+def without_seg_refs(t):
+    """A stitched table without each later segment's own reference epoch (it
+    only repeats the link epoch)."""
+    if 'segment' not in t or 'seg_ref_epoch' not in t:
+        return t
+    rep = (t['segment'] > 1) & (t['epoch'] == t['seg_ref_epoch'])
+    return t[~rep].reset_index(drop=True)
 
 
 def stitch_star_changes(ch, links, tables):
@@ -1081,6 +1098,190 @@ def stitch_star_changes(ch, links, tables):
         rows['ref_epoch'] = lk['ref_epoch']
         out.append(rows.drop(columns='_l'))
     return pd.concat(out, ignore_index=True) if out else ch.iloc[:0]
+
+
+def chain_star_changes(ch, links, quiet=False, keep_seg_ref=False):
+    """--stitch stars: each star carried through the links on its own.
+
+    In a later segment a star's change is its change since the segment's
+    reference epoch (same pixels) plus its own stitched change at the link
+    epoch (the old pixels, back to segment 1's reference), so the stitch uses
+    only the stars seen on both sides of the link and never compares one star
+    at two detector positions (flat field). Stars without a measurement at
+    the link (left the field, or too faint there) drop out of the later
+    segment; with several links a star needs all of them. Adds link_dmag /
+    link_dmag_err (mag, the star's offset), link_sca (its SCA at the link) and
+    same_sca (on the same SCA at every link so far: per-SCA trends use only
+    those). ref_epoch becomes segment 1's; seg_ref_epoch = the segment's own
+    reference, link_epoch its link. A later segment's own reference epoch is
+    left out (keep_seg_ref=False: it repeats the link) but still passed on, so
+    a one-epoch segment does not break the chain."""
+    import pandas as pd
+    if links is None or links['segment'].nunique() < 2 or 'segment' not in ch:
+        return ch
+    full, out = [], []
+    n_lost = {}
+    for _, lk in links.sort_values('segment').iterrows():
+        rows = ch[(ch['filter'] == lk['filter']) & (ch['segment'] == lk['segment'])].copy()
+        if rows.empty:
+            continue
+        rows['seg_ref_epoch'] = lk['seg_ref_epoch']
+        if pd.isna(lk['link_epoch']):           # the filter's first segment
+            rows['link_epoch'] = None
+            rows['link_dmag'] = 0.0
+            rows['link_dmag_err'] = 0.0
+            rows['link_sca'] = rows['sca']
+            rows['same_sca'] = True
+            full.append(rows)
+            out.append(rows)
+            continue
+        done = pd.concat(full, ignore_index=True)
+        at = done[(done['filter'] == lk['filter']) & (done['epoch'] == lk['link_epoch'])]
+        # One value per star at the link: its best-measured SCA (a star sits
+        # on one SCA per epoch; the dither moves it by a pixel or so).
+        at = at.sort_values('dmag_err').drop_duplicates('roman_source_id') \
+            .set_index('roman_source_id')
+        at = pd.DataFrame({'_l': at['dmag'], '_le': at['dmag_err'], '_ls': at['sca'],
+                           '_same': at['same_sca']})
+        n0 = rows['roman_source_id'].nunique()
+        r = rows.join(at, on='roman_source_id', how='inner')
+        n_lost[(lk['filter'], lk['segment'])] = (n0 - r['roman_source_id'].nunique(), n0)
+        r['link_epoch'] = lk['link_epoch']
+        r['link_dmag'] = r['_l']
+        r['link_dmag_err'] = r['_le']
+        r['link_sca'] = r['_ls'].astype(int)
+        r['same_sca'] = r['_same'].astype(bool) & (r['_ls'] == r['sca'])
+        r['dmag'] = r['dmag'] + r['_l']
+        r['dmag_err'] = np.hypot(r['dmag_err'], r['_le'])
+        r['pct'] = 100.0 * (10 ** (-0.4 * r['dmag']) - 1.0)
+        r['ref_epoch'] = lk['ref_epoch']
+        r = r.drop(columns=['_l', '_le', '_ls', '_same'])
+        full.append(r)
+        out.append(r if keep_seg_ref else r[r['epoch'] != lk['seg_ref_epoch']])
+    if not quiet:
+        for (f, sg), (lost, n0) in n_lost.items():
+            _log(f'--stitch stars: {f.upper()} segment {sg}: {n0 - lost} of {n0} stars seen '
+                 f'at the link epoch carried on')
+    return pd.concat(out, ignore_index=True) if out else ch.iloc[:0]
+
+
+def star_trend(chs, links, *, zp_errors=None, min_n=10, by=None):
+    """Whole-field (sca 0) and per-SCA trend of chain_star_changes() rows, in
+    stitch_trend()'s layout. Per SCA, a later segment uses only the stars that
+    stayed on that SCA through every link (same_sca); the whole field uses
+    every carried star. Errors: the stars' scatter (it holds every epoch of
+    each star's chain) ⊕ the zeropoint errors of the epoch, the segment's
+    reference and, per link, the link epoch and the reference it was measured
+    against. link_mmag = median offset of the stars in the point."""
+    import pandas as pd
+    by = list(by or [])
+    if chs.empty:
+        return trend(chs, min_n=min_n, by=by)
+    later = chs['segment'] > 1 if 'segment' in chs else pd.Series(False, index=chs.index)
+    # Trended against each segment's own reference, so that trend() takes the
+    # zeropoint errors of the epoch and that reference.
+    tmp = chs.assign(ref_epoch=chs['seg_ref_epoch']) if 'seg_ref_epoch' in chs else chs
+    whole = trend(tmp, min_n=min_n, zp_errors=zp_errors, by=by)
+    whole = whole[whole['sca'] == 0]
+    per = trend(tmp[~later | tmp['same_sca'].astype(bool)], min_n=min_n,
+                zp_errors=zp_errors, by=by)
+    per = per[per['sca'] > 0]
+    t = pd.concat([whole, per], ignore_index=True)
+    if links is None or links['segment'].nunique() < 2:
+        return t
+    zp = {}
+    if zp_errors is not None and len(zp_errors):
+        zp = {(f, e): v for f, e, v in zip(zp_errors['filter'], zp_errors['epoch'],
+                                           zp_errors['zp_err_mmag']) if np.isfinite(v)}
+    # Per filter and segment: the segment, its link, and the zeropoint error the
+    # chain of links adds (each link: link epoch vs the reference it was
+    # measured against; nothing when the link is that reference itself).
+    info, chain = {}, {}
+    for _, lk in links.sort_values('segment').iterrows():
+        f, sg = lk['filter'], lk['segment']
+        if pd.isna(lk['link_epoch']):
+            chain[(f, sg)] = 0.0
+            info[(f, lk['seg_ref_epoch'])] = (sg, lk)
+            continue
+        prev = links[(links['filter'] == f) & (links['segment'] < sg)]
+        own = None
+        for _, p in prev.sort_values('segment').iterrows():
+            if lk['link_epoch'] in set(chs.loc[(chs['filter'] == f)
+                                               & (chs['segment'] == p['segment']), 'epoch']) \
+                    or lk['link_epoch'] == p['seg_ref_epoch']:
+                own = p
+        z = chain.get((f, own['segment']), 0.0) if own is not None else 0.0
+        if own is not None and lk['link_epoch'] != own['seg_ref_epoch']:
+            z = np.sqrt(z ** 2 + zp.get((f, lk['link_epoch']), 0.0) ** 2
+                        + zp.get((f, own['seg_ref_epoch']), 0.0) ** 2)
+        chain[(f, sg)] = z
+        info[(f, lk['seg_ref_epoch'])] = (sg, lk)
+    seg = [info.get((f, r), (0, None)) for f, r in zip(t['filter'], t['ref_epoch'])]
+    t['segment'] = [s for s, _ in seg]
+    t['seg_ref_epoch'] = t['ref_epoch']
+    t['link_epoch'] = [None if lk is None or pd.isna(lk['link_epoch']) else lk['link_epoch']
+                       for _, lk in seg]
+    t['ref_epoch'] = [lk['ref_epoch'] if lk is not None else r
+                      for (_, lk), r in zip(seg, t['ref_epoch'])]
+    cz = np.array([chain.get((f, s), 0.0) for f, s in zip(t['filter'], t['segment'])])
+    t['zp_err_mmag'] = np.hypot(t['zp_err_mmag'], cz)
+    t['dmag_err_mmag'] = np.hypot(t['star_err_mmag'], t['zp_err_mmag'])
+    t['pct_err'] = 100.0 * 0.4 * np.log(10) * t['dmag_err_mmag'] / 1000.0
+    # The stars' median link offset in each point (error: their scatter / sqrt(n)).
+    keys = ['filter', 'epoch'] + by
+    lk_t = []
+    for sub, lvl in ((chs, 'whole'), (chs[~later | chs['same_sca'].astype(bool)], 'sca')):
+        g = _summarize(sub.assign(dmag=sub['link_dmag']), keys + ([] if lvl == 'whole'
+                                                                  else ['sca']), 1)
+        if len(g):
+            lk_t.append(g.assign(sca=0) if lvl == 'whole' else g)
+    if lk_t:
+        lm = pd.concat(lk_t, ignore_index=True).set_index(keys + ['sca'])
+        k = pd.MultiIndex.from_frame(t[keys + ['sca']])
+        t['link_mmag'] = lm['dmag_mmag'].reindex(k).to_numpy()
+        t['link_err_mmag'] = np.hypot(lm['star_err_mmag'].reindex(k).to_numpy(), cz)
+    else:
+        t['link_mmag'] = t['link_err_mmag'] = np.nan
+    t.loc[t['segment'] <= 1, ['link_mmag', 'link_err_mmag']] = 0.0
+    mjd = chs.groupby('epoch')['mjd'].median()
+    t['seg_start_mjd'] = [mjd.get(r, np.nan) if s > 1 else np.nan
+                          for r, s in zip(t['seg_ref_epoch'], t['segment'])]
+    t['stitch'] = np.where(t['segment'] > 1, 'stars', '')
+    order = {f: i for i, f in enumerate(filter_order(t['filter'].unique()))}
+    t = t.sort_values(['filter'] + by + ['sca', 'cell_x', 'cell_y', 'epoch_key'],
+                      key=lambda c: c.map(order) if c.name == 'filter' else c)
+    return t.reset_index(drop=True)
+
+
+def stitched_trend(ch, links, *, stitch='region', cell=None, region=None, min_n=10,
+                   zp_errors=None, quiet=False):
+    """(trend table, star chain or None): trend() of changes_by_segment()'s rows,
+    stitched across the segments. stitch='region': stitch_trend(); 'stars':
+    star_trend() of chain_star_changes() for the whole field and the SCAs (cells
+    and a region box are still stitched by region: a star does not stay in its
+    cell across a roll change; column stitch says which). The table keeps each
+    later segment's own reference epoch (plot_trend draws it hollow); take it
+    out with without_seg_refs() before fitting. The star chain (with those
+    epochs) is returned for the colour diagnostics."""
+    import pandas as pd
+    tr = stitch_trend(trend(ch, cell=cell, region=region, min_n=min_n, zp_errors=zp_errors),
+                      links, quiet=quiet, keep_seg_ref=True)
+    if links is None or stitch != 'stars':
+        return tr, None
+    chs = chain_star_changes(ch, links, quiet=quiet, keep_seg_ref=True)
+    if region is not None:
+        if not quiet:
+            _log('--stitch stars: the --region box is stitched by region (its stars are not '
+                 'the same on both sides of a roll change)')
+        return tr.assign(stitch=np.where(tr['segment'] > 1, 'region', '')), chs
+    ts = star_trend(chs, links, zp_errors=zp_errors, min_n=min_n)
+    cells = tr[tr['cell_x'] >= 0]
+    cells = cells.assign(stitch=np.where(cells['segment'] > 1, 'region', ''))
+    t = pd.concat([ts, cells], ignore_index=True)
+    order = {f: i for i, f in enumerate(filter_order(t['filter'].unique()))}
+    t = t.sort_values(['filter', 'sca', 'cell_x', 'cell_y', 'epoch_key'],
+                      key=lambda c: c.map(order) if c.name == 'filter' else c)
+    return t.reset_index(drop=True), chs
 
 
 def cross_segment_check(ef, links, *, max_err=0.02, min_n=10):
@@ -1588,6 +1789,25 @@ def _mark_segments(ax, t, xs):
     return drawn
 
 
+def _seg_ref_rows(g):
+    """Rows of a stitched trend at a later segment's own reference epoch (kept
+    by stitch_trend(keep_seg_ref=True) / star_trend: the link value repeated)."""
+    if 'segment' not in g or 'seg_ref_epoch' not in g:
+        return g.iloc[:0]
+    return g[(g['segment'] > 1) & (g['epoch'] == g['seg_ref_epoch'])]
+
+
+def _hollow_seg_refs(ax, g, xs, val, color, ms):
+    """Redraw a line's segment-start points hollow (they repeat the link and are
+    not in trend.csv); True when there was one."""
+    import roman_catalog_plots as cp
+    r = _seg_ref_rows(g)
+    if r.empty:
+        return False
+    ax.plot(xs(r), r[val], 'o', color=color, ms=ms + 2, mfc=cp._SURFACE, mew=1.3, zorder=6)
+    return True
+
+
 def plot_repeat(rep, path=None, *, title='', filters=None):
     """Scatter of one detection about its visit mean vs magnitude, per filter.
     Returns the figure when path is None (notebook), else saves it."""
@@ -1675,7 +1895,9 @@ def plot_trend(tr, path=None, *, title='', filters=None, scas=None, cells=None,
                value='pct'):
     """Change vs reference vs time, one panel per filter. Draws the whole field
     (sca 0) in white and one line per SCA in `scas` (default all); `cells` =
-    list of (sca, cell_x, cell_y) adds those cells; a region table draws its box."""
+    list of (sca, cell_x, cell_y) adds those cells; a region table draws its box.
+    A stitched table with the segments' own reference epochs (main's tr_full)
+    draws those hollow: the line runs through the roll change."""
     import roman_catalog_plots as cp
     import matplotlib.pyplot as plt
     filters = filters or filter_order(tr['filter'].unique())
@@ -1691,7 +1913,7 @@ def plot_trend(tr, path=None, *, title='', filters=None, scas=None, cells=None,
     whole = tr[tr['cell_x'] < 0]
     is_region = 'region' in tr.columns
     items = []
-    seg_drawn = False
+    seg_drawn = hollow = False
     for ax, f in zip(axes, filters):
         t = whole[whole['filter'] == f]
         ax.set_title(f.upper(), fontsize=10)
@@ -1700,16 +1922,19 @@ def plot_trend(tr, path=None, *, title='', filters=None, scas=None, cells=None,
             g = t
             ax.errorbar(xs(g), g[val], g[err], fmt='o-', color=cp._INK, ms=4, lw=1.5,
                         capsize=2)
+            hollow = _hollow_seg_refs(ax, g, xs, val, cp._INK, 4) or hollow
         else:
             for s in sca_list:
                 g = t[t['sca'] == s]
                 if len(g):
                     ax.errorbar(xs(g), g[val], g[err], fmt='o-', color=col[s], ms=3, lw=1,
                                 capsize=0, alpha=0.9)
+                    hollow = _hollow_seg_refs(ax, g, xs, val, col[s], 3) or hollow
             g = t[t['sca'] == 0]
             if len(g):
                 ax.errorbar(xs(g), g[val], g[err], fmt='s-', color=cp._INK, ms=4, lw=2,
                             capsize=2, zorder=5)
+                hollow = _hollow_seg_refs(ax, g, xs, val, cp._INK, 4) or hollow
         for c in (cells or []):
             g = tr[(tr['filter'] == f) & (tr['sca'] == c[0]) & (tr['cell_x'] == c[1])
                    & (tr['cell_y'] == c[2])]
@@ -1739,6 +1964,9 @@ def plot_trend(tr, path=None, *, title='', filters=None, scas=None, cells=None,
     if seg_drawn:
         legend.append(plt.Line2D([], [], color=cp._TEXT, lw=1, ls=':',
                                  label='new roll (stitched)'))
+    if hollow:
+        legend.append(plt.Line2D([], [], ls='', marker='o', color=cp._TEXT, mfc=cp._SURFACE,
+                                 mew=1.3, markersize=6, label='first pass at new roll = link'))
     return _done(fig, path, f'{title}: median change of stars vs {ref} (+ = brighter)',
                  legend)
 
@@ -2186,6 +2414,15 @@ def build_parser():
                          "--pointing-tol; 'none' = one segment (per-star references across "
                          "a roll change); or the epochs that start a segment, e.g. 'EP4 P2' "
                          "or 'EP4 P2=EP4 P1' (default link: the epoch before)")
+    ap.add_argument('--stitch', choices=('region', 'stars'), default='region',
+                    help="How a later segment is tied to the one before. 'region': per filter "
+                         "and region (field, SCA, cell), shift the segment's trend by the "
+                         "region's change at the link epoch. 'stars': carry each star through "
+                         "the link on its own (its change since the new segment's first epoch "
+                         "+ its own change at the link), so the field and per-SCA trends use "
+                         "only the stars seen on both sides of the roll change (per SCA: those "
+                         "that stayed on that SCA); cells and --region boxes are still "
+                         "stitched by region (a star does not stay in its cell)")
     ap.add_argument('--pa-tol', type=float, default=0.1, metavar='DEG',
                     help='--segments auto: PA_V3 change that starts a new segment')
     ap.add_argument('--pointing-tol', type=float, default=10.0, metavar='ARCSEC',
@@ -2317,11 +2554,17 @@ def apply_psf_cut(df, det_path, args, quiet=False):
 
 
 def trend_by_color(df, ch, tr, args, *, det_path, out, title, kinds, scas, dropped, zp_err,
-                   links=None):
+                   links=None, tr_links=None):
     """The colour part of main(): star colours, groups, population plots,
     trend per colour group, change vs colour and the colour term. `links`
     (segment_links) stitches segments: the colour-group trend like the main
-    one, each star's change by its colour group's (else its SCA's) link."""
+    one, each star's change by its colour group's (else its SCA's) link in
+    `tr_links` (stitched trend with the segments' reference epochs, default
+    tr). With args.stitch == 'stars', `ch` is already chain_star_changes()'s
+    (with the segments' reference epochs) and the colour-group trend is
+    star_trend()'s."""
+    stars_mode = links is not None and getattr(args, 'stitch', 'region') == 'stars' \
+        and 'link_dmag' in ch
     color = parse_color(args.color, table_filters(det_path) if args.color.lower() == 'auto'
                         else df['filter'].unique())
     if color is None:
@@ -2365,13 +2608,21 @@ def trend_by_color(df, ch, tr, args, *, det_path, out, title, kinds, scas, dropp
     print(groups.to_string(index=False, float_format=lambda v: f'{v:.2f}'))
     plot_population(stars, chc, edges, color, out('population.png'), title=title)
 
-    trc = trend(chc[chc['color_group'] > 0], min_n=args.min_stars, zp_errors=zp_err,
-                by=['color_group'])
+    if stars_mode:
+        trc = without_seg_refs(star_trend(chc[chc['color_group'] > 0], links,
+                                          zp_errors=zp_err, min_n=args.min_stars,
+                                          by=['color_group']))
+        chc = without_seg_refs(chc)
+    else:
+        trc = trend(chc[chc['color_group'] > 0], min_n=args.min_stars, zp_errors=zp_err,
+                    by=['color_group'])
     if trc.empty:
         _log('no colour-group trend points (too few stars per group)')
         return
-    trc = stitch_trend(trc, links, quiet=True)
-    chc = stitch_star_changes(chc, links, [trc, tr])
+    if not stars_mode:
+        trc_full = stitch_trend(trc, links, quiet=True, keep_seg_ref=True)
+        chc = stitch_star_changes(chc, links, [trc_full, tr if tr_links is None else tr_links])
+        trc = without_seg_refs(trc_full)
     trc.insert(2, 'color_label', trc['color_group'].map(labels))
     trc.to_csv(out('trend_color.csv'), index=False, float_format='%.4f')
     _log(f'wrote {out("trend_color.csv")}')
@@ -2510,8 +2761,12 @@ def main(argv=None):
         index=False, float_format=lambda v: f'{v:.3f}'))
     ch, links = changes_by_segment(ef, segs, ref_epoch=args.ref_epoch,
                                    max_err=args.max_mag_err)
-    tr = stitch_trend(trend(ch, cell=args.cell, region=args.region, min_n=args.min_stars,
-                            zp_errors=zp_err), links)
+    # tr_full keeps each later segment's own reference epoch (= its link value):
+    # drawn hollow in the plot, used to find links, not written to trend.csv.
+    tr_full, chs = stitched_trend(ch, links, stitch=args.stitch, cell=args.cell,
+                                  region=args.region, min_n=args.min_stars, zp_errors=zp_err)
+    ch_color = ch if chs is None else chs
+    tr = without_seg_refs(tr_full)
     if links is not None:
         chk = cross_segment_check(ef, links, max_err=args.max_mag_err, min_n=args.min_stars)
         lt = links[links['link_epoch'].notna()]
@@ -2525,6 +2780,13 @@ def main(argv=None):
                 columns={'epoch': 'link_epoch', 'dmag_mmag': 'link_mmag',
                          'dmag_err_mmag': 'link_err_mmag'})
             lt = lt.merge(w, on=['filter', 'link_epoch'], how='left')
+        if chs is not None:
+            # --stitch stars: how many of the segment's stars the link carried on.
+            k = ['filter', 'segment']
+            n_all = ch[ch['segment'] > 1].groupby(k)['roman_source_id'].nunique()
+            n_kept = chs[chs['segment'] > 1].groupby(k)['roman_source_id'].nunique()
+            lt = lt.join(n_all.rename('n_seg_stars'), on=k) \
+                .join(n_kept.rename('n_carried'), on=k)
         lt.to_csv(out('segment_links.csv'), index=False, float_format='%.4f')
         _log(f'{segs["segment"].nunique()} segments stitched; wrote '
              f'{out("segment_links.csv")}:\n'
@@ -2534,15 +2796,16 @@ def main(argv=None):
         return 0
     tr.to_csv(out('trend.csv'), index=False, float_format='%.4f')
     _log(f'wrote {out("trend.csv")}')
-    plot_trend(tr, out('trend.png'), title=title)
+    plot_trend(tr_full, out('trend.png'), title=title)
     whole = tr[(tr['cell_x'] < 0) & (tr['sca'] == (args.region[0] if args.region else 0))]
     print(whole[['filter', 'epoch', 'n_stars', 'dmag_mmag', 'dmag_err_mmag', 'pct',
                  'pct_err']].to_string(index=False, float_format=lambda v: f'{v:.2f}'))
     if color_spec_on(args.color):
-        chr_ = ch[in_region(ch, args.region)] if args.region is not None else ch
+        chr_ = ch_color[in_region(ch_color, args.region)] if args.region is not None \
+            else ch_color
         trend_by_color(df, chr_, tr, args, det_path=det_path, out=out, title=title,
                        kinds=kinds, scas=scas, dropped=list(dropped), zp_err=zp_err,
-                       links=links)
+                       links=links, tr_links=tr_full)
     if args.cell and args.region is None:
         last = tr[tr['cell_x'] >= 0].groupby('filter')['epoch_key'].max()
         for f, k in last.items():

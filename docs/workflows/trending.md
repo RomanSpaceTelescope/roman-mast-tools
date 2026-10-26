@@ -236,11 +236,86 @@ detections match), and that fit (χ²ᵣ ~500) is sensitive to it.
 All eight filters, data + dumo photometry and an ice model fitted to the
 trend (growth rate per SCA and cell): [ice.md](ice.md).
 
+## 6. Every ~30 days: the recipe for the next roll change
+
+1043 will keep changing roll about once a month, and each time the plan
+so far has been: pass 1 of the new execution plan at the old roll, the
+next passes at the new one. Nothing in the trend has to be edited for
+that; re-run the same three steps with the new plan added.
+
+```bash
+# 1. photometry of the new passes (one call per pass and filter; or slurm/submit.sh)
+roman-phot --program 1043 --execution-plan 5 --pass 1 --optical-element F158 --no-zoo
+# 2. one catalog over every plan; drop each plan's single-exposure F062 settling visit
+roman-catalog /data/phot/01043 --select EP3 --select EP4 --select EP5 \
+    --exclude "EP4 O1" --exclude "EP5 O1" --max-sources 0
+# 3. the trend: segments found from PA_V3 / V1, stitched at the pass before each change
+roman-trend /data/phot/01043 --cell 1024
+roman-trend /data/phot/01043 --cell 1024 --stitch stars --out-dir /data/phot/01043/analysis/trend_stars
+```
+
+Then check three files before trusting the plot:
+
+- `01043_segments.csv`: one new segment per roll change, starting at the
+  first pass at the new roll. If a pass mixes two rolls (`pa_range_deg`
+  > 0), split the epochs with `--epoch-by visit`.
+- `01043_segment_links.csv`: `link_gap_days` should be ~0.04 (the old-roll
+  pass right before). If a plan starts straight at a new roll, the link is
+  the previous plan's last pass, days earlier: the tool warns, and
+  whatever changed in between is lost into the stitch (no fix for that
+  yet). With `--stitch stars`, `n_carried` says how
+  many of the new segment's stars were measured at the link.
+- The plot: one line per SCA through the roll change, the first pass at
+  the new roll drawn hollow on top of the link pass (it repeats the link
+  by construction and is not in `trend.csv`).
+
+**Two ways to stitch.** `--stitch region` (default) shifts the new
+segment's trend per filter and region (field, SCA, cell) by that region's
+stitched change at the link. `--stitch stars` takes the stars seen on both
+sides of the roll change and carries each through on its own: its change
+since the first new-roll pass (same pixels) plus its own change at the
+link (old pixels). Neither compares a star at two detector positions, so
+the flat field cancels in both. Stars mode follows one set of stars
+through the change, but per SCA it keeps only the stars that stayed on
+that SCA (a star that moved SCA would carry another SCA's history), and
+cells stay stitched by region (a star moved ~1250 px is never in its old
+cell). After several roll changes a star needs every link, so the star set
+shrinks; region mode doesn't have that problem.
+
+**EP4 pass 3 (2026-10-23), the first new-roll point.** EP3 passes 1, 4, 6
+and EP4 passes 1–3, SCAs 1 and 10, F062/F158/F213, exposures 2–3 (36
+exposures, catalog 14,444 sources). Change vs EP3 P1, whole field:
+
+| filter | EP4 P1 (+20.1 d) | EP4 P3 (+25.7 d), region | EP4 P3, stars | EP4 P3, `--segments none` |
+|---|---|---|---|---|
+| F062 | −3.91 % | −0.54 ± 0.28 % | −0.44 ± 0.28 % | +0.70 % |
+| F158 | +3.46 % | −0.36 ± 0.16 % | −0.27 ± 0.16 % | −0.42 % |
+| F213 | −3.34 % | −0.25 ± 0.11 % | −0.26 ± 0.11 % | −0.50 % |
+
+The two stitches agree to ≤ 0.1 % on the field (most of the error is the
+shared zeropoint error of the epochs). Per SCA they differ by up to 0.23 %
+(F158 SCA 1: −0.38 % region, −0.61 % stars), more than the stars' scatter
+allows: stars mode samples only the part of each SCA the field overlaps
+in both rolls, and the ice is not uniform across an SCA (the F158 cell
+map spans ±1 %). Without stitching, SCA 1 and SCA 10 split by 2.1–2.9 %
+with opposite signs at EP4 P3 (F158 −1.85 / +1.01 %, F213 −1.88 /
++0.98 %); region-stitched they agree within 0.07 %, star-stitched within
+0.5 %. Stars mode carried 66–68 % of
+the new segment's stars (only SCAs 1 and 10 were processed, so stars that
+moved to another SCA were lost).
+
+Note the size of the EP4 P1 → P3 change: all three filters move back by
+3.1–3.8 % in 5.6 days, most of the way to EP3 P1. P2 → P3 is at one roll and
+on the same pixels, so this is not the stitch; the L2 files of P1, P2 and
+P3 have the same calibration (romancal 1.0.2, CRDS 0077, flat 0181,
+photom 0080, dark 0627).
+
 ## Things to know
 
 - Trends need the **same pointing and roll** within each segment. A roll
   or pointing change starts a new segment, which is stitched to the one
-  before (section 5). Dithered programs mix detector position into the
+  before (sections 5 and 6). A roll that lasts only one pass is passed
+  through to the next segment. Dithered programs mix detector position into the
   change.
 - Without `crds`, every `zp_ab` is 27.5. Trends are relative, so they still
   work; absolute fluxes and colours do not.
