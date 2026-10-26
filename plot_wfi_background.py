@@ -73,7 +73,11 @@ MOSAIC_SUFFIX = "_mosaic_data.npz"
 # v5: GRISM/PRISM bkg_mjysr from their derived DN/s -> MJy/sr conversion.
 # v6: ra_deg / dec_deg, exp_start, gal_l/b, ecl_lon/lat (exposure-level,
 # from the metadata CSV).
-CACHE_SCHEMA_VERSION = 6
+CACHE_SCHEMA_VERSION = 7
+
+# roman-phot summary columns carried on each per-SCA row (numeric only)
+EPSF_COLUMNS = ("fwhm_psf", "epsf_fwhm", "epsf_ee50", "epsf_ee80", "epsf_ellip",
+                "epsf_n_stars", "psf_flux_scale", "n_psf_scale_stars", "n_psf_extrapolated")
 
 # Suffixes that are NOT science filters (prism is now a filter, so removed)
 NON_SCIENCE_SUFFIXES = frozenset({"background", "image", "postage-stamp"})
@@ -203,6 +207,8 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
     sca_bkg_mjysr: dict[int, float] = {}
     sca_zodi_mjysr: dict[int, float] = {}
     sca_rbt_mjysr: dict[int, float] = {}
+    # Per-SCA PSF/ePSF columns (--visits-csv); NaN where the summary lacks them.
+    sca_epsf: dict[int, dict[str, float]] = {}
     summary_path = dirpath / f"{label}{SUMMARY_SUFFIX}"
     if summary_path.exists():
         try:
@@ -219,6 +225,9 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
                         sca_zodi_mjysr[s] = float(srow["zodi_mjysr"])
                     if "rbt_mjysr" in summ.columns:
                         sca_rbt_mjysr[s] = float(srow["rbt_mjysr"])
+                    sca_epsf[s] = {c: pd.to_numeric(srow[c], errors="coerce")
+                                   if c in summ.columns else np.nan
+                                   for c in EPSF_COLUMNS}
         except Exception as e:
             warnings.warn(f"Failed to read summary {summary_path}: {e}")
 
@@ -335,6 +344,8 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
         r["exp_zodi_mjysr"] = exp_zodi_mjysr
         r["exp_bkg_over_zodi"] = exp_bkg_over_zodi
         r["exp_rbt_mjysr"] = exp_rbt_mjysr
+        r.update({c: np.nan for c in EPSF_COLUMNS})
+        r.update(sca_epsf.get(r["sca"], {}))
 
     return rows
 
@@ -1012,6 +1023,13 @@ def main() -> None:
         help="Force reload from disk, ignore cache",
     )
     parser.add_argument(
+        "--visits-csv",
+        type=Path,
+        default=None,
+        help="Also write every exposure's per-SCA rows (background, zodi, RBT, ePSF) "
+             "to this CSV, before pointing deduplication. Reads from disk, not the cache",
+    )
+    parser.add_argument(
         "--linear-y",
         action="store_true",
         help="Use linear scale for background axis (default: log)",
@@ -1020,7 +1038,7 @@ def main() -> None:
     args = parser.parse_args()
 
     # Load or retrieve from cache
-    if args.cache.exists() and not args.refresh:
+    if args.cache.exists() and not args.refresh and args.visits_csv is None:
         logger.info(f"Loading from cache: {args.cache}")
         try:
             df = pd.read_parquet(args.cache)
@@ -1038,6 +1056,14 @@ def main() -> None:
             df = load_all_observations(args.programs, args.base_path)
     else:
         df = load_all_observations(args.programs, args.base_path)
+
+    if args.visits_csv is not None and not df.empty:
+        visits = df.copy()
+        visits.insert(0, "visit_id", visits["label"].str.slice(0, 19))
+        visits.to_csv(args.visits_csv, index=False, float_format="%.6g")
+        logger.info(f"Wrote {len(visits)} per-SCA rows for every exposure: {args.visits_csv}")
+        # Visits-only run: the cache and plots above are left as they are.
+        return
 
     if not df.empty:
         # Deduplicate by pointing, keeping last exposure

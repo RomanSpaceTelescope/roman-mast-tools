@@ -312,6 +312,25 @@ photom 0080, dark 0627).
 
 ## Things to know
 
+- **roman-catalog needs memory for a big field.** The EP3+EP4 pass-3 catalog
+  (339,118 sources, 288 exposures) was OOM-killed at 28 GB (SLURM job 35811).
+  Its `01043_catalog.csv` was complete, but `*_detections.csv` was never
+  written, and roman-trend stops with "no *_detections table". Run the catalog
+  with `--mem=100G`, and only queue the trend after it finishes:
+
+  ```bash
+  source ~/env.sh; export MAST_API_TOKEN="$(cat mast_api_token.txt)"
+  P=/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/01043; O=$P/catalog_ep3_ep4_p3
+  CAT=$(sbatch --parsable --mem=100G --cpus-per-task=8 slurm/run_tool.sbatch \
+      roman-catalog $P --select EP3 --select EP4 --exclude "EP4 O1" --max-sources 0 --out-dir $O)
+  sbatch --dependency=afterok:$CAT slurm/run_tool.sbatch \
+      roman-trend $O --flux aper_dumo --drop-exposures "F062:1:EP3" \
+      --out-dir $P/analysis/trend_ep3_ep4_p3
+  ```
+
+  Jobs 35873 (catalog) and 35874 (trend) are that run, queued 2026-10-26.
+  `afterok` means a failed catalog leaves the trend pending; check
+  `scontrol show job` if the trend doesn't start.
 - Trends need the **same pointing and roll** within each segment. A roll
   or pointing change starts a new segment, which is stitched to the one
   before (sections 5 and 6). A roll that lasts only one pass is passed

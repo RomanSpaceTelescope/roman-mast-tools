@@ -2,6 +2,8 @@ For every request, always document your work in a dedicated markdown file as you
 
 If it exists, load the ~/env.sh and activate the roman-mast-tools conda environment if you run the functions below.
 
+Before any `sbatch` submission, `source ~/env.sh` in the same shell, then export the MAST token from the repo: `export MAST_API_TOKEN="$(cat mast_api_token.txt)"`. `~/env.sh` does not set the token, and SLURM jobs inherit only the submitting shell's environment. Without it, `roman-nea` and other EDB/MAST steps fail with "API token must be provided" (job 35721 did, 4919 exposures without NEA).
+
 When you find it pertinent, augment this markdown with links to lessons learned that may be useful in the future. 
 
 cd to the repo root before executing code in roman-mast-tools. The MAST token is in mast_api_token.txt and the config.ini sets where to save all outputs (typically, an S3 bucket)
