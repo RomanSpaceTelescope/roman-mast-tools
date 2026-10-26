@@ -254,6 +254,24 @@ roman-trend /data/phot/01043 --cell 1024
 roman-trend /data/phot/01043 --cell 1024 --stitch stars --out-dir /data/phot/01043/analysis/trend_stars
 ```
 
+**Steps 2 and 3 in one go, without redoing the old passes.** Once the
+catalog exists, `--update-catalog` adds only the new exposures to it
+(`roman-catalog --update`: old sources keep their IDs, the selection is the
+one stored with the catalog) and then runs the trend:
+
+```bash
+# a new pass of a plan already in the selection
+roman-trend /data/phot/01043 --update-catalog --cell 1024 --stitch stars
+# a new execution plan: give the whole selection once (it replaces the stored one)
+roman-trend /data/phot/01043 --update-catalog --cell 1024 --stitch stars \
+    --catalog-args "--select EP3 --select EP4 --select EP5 --exclude 'EP4 O1' --exclude 'EP5 O1'"
+```
+
+`roman-catalog /data/phot/01043 --update --list` shows beforehand which
+exposures are new, changed (`roman-phot` re-run) or would be dropped. See
+[the reference](../reference/program-tools.md#roman-catalog-one-catalog-per-program)
+for what an update keeps and how it differs from a rebuild.
+
 Then check three files before trusting the plot:
 
 - `01043_segments.csv`: one new segment per roll change, starting at the

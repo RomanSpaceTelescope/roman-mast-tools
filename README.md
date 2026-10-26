@@ -708,6 +708,14 @@ To add data later, run step 1 on the new exposures and step 2 again: the
 stars of every earlier run are kept in `LIB/stars/`. A run can use the
 library and add to it at once (`--epsf-lib LIB --epsf-lib-add LIB`).
 
+Step 1 also saves 81 px stamps of the brightest stars, saturated ones
+included. Step 2 stacks them and joins that wing onto every zone's core,
+so one ePSF out to 40 px fits faint and saturated stars alike, and
+roman-phot fits a saturated star over a box that grows with its saturated
+core (`--no-wings` builds the old 25 px ePSFs). The build report has EE,
+ellipticity and central-pixel flux per zone (`FILTER_zones.csv`,
+`FILTER_epsf_stats.png`).
+
 To choose build options, `roman-epsf-lib build LIB --out DIR ...` writes a
 build next to the library, `roman-epsf-lib compare` fits several builds (or
 roman-phot's per-exposure ePSFs, or the CRDS model from `roman-epsf-lib
@@ -2209,7 +2217,7 @@ which command made a folder. Setup, sizing and retries:
 | `roman-group-batch` | `roman-fits --stack` or `roman-mosaic` as a SLURM array, one task per group | [stacks-and-mosaics](docs/reference/stacks-and-mosaics.md) |
 | `roman-phot` | Photometry of every SCA: point / extended / bright-star / artifact catalogs, ePSF fluxes, background, zodi and sky-model maps, zoo pages | [roman-phot](docs/reference/roman-phot.md) |
 | `roman-phot-rezp` | Fix the magnitudes of roman-phot outputs made before 2026-10-21 (DN/s zeropoint on MJy/sr data) in place, no re-streaming | [roman-phot](docs/reference/roman-phot.md#fixing-older-outputs-roman-phot-rezp) |
-| `roman-nea` | Guiding noise-equivalent angle (FAC telemetry) for roman-phot outputs made before it had it (`fill`), and NEA vs pitch and roll over all exposures (`map`) | [telemetry](docs/reference/telemetry.md#guiding-noise-equivalent-angle-nea-roman-phot-and-roman-nea) |
+| `roman-nea` | Guiding noise-equivalent angle (FAC telemetry) for roman-phot outputs made before it had it (`fill`), and NEA vs pitch and roll over all exposures, also per category: imaging/grism/prism, before/after a date, filter, program (`map`) | [telemetry](docs/reference/telemetry.md#guiding-noise-equivalent-angle-nea-roman-phot-and-roman-nea) |
 | `roman-phot --crowdphot` | Crowded SCAs (globular clusters, galactic plane) measured by CrowdPhot.jl (Julia) | [crowdphot](docs/reference/crowdphot.md) |
 | `roman-zodi` | Predicted zodiacal light (zodipy) for any pointing, time and filter | [roman-phot](docs/reference/roman-phot.md#predicted-zodiacal-light-roman-zodi) |
 | `roman-rbt` | Predicted total sky (STScI Roman Background Tool: zodi + galactic + thermal) | [roman-phot](docs/reference/roman-phot.md#predicted-total-sky-roman-rbt) |

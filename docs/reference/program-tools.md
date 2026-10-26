@@ -63,6 +63,7 @@ roman-catalog /data/phot/01062 --execution-plan 1 --pass 1-2 --filter F106,F158 
 roman-catalog /data/phot/01043 --execution-plan 3 --after 2026-09-28   # only exposures from that date on
 roman-catalog /data/phot/01043 --select EP3 --select "EP4 P1" --exclude "EP4 O1"   # union of plans/passes, minus a visit
 roman-catalog /data/phot/01062 --format parquet --no-gaia             # parquet, no Gaia query
+roman-catalog /data/phot/01043 --update                # a new pass is processed: add only its exposures
 ```
 
 **By default only the 10,000 brightest sources are kept** (`--max-sources`,
@@ -82,12 +83,56 @@ coherent offset.
 
 To look at the result, run [`roman-catalog-plots`](#roman-catalog-plots-diagnostic-plots-for-a-program-catalog).
 
+**Adding a new pass: `--update`.** A revisited field (1043) gets a new pass
+every few days. `--update` adds it to the catalog that is already there
+instead of rebuilding it:
+
+```bash
+roman-catalog /data/phot/01043 --select EP3 --select EP4 --exclude "EP4 O1" --max-sources 0   # once
+roman-catalog /data/phot/01043 --update --list   # which exposures are new / changed / dropped
+roman-catalog /data/phot/01043 --update          # same selection, now with the new pass
+roman-trend /data/phot/01043 --update-catalog --stitch stars   # both steps in one command
+```
+
+- Only the new exposures' `roman-phot` tables are read. The old detections
+  come from `{prefix}_detections.*`, and each new exposure is matched
+  against the sources already there (deepest new exposure first).
+- **Old sources keep their `roman_source_id`**, even when the new
+  detections move their mean position a little. New sources get new names
+  (with a free `a`/`b`/... suffix if the name is taken).
+- The selection and the settings are stored in
+  `{prefix}_catalog_state.json`. Selection options not given with
+  `--update` are the stored ones. A selection you do give **replaces** the
+  stored one, so give all of it (exposures that fall out are removed, with a
+  warning). `--match-radius`, `--max-sources`, `--id-prefix` and `--format`
+  can't change in an update: rebuild without `--update` for that.
+- An exposure whose `roman-phot` files changed since the catalog was
+  written (size or modification time of the summary or a catalog CSV:
+  `roman-phot` was re-run, `roman-phot-rezp`) is read again. A catalog
+  with nothing new is left alone ("up to date").
+- **With `--max-sources`**, an update never drops a source that is already
+  in the catalog. A new source is kept if it is brighter than the faintest
+  source the cap dropped before (stored as `peak_flux_limit`), so the
+  catalog can grow a little past N.
+- Catalogs written before `--update` existed have no state file. The first
+  update then takes their exposures as unchanged and needs the selection
+  given again (exposures it now picks that aren't in the catalog are added).
+- Classes, per-filter means, Gaia names and the exposures table are
+  recomputed for every source, as in a rebuild (Gaia from the cache).
+- An update is not exactly a rebuild: a rebuild matches every exposure
+  deepest first, so a few sources near the match radius come out
+  differently, and names come from the new mean positions. 1043 test (36
+  exposures; 30 in the catalog, the 6 of EP4 P3 added): 14,400 of 14,444
+  sources have the same detections in both, all fluxes equal; the
+  `roman-trend --stitch stars` table is identical.
+
 ### Options
 
 | Option | Default | What it means |
 | --- | --- | --- |
 | `PATH ...` | | Program folder(s), their `exposures/` folder, or single exposure folders |
-| `--list` | | Print the exposures that would be merged, then stop |
+| `--list` | | Print the exposures that would be merged, then stop (with `--update`: each marked `kept`, `new` or `changed`, plus the ones that would be dropped) |
+| `--update` | | Add to the catalog in `OUT_DIR` instead of rebuilding it: only new or changed exposures are read; old sources keep their IDs (see above). No catalog yet = a normal build |
 | `--filter` | all | Filters to keep, e.g. `F158,F106` |
 | `--execution-plan`, `--pass`, `--segment`, `--observation`, `--visit` | all | Visit-ID fields (`N`, `N-M`, `N,M`). They pick exposure folders on disk by their visit ID; nothing is asked of MAST |
 | `--after ISO_DATE` | | Only exposures that started at or after this time (e.g. `2026-09-27`) |
@@ -150,6 +195,7 @@ To look at the result, run [`roman-catalog-plots`](#roman-catalog-plots-diagnost
 | --- | --- | --- |
 | `{prefix}_catalog.{csv,fits,parquet}` | source | `roman_source_id` (e.g. `ROMAN J035453.43-495300.1`), `ra`, `dec`, `pos_rms_arcsec`, `class`, `star_frac`, `n_det`, `n_filters`, `n_point` / `n_bright_star` / `n_extended`, `gaia_source_id`, `gaia_name`, `gaia_sep_arcsec`, `gaia_g_mag`, `gaia_rp_mag`. Per filter (lower case, e.g. `f158_`): `_flux`, `_flux_err`, `_mag`, `_mag_err`, `_nobs`, `_chi2nu`. Per exposure: `{filter}_{visit_id}_{exp}_flux` and `_flux_err`. With `data + dumo` inputs, per filter and variant: `{f}_{aper,psf,aper_dumo,psf_dumo}_flux`, `_flux_err`, `_mag`, `_mag_err`, `_nobs`, `_chi2nu` |
 | `{prefix}_detections.*` | detection | `roman_source_id`, `exp_label`, `filter`, `sca`, `kind`, `catalog_id`, `x`/`y`, `ra`/`dec`, `sep_arcsec` from the mean, `flux` (µJy), `mag_ab`, `flux_method`, `in_mean`. With `data + dumo` inputs: `flux_{aper,psf,aper_dumo,psf_dumo}` and `_err` (µJy, NaN for galaxies) |
+| `{prefix}_catalog_state.json` | | What `--update` needs: the selection and settings, `peak_flux_limit`, and per exposure the size and time of the `roman-phot` files that were read |
 | `{prefix}_exposures.csv` | exposure | `pa_v3_deg`, `v1_ra_deg`, `v1_dec_deg` (roll and pointing from roman-phot's metadata; `roman-trend` splits segments on them), detection counts by kind, median offset vs merged positions and vs Gaia (mas), `n_gaia_covered`, `gaia_recovered_frac` (share of Gaia stars 14 < G < 20 in its coverage that it detected) |
 
 ### Things to know
@@ -411,11 +457,14 @@ roman-trend /data/phot/01043 --color gaia                      # colour groups b
 roman-trend /data/phot/01043 --drop-exposures "EP4 O1"         # without EP4's single-exposure F062 visit
 roman-trend /data/phot/01043 --segments "EP4 P2=EP4 P1"        # name the roll change and its link yourself
 roman-trend /data/phot/01043 --flux aper_dumo --ice --cell 1024   # ice growth rate per SCA and cell
+roman-trend /data/phot/01043 --update-catalog --stitch stars  # new pass: roman-catalog --update, then the trend
 ```
 
 | Option | Default | What it means |
 | --- | --- | --- |
 | `PATH` | | The program folder, its `catalog/` folder, or a `*_detections.csv/.parquet/.fits` file |
+| `--update-catalog` | | Run [`roman-catalog --update`](#roman-catalog-one-catalog-per-program) on that catalog first (only new or changed exposures are read), then trend it. Not with `--forced` |
+| `--catalog-args "ARGS"` | | More `roman-catalog` options for `--update-catalog`, as one string, e.g. `"--select EP3 --select EP4 --select EP5 --exclude 'EP4 O1' --exclude 'EP5 O1'"`. A selection here replaces the stored one |
 | `--filter`, `--scas` | all | Filters and SCAs to use |
 | `--flux` | the table's `flux` | Trend `aper`, `psf`, `aper_dumo` or `psf_dumo` photometry instead (columns `flux_{variant}`; the dumo ones need inputs measured with dumo, also with `--forced`). Output file names get `_{variant}` |
 | `--kinds` | `point` | Detection kinds: `point`, `bright_star` (saturated cores, ePSF flux), `extended` |
