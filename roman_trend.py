@@ -407,7 +407,7 @@ def _read_psf_fit(prog, lab, kinds):
     return out
 
 
-def attach_psf_fit(df, det_path, *, workers=8, quiet=False):
+def attach_psf_fit(df, det_path, *, workers=8, quiet=False, need_psf=True):
     """Adds psf_chi2r (reduced chi2 of the star's ePSF fit) and psf_bad (no
     usable ePSF fit: failed or extrapolated, flux not from the ePSF, or no
     unmasked pixel) to the star rows of df.
@@ -416,12 +416,15 @@ def attach_psf_fit(df, det_path, *, workers=8, quiet=False):
     come from roman-phot's {exp_label}_point_sources / _bright_stars.csv in
     PROGRAM/exposures/, matched on SCA, source_id and x/y (source_id alone
     repeats between detection passes). Rows without a match get NaN / False.
+    need_psf=False (trending aperture flux): a flux that is not from the ePSF
+    is not a reason to drop the row (crowded SCAs where no ePSF could be built,
+    e.g. 1008 SCA 8: 9 isolated stars of 41k candidates, all aperture).
     """
     import pandas as pd
     from concurrent.futures import ThreadPoolExecutor
     star = df['kind'].isin(_STAR_KINDS).to_numpy()
     not_psf = star & (df['flux_method'] != 'psf').to_numpy() if 'flux_method' in df \
-        else np.zeros(len(df), bool)
+        and need_psf else np.zeros(len(df), bool)
     if 'psf_chi2r' in df:                                  # forced table
         bad = not_psf | (star & ~df['psf_ok'].astype(str).str.lower().isin(['true', '1']))
         return df.assign(psf_bad=np.asarray(bad, bool))
@@ -562,6 +565,11 @@ def _ivar_mean(df, keys):
     return out[['F', 'S', 'n']]
 
 
+_OFFSET_COLS = ('roman_source_id', 'filter', 'visit_id', 'exp_label', 'exposure', 'epoch_key',
+                'epoch', 'mjd', 'sca', 'kind', 'x_det', 'y_det', 'flux', 'flux_err', 'mag',
+                'mag_err')
+
+
 def visit_offsets(df):
     """Per detection: offset from the star's mean over its back-to-back visit.
 
@@ -575,8 +583,11 @@ def visit_offsets(df):
     """
     keys = ['roman_source_id', 'filter', 'visit_id']
     m = _ivar_mean(df, keys)
-    d = df.join(m, on=keys)
-    d = d[d['n'] >= 2].copy()
+    # Only the columns the statistics and plots use: a crowded program (1008,
+    # 1.8M detections) ran out of memory copying the whole table three times.
+    cols = [c for c in df.columns if c in _OFFSET_COLS]
+    d = df[cols].join(m, on=keys)
+    d = d[d['n'] >= 2]
     var = d['flux_err'] ** 2 - d['S'] ** 2
     ok = (var > 0) & (d['F'] > 0)
     d = d[ok]
@@ -2637,7 +2648,8 @@ def apply_psf_cut(df, det_path, args, quiet=False):
     """main()'s ePSF quality cut: (df, per exposure/SCA cut table or None)."""
     if args.no_psf_cut:
         return df, None
-    df = attach_psf_fit(df, det_path, quiet=quiet)
+    df = attach_psf_fit(df, det_path, quiet=quiet,
+                        need_psf=getattr(args, 'flux', None) not in ('aper', 'aper_dumo'))
     return psf_quality_cut(df, clip=args.psf_chi2r_clip, max_chi2r=args.max_psf_chi2r,
                            quiet=quiet)
 

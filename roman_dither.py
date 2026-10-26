@@ -161,45 +161,66 @@ def raw_offsets(mv):
 # ---------------------------------------------------------------------------
 
 def _solve(star, unit, visit, y, w, n_star, n_unit, n_visit, visit_term):
-    """Weighted least squares; returns (m_star, z_unit, g_visit). Gauge: sum z = 0,
-    sum g = 0 (rows with a large weight)."""
-    from scipy.sparse import coo_matrix
-    from scipy.sparse.linalg import lsqr
+    """Weighted least squares for mag = m(star) + z(unit) + g(visit); returns
+    (m_star, z_unit, g_visit). The star means are eliminated exactly (each is
+    the weighted mean of its rows given the offsets), which leaves a small dense
+    system in the offsets alone: N = A'WA - B' diag(1/W_s) B with B = S W A
+    (S: star x row indicator). Gauge: sum z = 0, sum g = 0 (penalty). Stars with
+    one row only fix their own mean."""
+    from scipy.sparse import csr_matrix
     n = len(y)
-    sq = np.sqrt(w)
-    rows = [np.arange(n), np.arange(n)]
-    cols = [star, n_star + unit]
-    vals = [sq, sq]
-    ncol = n_star + n_unit
-    if visit_term:
-        rows.append(np.arange(n))
-        cols.append(ncol + visit)
-        vals.append(sq)
-        ncol += n_visit
-    big = np.sqrt(w.sum())
-    extra_r, extra_c, extra_v, b_extra = [], [], [], []
-    extra_r.append(np.full(n_unit, n))
-    extra_c.append(n_star + np.arange(n_unit))
-    extra_v.append(np.full(n_unit, big / n_unit))
-    b_extra.append(0.0)
-    if visit_term:
-        extra_r.append(np.full(n_visit, n + 1))
-        extra_c.append(n_star + n_unit + np.arange(n_visit))
-        extra_v.append(np.full(n_visit, big / n_visit))
-        b_extra.append(0.0)
-    r = np.concatenate(rows + extra_r)
-    c = np.concatenate(cols + extra_c)
-    v = np.concatenate(vals + extra_v)
-    A = coo_matrix((v, (r, c)), shape=(n + len(b_extra), ncol)).tocsr()
-    b = np.concatenate([sq * y, b_extra])
-    # Start from the stars' weighted means so lsqr only has to find the offsets.
-    x0 = np.zeros(ncol)
-    x0[:n_star] = np.bincount(star, w * y, n_star) / np.maximum(np.bincount(star, w, n_star),
-                                                                1e-300)
-    sol = lsqr(A, b - A @ x0, atol=1e-10, btol=1e-10, iter_lim=20000)[0] + x0
-    m = sol[:n_star]
-    z = sol[n_star:n_star + n_unit]
-    g = sol[n_star + n_unit:] if visit_term else np.zeros(n_visit)
+    p = n_unit + (n_visit if visit_term else 0)
+    rows = np.r_[np.arange(n), np.arange(n)] if visit_term else np.arange(n)
+    cols = np.r_[unit, n_unit + visit] if visit_term else unit
+    A = csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(n, p))
+    S = csr_matrix((w, (star, np.arange(n))), shape=(n_star, n))     # S W
+    Ws = np.asarray(S.sum(axis=1)).ravel()
+    inv = np.where(Ws > 0, 1.0 / np.where(Ws > 0, Ws, 1.0), 0.0)
+    B = (S @ A).toarray() if n_star * p < 1e7 else S @ A
+    WA = A.multiply(w[:, None]).tocsr()
+    N = (A.T @ WA).toarray()
+    Sy = S @ y
+    if isinstance(B, np.ndarray):
+        N -= B.T @ (B * inv[:, None])
+        rhs = WA.T @ y - B.T @ (inv * Sy)
+    else:
+        Bi = B.multiply(inv[:, None]).tocsr()
+        N -= (B.T @ Bi).toarray()
+        rhs = WA.T @ y - B.T @ (inv * Sy)
+    # Offsets the data can't separate: null directions of N beyond the two
+    # gauges (all z + c, all g + c). E.g. a unit seen only in visits that no
+    # other unit shares, or links that only pass through free visit terms.
+    # Groups of units (and visits) tied by shared stars: each has its own gauge
+    # (zeropoints relative within the group; 1008 subsets can split in two).
+    from scipy.sparse.csgraph import connected_components
+    link = csr_matrix(np.abs(N) > 1e-12 * max(float(np.abs(N).max()), 1e-300))
+    _, comp = connected_components(link, directed=False)
+    gauges = []
+    for c in np.unique(comp):
+        for lo, hi in ((0, n_unit), (n_unit, p)):
+            v = np.zeros(p)
+            v[lo:hi][comp[lo:hi] == c] = 1.0
+            if v.any():
+                gauges.append(v / np.linalg.norm(v))
+    G = np.array(gauges).T
+    ev, V = np.linalg.eigh(N)
+    null = V[:, ev < 1e-9 * max(float(ev.max()), 1e-300)]
+    null = null - G @ np.linalg.lstsq(G, null, rcond=None)[0]
+    free = np.zeros(p, bool)
+    if null.size:
+        u, sv, _ = np.linalg.svd(null, full_matrices=False)
+        u = u[:, sv > 1e-6]
+        free = (u ** 2).sum(axis=1) > 1e-6
+    lam = float(np.trace(N)) / max(p, 1) + 1.0
+    N += lam * (G @ G.T)
+    theta = np.linalg.lstsq(N, np.asarray(rhs).ravel(), rcond=1e-12)[0]
+    z = theta[:n_unit]
+    g = theta[n_unit:] if visit_term else np.zeros(n_visit)
+    off = A @ theta
+    m = inv * (S @ (y - off))
+    _solve.group = comp[:n_unit]
+    _solve.free_units = free[:n_unit]
+    _solve.free_visits = free[n_unit:] if visit_term else np.zeros(n_visit, bool)
     return m, z, g
 
 
@@ -237,6 +258,17 @@ def fit_zeropoints(mv, *, cell=None, visit_term=True, clip=4.0, n_iter=3, n_boot
         if np.array_equal(new, used):
             break
         used = new
+    free_u, free_v = _solve.free_units.copy(), _solve.free_visits.copy()
+    _, group = np.unique(_solve.group, return_inverse=True)
+    if group.max() > 0:
+        _log(f'units fall into {group.max() + 1} groups no star links: zeropoints are '
+             f'relative within each group (column group)')
+    if free_u.any() or free_v.any():
+        _log(f'zeropoints not determined by the data for units '
+             f'{", ".join(unit_codes[free_u]) or "-"} (visits '
+             f'{", ".join(visit_codes[free_v]) or "-"}): the stars linking them only pass '
+             f'through visits with their own grey term'
+             + ('; try --no-dither-visit-term' if visit_term else ''))
     n_link = linked(used)
     n_units = np.bincount(np.unique(np.c_[star_idx[used], unit_idx[used]], axis=0)[:, 1],
                           minlength=nu)
@@ -258,7 +290,7 @@ def fit_zeropoints(mv, *, cell=None, visit_term=True, clip=4.0, n_iter=3, n_boot
     z_err = np.std(zb, axis=0) if len(zb) > 1 else np.full(nu, np.nan)
     g_err = np.std(gb, axis=0) if len(gb) > 1 else np.full(nvis, np.nan)
 
-    bad = n_link < min_stars
+    bad = (n_link < min_stars) | free_u
     z_out = np.where(bad, np.nan, z)
     d['unit'] = unit_codes[unit_idx]
     d['model'] = m[star_idx] + z[unit_idx] + g[visit_idx]
@@ -266,17 +298,19 @@ def fit_zeropoints(mv, *, cell=None, visit_term=True, clip=4.0, n_iter=3, n_boot
     d['visit_term'] = g[visit_idx]
     d['resid'] = resid
     d['used'] = used
-    d['unit_ok'] = ~bad[unit_idx]
+    d['unit_ok'] = (n_link >= min_stars)[unit_idx]      # residuals don't depend on the split
     zt = pd.DataFrame({'unit': unit_codes, 'zp_mmag': 1000 * z_out,
                        'zp_err_mmag': np.where(bad, np.nan, 1000 * z_err),
-                       'n_stars': n_units, 'n_linked': n_link})
+                       'n_stars': n_units, 'n_linked': n_link, 'group': group + 1})
     sp = zt['unit'].str.split(':', expand=True)
     zt.insert(1, 'sca', sp[0].astype(int))
     zt.insert(2, 'cell_x', sp[1].astype(int) if cell else -1)
     zt.insert(3, 'cell_y', sp[2].astype(int) if cell else -1)
     vt = pd.DataFrame({'visit_id': visit_codes,
-                       'visit_mmag': 1000 * g if visit_term else np.nan,
-                       'visit_err_mmag': 1000 * g_err if visit_term else np.nan,
+                       'visit_mmag': np.where(free_v, np.nan, 1000 * g) if visit_term
+                       else np.nan,
+                       'visit_err_mmag': np.where(free_v, np.nan, 1000 * g_err) if visit_term
+                       else np.nan,
                        'n_stars': [int((visit_idx[used] == i).sum()) for i in range(nvis)]})
     return d, zt, vt
 
@@ -356,10 +390,11 @@ def dither_repeatability(df, *, cell=None, visit_term=True, floor_err=0.01,
                      'n_scas': r['sca'].nunique(),
                      **_stats(r, floor_err, faint_err, 'raw'),
                      **_stats(m, floor_err, faint_err, 'model'),
-                     'zp_rms_mmag': float(np.nanstd(sca_z)) if len(sca_z) else np.nan,
+                     'zp_rms_mmag': float(np.nanstd(sca_z)) if np.isfinite(sca_z).sum() > 1
+                     else np.nan,
                      'cell_zp_rms_mmag': float(np.nanstd(z['zp_mmag'])) if cell else np.nan,
-                     'visit_rms_mmag': float(np.nanstd(v['visit_mmag'])) if visit_term
-                     else np.nan})
+                     'visit_rms_mmag': float(np.nanstd(v['visit_mmag']))
+                     if visit_term and v['visit_mmag'].notna().sum() > 1 else np.nan})
         lo, hi = np.nanpercentile(r['mean_mag'], [0.5, 99.5])
         edges = np.arange(np.floor(lo / bin_mag) * bin_mag, hi + bin_mag, bin_mag)
         ir = np.digitize(r['mean_mag'], edges) - 1
@@ -473,6 +508,15 @@ def crowding_table(within, dither, crowd, *, floor_err=0.01, faint_err=(0.02, 0.
 # Plots (roman_catalog_plots' dark style, like roman-trend)
 # ---------------------------------------------------------------------------
 
+def _done(fig, path, title, legend):
+    """roman_trend's legend + title + save, with as many legend columns as the
+    figure is wide (one-filter figures are narrow)."""
+    import matplotlib.pyplot as plt
+    import roman_catalog_plots as cp
+    ncol = max(1, min(len(legend), int(fig.get_figwidth() // 3.4)))
+    cp._finish(fig, plt, path, title.lstrip(': '), legend=legend, ncol=ncol)
+
+
 def _filters(t):
     import roman_trend
     return roman_trend.filter_order(t['filter'].unique())
@@ -506,7 +550,7 @@ def plot_vs_filter(within, dith, path, *, title='', crowd=None):
         line(ax, dd['raw_floor_mmag'], cp._GALAXY, '-', 's',
              'across dithers, one visit mean, raw')
         line(ax, dd['model_floor_mmag'], cp._INK, '-', 'D',
-             'across dithers, after SCA zp + visit model')
+             'across dithers, after the zeropoint model')
         line(ax, dd['raw_floor_expected_mmag'], cp._GALAXY, ':', '',
              'across dithers expected')
     ax.set_xticks(x)
@@ -529,7 +573,7 @@ def plot_vs_filter(within, dith, path, *, title='', crowd=None):
     ax2.set_title('systematic part', fontsize=10)
     ax2.set_ylim(bottom=0)
     legend = cp._legend(plt, items)
-    return roman_trend._done(fig, path, f'{title}: repeatability by filter', legend)
+    return _done(fig, path, f'{title}: repeatability by filter', legend)
 
 
 def plot_dither_repeat(rep, path, *, title=''):
@@ -537,7 +581,6 @@ def plot_dither_repeat(rep, path, *, title=''):
     the raw, model and expected scatter curves."""
     from matplotlib.colors import LogNorm
     import roman_catalog_plots as cp
-    import roman_trend
     import matplotlib.pyplot as plt
     d, mag = rep['model'], rep['mag']
     st = rep['filters'].groupby('filter').first()
@@ -572,16 +615,15 @@ def plot_dither_repeat(rep, path, *, title=''):
                          f'N={int(s["raw_n_floor"])})\n'
                          f'SCA zp rms {s["zp_rms_mmag"]:.1f} mmag')
     legend = cp._legend(plt, [(cp._GALAXY, 'raw ±1σ (one visit mean)', '', '-'),
-                              (cp._INK, 'after SCA zp + visit model ±1σ', '', '-'),
+                              (cp._INK, 'after the zeropoint model ±1σ', '', '-'),
                               (cp._ALL, 'expected from errors', '', '--')])
-    return roman_trend._done(fig, path, f'{title}: repeatability across dithers (stars seen '
+    return _done(fig, path, f'{title}: repeatability across dithers (stars seen '
                                         f'in several visits; density = after the model)', legend)
 
 
 def plot_zp(zp, path, *, title=''):
     """Zeropoint per SCA (median over its cells with --dither-cell) per filter."""
     import roman_catalog_plots as cp
-    import roman_trend
     import matplotlib.pyplot as plt
     filters = _filters(zp)
     fig, axes = cp._grid(plt, len(filters))
@@ -607,7 +649,7 @@ def plot_zp(zp, path, *, title=''):
         cp._note(ax, f'rms {np.std(s.values):.1f} mmag')
     legend = cp._legend(plt, [(cp._STAR, 'median over cells' if cells else
                                'per SCA (bootstrap error)', 'o', '')])
-    return roman_trend._done(fig, path, f'{title}: SCA zeropoints from stars seen on several '
+    return _done(fig, path, f'{title}: SCA zeropoints from stars seen on several '
                                         f'SCAs (relative)', legend)
 
 
@@ -640,7 +682,6 @@ def plot_zp_cells(zp, f, cell, path, *, title=''):
 def plot_crowding(ct, path, *, title=''):
     """Bright-star floor and pull scatter vs contamination, per filter."""
     import roman_catalog_plots as cp
-    import roman_trend
     import matplotlib.pyplot as plt
     filters = _filters(ct)
     fig, axes = cp._grid(plt, len(filters))
@@ -664,7 +705,7 @@ def plot_crowding(ct, path, *, title=''):
     legend = cp._legend(plt, [(cp._STAR, 'back-to-back (one detection)', 'o', '-'),
                               (cp._INK, 'across dithers after model (one visit mean)', 'D', '-'),
                               (cp._TEXT, 'expected from errors', '', ':')])
-    return roman_trend._done(fig, path, f'{title}: repeatability vs crowding (catalogued '
+    return _done(fig, path, f'{title}: repeatability vs crowding (catalogued '
                                         f'neighbours within the radius)', legend)
 
 

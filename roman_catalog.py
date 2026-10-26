@@ -930,9 +930,38 @@ def write_table(tbl, path, fmt, quiet=False):
     elif fmt == 'parquet':
         tbl.write(path, format='parquet', overwrite=True)
     else:
-        tbl.write(path, format='ascii.csv', overwrite=True)
+        _write_csv_chunked(tbl, path)
     if not quiet:
         _log(f'{len(tbl)} rows x {len(tbl.colnames)} columns -> {path}')
+
+
+CSV_CHUNK_ROWS = 200_000
+
+
+def _write_csv_chunked(tbl, path, chunk=None):
+    """astropy's ascii.csv, CSV_CHUNK_ROWS rows at a time: the writer turns every
+    cell of the table into a Python string at once (1008 LMC, 672k sources x 60
+    columns: > 2 GB). Same bytes as one write: the comment lines and header come
+    from the first chunk, later chunks keep only their data lines."""
+    import io
+    chunk = chunk or CSV_CHUNK_ROWS
+    if len(tbl) <= chunk:
+        tbl.write(path, format='ascii.csv', overwrite=True)
+        return
+    tmp = f'{path}.tmp-{os.getpid()}'
+    with open(tmp, 'w', newline='') as f:
+        for i in range(0, len(tbl), chunk):
+            buf = io.StringIO(newline='')
+            tbl[i:i + chunk].write(buf, format='ascii.csv')
+            text = buf.getvalue()
+            if i:
+                lines = text.splitlines(keepends=True)
+                k = 0
+                while k < len(lines) and lines[k].startswith('#'):
+                    k += 1
+                text = ''.join(lines[k + 1:])
+            f.write(text)
+    os.replace(tmp, path)
 
 
 # ---------------------------------------------------------------------------
