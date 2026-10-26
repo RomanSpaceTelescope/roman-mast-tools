@@ -131,7 +131,7 @@ def exposure_nea(start, end, *, api_token=None, server='mast', quiet=False):
             _log(f'WARNING: no FAC telemetry between {start} and {end} '
                  f'(not guiding?): NEA = NaN')
         else:
-            _log(f'NEA {nea_text(stats)} ({stats["nea_n_samples"]} samples)')
+            _log(f'{nea_text(stats)} ({stats["nea_n_samples"]} samples)')
     return stats, samples
 
 

@@ -34,7 +34,7 @@ tool on master.
 | [grating-spec.md](reference/grating-spec.md) | `roman-grating-spec` (clean grating spectrum of one bright star vs a stellar template) |
 | [program-tools.md](reference/program-tools.md) | `roman-catalog`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-stars`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-phot-batch` |
 | [calibration-and-ops.md](reference/calibration-and-ops.md) | `roman-l1-batch`, `roman-lolo`, `roman-flat`, `roman-cmdlog`, `roman-phot-digest`, `roman-s3-check` |
-| [telemetry.md](reference/telemetry.md) | `roman-telem`, `roman_telem_plot`, CAR bands, `--ice-monitor` |
+| [telemetry.md](reference/telemetry.md) | `roman-telem`, `roman_telem_plot`, CAR bands, `--ice-monitor`, `roman-nea` (guiding NEA) |
 | [internals.md](reference/internals.md) | modules, streaming, settings and environment variables, dependencies, other scripts, notebooks, tips, FAQ |
 
 Also: [INSTALL.md](../INSTALL.md), [DEVELOPMENT.md](../DEVELOPMENT.md),
