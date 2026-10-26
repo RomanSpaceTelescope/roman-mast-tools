@@ -2209,6 +2209,7 @@ which command made a folder. Setup, sizing and retries:
 | `roman-group-batch` | `roman-fits --stack` or `roman-mosaic` as a SLURM array, one task per group | [stacks-and-mosaics](docs/reference/stacks-and-mosaics.md) |
 | `roman-phot` | Photometry of every SCA: point / extended / bright-star / artifact catalogs, ePSF fluxes, background, zodi and sky-model maps, zoo pages | [roman-phot](docs/reference/roman-phot.md) |
 | `roman-phot-rezp` | Fix the magnitudes of roman-phot outputs made before 2026-10-21 (DN/s zeropoint on MJy/sr data) in place, no re-streaming | [roman-phot](docs/reference/roman-phot.md#fixing-older-outputs-roman-phot-rezp) |
+| `roman-nea` | Guiding noise-equivalent angle (FAC telemetry) for roman-phot outputs made before it had it (`fill`), and NEA vs pitch and roll over all exposures (`map`) | [telemetry](docs/reference/telemetry.md#guiding-noise-equivalent-angle-nea-roman-phot-and-roman-nea) |
 | `roman-phot --crowdphot` | Crowded SCAs (globular clusters, galactic plane) measured by CrowdPhot.jl (Julia) | [crowdphot](docs/reference/crowdphot.md) |
 | `roman-zodi` | Predicted zodiacal light (zodipy) for any pointing, time and filter | [roman-phot](docs/reference/roman-phot.md#predicted-zodiacal-light-roman-zodi) |
 | `roman-rbt` | Predicted total sky (STScI Roman Background Tool: zodi + galactic + thermal) | [roman-phot](docs/reference/roman-phot.md#predicted-total-sky-roman-rbt) |

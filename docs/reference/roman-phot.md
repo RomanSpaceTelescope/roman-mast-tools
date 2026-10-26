@@ -110,8 +110,9 @@ Every file in the folder starts with `{exp_label}_`:
 | `bright_stars.csv` | always | Saturated stars, measured on their wings (ePSF) |
 | `artifacts.csv` | always | Rows screened out as not real (`psf_flag` / `bs_flag` say why) |
 | `sources.csv` | always | Point + extended, the columns they share |
-| `summary.csv` | always | One row per SCA: counts, background, sky models, `zp_ab`, PSF width, ePSF stats, 5σ depth, screen counts |
-| `metadata.csv` | always | Exposure: V1 pointing, ecliptic and galactic coordinates, start time, pitch/roll (needs `roman_opup_tools`), focal-plane sky-model medians |
+| `summary.csv` | always | One row per SCA: counts, background, sky models, `zp_ab`, PSF width, ePSF stats, 5σ depth, screen counts, guiding NEA (`nea_*_mas`, same on every row) |
+| `metadata.csv` | always | Exposure: V1 pointing, ecliptic and galactic coordinates, start/end time, pitch/roll (needs `roman_opup_tools`), guiding NEA, focal-plane sky-model medians |
+| `nea.csv`, `nea.png` | MAST/`--l2-dir` input, unless `--no-nea` | Fine-guidance attitude error (ε, δ, ζ in mas) during the exposure and its noise-equivalent angle ([telemetry.md](telemetry.md#guiding-noise-equivalent-angle-nea-roman-phot-and-roman-nea)) |
 | `psf_fit.csv` | when the PSF fit ran | How well the ePSF fits this exposure's stars, per SCA zone ([epsf-library.md](epsf-library.md#fit-quality-in-every-run)) |
 | `timing.json` | unless `--no-timing` | Wall time, CPU and peak memory per stage, per SCA and for the exposure; `render_errors`. Written last: it marks the exposure as done |
 | `errors.json` | if an SCA or stage failed | Which SCA, which stage, the error |
@@ -578,6 +579,7 @@ Details: [epsf-library.md](epsf-library.md).
 | `--gaia`, `--gaia-g-limit MAG`, `--gaia-cache-dir DIR` | off, 21 | Gaia DR3 on the overlays (queries the Gaia archive; needs the image mosaic) |
 | `--no-zodi` | on | zodipy zodiacal-light prediction |
 | `--no-rbt` | on | STScI Roman Background Tool prediction (downloads, see below) |
+| `--no-nea` | on | Guiding noise-equivalent angle from the EDB (`nea_*_mas` columns, NEA in the mosaic titles, `nea.csv`/`.png`) |
 | `--no-hist` | | Skip the histograms |
 | `--no-plot-all-sources` | | Overlays show only the 2000 brightest point and 1000 brightest extended sources |
 

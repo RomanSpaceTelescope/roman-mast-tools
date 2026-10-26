@@ -1936,9 +1936,11 @@ def _rbt_summary(results, info):
 
 def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
                                  pitch=None, roll=None, pa_v3=None, exp_label=None,
-                                 zodi=None, rbt=None, footprint=None, quiet=False):
+                                 zodi=None, rbt=None, footprint=None, exp_end=None,
+                                 nea=None, quiet=False):
     """Write a small per-exposure metadata CSV: RA/DEC, ecliptic, galactic, time,
-    pitch, roll, PA_V3, the focal-plane zodi and rbt predictions (`zodi`, `rbt`,
+    pitch, roll, PA_V3, the guiding NEA (`nea`, roman_nea.nea_stats), the
+    focal-plane zodi and rbt predictions (`zodi`, `rbt`,
     see _zodi_summary / _rbt_summary) and the sources' sky footprint
     (`footprint`, roman_sky.footprint_metadata: roman-sky reads it instead of
     the source tables)."""
@@ -1949,12 +1951,16 @@ def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
            'ecl_lon_deg': None, 'ecl_lat_deg': None,
            'gal_l_deg': None, 'gal_b_deg': None,
            'pitch_deg': pitch, 'roll_deg': roll, 'pa_v3_deg': pa_v3,
+           'exp_end': str(exp_end).split('.')[0] if exp_end is not None else '',
+           'nea_epsilon_mas': None, 'nea_delta_mas': None, 'nea_zeta_mas': None,
+           'nea_n_samples': None,
            # Always present so the batch run index keeps one schema.
            'zodi_exp_mjysr': None, 'bkg_over_zodi_exp': None, 'zodi_filter': None,
            'zodi_model': None, 'zodi_extrap_frac': None,
            'rbt_exp_mjysr': None, 'rbt_zodi_exp_mjysr': None, 'rbt_ism_exp_mjysr': None,
            'rbt_thermal_exp_mjysr': None, 'bkg_over_rbt_exp': None, 'rbt_model': None,
            'rbt_day': None}
+    row.update(nea or {})
     row.update(zodi or {})
     row.update(rbt or {})
     row.update(footprint or {})
@@ -1980,7 +1986,7 @@ def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
 
 
 def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None,
-                          exp_start=None, pitch=None, roll=None, quiet=False,
+                          exp_start=None, pitch=None, roll=None, nea=None, quiet=False,
                           unit='MJy/sr', fig_w=14.0, dpi=None):
     """Render a WFI focal-plane image mosaic from decimated SCA thumbnails.
 
@@ -2002,6 +2008,9 @@ def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None
         Sun-relative pitch angle in degrees.
     roll : float or None
         Off-normal roll angle in degrees.
+    nea : dict or None
+        Guiding noise-equivalent angles (roman_nea.nea_stats), shown on the
+        pitch/roll line.
     quiet : bool
         Suppress output messages.
     """
@@ -2101,7 +2110,7 @@ def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None
 
     title_text = title or 'Roman WFI'
     lines = _mosaic_title_lines(ra=ra, dec=dec, exp_start=exp_start,
-                                pitch=pitch, roll=roll)
+                                pitch=pitch, roll=roll, nea=nea)
     if lines:
         title_text += '\n' + '\n'.join(lines)
 
@@ -2121,11 +2130,12 @@ def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None
 
 
 def _mosaic_title_lines(*, ra=None, dec=None, exp_start=None, pitch=None,
-                        roll=None):
+                        roll=None, nea=None):
     """Metadata lines under the image-mosaic title (also used by roman-color).
 
-    RA/DEC/start, then ecliptic + galactic l/b, then pitch/roll; a line is
-    left out when none of its values are known.
+    RA/DEC/start, then ecliptic + galactic l/b, then pitch/roll and the
+    guiding NEA (roman_nea); a line is left out when none of its values are
+    known.
     """
     lines = []
 
@@ -2158,16 +2168,27 @@ def _mosaic_title_lines(*, ra=None, dec=None, exp_start=None, pitch=None,
         except Exception:
             pass
 
-    # Second line: pitch, roll
-    if pitch is not None or roll is not None:
-        line2_info = []
-        if pitch is not None:
-            line2_info.append(f'Pitch: {pitch:.3f}°')
-        if roll is not None:
-            line2_info.append(f'Roll: {roll:.3f}°')
-        if line2_info:
-            lines.append('  |  '.join(line2_info))
+    # Second line: pitch, roll, guiding NEA
+    line2 = _pitch_roll_line(pitch, roll, nea)
+    if line2:
+        lines.append(line2)
     return lines
+
+
+def _pitch_roll_line(pitch=None, roll=None, nea=None):
+    """'Pitch: …°  |  Roll: …°  |  NEA ε/δ/ζ: … mas' for the mosaic titles
+    (nea = roman_nea.nea_stats dict); None when nothing is known."""
+    info = []
+    if pitch is not None:
+        info.append(f'Pitch: {pitch:.3f}°')
+    if roll is not None:
+        info.append(f'Roll: {roll:.3f}°')
+    if nea:
+        import roman_nea
+        txt = roman_nea.nea_text(nea)
+        if txt:
+            info.append(txt)
+    return '  |  '.join(info) if info else None
 
 
 _GAIA_COLS = [
@@ -2753,8 +2774,8 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
 
 def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
                         pct_lo=2, pct_hi=98, stretch_mode='symmetric',
-                        ra=None, dec=None, exp_start=None, pitch=None, roll=None, quiet=False,
-                        unit='MJy/sr', dpi=None, cbar_label=None, note=None,
+                        ra=None, dec=None, exp_start=None, pitch=None, roll=None, nea=None,
+                        quiet=False, unit='MJy/sr', dpi=None, cbar_label=None, note=None,
                         cmap=None, vlim=None):
     """Render a WFI focal-plane background mosaic and save to a PNG.
 
@@ -2787,6 +2808,9 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
         Sun-relative pitch angle in degrees.
     roll : float or None
         Off-normal roll angle in degrees.
+    nea : dict or None
+        Guiding noise-equivalent angles (roman_nea.nea_stats), shown on the
+        pitch/roll line.
     """
     import matplotlib.pyplot as plt
     import matplotlib.cm as cm
@@ -2939,15 +2963,10 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
         except Exception:
             pass
 
-    # Second line: pitch, roll
-    if pitch is not None or roll is not None:
-        line2_info = []
-        if pitch is not None:
-            line2_info.append(f'Pitch: {pitch:.3f}°')
-        if roll is not None:
-            line2_info.append(f'Roll: {roll:.3f}°')
-        if line2_info:
-            lines.append('  |  '.join(line2_info))
+    # Second line: pitch, roll, guiding NEA
+    line2 = _pitch_roll_line(pitch, roll, nea)
+    if line2:
+        lines.append(line2)
 
     if lines:
         title_text += '\n' + '\n'.join(lines)
@@ -2980,8 +2999,8 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
 
 
 def make_source_dot_mosaic_png(sources_csv_path, out_path, *, title=None,
-                                ra=None, dec=None, exp_start=None, pitch=None, roll=None, quiet=False,
-                                table=None):
+                                ra=None, dec=None, exp_start=None, pitch=None, roll=None,
+                                nea=None, quiet=False, table=None):
     """Render all detected sources as dots in the WFI focal-plane layout.
 
     Parameters
@@ -3005,6 +3024,9 @@ def make_source_dot_mosaic_png(sources_csv_path, out_path, *, title=None,
         Sun-relative pitch angle in degrees.
     roll : float or None
         Off-normal roll angle in degrees.
+    nea : dict or None
+        Guiding noise-equivalent angles (roman_nea.nea_stats), shown on the
+        pitch/roll line.
     """
     import matplotlib.pyplot as plt
     from matplotlib.patches import Rectangle
@@ -3112,15 +3134,10 @@ def make_source_dot_mosaic_png(sources_csv_path, out_path, *, title=None,
         if line1_info:
             lines.append('  |  '.join(line1_info))
 
-    # Second line: pitch, roll
-    if pitch is not None or roll is not None:
-        line2_info = []
-        if pitch is not None:
-            line2_info.append(f'Pitch: {pitch:.3f}°')
-        if roll is not None:
-            line2_info.append(f'Roll: {roll:.3f}°')
-        if line2_info:
-            lines.append('  |  '.join(line2_info))
+    # Second line: pitch, roll, guiding NEA
+    line2 = _pitch_roll_line(pitch, roll, nea)
+    if line2:
+        lines.append(line2)
 
     if lines:
         title_text += '\n' + '\n'.join(lines)
@@ -4236,13 +4253,14 @@ def _render_sca_overlay(thumb, pt, ext, out_path, *, art=None, bs=None, gaia=Non
 
 def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                       ra=None, dec=None, exp_start=None, pitch=None, roll=None,
-                      pa_v3=None, program_dir=None, unit='MJy/sr', pool=None, timer=None):
+                      pa_v3=None, exp_end=None, nea=None, program_dir=None, unit='MJy/sr',
+                      pool=None, timer=None):
     """Write CSV/PNG outputs from a completed photometry results list.
 
     Shared by both the MAST and URI-file code paths so the output logic
     lives in one place. `results` is the list returned by `phot_exposure` or
     `phot_exposure_mast`; everything else mirrors the local variables that
-    both callers already have.
+    both callers already have. `nea` = exposure_nea's result (or None).
 
     CSVs are written here. PNG renders (overlays, mosaics, histograms) are
     submitted to `pool` and their futures returned, so they overlap with the
@@ -4399,6 +4417,11 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                   file=sys.stderr)
 
         summary = build_summary(results)
+        nea_stats = (nea or {}).get('stats')
+        if nea is not None and len(summary) > 0:
+            # One value per exposure, repeated on every SCA row.
+            for k, v in nea_stats.items():
+                summary[k] = [v] * len(summary)
         if len(summary) > 0:
             summary.write(p(f'{exp_label}_summary.csv'), format='ascii.csv', overwrite=True)
             if not args.quiet:
@@ -4422,8 +4445,15 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
             p(f'{exp_label}_metadata.csv'),
             ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll, pa_v3=pa_v3,
             exp_label=exp_label, zodi=zodi_meta, rbt=rbt_meta, footprint=footprint,
-            quiet=args.quiet,
+            exp_end=exp_end, nea=nea_stats, quiet=args.quiet,
         )
+        if nea is not None:
+            import roman_nea
+            roman_nea.write_samples_csv(nea['arrays'], p(f'{exp_label}_nea.csv'))
+            render_tasks.append(('nea', roman_nea.plot_nea,
+                                 (nea['arrays'], p(f'{exp_label}_nea.png')),
+                                 dict(title=exp_title, stats=nea_stats,
+                                      duration_s=nea['duration_s'], quiet=args.quiet)))
 
     # Per-SCA source overlay PNGs (always written when image_mosaic is enabled)
     if args.image_mosaic:
@@ -4559,7 +4589,8 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                       f'{type(exc).__name__}: {exc}', file=sys.stderr)
 
     # Metadata to pass to mosaic functions (unit excluded — not all functions accept it)
-    meta_kwargs = dict(ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll, quiet=args.quiet)
+    meta_kwargs = dict(ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll,
+                       nea=nea_stats, quiet=args.quiet)
 
     if args.bkg_mosaic:
         sca_maps_fit      = {r['sca']: r['bkg_map_fit']          for r in results}
@@ -5082,6 +5113,11 @@ def build_parser():
     ap.add_argument('--no-zodi', action='store_true',
                     help='Skip the zodipy zodiacal-light prediction (zodi_mosaic.png, '
                          'bkg_over_zodi_mosaic.png, zodi_* CSV columns)')
+    ap.add_argument('--no-nea', action='store_true',
+                    help='Skip the guiding noise-equivalent angle (std of the WFIF_FAC_EPSILON/'
+                         'DELTA/ZETA telemetry from the MAST Engineering DB over the exposure: '
+                         'nea_*_mas CSV columns, NEA in the mosaic titles, {exp}_nea.csv/.png). '
+                         'Needs MAST_API_TOKEN and pandas; skipped with a warning without them')
     ap.add_argument('--no-rbt', action='store_true',
                     help='Skip the STScI Roman Background Tool prediction (rbt_mosaic.png, '
                          'bkg_over_rbt_mosaic.png, rbt_* CSV columns). It downloads ~0.6 MB '
@@ -5377,7 +5413,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                   max_workers=n_workers, image_mosaic=args.image_mosaic,
                   quiet=args.quiet, exp_label=exp_label, use_mjy=use_mjy,
                   pool=pool, profile_dir=profile_dir)
-    ra = dec = exp_start = pitch_deg = roll_deg = pa_v3 = None
+    ra = dec = exp_start = pitch_deg = roll_deg = pa_v3 = exp_end = nea = None
     stream_timings = None
 
     with _maybe_cprofile(main_prof):
@@ -5420,6 +5456,12 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                               file=sys.stderr)
             ra, dec, pa_v3 = exp.ra_v1, exp.dec_v1, exp.pa_v3
             exp_start = str(exp.exposure_start_time) if exp.exposure_start_time else None
+            exp_end = str(exp.exposure_end_time) if exp.exposure_end_time else None
+            # Guiding noise-equivalent angle from the EDB's FAC telemetry.
+            if not getattr(args, 'no_nea', False):
+                with timer.stage('nea'):
+                    nea = exposure_nea(exp_start, exp_end, server=getattr(args, 'server', None),
+                                       quiet=args.quiet)
         elif job.stack_dir is not None:
             # Stacked-FITS path: load arrays from sca_NN.fits, dispatch
             # through the pool. No MAST exposure metadata available —
@@ -5458,7 +5500,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
             exp_label=exp_label, exp_title=exp_title,
             out_dir=out_dir, p=p,
             ra=ra, dec=dec, exp_start=exp_start, pitch=pitch_deg, roll=roll_deg,
-            pa_v3=pa_v3, program_dir=program_dir,
+            pa_v3=pa_v3, exp_end=exp_end, nea=nea, program_dir=program_dir,
             unit='DN/s' if args.DN else 'MJy/sr',
             pool=pool, timer=timer,
         )
@@ -5482,6 +5524,25 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
             print(f'[roman_phot] timing -> {p(f"{exp_label}_timing.json")}', file=sys.stderr)
 
     return _PendingExposure(futures, finalize)
+
+
+def exposure_nea(exp_start, exp_end, *, server=None, quiet=False):
+    """The exposure's guiding NEA (roman_nea) as {'stats', 'arrays',
+    'duration_s'} for _run_phot_results, or None when it can't be had (no
+    token, no pandas, EDB down: a warning, the run goes on). `server` =
+    roman-phot's MAST server URL (mastint → the EDB's 'int')."""
+    try:
+        import roman_nea
+    except Exception as exc:                   # noqa: BLE001 - optional product
+        print(f'[roman_phot] WARNING: NEA not computed: {exc}', file=sys.stderr)
+        return None
+    stats, samples = roman_nea.exposure_nea(
+        exp_start, exp_end, server='int' if 'mastint' in str(server or '') else 'mast',
+        quiet=quiet)
+    if stats is None:
+        return None
+    return dict(stats=stats, arrays=roman_nea.sample_arrays(samples, exp_start),
+                duration_s=(roman_nea._utc(exp_end) - roman_nea._utc(exp_start)).total_seconds())
 
 
 def _input_mode(job, missions=None):
