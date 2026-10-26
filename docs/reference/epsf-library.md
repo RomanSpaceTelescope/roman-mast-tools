@@ -319,7 +319,8 @@ and shows the 12 diffraction spikes.
 - **Unsaturated stars** are unchanged: the 7x7 fits use the same core, and
   `psf_flux_scale` drops by the core fraction (0.868 → 0.782).
 - **Cost:** +10 s per (filter, SCA) build (41 s vs 31 s); in roman-phot the
-  bigger boxes (29–47 px for 1700 bright stars per SCA) add no visible time.
+  bigger boxes (29–47 px for 1700 bright stars per SCA) make the PSF fit
+  ~2.5 s slower per SCA (4.6 → 7.1 s; ~90 s per exposure either way).
 
 ## Many filters and SCAs: `--workers` or SLURM
 
