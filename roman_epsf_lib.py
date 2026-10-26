@@ -853,12 +853,20 @@ def epsf_stats(arr, oversampling, *, core_size=CORE_SIZE):
     brightest of the 4 equal pixels) and the brightest pixel averaged over
     sub-pixel positions (cpix_mean), core_frac (flux within the central
     core_size x core_size px: 1 for a core-only ePSF), and epsf_metrics'
-    FWHM / moment ellipticity / position angle."""
+    FWHM / moment ellipticity / position angle, measured on the central
+    core_size px (the whole array for a core-only ePSF): over an 81 px
+    stamp the spikes and the wing noise move the moment centroid."""
     a = np.asarray(arr, float)
     os_ = int(oversampling)
     st = roman_epsf.epsf_metrics(a, os_)
     S = a.shape[0]
     c = (S - 1) / 2
+    hc = (core_size * os_) // 2
+    if 2 * hc + 1 < S:
+        cut = a[int(c) - hc:int(c) + hc + 1, int(c) - hc:int(c) + hc + 1]
+        m = roman_epsf.epsf_metrics(cut, os_)
+        for k in ('fwhm_pix', 'ellipticity', 'theta_deg'):
+            st[k] = m[k]
     yy, xx = np.mgrid[:S, :S]
     rr = (np.hypot(xx - c, yy - c) / os_).ravel()
     o = np.argsort(rr, kind='stable')
