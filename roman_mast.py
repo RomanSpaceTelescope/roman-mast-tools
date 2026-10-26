@@ -354,6 +354,17 @@ def _visit_excluded(vid, patterns):
                              for p in str(patterns).split(',') if p.strip())
 
 
+def _parse_plans(text):
+    """'3' -> 3, '3,5' -> (3, 5). A single plan stays an int, so one-plan callers are unchanged."""
+    try:
+        plans = tuple(sorted({int(p) for p in str(text).split(',') if p.strip()}))
+    except ValueError:
+        raise ValueError(f'execution plans must be integers: {text!r}')
+    if not plans:
+        raise ValueError(f'no execution plan in {text!r}')
+    return plans[0] if len(plans) == 1 else plans
+
+
 def _row_visit_id(row):
     """visit_id of a MAST row; coadd rows leave it empty, so rebuild it from fileSetName."""
     vid = str(row['visit_id']) if 'visit_id' in row.colnames else ''
@@ -361,6 +372,14 @@ def _row_visit_id(row):
         return vid
     m = _COADD_FILESET_RE.match(str(row['fileSetName'])) if 'fileSetName' in row.colnames else None
     return m.group('program') + m.group('visit14') if m else vid
+
+
+def _row_plan(row):
+    """Execution plan of a MAST row (None if its visit_id can't be read)."""
+    try:
+        return parse_visit_id(_row_visit_id(row))['execution_plan']
+    except ValueError:
+        return None
 
 
 # Roman visit_id = PPPPPCCAAASSSOOOVVV (19 digits)
@@ -1171,6 +1190,7 @@ def list_data(
     start_date=None,
     l2_dir=None,
     exclude_visit_id=None,
+    plans=None,
 ):
     """Query MAST for Roman WFI data matching the given filters.
 
@@ -1234,6 +1254,12 @@ def list_data(
     -------
     DataResults
     """
+    # Several execution plans (tuple from --execution-plan 3,5): MAST can only
+    # filter on one, so query the program and keep the plans client-side.
+    plans = None
+    if isinstance(execution_plan, tuple):
+        plans, execution_plan = execution_plan, None
+
     if l2_dir is not None:
         if kinds is not None or data_level not in (2, None):
             raise ValueError('local L2 files (l2_dir) are _cal only: '
@@ -1244,7 +1270,7 @@ def list_data(
             visit=visit, detector=detector, visit_id=visit_id,
             exposure=exposure, optical_element=optical_element,
             exposure_type=exposure_type, days=days, start_date=start_date,
-            exclude_visit_id=exclude_visit_id)
+            exclude_visit_id=exclude_visit_id, plans=plans)
 
     if missions is None:
         with _timed("Authenticating with MAST"):
@@ -1330,9 +1356,25 @@ def list_data(
         data_level = None
 
     with _timed("query_criteria (metadata search)"):
-        results = _query_criteria_paginated(
-            missions, search, select_cols=columns or DEFAULT_COLUMNS,
-        )
+        if plans is None:
+            results = _query_criteria_paginated(
+                missions, search, select_cols=columns or DEFAULT_COLUMNS,
+            )
+        else:
+            # One server-side query per plan: far fewer rows (and cap splits)
+            # than querying the whole program and filtering client-side.
+            from astropy.table import vstack
+            pieces = []
+            for p in plans:
+                sub = _query_criteria_paginated(
+                    missions, {**search, 'execution_plan': p},
+                    select_cols=columns or DEFAULT_COLUMNS,
+                )
+                _log(f"execution plan {p}: {len(sub)} rows")
+                if len(sub) > 0:
+                    pieces.append(sub)
+            results = (vstack(pieces, join_type='outer', metadata_conflicts='silent')
+                       if pieces else sub)
 
     # Client-side filter: keep only coadd fileSetNames matching the requested
     # visit14. Applied here so both fast-path and enumerate paths inherit it.
@@ -1346,6 +1388,10 @@ def list_data(
         n_before = len(results)
         results = results[keep]
         _log(f"visit14 client-side filter: kept {len(results)} of {n_before} rows")
+    if plans is not None and len(results) > 0:
+        n_before = len(results)
+        results = results[[_row_plan(r) in plans for r in results]]
+        _log(f"execution plans {plans} client-side filter: kept {len(results)} of {n_before} rows")
     if exclude_visit_id and len(results) > 0:
         n_before = len(results)
         results = results[[not _visit_excluded(_row_visit_id(r), exclude_visit_id)
@@ -1561,7 +1607,7 @@ def list_local(paths, *, program=None, execution_plan=None, pass_=None,
                segment=None, observation=None, visit=None, detector=None,
                visit_id=None, exposure=None, optical_element=None,
                exposure_type=None, days=None, start_date=None, max_workers=8,
-               exclude_visit_id=None):
+               exclude_visit_id=None, plans=None):
     """`list_data` for local L2 `_cal.asdf` files: a DataResults whose
     `missions` is a `LocalMissions`, so streaming reads the local files.
 
@@ -1591,6 +1637,8 @@ def list_local(paths, *, program=None, execution_plan=None, pass_=None,
         vid = m.group('visit_id')
         parts = parse_visit_id(vid)
         if any(v is not None and parts[k] != int(v) for k, v in want.items()):
+            continue
+        if plans is not None and parts['execution_plan'] not in plans:
             continue
         if visit_id is not None and not fnmatch.fnmatch(vid, str(visit_id).lstrip('r')):
             continue
@@ -2265,8 +2313,9 @@ def add_list_data_args(parser):
     parser.add_argument('--program',         type=int, default=None,
                         help='APT program ID, e.g. 1062')
     parser.add_argument('--execution-plan',  dest='execution_plan',
-                        type=int, default=None,
-                        help='Execution plan number within the program')
+                        type=_parse_plans, default=None, metavar='N[,N...]',
+                        help='Execution plan number within the program; '
+                             'several comma-separated (e.g. 3,5) select all of them')
     parser.add_argument('--pass',            dest='pass_', type=int, default=None,
                         metavar='PASS', help='Pass number within the execution plan')
     parser.add_argument('--segment',         type=int, default=None,
@@ -2346,8 +2395,10 @@ def add_list_data_args(parser):
                              'Mutually exclusive with --days.')
 
 
-def list_data_from_args(args):
-    """Build a DataResults from a parsed argparse Namespace (add_list_data_args)."""
+def list_data_from_args(args, missions=None):
+    """Build a DataResults from a parsed argparse Namespace (add_list_data_args).
+
+    `missions`: a logged-in session to reuse (several queries, one login)."""
     if getattr(args, 'quiet', False):
         globals()['VERBOSE'] = False
 
@@ -2389,6 +2440,7 @@ def list_data_from_args(args):
         start_date=getattr(args, 'start_date', None),
         l2_dir=getattr(args, 'l2_dir', None),
         exclude_visit_id=getattr(args, 'exclude_visit_id', None),
+        missions=missions,
     )
 
 

@@ -1,4 +1,4 @@
-# Program-level tools: `roman-catalog`, `roman-catalog-force`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-phot-batch`
+# Program-level tools: `roman-catalog`, `roman-catalog-force`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-stars`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-phot-batch`
 
 `roman-phot` works one exposure at a time. These tools run it over many
 exposures, or read what it wrote for many exposures and combine them:
@@ -11,6 +11,7 @@ exposures, or read what it wrote for many exposures and combine them:
 | [`roman-seds`](#roman-seds-measured-star-seds) | Measured SEDs of a catalog's stars (Gaia XP, 2MASS, PS1, AllWISE through the Gaia match) for the ice model's band averages, and an independent zeropoint check |
 | [`roman-trend`](#roman-trend-photometry-trends-over-epochs) | For fields that are revisited (the 1043 ice monitor): how well back-to-back exposures repeat, and how each filter's flux changes from epoch to epoch; `--ice` (or `roman-ice`) fits an ice-growth model to it |
 | [`roman-sky`](#roman-sky-where-every-program-points-on-the-sky) | All programs in an output folder on one all-sky map |
+| [`roman-stars`](#roman-stars-every-good-star-in-the-whole-output-tree) | Every good star in all programs of an output root: one cross-matched star catalog, Gaia / 2MASS / PS1 / AllWISE matches, CMDs, colour terms, per-program and per-SCA zeropoint checks, variable candidates |
 | [`roman-ext-vet`](#roman-ext-vet-flag-extended-source-artifacts-across-exposures) | Flags extended sources that are detector features, persistence, transients or deblending artifacts, using the other exposures |
 | [`roman-zoo-force`](#roman-zoo-force-forced-cutouts-wherever-a-source-is-covered) | Cutouts and forced fluxes at chosen positions in every exposure that covers them |
 | [`roman-zoo-align`](#roman-zoo-align-the-same-objects-in-the-same-tiles-every-exposure) | The same objects in the same grid slot in every exposure, plus difference zoos |
@@ -18,8 +19,8 @@ exposures, or read what it wrote for many exposures and combine them:
 | [`roman-phot-batch`](#roman-phot-batch-many-exposures-on-slurm) | `roman-phot` over many exposures as a SLURM job array |
 
 Most of them take the **program folder** that `roman-phot` wrote,
-`<output_root>/<PPPPP>` (e.g. `/data/phot/01062`); `roman-sky` takes the
-output root itself. Only `roman-zoo-force`, `roman-catalog-force` and
+`<output_root>/<PPPPP>` (e.g. `/data/phot/01062`); `roman-sky` and
+`roman-stars` take the output root itself. Only `roman-zoo-force`, `roman-catalog-force` and
 `roman-phot-batch` (MAST) and the Gaia step of `roman-catalog` need the
 network.
 
@@ -30,6 +31,7 @@ Walk-throughs on real data:
 ```
 <output_root>/
     analysis/sky/                    roman-sky (all programs)
+    analysis/stars/                  roman-stars (all programs)
     _runs/                           roman-phot-batch run folders (slurm/submit.sh)
     <PPPPP>/
         exposures/<exp_label>/...    roman-phot (one folder per exposure)
@@ -420,6 +422,7 @@ roman-trend /data/phot/01043 --flux aper_dumo --ice --cell 1024   # ice growth r
 | `--epoch-by` | `pass` | One epoch = a pass of the execution plan, one `visit`, or one UTC `day` |
 | `--ref-epoch` | `first` | Reference epoch: `first`, `mean` (each star's mean over all epochs) or a label such as `"EP3 P2"`. With several segments it must be in the first one, and `mean` is not allowed |
 | `--segments` | `auto` | Runs of epochs at one pointing and roll, trended separately and stitched (see below). `auto`: a new segment when an epoch's PA_V3 moves by more than `--pa-tol` or its V1 pointing by more than `--pointing-tol` from the segment's first epoch; `none`: one segment, as before; or the epochs that start a segment, e.g. `"EP4 P2"` or `"EP4 P2=EP4 P1"` (after `=`: the link epoch; default the epoch just before) |
+| `--stitch` | `region` | How a later segment is tied to the one before (see below). `region`: per filter and region (field, SCA, cell, colour group), shift the segment by the region's stitched change at the link epoch. `stars`: carry each star seen at the link on its own (its change since the new segment's first epoch + its own stitched change at the link); the field and per-SCA trends then use only the stars on both sides of the roll change (per SCA: those that stayed on it), and cells and `--region` boxes stay stitched by region |
 | `--pa-tol` | 0.1° | `--segments auto`: PA_V3 change that starts a segment |
 | `--pointing-tol` | 10" | `--segments auto`: V1 pointing change that starts a segment (1043 repeats to ~2" between plans) |
 | `--max-mag-err` | 0.02 | Stars in the trend need an epoch-mean mag error below this |
@@ -465,9 +468,9 @@ the repeatability with every exposure is printed to the log.
 | `{prefix}_repeat_mag.csv` | The same scatter per filter and 0.5 mag bin |
 | `{prefix}_repeat_visits.csv` | The same statistics per filter and visit (does repeatability change over time?) |
 | `{prefix}_repeat_exposures.csv`, `.png` | Each exposure's zeropoint vs its visit (median of its stars with error < 20 mmag), by exposure number, with `roman-phot`'s PSF width (`epsf_ee50`, `epsf_ee80`), PSF flux scale and background for that exposure |
-| `{prefix}_trend.csv`, `.png` | Median flux change of stars vs the reference epoch, per filter and epoch: whole field (`sca` 0), per SCA, per cell (`cell_x`, `cell_y` with `--cell`). Stitched (several segments): also `segment`, `seg_ref_epoch` (the segment's own reference), `link_epoch`, `link_mmag` and `link_err_mmag` (the offset added and its error), `seg_start_mjd`; the plot marks each segment start with a dotted line. A later segment's own reference epoch has no row: stitched, it would only repeat the link epoch's value and be counted twice by a fit |
+| `{prefix}_trend.csv`, `.png` | Median flux change of stars vs the reference epoch, per filter and epoch: whole field (`sca` 0), per SCA, per cell (`cell_x`, `cell_y` with `--cell`). Stitched (several segments): also `segment`, `seg_ref_epoch` (the segment's own reference), `link_epoch`, `link_mmag` and `link_err_mmag` (the offset added and its error; `--stitch stars`: the median of the stars' own offsets), `seg_start_mjd`, and with `--stitch stars` `stitch` (`stars` or `region`); the plot marks each segment start with a dotted line. A later segment's own reference epoch has no row: stitched, it would only repeat the link epoch's value and be counted twice by a fit. The plot draws it hollow |
 | `{prefix}_segments.csv` | Per epoch: start time, exposures, median PA_V3, its range within the epoch, V1 pointing, segment number, explicit link |
-| `{prefix}_segment_links.csv` | Per filter and later segment (only when stitched): link epoch, the segment's reference epoch, the whole-field offset added (`link_mmag`, `link_err_mmag`), and the same-star check across the link: stars seen on both sides (`n_common`, `n_same_sca`) and their median change (`cross_dmag_mmag`, `cross_err_mmag`, per-star `cross_scatter_mmag`) |
+| `{prefix}_segment_links.csv` | Per filter and later segment (only when stitched): link epoch, the segment's reference epoch, the whole-field offset added (`link_mmag`, `link_err_mmag`), and the same-star check across the link: stars seen on both sides (`n_common`, `n_same_sca`) and their median change (`cross_dmag_mmag`, `cross_err_mmag`, per-star `cross_scatter_mmag`); with `--stitch stars` also `n_seg_stars` (trend stars in the segment) and `n_carried` (those measured at the link, so carried on) |
 | `{prefix}_trend_cells_{filter}.png` | Focal-plane map of each cell's change at the last epoch minus the whole field's (needs `--cell`) |
 | `{prefix}_population.png` | The trend stars by colour group: colour histogram, colour-magnitude, colour-colour (stellar locus), Roman colour vs Gaia G − RP with a line fit, magnitudes of each group, stars per SCA |
 | `{prefix}_color_groups.csv` | Per colour group: colour range and median, trend stars and their median magnitude per filter, Gaia G − RP median, star fraction |
@@ -526,12 +529,33 @@ where they move. Then:
    group), every change in the new segment is shifted by that region's
    stitched change at the link epoch; the link's error adds in quadrature.
    A region with no point at the link epoch (too few stars there) has no
-   stitched points. Chains of segments stitch one after the other.
-   The new segment's first epoch itself gets no row: stitched, it equals
-   the link by construction. So the first pass at a new roll adds nothing
-   to the trend yet; the trend continues from the next pass at that roll.
+   stitched points. Chains of segments stitch one after the other, also
+   through a segment of a single epoch (the roll changed again right after
+   it).
+   The new segment's first epoch itself gets no row in `trend.csv`:
+   stitched, it equals the link by construction, and a fit would count it
+   twice. The plot draws it as a hollow marker so the line runs through
+   the roll change. So the first pass at a new roll adds no data yet;
+   the trend continues from the next pass at that roll.
 4. The colour diagnostics that work on single stars shift each star by its
    colour group's link on its SCA (else its SCA's).
+
+`--stitch stars` does step 3 star by star instead. In the new segment a
+star's change is its change since the segment's first epoch (same pixels)
+plus its own stitched change at the link epoch (the old pixels, back to
+the first reference). A star is never compared with itself at two detector
+positions, so the flat field cancels just as in `region` mode, but the
+whole-field trend now follows one set of stars through the roll change
+instead of two overlapping ones. Stars not measured at the link (they left
+the field, or are too faint there) drop out of the later segment; after
+several roll changes a star needs every link. Per SCA, only stars on that
+SCA at every link count (a star that changed SCA carries another SCA's
+history). Cells and `--region` boxes stay stitched by region, because a
+star moved ~1250 px is never in the same cell (`stitch` column: `stars` or
+`region`). Errors: the stars' scatter (it holds every epoch of each
+star's chain) ⊕ the zeropoint errors of the epoch, the segment's first
+epoch and each link and its reference. The colour diagnostics use the
+star chain directly.
 
 The stars seen on both sides of a link, wherever they fell, give a check
 that the stitch does not use: with the same throughput on both sides,
@@ -885,6 +909,168 @@ In PR #73, 4060 MAST exposures from 20 programs mapped in 1.8 s.
 - Every exposure folder is included, whatever its filter.
 - Ecliptic coordinates are astropy's barycentric true ecliptic, the same
   frame as `roman-phot`'s `ecl_lat_deg`.
+
+---
+
+## `roman-stars`: every good star in the whole output tree
+
+`roman-catalog` works on one program. `roman-stars` sweeps every program in a
+`roman-phot` output root. It keeps the stellar detections with clean
+photometry and cross-matches them on the sky across all exposures and
+programs. It then adds Gaia DR3, 2MASS, Pan-STARRS1 and AllWISE through Gaia,
+and draws the plots that show what kind of stars Roman has observed. Use it
+for colour-magnitude diagrams of everything so far, colour terms against
+Gaia, 2MASS and PS1, zeropoint checks between programs and detectors, and a
+first list of variable stars.
+
+```bash
+roman-stars /data/phot                          # -> /data/phot/analysis/stars/
+roman-stars /data/phot --programs 1043,1062 --filters F062,F158,F213
+roman-stars /data/phot --workers 16 --min-snr 20 --out-dir /data/phot/analysis/stars_snr20
+roman-stars /data/phot --no-gaia                # no network at all
+roman-stars /data/phot --only cmd,gaia,tmass    # only some plots
+
+# big roots: read on SLURM (one array task per --chunk exposures), then match
+N=$(roman-stars /data/phot --count)             # tasks needed (uncached exposures / --chunk 50)
+J=$(sbatch --parsable --array=0-$((N-1)) slurm/run_tool.sbatch roman-stars /data/phot --slurm-array)
+sbatch --dependency=afterany:$J --mem=100G --cpus-per-task=16 \
+    slurm/run_tool.sbatch roman-stars /data/phot --workers 16     # matching, Gaia, plots
+```
+
+The array tasks write `analysis/stars/cache/parts/part_*.npz`; the final run
+reads them as if they were its own cache. A failed task is repaired by running
+`--count` again and re-submitting (only uncached exposures are counted).
+
+### Which detections count as good stars
+
+Each detection is cut once, under the first test it fails. The counts go to
+`stars_cuts.json` and to the `cut_*` columns of `stars_exposures.csv`.
+
+| Cut | Default | What it means |
+| --- | --- | --- |
+| catalog | point sources + bright stars | `*_point_sources.csv` and `*_bright_stars.csv`, class `point`. Extended sources and artifacts are never read |
+| `not_epsf` | | `flux_method` must be `psf` (ePSF magnitude; aperture rows are fits that failed) |
+| `psf_failed`, `psf_extrapolated` | | ePSF fit failed, or more than 90 % of the PSF was masked (saturated stars beyond that read ~0.15 mag faint) |
+| `psf_flag` | only `unmeasured` allowed | `size_locus`, `pair`, ...: off the stellar locus or blended |
+| `ext_flag` | | any extended-source flag |
+| `bs_neighbour` | dropped (`--keep-bs-neighbours`) | sits in a bright star's halo |
+| `edge` | `--edge 10` px | from the SCA edge |
+| `snr` | `--min-snr 10` | ePSF SNR (`snr_psf`) |
+| `chi2r` | off (`--max-chi2r`) | ePSF fit chi²/dof; bright stars run high, so no cut by default |
+| `saturated` | kept (`--no-saturated`) | saturated core (> 20 % of the PSF masked, fitted on the wings). Kept, counted in `{f}_nsat` and drawn in a separate colour in the comparison plots |
+| `zp_fallback` | kept (`--no-zp-fallback`) | SCAs where roman-phot used its `zp_ab = 27.5` placeholder. Their magnitudes are not calibrated. A warning is printed and the plot titles say so |
+| `crowded` | kept (`--no-crowded`) | SCAs with `crowd_frac > 0.1` (M13) |
+
+`--max-err` (0.05) is not a detection cut. It is the error on a star's mean
+magnitude that the plots and offset tables need.
+
+### How it works
+
+1. **Find.** Every `<program>/exposures/<label>/` folder under ROOT with a
+   summary and a star catalog. `--programs`, `--filters`, `--after`,
+   `--before` narrow it. Listing and file stats use `--io-threads` threads,
+   because on S3 or network mounts they wait on latency.
+2. **Read.** `--workers` processes read the exposures, only the columns
+   needed, and apply the cuts. Each program's kept detections go to
+   `OUT/cache/det_<program>.npz`, keyed on the cuts and on each file's size
+   and mtime. A re-run only re-reads exposures that changed or are new.
+   Changing a cut re-reads everything.
+3. **Match.** The sky is cut into `--cell-deg` (0.5°) cells. Each cell also
+   gets the detections within 1" of its edge, and the cells are matched in
+   `--workers` processes. The matcher is roman-catalog's: exposures are
+   added one at a time against the running mean positions, with at most one
+   detection per star per exposure and `--match-radius` 0.25". A star
+   belongs to the cell its mean position falls in. A synthetic test with
+   stars on cell edges, on the RA wrap and at the pole recovers every star
+   once, with the same result for 1 and 4 workers.
+4. **Mean magnitudes.** For each star and filter, the inverse-variance mean
+   is taken in flux. `{f}_rms` and `{f}_chi2r` are measured on relative
+   photometry. Each exposure × SCA first gets an offset: the median
+   difference from the star means, over its unsaturated stars with errors <
+   0.02 seen at least 3 times. That offset is removed, so settling or ice
+   changes do not make every star look variable. The offsets go to
+   `stars_exposures.csv` (`rel_zp_offset`). The means are not changed.
+5. **Gaia.** Gaia DR3 cones are queried per 0.3° cell (roman-catalog's
+   `gaia_for_positions`, cached in `OUT/cache/gaia_cones/`) in
+   `--gaia-workers` threads. Positions are moved to each cell's median
+   observation epoch and matched within `--gaia-radius` 0.3". The cones
+   come from MAST, as in roman-catalog. If MAST fails in this environment
+   they come from the ESA Gaia archive (`--gaia-source auto|mast|esa`).
+   Older astroquery releases send MAST's Gaia query to the wrong catalog.
+6. **Through Gaia.** The matched source_ids are uploaded to the Gaia archive
+   (TAP, as roman-seds does, cached in `OUT/cache/gaia_archive/`). This adds
+   BP/RP, parallax, proper motion, RUWE, GSP-Phot Teff/logg/[M/H]/A_G/
+   distance, and 2MASS, PS1 and AllWISE from Gaia's best-neighbour tables
+   (`--surveys`). 2MASS bands count only with `ph_qual` A or B and an error
+   below 0.1. They are converted to AB (J +0.91, H +1.39, Ks +1.85).
+
+### Outputs (`ROOT/analysis/stars/`)
+
+| File | What it shows |
+| --- | --- |
+| `stars_catalog.csv` | One row per star: `roman_source_id` (`ROMANSTAR Jhhmmss.ss+ddmmss.s`), position, galactic l/b, `n_det`, `n_exp`, `programs` (main `program` = the one with most detections), first/last MJD, `zp_fallback`, `crowded`. Per filter `{f}_mag`, `{f}_mag_err`, `{f}_nobs`, `{f}_rms`, `{f}_chi2r`, `{f}_nsat`. Then `gaia_*`, `tmass_*` (+ `tmass_{j,h,ks}_ab`), `ps1_*`, `wise_*`. Column names follow roman-catalog, so `roman-catalog-plots stars_catalog.csv --only cmd,ccd,counts,depth,gaia` works on it too (its `sky` plot grids one field at 0.5′ and runs out of memory on fields far apart) |
+| `stars_exposures.csv` | Per exposure: detections read and kept, `cut_*` counts, zp fallback, crowded SCAs, median Roman − Gaia G (stars with BP−RP 0.8–1.2) and Roman − 2MASS (J−Ks 0.4–0.7), relative zeropoint offset and its spread over SCAs |
+| `stars_programs.csv` | Per program × filter: exposures, detections, stars, magnitude percentiles, magnitude where errors reach 0.1, Gaia and 2MASS matches, the same two offsets, median galactic latitude |
+| `stars_scas.csv` | The offsets per program × filter × SCA: detector-to-detector zeropoint check |
+| `stars_color_terms.csv` | Running medians of the comparison plots (filter, reference, unsaturated/saturated, colour, median, N, scatter) |
+| `stars_variables.csv` | Stars with ≥ 5 unsaturated detections in a filter, χ²/dof > 10 and rms > 0.05 mag after the exposure offsets |
+| `stars_detections.csv` | Only with `--detections`: one row per kept detection with its star ID (large) |
+| `stars_cuts.json` | Cuts used, detections read/kept, removals per cut |
+| `stars_cmd.png` | Hess diagrams of adjacent filter pairs, all stars |
+| `stars_cmd_programs.png` | One Hess diagram per program, its best-covered pair, with its galactic latitude |
+| `stars_gaia_cmd.png` | Gaia G vs BP−RP, absolute M_G (ϖ/σ > 5, RUWE < 1.4), Kiel diagram (GSP-Phot), GSP-Phot distances per program |
+| `stars_vs_gaia.png` | Roman − G vs BP−RP per filter, unsaturated (density) and saturated cores (dots), running medians |
+| `stars_vs_2mass.png` | Roman − 2MASS (AB) vs J−Ks: F106/F129 − J, F146/F158/F184 − H, F213 − Ks |
+| `stars_vs_ps1.png` | Roman − PS1 vs g−i: F062 − r, F087 − z, F106 − y |
+| `stars_teff.png` | Roman colours vs GSP-Phot Teff (no dereddening) |
+| `stars_counts.png` | Magnitude histograms per filter, all and per program |
+| `stars_repeat.png` | rms of a star's detections vs magnitude, with the median quoted error of one detection |
+| `stars_sky.png` | Galactic Mollweide, one colour per program |
+
+### Real example (2026-10-21)
+
+The test tree was 1043 EP3 (SCAs 1 and 10, 4 passes × F062/F158/F184/F213 ×
+4 exposures = 52 exposures) plus 1062 EP1 F158 (4 exposures). These are
+older roman-phot outputs that still use the zp_ab = 27.5 placeholder.
+
+- 259,386 detections read, 237,624 kept (bright-star neighbours 7,569, psf
+  flags 6,151, edge 4,311, ePSF > 90 % masked 2,554), 11,228 stars.
+- Gaia 1,636 matches; 2MASS 614, PS1 1,480, AllWISE 488.
+- Time: 36 s from scratch with 4 processes, 5 s from the cache. Reading
+  56 exposures took 1–2 s and matching 1 s; the rest is the Gaia
+  network calls.
+- Roman − Gaia G at BP−RP ≈ 1 is +1.6 to +2.3 mag. That is the 27.5
+  placeholder (PR #39 found +2.1–2.3 on 1062).
+- `stars_scas.csv` shows SCA 10 0.09–0.12 mag fainter than SCA 1 in all four
+  filters (same placeholder zp on both). In F062 that splits the
+  Roman − Gaia and Roman − PS1 diagrams into two parallel sequences.
+- Relative offsets: the first F062 exposure of a pass is +60, −27, +58 and
+  +149 mmag in passes 1–4 (exposures 2–4: −7 to −25 mmag). This is the
+  known settling exposure (roman-trend `--drop-exposures F062:1`).
+- Repeatability floor for bright stars: 10–12 mmag in F158/F184/F213, but
+  ~35 mmag in F062 even after the exposure offsets (20–30 mmag in settled
+  exposures, 60–75 in exposure 1). So most F062 "variables" (527 of
+  577) are this, not real variables.
+
+### Things to know
+
+- **Memory**: about 45 bytes per kept detection stay in the main process
+  (positions, magnitudes, flags, the star index). 10⁸ detections (M13's
+  hundreds of crowded exposures) is ~4.5 GB; use `--programs`,
+  `--filters` or `--min-snr` to cut it down on a small machine. At most two
+  cells per worker are queued, so matching adds little on top of that.
+- `--workers` processes each import numpy/pandas (~100 MB each). Catalogs are
+  read in 500k-row chunks (the 1028 point-source CSVs are 5+ GB; reading them
+  whole killed a 15 GB login node), so one reader needs ~1 GB at most.
+- Only `exposures/<label>/` folders whose filter is F062–F213 are read.
+  GRISM/PRISM/dark folders and `mosaic_phot/` are skipped.
+- Cross-program matching assumes the WCS of both programs is good. A
+  program with a bad WCS splits stars into doubles; its `gaia_n` and
+  `gaia_dmag` in `stars_exposures.csv` show it.
+- The Gaia archive prints astroquery `INFO: Query finished` lines; they are
+  harmless.
+- Not dereddened: the Teff and absolute-magnitude plots include extinction
+  (GSP-Phot `gaia_ag` / `gaia_ebpminrp` are in the catalog).
 
 ---
 

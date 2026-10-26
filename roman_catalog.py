@@ -434,18 +434,20 @@ def iau_names(ra, dec, prefix='ROMAN'):
 # ---------------------------------------------------------------------------
 
 def gaia_for_positions(ra, dec, *, g_limit=21.0, cell_deg=0.3, cache_dir=None, epoch=None,
-                       quiet=False):
+                       quiet=False, query=None):
     """Gaia DR3 sources covering the given positions, moved to `epoch` (ISO time).
 
     The sky is cut into ~cell_deg cells and one cone per occupied cell is
     queried (and cached as ECSV), so a large dithered footprint never needs
-    one huge query. Returns (table, ra, dec) or None.
+    one huge query. `query(ra, dec, radius_deg, g_limit=)` does one cone
+    (default roman_phot.query_gaia_region, MAST). Returns (table, ra, dec) or None.
     """
     from astropy.coordinates import SkyCoord
     from astropy.table import Table, unique, vstack
     from astropy.time import Time
     import astropy.units as u
-    from roman_phot import query_gaia_region
+    if query is None:
+        from roman_phot import query_gaia_region as query
 
     j = np.floor(dec / cell_deg).astype(int)
     dec_c = (j + 0.5) * cell_deg
@@ -462,7 +464,7 @@ def gaia_for_positions(ra, dec, *, g_limit=21.0, cell_deg=0.3, cache_dir=None, e
             tables.append(Table.read(cache))
             continue
         try:
-            t = query_gaia_region(rc, dc, radius, g_limit=g_limit)
+            t = query(rc, dc, radius, g_limit=g_limit)
         except Exception as exc:
             _log(f'WARNING Gaia query at ({rc:.3f}, {dc:+.3f}) failed: {type(exc).__name__}: {exc}')
             continue

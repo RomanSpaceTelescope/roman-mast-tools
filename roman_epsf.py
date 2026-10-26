@@ -116,13 +116,17 @@ def build_epsf(data_sub, x, y, *, err=None, bad=None, size=EPSF_SIZE,
     return build_epsf_from_stars(stars, oversampling=oversampling, maxiters=maxiters, size=size)
 
 
-def build_epsf_from_stars(stars, *, oversampling, maxiters=EPSF_MAXITERS, size=EPSF_SIZE):
+def build_epsf_from_stars(stars, *, oversampling, maxiters=EPSF_MAXITERS, size=EPSF_SIZE,
+                          smoothing_kernel='quartic'):
     """EPSFBuilder on photutils EPSFStars (from extract_stars, or from saved
-    stamps in an ePSF library); same normalisation and info as build_epsf."""
+    stamps in an ePSF library); same normalisation and info as build_epsf.
+    `smoothing_kernel`: EPSFBuilder's per-iteration smoothing ('quartic',
+    'quadratic' or None)."""
     from photutils.psf import EPSFBuilder
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         epsf, fitted = EPSFBuilder(oversampling=oversampling, maxiters=maxiters,
+                                   smoothing_kernel=smoothing_kernel,
                                    progress_bar=False)(stars)
     arr = np.asarray(epsf.data, float)
     arr = arr / arr.sum() * oversampling ** 2

@@ -229,7 +229,9 @@ def cmd_report(argv):
     args = ap.parse_args(argv)
 
     header, items = read_manifest(args.manifest)
-    lib, run_dir = header['lib'], _run_dir(args.manifest)
+    # build --out: the ePSFs and the report live there, the stars in lib.
+    lib = header['build_kwargs'].get('out') or header['lib']
+    run_dir = _run_dir(args.manifest)
     quiet = header.get('quiet', False)
     rows, counts, results, hist = [], {}, {}, []
     for it in items:

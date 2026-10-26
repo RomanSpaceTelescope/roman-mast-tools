@@ -71,6 +71,7 @@ import argparse
 import csv
 import functools
 import json
+import types
 import os
 import re
 import sys
@@ -86,16 +87,21 @@ import roman_cmdlog
 ARMS = {'A1': 60.0, 'A2': 240.0, 'B1': 0.0, 'B2': 180.0}
 FEATURES = {'A': ('A1', 'A2'), 'B': ('B1', 'B2')}
 FEATURE_COLORS = {'A': '#e8743b', 'B': '#3b8fe8'}
-K_DEFAULT = 107.0           # px per µm, starting guess (feature A, 1043 EP3, 8 filters)
-R_RANGE = (0.6, 1.35)       # extracted radii: these x k x the band edges
-R_LIMITS = (12, 420)        # never inside / beyond these radii (px)
+BG_BOX = 20                 # px: length of the end-of-spectrum background box (bg_mode 'box')
+K_DEFAULT = 375.0           # px per µm, starting guess for feature A (1028 EP14 P17 F129 edges)
+K_DEFAULT_B = 592.0         # same for feature B (1028 F129: centre at r = 763 px)
+R_RANGE = (0.4, 1.35)       # extracted radii: these x k x the band edges
+R_LIMITS = (12, 1500)       # never inside / beyond these radii (px)
 NORM_ANNULUS = (20.0, 30.0)  # halo annulus, px per µm of pivot wavelength
 SATURATED = 2
+SATELLITE_RATIO = 20        # a saturated group this many times smaller, within 3 r_sat + 10 px
+                            # of a bigger one, belongs to it (find_saturated)
 N_SCA = 18
 ANGLE_SEARCH = 4.0          # ± deg searched around each arm in the stacked image
 ANGLE_STEP = 0.25
 CLIP_SIGMA = 4.0
 STAR_PLOTS = 24             # stars per SCA in the stars/ pages
+CHECK_PLOTS = 2            # strip-check pages per SCA file (check/)
 STAMP_HALF = 300            # stacked-image half size (px) in the SCA pages
 
 _NAME_RE = re.compile(r'r?(\d{19})_(\d{4})_wfi(\d{2})_(\w+?)(?:_cal)?(?:\.asdf)?$')
@@ -133,12 +139,18 @@ def band(filt):
     return float(lo), float(hi), piv
 
 
-def r_grid(filt, k=K_DEFAULT):
+def r_grid(filt, k=K_DEFAULT, r_max=None, r_min=None, k_out=None, r_min_frac=None):
     """Radii (px, 1-px steps) extracted for a filter: R_RANGE around the band
-    at the starting k, inside R_LIMITS."""
+    at the starting k (k_out for the outer end: the larger feature k), inside
+    R_LIMITS; r_max (px) extends the outer end, r_min (px) sets the inner one,
+    r_min_frac replaces R_RANGE[0] (inner end = r_min_frac x k x the blue edge,
+    so it scales with the filter)."""
     lo, hi, _ = band(filt)
-    r0 = max(R_LIMITS[0], int(np.floor(R_RANGE[0] * k * lo)))
-    r1 = min(R_LIMITS[1], int(np.ceil(R_RANGE[1] * k * hi)))
+    r0 = max(R_LIMITS[0], int(np.floor((r_min_frac or R_RANGE[0]) * k * lo)))
+    r1 = int(np.ceil(R_RANGE[1] * (k_out or k) * hi))
+    r1 = min(max(R_LIMITS[1], int(r_max or 0)), max(r1, int(r_max or 0)))
+    if r_min:
+        r0 = max(R_LIMITS[0], int(r_min))
     return np.arange(r0, r1 + 1, dtype=float)
 
 
@@ -164,8 +176,18 @@ def find_saturated(dq, min_sat=4):
     if keep.size == 0:
         return []
     cms = ndimage.center_of_mass(sat, lab, keep)
-    out = [(float(y), float(x), int(sizes[i - 1])) for (y, x), i in zip(cms, keep)]
-    return sorted(out, key=lambda t: -t[2])
+    out = sorted(((float(y), float(x), int(sizes[i - 1])) for (y, x), i in zip(cms, keep)),
+                 key=lambda t: -t[2])
+    # saturated pieces of a much brighter star's inner PSF (rings, spike
+    # roots; 1055 F087: 8 groups of 6-26 px at ~30 px from a 1450 px core)
+    # are part of that star: not stars of their own, and not masked
+    kept = []
+    for y, x, n in out:
+        if not any(nb >= SATELLITE_RATIO * n
+                   and np.hypot(y - yb, x - xb) < 3 * np.sqrt(nb / np.pi) + 10
+                   for yb, xb, nb in kept):
+            kept.append((y, x, n))
+    return kept
 
 
 def refine_center(img, good, y, x, r_in, r_out=None, max_shift=2.0):
@@ -205,6 +227,75 @@ def refine_center(img, good, y, x, r_in, r_out=None, max_shift=2.0):
     return y, x, False
 
 
+SPIKE_CENTER_MIN = 200       # saturated px from which the centre comes from the spikes
+N_SPIKES = 12
+
+
+def spike_center(img, good, y, x, r_sat, n_spikes=N_SPIKES, max_shift=10.0):
+    """Centre of a bright star from its diffraction spikes: the n_spikes
+    brightest azimuthal peaks at r_sat + 30 ... r_sat + 400 px, each fitted
+    as a line (centroid across it vs r, angle refined twice), then the
+    point closest to all the lines (least squares). The saturated core can
+    be lopsided by several px (1055 F087, n_sat 1450: 0.85 px; 1083 F106,
+    40k px: ~3-5 px), and a 1-5 px strip only works around the true PSF
+    centre. Returns (y, x, rms of the line offsets, n lines) or None."""
+    from scipy.signal import find_peaks
+    from scipy import ndimage
+    rr = np.arange(r_sat + 30, r_sat + 400, 1.0)
+    phis = np.arange(0.0, 360.0, 0.2)
+    ph = np.radians(phis)
+    X = x + rr[None, :] * np.cos(ph)[:, None]
+    Y = y + rr[None, :] * np.sin(ph)[:, None]
+    pts = np.array([Y.ravel(), X.ravel()])
+    v = ndimage.map_coordinates(img, pts, order=1, mode='constant', cval=0.0)
+    w = ndimage.map_coordinates(good, pts, order=1, mode='constant', cval=0.0)
+    v = np.where(w > 0.999, v, np.nan).reshape(X.shape)
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        prof = np.nanmedian(v, axis=1)
+    if np.isfinite(prof).mean() < 0.7:
+        return None
+    prof = np.nan_to_num(prof, nan=np.nanmedian(prof))
+    base = ndimage.median_filter(prof, 51, mode='wrap')
+    pk, pr = find_peaks(prof - base, distance=25, prominence=0)
+    if pk.size < n_spikes // 2:
+        return None
+    angles = phis[pk[np.argsort(pr['prominences'])[::-1][:n_spikes]]]
+    d = np.arange(-4.0, 4.01, 0.25)
+    lines = []
+    for phi in angles:
+        off = np.nan
+        for _ in range(2):
+            vv = sample_arm(img, good, y, x, phi, rr, d)
+            cen = np.full(rr.size, np.nan)
+            for j, row in enumerate(vv):
+                if np.isfinite(row).mean() < 0.8:
+                    continue
+                k = int(np.nanargmax(row))
+                m = (np.abs(d - d[k]) <= 1.5) & np.isfinite(row)
+                wt = np.clip(row[m] - np.nanmin(row), 0, None)
+                if wt.sum() > 0:
+                    cen[j] = (wt * d[m]).sum() / wt.sum()
+            ok = np.isfinite(cen)
+            if ok.sum() < 20:
+                off = np.nan
+                break
+            pfit = np.polyfit(rr[ok], cen[ok], 1)
+            phi, off = phi + np.degrees(np.arctan(pfit[0])), np.polyval(pfit, 0.0)
+        if np.isfinite(off):
+            lines.append((phi, off))
+    if len(lines) < 6:
+        return None
+    M = np.array([[-np.sin(np.radians(a)), np.cos(np.radians(a))] for a, _ in lines])
+    b = np.array([o for _, o in lines])
+    sol, *_ = np.linalg.lstsq(M, b, rcond=None)
+    rms = float(np.std(b - M @ sol))
+    if np.hypot(*sol) > max_shift:
+        return None
+    return y + sol[1], x + sol[0], rms, len(lines)
+
+
 def halo_level(img, good, y, x, r1, r2, sky):
     """Median of the good pixels in the annulus r1..r2 around (y, x), sky
     subtracted."""
@@ -238,10 +329,42 @@ def sample_arm(img, good, y, x, phi_deg, r, d):
     return v
 
 
-def extract_arm(img, good, y, x, phi, r, width=3, bg_in=5, bg_out=9):
-    """(flux, err, frac) per radius: strip |d| <= width summed, minus the
-    median of the side strips bg_in <= |d| <= bg_out times the strip width;
-    err from the side strips' scatter; frac = covered fraction of the strip."""
+def ring_profile(img, good, y, x, r, step=1.0):
+    """(median, robust sigma, n valid) per radius over the full circle around
+    the star, sampled every `step` deg (bilinear, bad pixels out): the halo +
+    sky under the arms. Spikes and streaks are a small fraction of a ring,
+    so the median ignores them."""
+    from scipy import ndimage
+    import warnings
+    ph = np.radians(np.arange(0.0, 360.0, step))
+    X = x + r[:, None] * np.cos(ph)[None, :]
+    Y = y + r[:, None] * np.sin(ph)[None, :]
+    pts = np.array([Y.ravel(), X.ravel()])
+    v = ndimage.map_coordinates(img, pts, order=1, mode='constant', cval=0.0)
+    w = ndimage.map_coordinates(good, pts, order=1, mode='constant', cval=0.0)
+    v = np.where(w > 0.999, v, np.nan).reshape(X.shape)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        med = np.nanmedian(v, axis=1)
+        sig = np.nanmedian(np.abs(v - med[:, None]), axis=1) * 1.4826
+    return med, sig, np.isfinite(v).sum(axis=1)
+
+
+def extract_arm(img, good, y, x, phi, r, width=4, bg_in=5, bg_out=9,
+                bg_mode='ring', bg_box=BG_BOX, ring=None):
+    """(flux, err, frac) per radius: strip |d| <= width summed, minus a
+    background times the strip width; frac = covered fraction of the strip.
+
+    bg_mode 'box': one level per arm = the mean of the strip itself over the
+    last `bg_box` radii (beyond the feature, a clean stretch with no
+    neighbouring spikes at that distance); the noise is the strip's pixel
+    scatter (MAD) in that box.
+    bg_mode 'ring': per radius, the median of the whole circle around the
+    star (`ring` = ring_profile(...), computed once per star); noise from
+    the ring's scatter.
+    bg_mode 'side': per radius, the median of the side strips bg_in <=
+    |d| <= bg_out; noise from the side strips' scatter."""
+    import warnings
     d = np.arange(-bg_out, bg_out + 1, dtype=float)
     v = sample_arm(img, good, y, x, phi, r, d)
     on = np.abs(d) <= width
@@ -249,21 +372,73 @@ def extract_arm(img, good, y, x, phi, r, width=3, bg_in=5, bg_out=9):
     n_on = on.sum()
     von, vbg = v[:, on], v[:, bgm]
     frac = np.isfinite(von).mean(axis=1)
-    nbg = np.isfinite(vbg).sum(axis=1)
-    with np.errstate(all='ignore'):
-        import warnings
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore', RuntimeWarning)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        if bg_mode == 'ring':
+            if ring is None:
+                ring = ring_profile(img, good, y, x, r)
+            bg, mad, nring = ring
+            flux = (np.nanmean(von, axis=1) - bg) * n_on
+            sig = _running_nanmedian(mad, 9)
+            err = sig * np.sqrt(n_on + n_on ** 2 * (np.pi / 2) / np.maximum(nring, 1))
+            nphi = 360
+            bad = (frac < 0.6) | (nring < 0.5 * nphi)
+        elif bg_mode == 'box':
+            box = von[-bg_box:]
+            fin = np.isfinite(box)
+            ok = fin.mean() >= 0.6
+            bg = np.nanmean(box) if ok else np.nan
+            sig = (np.nanmedian(np.abs(box - np.nanmedian(box))) * 1.4826
+                   if ok else np.nan)
+            nbox = max(int(fin.sum()), 1)
+            flux = (np.nanmean(von, axis=1) - bg) * n_on
+            err = np.full(r.size, sig * np.sqrt(n_on + n_on ** 2 / nbox))
+            bad = frac < 0.6
+        else:
+            nbg = np.isfinite(vbg).sum(axis=1)
             bg = np.nanmedian(vbg, axis=1)
             mad = np.nanmedian(np.abs(vbg - bg[:, None]), axis=1) * 1.4826
             flux = (np.nanmean(von, axis=1) - bg) * n_on
-    # pixel noise: running median of the per-radius scatter (9 radii)
-    sig = _running_nanmedian(mad, 9)
-    err = sig * np.sqrt(n_on + n_on ** 2 * (np.pi / 2) / np.maximum(nbg, 1))
-    bad = (frac < 0.6) | (nbg < 6)
+            # pixel noise: running median of the per-radius scatter (9 radii)
+            sig = _running_nanmedian(mad, 9)
+            err = sig * np.sqrt(n_on + n_on ** 2 * (np.pi / 2) / np.maximum(nbg, 1))
+            bad = (frac < 0.6) | (nbg < 6)
     flux[bad] = np.nan
     err[bad] = np.nan
     return flux, err, frac
+
+
+HALO_FIT_MARGIN = 0.1        # out-of-band radii for --halo-term: beyond (1 + this) k λ_red
+                             # (and inside (1 - this) k λ_blue for 'outside')
+
+
+def subtract_halo_term(flux, err, r, halo_shape, filt, k, mode, clip=3.0, iters=5):
+    """flux - alpha * halo_shape, alpha fitted (inverse-variance, clipped) on
+    radii outside the filter band: beyond the red edge ('red') or on both
+    sides ('outside'). Light left by the background that follows the halo
+    (the arms sit between the spikes, where the PSF is not round) scales
+    like the halo; grating light from in-band wavelengths does not reach
+    those radii. Returns (flux, alpha, alpha_err)."""
+    lo, hi, _ = band(filt)
+    m = r > (1 + HALO_FIT_MARGIN) * k * hi
+    if mode == 'outside':
+        m |= r < (1 - HALO_FIT_MARGIN) * k * lo
+    m &= np.isfinite(flux) & np.isfinite(err) & (err > 0) & np.isfinite(halo_shape)
+    if m.sum() < 5:
+        return flux, np.nan, np.nan
+    f, e, h = flux[m], err[m], halo_shape[m]
+    keep = np.ones(f.size, bool)
+    for _ in range(iters):
+        wgt = 1.0 / e[keep] ** 2
+        den = np.sum(wgt * h[keep] ** 2)
+        if den <= 0:
+            return flux, np.nan, np.nan
+        alpha = np.sum(wgt * f[keep] * h[keep]) / den
+        new = np.abs(f - alpha * h) < clip * e
+        if new.sum() < 5 or (new == keep).all():
+            break
+        keep = new
+    return flux - alpha * halo_shape, float(alpha), float(1.0 / np.sqrt(den))
 
 
 def _running_nanmedian(a, n):
@@ -303,14 +478,19 @@ def star_box(img, good, stars, i, yc, xc, r_max):
 # One SCA file
 # ---------------------------------------------------------------------------
 
-def measure_file(data, dq, *, filt, sca, label, cfg, star_png=None):
+def measure_file(data, dq, *, filt, sca, label, cfg, star_png=None, check_png=None):
     """Everything for one SCA file. Returns a dict with the star table rows,
     the per-star profiles (n_star, n_arm, n_r), the arm angles and the
     stacked residual image. `star_png`: path of the stars page to draw
-    (brightest cfg['star_plots'] stars), or None."""
+    (brightest cfg['star_plots'] stars), or None. `check_png`: path pattern
+    with {star} for the strip-check pages (cfg['check_plots'] stars spread
+    over the brightness ranking of the brightest quarter (≥ 10) of the stars
+    with all four arms covered)."""
     import warnings
     k = cfg['k']
-    r = r_grid(filt, k)
+    kf = {feat: start_k(cfg, feat) for feat in FEATURES}
+    r = r_grid(filt, min(kf.values()), cfg.get('r_max'), cfg.get('r_min'), max(kf.values()),
+               cfg.get('r_min_frac'))
     lo, hi, piv = band(filt)
     good = (np.isfinite(data) & ((dq & cfg['bad_bits']) == 0)).astype(np.float32)
     img = np.where(good > 0, data, 0.0).astype(np.float32)
@@ -320,6 +500,7 @@ def measure_file(data, dq, *, filt, sca, label, cfg, star_png=None):
     blobs = find_saturated(dq, cfg['min_sat'])
     norm_r1, norm_r2 = NORM_ANNULUS[0] * piv, NORM_ANNULUS[1] * piv
     ib = in_band(r, filt, k)
+    ibf = {feat: in_band(r, filt, kf[feat]) for feat in FEATURES}
     rmax = r[-1] + cfg['bg_out'] + 2
     # 1. centres and halo levels
     rows, cen = [], []
@@ -330,6 +511,16 @@ def measure_file(data, dq, *, filt, sca, label, cfg, star_png=None):
         yc, xc, ok = refine_center(img, good, y, x, r_in=r_sat + 3)
         if not ok:
             flags.append('center_blob')
+        sc = None
+        if cfg.get('spike_center_min', SPIKE_CENTER_MIN) and nsat >= cfg.get('spike_center_min',
+                                                                           SPIKE_CENTER_MIN):
+            for _ in range(2):      # once more around the new centre
+                s_ = spike_center(img, good, yc, xc, r_sat)
+                if s_ is None or s_[2] > 1.5:
+                    break
+                sc = (s_[0] - yc, s_[1] - xc, s_[2], s_[3])
+                yc, xc = s_[0], s_[1]
+            flags.append('spike_center' if sc else 'spike_center_failed')
         stars[i] = (yc, xc, nsat)
         r1 = max(norm_r1, r_sat + 3)
         if r1 > norm_r1:
@@ -340,11 +531,29 @@ def measure_file(data, dq, *, filt, sca, label, cfg, star_png=None):
         rows.append({'label': label, 'filter': filt, 'sca': sca, 'star': i,
                      'x': round(xc, 2), 'y': round(yc, 2), 'x_blob': round(x, 2),
                      'y_blob': round(y, 2), 'n_sat': nsat, 'r_sat': round(r_sat, 2),
-                     'halo': halo, 'sky': sky, 'flags': flags})
+                     'halo': halo, 'sky': sky, 'flags': flags,
+                     'spike_rms': round(sc[2], 3) if sc else np.nan,
+                     'spike_lines': sc[3] if sc else 0})
         cen.append((yc, xc, halo))
     order = [i for i in np.argsort([-(c[2] if np.isfinite(c[2]) else -1) for c in cen])
              if 'no_halo' not in rows[i]['flags']]
     angles = {arm: float(cfg.get('angles', ARMS).get(arm, phi)) for arm, phi in ARMS.items()}
+    stack = stack_image(img, good, cen, rows, sky)
+    angle_snr = {}
+    per_sca = (cfg.get('angles_by_sca') or {}).get(str(sca))
+    if per_sca:                 # --angles-file: this SCA's all-filter angles
+        angles.update({arm: float(per_sca[arm]) for arm in ARMS})
+    elif cfg.get('fit_angles', True) and stack is not None:
+        # best-fit angle of each feature on this SCA's stacked residual image
+        # (symmetrised: A2 = A1 + 180°; nominal / --angles kept when the peak
+        # is < 5 sigma)
+        zsym = _symmetrised(stack['image'])
+        for feat, (a1, a2) in FEATURES.items():
+            fit, snr = stack_angle(zsym, angles[a1], *edge_range(filt, kf[feat]))
+            angle_snr[a1] = angle_snr[a2] = snr
+            if np.isfinite(fit):
+                angles[a2] = angles[a2] + (fit - angles[a1])
+                angles[a1] = float(fit)
     # 2. profiles
     # 3. profiles
     flux = np.full((len(blobs), len(ARMS), r.size), np.nan, np.float32)
@@ -354,11 +563,22 @@ def measure_file(data, dq, *, filt, sca, label, cfg, star_png=None):
     for i, (yc, xc, halo) in enumerate(cen):
         ya, xa, sub, g = star_box(img, good, stars, i, yc, xc, rmax)
         cov = []
+        ring = (ring_profile(sub, g, yc - ya, xc - xa, r)
+                if cfg.get('bg_mode', 'box') == 'ring' or cfg.get('halo_term', 'none') != 'none'
+                else None)
         for a, arm in enumerate(ARMS):
             f, e, _ = extract_arm(sub, g, yc - ya, xc - xa, angles[arm], r,
-                                  cfg['width'], cfg['bg_in'], cfg['bg_out'])
+                                  cfg['width'], cfg['bg_in'], cfg['bg_out'],
+                                  cfg.get('bg_mode', 'box'), cfg.get('bg_box', BG_BOX), ring)
+            if cfg.get('halo_term', 'none') != 'none':
+                # halo shape per radius = ring median - sky, times the strip width
+                hshape = (ring[0] - sky) * (2 * cfg['width'] + 1)
+                f, al, al_e = subtract_halo_term(f, e, r, hshape, filt, kf[arm[0]], cfg['halo_term'])
+                rows[i][f'halo_alpha_{arm}'] = round(al, 5) if np.isfinite(al) else np.nan
+                rows[i][f'halo_alpha_err_{arm}'] = round(al_e, 5) if np.isfinite(al_e) else np.nan
             flux[i, a], err[i, a] = f, e
-            c = float(np.isfinite(f[ib]).mean()) if ib.any() else 0.0
+            fb = ibf[arm[0]]
+            c = float(np.isfinite(f[fb]).mean()) if fb.any() else 0.0
             rows[i][f'cov_{arm}'] = round(c, 3)
             cov.append(c)
         if max(cov) < 0.5:
@@ -369,11 +589,29 @@ def measure_file(data, dq, *, filt, sca, label, cfg, star_png=None):
         rw['flags'] = ';'.join(rw['flags'])
     out = {'filter': filt, 'sca': sca, 'label': label, 'r': r, 'sky': sky,
            'band': (lo, hi, piv), 'rows': rows, 'flux': flux, 'err': err,
-           'angles': angles,
-           'stack': stack_image(img, good, cen, rows, sky)}
+           'angles': angles, 'angle_snr': angle_snr,
+           'stack': stack}
+    picks = []
+    for xy in (cfg.get('check_at') or []) if check_png else []:
+        dist = [np.hypot(c[1] - xy[0], c[0] - xy[1]) for c in cen]
+        if dist and min(dist) < 30:          # the saturated star nearest the position
+            picks.append(int(np.argmin(dist)))
+    if check_png and cfg.get('check_plots', 0) > 0:
+        full = [i for i in order if 'no_arm' not in rows[i]['flags']
+                and min(rows[i].get(f'cov_{a}', 0) for a in ARMS) > 0.8]
+        full = full[:max(10, len(full) // 4)]   # fainter halos: the page is all noise
+        n = min(cfg['check_plots'], len(full))
+        picks += ([full[int(j)] for j in np.unique(np.linspace(0, len(full) - 1, n).round())]
+                  if n else [])
+    for i in dict.fromkeys(picks):
+        try:
+            plot_strip_check(check_png.format(star=i), img, good, stars, i, sky,
+                             out, cfg, ib)
+        except Exception as e:      # noqa: BLE001
+            _log(f'check plot star {i}: {type(e).__name__}: {e}')
     if star_png and stamps:
         try:
-            plot_star_page(star_png, out, [i for i in order if i in stamps], stamps, k)
+            plot_star_page(star_png, out, [i for i in order if i in stamps], stamps, kf)
         except Exception as e:      # noqa: BLE001 — a plot must not lose the data
             _log(f'{star_png}: {type(e).__name__}: {e}')
     return out
@@ -608,22 +846,29 @@ def dispersion(c, name, filt, k0, n_boot=30, sca=None, seed=1):
     return out
 
 
+def start_k(cfg, feat):
+    """Starting k (px/µm) of a feature: cfg['k'] for A, cfg['k_b'] for B
+    (older parts without k_b: cfg['k'])."""
+    return float(cfg.get('k_b') or cfg['k']) if feat == 'B' else float(cfg['k'])
+
+
 def edge_range(filt, k):
     lo, hi, _ = band(filt)
     return k * lo, k * hi
 
 
-def stack_angle(z, phi0, r0, r1, search=ANGLE_SEARCH, step=ANGLE_STEP):
-    """Angle (deg) of an arm in a stacked residual image z (σ units, star at
-    the centre): the peak of the mean of z along the arm (r0..r1, ±1 px)
-    over trial angles phi0 ± search; (nan, snr) when the peak is < 5σ above
-    the trials more than 2.5° away."""
+def angle_profile(z, phi0, r0, r1, search=ANGLE_SEARCH, step=ANGLE_STEP):
+    """(trials, S/N profile) of an arm in a stacked residual image z (σ
+    units, star at the centre): the mean of z along the arm (r0..r1, ±1 px)
+    at trial angles phi0 + trials, minus the median of the trials more than
+    2.5° away, over their scatter; None when the arm is too short or leaves
+    the stack."""
     from scipy import ndimage
     z = np.asarray(z, np.float32)
     H = z.shape[0] // 2
     r1 = min(r1, H - 2)
     if r1 <= r0 + 3:
-        return np.nan, np.nan
+        return None
     r = np.arange(r0, r1 + 1.0)
     trials = np.arange(-search, search + 1e-9, step)
     zz = np.where(np.isfinite(z), z, 0.0)
@@ -638,18 +883,141 @@ def stack_angle(z, phi0, r0, r1, search=ANGLE_SEARCH, step=ANGLE_STEP):
         w = ndimage.map_coordinates(ww, [Y.ravel(), X.ravel()], order=1)
         if w.sum() > 0.5 * w.size:
             prof[i] = v.sum() / w.sum()
-    tail = np.abs(trials) >= 2.5
     if not np.isfinite(prof).all():
-        return np.nan, np.nan
+        return None
+    tail = np.abs(trials) >= 2.5
     base, noise = np.median(prof[tail]), np.std(prof[tail]) + 1e-9
-    i = int(np.argmax(prof))
-    snr = float((prof[i] - base) / noise)
-    if snr < 5 or i in (0, trials.size - 1):
+    return trials, (prof - base) / noise
+
+
+def profile_peak(phi0, trials, snr_prof, min_snr=5.0):
+    """(angle, snr) at the peak of an S/N profile (parabolic sub-step);
+    angle nan when the peak is < min_snr or on the search edge."""
+    i = int(np.argmax(snr_prof))
+    snr = float(snr_prof[i])
+    if snr < min_snr or i in (0, trials.size - 1):
         return np.nan, round(snr, 1)
-    y0, y1, y2 = prof[i - 1], prof[i], prof[i + 1]
+    y0, y1, y2 = snr_prof[i - 1], snr_prof[i], snr_prof[i + 1]
     den = y0 - 2 * y1 + y2
     off = 0.5 * (y0 - y2) / den if den < 0 else 0.0
+    step = trials[1] - trials[0]
     return round(float(phi0 + trials[i] + off * step), 2), round(snr, 1)
+
+
+def stack_angle(z, phi0, r0, r1, search=ANGLE_SEARCH, step=ANGLE_STEP):
+    """Angle (deg) of an arm in a stacked residual image: the peak of
+    angle_profile; (nan, snr) when the peak is < 5σ."""
+    p = angle_profile(z, phi0, r0, r1, search, step)
+    if p is None:
+        return np.nan, np.nan
+    return profile_peak(phi0, *p)
+
+
+def _symmetrised(z):
+    """An arm and its mirror are one line through the star: average the
+    stack with its 180° rotation."""
+    import warnings
+    z = np.asarray(z, np.float32)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        return np.nanmean([z, z[::-1, ::-1]], axis=0)
+
+
+ANGLES_JSON = 'angles.json'
+SCA_ANGLE_MIN_SNR = {'A': 5.0, 'B': 8.0}
+
+
+def fit_sca_angles(args):
+    """One A and one B angle per SCA over every file (all filters) in
+    parts/: the S/N profiles of the symmetrised stacks (each over its
+    filter's band radii) summed over files / sqrt(n). Writes angles.json
+    for the --angles-file pass; a feature below SCA_ANGLE_MIN_SNR keeps
+    the nominal / --angles value (the two features need not share an
+    offset)."""
+    cfg = _config(args)
+    base = cfg['angles']
+    parts = os.path.join(_work(args), 'parts')
+    paths = sorted(os.path.join(parts, p) for p in os.listdir(parts)
+                   if re.match(r'part_\d+\.npz$', p)) if os.path.isdir(parts) else []
+    if not paths:
+        sys.exit(f'no parts/part_*.npz in {_work(args)}')
+    acc = {}                                    # (sca, feature) -> [sum, n, filters]
+    per_file = []                               # the per-file fits, for the report
+    for p in paths:
+        d = load_npz(p)
+        for j, f in enumerate(d['files']):
+            if not f.get('n_stack'):
+                continue
+            for feat, (a1, _) in FEATURES.items():
+                snr = (f.get('angle_snr') or {}).get(a1)
+                if snr is not None and np.isfinite(snr) and snr >= 5 and d['cfg'].get('fit_angles', True):
+                    per_file.append({'sca': int(f['sca']), 'filter': d['filter'],
+                                     'label': f['label'], 'feature': feat,
+                                     'angle': f['angles'][a1], 'snr': snr})
+            zs = _symmetrised(d['stacks'][j])
+            for feat, (a1, _) in FEATURES.items():
+                pr = angle_profile(zs, base[a1], *edge_range(d['filter'], start_k(d['cfg'], feat)))
+                if pr is None:
+                    continue
+                a = acc.setdefault((int(f['sca']), feat), [0.0, 0, set(), pr[0]])
+                a[0] = a[0] + pr[1]
+                a[1] += 1
+                a[2].add(d['filter'])
+    out = {}
+    for (sca, feat), (tot, n, filts, trials) in sorted(acc.items()):
+        a1, a2 = FEATURES[feat]
+        ang, snr = profile_peak(base[a1], trials, tot / np.sqrt(n), SCA_ANGLE_MIN_SNR[feat])
+        e = out.setdefault(str(sca), {})
+        fitted = bool(np.isfinite(ang))
+        e[a1] = float(ang) if fitted else base[a1]
+        e[a2] = base[a2] + (e[a1] - base[a1])
+        e[f'snr_{feat}'], e[f'fitted_{feat}'] = snr, fitted
+        e[f'n_files_{feat}'], e[f'filters_{feat}'] = n, sorted(filts, key=_filter_key)
+    path = os.path.join(_work(args), ANGLES_JSON)
+    with open(path + '.tmp', 'w') as fh:
+        json.dump(out, fh, indent=1)
+    os.replace(path + '.tmp', path)
+    if os.path.abspath(_work(args)) != os.path.abspath(args.out_dir):
+        os.makedirs(args.out_dir, exist_ok=True)
+        with open(os.path.join(args.out_dir, ANGLES_JSON), 'w') as fh:   # plain copy
+            json.dump(out, fh, indent=1)
+    for sca, e in out.items():
+        _log(f'SCA {int(sca):02d}: A1 {e["A1"]:.2f} (S/N {e["snr_A"]}), '
+             f'B1 {e["B1"]:.2f} (S/N {e["snr_B"]}{"" if e["fitted_B"] else ", nominal"})')
+    _log(f'wrote {path} ({len(out)} SCAs)')
+    angle_report(args.out_dir, out, per_file, base)
+
+
+def angle_report(out_dir, sca_angles, per_file, base):
+    """grating_angles_sca.csv (per SCA: all-filter fit, S/N, per-file fits'
+    mean, scatter and error of the mean), grating_angles_files.csv,
+    grating_angles_fpa.png (focal-plane maps of A1 and B1 minus nominal)
+    and grating_angles_filters.png (per-file fits vs filter, per SCA)."""
+    rows = []
+    for sca in sorted(int(s) for s in sca_angles):
+        e = sca_angles[str(sca)]
+        row = {'sca': sca}
+        for feat, (a1, _) in FEATURES.items():
+            pf = np.array([q['angle'] for q in per_file
+                           if q['sca'] == sca and q['feature'] == feat])
+            row.update({f'{a1}': e[a1], f'd{a1}': round(e[a1] - base[a1], 2),
+                        f'snr_{feat}': e[f'snr_{feat}'], f'fitted_{feat}': e[f'fitted_{feat}'],
+                        f'n_file_fits_{feat}': pf.size,
+                        f'{a1}_files_mean': round(float(pf.mean()), 2) if pf.size else np.nan,
+                        f'{a1}_files_std': round(float(pf.std(ddof=1)), 2) if pf.size > 1 else np.nan,
+                        f'{a1}_err': (round(float(pf.std(ddof=1) / np.sqrt(pf.size)), 2)
+                                      if pf.size > 1 else np.nan)})
+        rows.append(row)
+    _write_csv(os.path.join(out_dir, 'grating_angles_sca.csv'), rows)
+    if per_file:
+        _write_csv(os.path.join(out_dir, 'grating_angles_files.csv'), per_file)
+    try:
+        plot_angles_fpa(os.path.join(out_dir, 'grating_angles_fpa.png'), rows, base)
+        if per_file:
+            plot_angles_filters(os.path.join(out_dir, 'grating_angles_filters.png'),
+                                rows, per_file, base)
+    except Exception as e:      # noqa: BLE001
+        _log(f'angle plots: {type(e).__name__}: {e}')
 
 
 # ---------------------------------------------------------------------------
@@ -657,34 +1025,172 @@ def stack_angle(z, phi0, r0, r1, search=ANGLE_SEARCH, step=ANGLE_STEP):
 # ---------------------------------------------------------------------------
 
 
-def run(args):
+def _config(args):
     cfg = {'min_sat': args.min_sat, 'width': args.width, 'bg_in': args.bg_in,
-           'bg_out': args.bg_out, 'k': args.k, 'bad_bits': _bad_bits(),
-           'star_plots': args.star_plots, 'angles': dict(ARMS)}
+           'bg_out': args.bg_out, 'bg_mode': args.bg_mode, 'bg_box': args.bg_box,
+           'k': args.k, 'k_b': args.k_b, 'r_max': args.r_max, 'r_min': args.r_min,
+           'r_min_frac': args.r_min_frac, 'bad_bits': _bad_bits(),
+           'star_plots': args.star_plots, 'check_plots': args.check_plots, 'halo_term': args.halo_term,
+           'spike_center_min': args.spike_center_min,
+           'check_at': [tuple(float(v) for v in xy.split(',')) for xy in (args.check_at or [])], 'angles': dict(ARMS),
+           'fit_angles': not args.no_fit_angles}
+    if getattr(args, 'angles_file', None):
+        with open(args.angles_file) as fh:
+            cfg['angles_by_sca'] = {sca: {arm: e[arm] for arm in ARMS}
+                                    for sca, e in json.load(fh).items()}
     if args.angles:
         vals = [float(v) for v in args.angles.split(',')]
         if len(vals) != len(ARMS):
             sys.exit(f'--angles needs {len(ARMS)} values ({",".join(ARMS)})')
         cfg['angles'] = dict(zip(ARMS, vals))
+    return cfg
+
+
+def _measure_item(res, item, cfg, args, multi):
+    fn, filt, sca, label = item
+    data, dq, _ = read_arrays(res.missions, fn)
+    tag = f'{label}_sca{sca:02d}' if multi else f'{filt}_sca{sca:02d}'
+    png = (os.path.join(args.out_dir, 'stars', f'grating_{tag}_stars.png')
+           if args.star_plots else None)
+    chk = (os.path.join(args.out_dir, 'check', f'check_{tag}_star{{star}}.png')
+           if args.check_plots or args.check_at else None)
+    out = measure_file(data, dq, filt=filt, sca=sca, label=label, cfg=cfg, star_png=png,
+                       check_png=chk)
+    if out['stack'] is not None:
+        out['stack']['image'] = out['stack']['image'].astype(np.float16)
+    return out
+
+
+def _listed(args):
     res, files = list_files(args)
     if not files:
         sys.exit('no L2 SCA files matched')
-    _log(f'{len(files)} SCA file(s), {len({f[1] for f in files})} filter(s)')
+    files = sorted(files, key=lambda f: (f[3], f[2], f[0]))   # same order in every task
     os.makedirs(args.out_dir, exist_ok=True)
-    if args.star_plots:
-        os.makedirs(os.path.join(args.out_dir, 'stars'), exist_ok=True)
+    for sub, n in (('stars', args.star_plots), ('check', args.check_plots or args.check_at)):
+        if n:
+            os.makedirs(os.path.join(args.out_dir, sub), exist_ok=True)
     multi = len({f[3] for f in files}) > len({f[1] for f in files})
+    return res, files, multi
+
+
+FILES_JSON = 'files.json'
+
+
+def _work(args):
+    """Where the files written by rename go (files.json, parts, angles.json):
+    --work-dir, else --out-dir. A Mountpoint-S3 out-dir can't rename."""
+    return getattr(args, 'work_dir', None) or args.out_dir
+
+
+def _parts_dir(args):
+    """parts/ for the first array pass, parts_sca_angles/ for the
+    --angles-file pass (so neither skips the other's files)."""
+    return os.path.join(_work(args),
+                        'parts_sca_angles' if getattr(args, 'angles_file', None) else 'parts')
+
+
+def _write_file_list(args, files, multi):
+    os.makedirs(_work(args), exist_ok=True)
+    path = os.path.join(_work(args), FILES_JSON)
+    with open(path + '.tmp', 'w') as fh:
+        json.dump({'files': files, 'multi': multi}, fh)
+    os.replace(path + '.tmp', path)
+    _log(f'wrote {path} ({len(files)} files)')
+
+
+def _connect_retry(args, tries=8):
+    """MAST login for an array task, backing off (with jitter) on 429s."""
+    import random
+    import time
+    import roman_mast
+    for attempt in range(tries):
+        try:
+            return roman_mast.connect(server=getattr(args, 'server', None))
+        except Exception as e:      # noqa: BLE001
+            if attempt == tries - 1:
+                raise
+            wait = 10 * (attempt + 1) + random.uniform(0, 20)
+            _log(f'MAST login failed ({type(e).__name__}); retrying in {wait:.0f} s')
+            time.sleep(wait)
+
+
+def run_array_task(args):
+    """One SLURM array task = one SCA file (index $SLURM_ARRAY_TASK_ID in the
+    sorted file list); its profiles go to parts/part_NNNNN.npz."""
+    cfg = _config(args)
+    if args.l2_dir:                 # local files: listing costs no MAST query
+        res, files, multi = _listed(args)
+    else:                           # the list --count saved: 100s of tasks must not all query MAST
+        path = os.path.join(_work(args), FILES_JSON)
+        if not os.path.exists(path):
+            sys.exit(f'{path} missing: run the same command with --count first')
+        with open(path) as fh:
+            saved = json.load(fh)
+        files, multi = [tuple(f) for f in saved['files']], saved['multi']
+        res = types.SimpleNamespace(missions=_connect_retry(args))
+        for sub, n in (('stars', args.star_plots), ('check', args.check_plots or args.check_at)):
+            if n:
+                os.makedirs(os.path.join(args.out_dir, sub), exist_ok=True)
+    idx = args.task if args.task is not None else int(os.environ.get('SLURM_ARRAY_TASK_ID', -1))
+    if not 0 <= idx < len(files):
+        sys.exit(f'array task {idx} outside 0..{len(files) - 1}')
+    fn, filt, sca, label = files[idx]
+    parts = _parts_dir(args)
+    done = os.path.join(parts, f'part_{idx:05d}.npz')
+    if os.path.exists(done):
+        _log(f'task {idx}: part exists, skipping')
+        return
+    out = _measure_item(res, files[idx], cfg, args, multi)
+    os.makedirs(parts, exist_ok=True)
+    path = os.path.join(parts, f'part_{idx:05d}.npz')
+    save_npz(path + '.tmp.npz', [out], cfg)
+    os.replace(path + '.tmp.npz', path)
+    _log(f'task {idx}/{len(files)}: {filt} SCA {sca:02d} {label}: '
+         f'{len(out["rows"])} saturated stars')
+
+
+def merge_parts(args):
+    """Join parts/part_*.npz into spectra_{filter}.npz (what a single run
+    writes), then report. With --angles-file: the parts_sca_angles/ pass."""
+    parts = _parts_dir(args)
+    paths = sorted(os.path.join(parts, p) for p in os.listdir(parts)
+                   if re.match(r'part_\d+\.npz$', p)) if os.path.isdir(parts) else []
+    if not paths:
+        sys.exit(f'no parts/part_*.npz in {args.out_dir}')
+    by_filt = {}
+    for p in paths:
+        d = load_npz(p)
+        by_filt.setdefault(d['filter'], []).append(d)
+    for filt, ds in by_filt.items():
+        pairs = sorted(((f['sca'], f['label'], i, j) for i, d in enumerate(ds)
+                        for j, f in enumerate(d['files'])))
+        # each part holds one file; its rows/flux are the whole part
+        ds = [ds[i] for _, _, i, _ in pairs]
+        rows = [rw for d in ds for rw in d['rows']]
+        files = [f for d in ds for f in d['files']]
+        np.savez_compressed(
+            os.path.join(args.out_dir, f'spectra_{filt}.npz'), r=ds[0]['r'],
+            flux=np.concatenate([d['flux'] for d in ds]).astype(np.float32),
+            err=np.concatenate([d['err'] for d in ds]).astype(np.float32),
+            stacks=np.concatenate([d['stacks'] for d in ds]).astype(np.float16),
+            rows=json.dumps(rows, default=float), files=json.dumps(files),
+            cfg=json.dumps(ds[0]['cfg']), filter=filt)
+        _log(f'merged {len(ds)} part(s) -> spectra_{filt}.npz ({len(rows)} stars)')
+    report(args.out_dir, args)
+
+
+def run(args):
+    cfg = _config(args)
+    res, files, multi = _listed(args)
+    _log(f'{len(files)} SCA file(s), {len({f[1] for f in files})} filter(s)')
+    if args.count:
+        _write_file_list(args, files, multi)
+        print(len(files))
+        return
 
     def work(item):
-        fn, filt, sca, label = item
-        data, dq, _ = read_arrays(res.missions, fn)
-        tag = f'{label}_sca{sca:02d}' if multi else f'{filt}_sca{sca:02d}'
-        png = (os.path.join(args.out_dir, 'stars', f'grating_{tag}_stars.png')
-               if args.star_plots else None)
-        out = measure_file(data, dq, filt=filt, sca=sca, label=label, cfg=cfg, star_png=png)
-        if out['stack'] is not None:
-            out['stack']['image'] = out['stack']['image'].astype(np.float16)
-        return out
+        return _measure_item(res, item, cfg, args, multi)
 
     results, done = {}, 0
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
@@ -712,7 +1218,7 @@ def save_npz(path, outs, cfg):
     err = np.concatenate([o['err'] for o in outs])
     rows = [rw for o in outs for rw in o['rows']]
     files = [{'sca': o['sca'], 'label': o['label'], 'sky': o['sky'],
-              'angles': o['angles'],
+              'angles': o['angles'], 'angle_snr': o.get('angle_snr', {}),
               'n_stack': (o['stack'] or {}).get('n', 0)} for o in outs]
     blank = np.full((2 * STAMP_HALF + 1,) * 2, np.nan, np.float16)
     stacks = np.array([o['stack']['image'] if o['stack'] else blank for o in outs])
@@ -827,13 +1333,15 @@ def report(out_dir, args):
         d = load_npz(os.path.join(out_dir, p))
         data[d['filter']] = d
         combos[d['filter']] = prepare(d)
+        d['path'] = os.path.join(out_dir, p)
+        del d['flux'], d['err']     # in combos (halo units); --traces reads them again
     # dispersion: half-level edges and k per feature and filter (all SCAs)
     disp_rows, k_feat, ranges = [], {}, {}
     for feat in FEATURES:
         ks, es = [], []
         for filt, c in combos.items():
             lo, hi, piv = band(filt)
-            dd = dispersion(c, feat, filt, args.k)
+            dd = dispersion(c, feat, filt, _k0(args, feat))
             disp_rows.append(dict({'feature': feat, 'filter': filt, 'lam_lo_um': lo,
                                    'lam_hi_um': hi, 'pivot_um': piv,
                                    'n_star_arms': int(sum(c['use'][:, a].sum()
@@ -848,8 +1356,8 @@ def report(out_dir, args):
             k_feat[feat] = float(np.sum(w * np.array(ks)) / np.sum(w))
             spread = float(np.std(ks, ddof=1)) if len(ks) > 1 else None
         else:
-            k_feat[feat], spread = args.k, None
-            _log(f'feature {feat}: no filter has a red edge to 5 %; using k = {args.k}')
+            k_feat[feat], spread = _k0(args, feat), None
+            _log(f'feature {feat}: no filter has a red edge to 5 %; using k = {k_feat[feat]}')
         disp_rows.append({'feature': feat, 'filter': 'all', 'k_px_per_um': k_feat[feat],
                           'k_err': 1.0 / np.sqrt(np.sum(1.0 / np.square(es))) if ks else None,
                           'k_scatter': spread, 'n_filters': len(ks)})
@@ -900,7 +1408,7 @@ def report(out_dir, args):
                     srow[f'n_detected_{nm}'] = int(np.sum(np.nan_to_num(snr) >= 3))
                     srow[f'strength_{nm}'] = float(np.nansum(mean[ib]))
                     srow[f'strength_err_{nm}'] = float(np.sqrt(np.nansum(err[ib] ** 2)))
-                    dd = dispersion(c, nm, filt, args.k, n_boot=0, sca=sca)
+                    dd = dispersion(c, nm, filt, _k0(args, nm), n_boot=0, sca=sca)
                     srow[f'r_blue_{nm}'] = dd['r_blue_px']
                     srow[f'r_red_{nm}'] = dd['r_red_px']
                     srow[f'k_{nm}'] = dd['k_px_per_um']
@@ -916,11 +1424,81 @@ def report(out_dir, args):
                                   'lam_um': r[j] / k_feat[nm], 'mean': mean[j],
                                   'err': err[j], 'median': med[j], 'n': int(n[j])})
     _write_csv(os.path.join(out_dir, 'grating_stars.csv'), star_rows)
+    if getattr(args, 'traces', None) is not None:
+        for filt, c in combos.items():
+            write_traces(os.path.join(out_dir, 'traces', f'grating_traces_{filt}.csv.gz'),
+                         data[filt], c, k_feat, ranges, star_rows, args.traces)
     _write_csv(os.path.join(out_dir, 'grating_sca_summary.csv'), sca_rows)
     _write_csv(os.path.join(out_dir, 'grating_sca_spectra.csv'), spec_rows)
     _write_csv(os.path.join(out_dir, 'grating_dispersion.csv'), disp_rows)
     make_plots(out_dir, data, combos, k_feat, disp_rows, sca_rows, ranges)
     _print_summary(sca_rows, k_feat)
+
+
+TRACE_MARGIN = 0.25     # trace table: radii this x the feature width beyond its edges
+TRACE_COLS = ('label', 'filter', 'sca', 'star', 'x_star', 'y_star', 'n_sat', 'halo', 'sky',
+              'arm', 'feature', 'angle_deg', 'r_px', 'lam_um', 'in_band', 'x_sca', 'y_sca',
+              'flux', 'err', 'flux_halo', 'err_halo', 'clipped')
+
+
+def write_traces(path, d, c, k_feat, ranges, star_rows, min_snr=0.0):
+    """One row per star x arm x radius around each feature (its edges ±
+    TRACE_MARGIN x its width): star centre and trace point in 0-based SCA
+    pixels (x = column), λ = r / k, the strip flux (DN/s per radial px,
+    background subtracted) and its error, the same in halo units, and
+    whether the SCA-mean clip dropped the bin. Only used arms of stars whose
+    feature SNR >= min_snr."""
+    import gzip
+    filt = d['filter']
+    if 'flux' not in d:
+        d = dict(d, **{k: v for k, v in load_npz(d['path']).items() if k in ('flux', 'err')})
+    angles = {(f['sca'], f['label']): f['angles'] for f in d['files']}
+    srows = [s for s in star_rows if s['filter'] == filt]
+    r = c['r']
+    n = 0
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with gzip.open(path + '.tmp', 'wt', newline='') as fh:
+        w = csv.writer(fh)
+        w.writerow(TRACE_COLS)
+        for feat, arms in FEATURES.items():
+            r0, r1 = ranges[(filt, feat)]
+            pad = TRACE_MARGIN * (r1 - r0)
+            win = np.flatnonzero((r >= r0 - pad) & (r <= r1 + pad))
+            if not win.size:
+                continue
+            lam = r[win] / k_feat[feat]
+            inb = ((r[win] >= r0) & (r[win] <= r1)).astype(int)
+            for i, rw in enumerate(c['rows']):
+                snr = srows[i].get(f'snr_{feat}') if i < len(srows) else None
+                if min_snr and not (snr is not None and np.isfinite(snr) and snr >= min_snr):
+                    continue
+                for arm in arms:
+                    a = list(ARMS).index(arm)
+                    if not c['use'][i, a]:
+                        continue
+                    f, e = d['flux'][i, a, win], d['err'][i, a, win]
+                    fin = np.isfinite(f)
+                    if not fin.any():
+                        continue
+                    phi = float(angles.get((rw['sca'], rw['label']), ARMS).get(arm, ARMS[arm]))
+                    ux, uy = np.cos(np.radians(phi)), np.sin(np.radians(phi))
+                    xs, ys = rw['x'] + r[win] * ux, rw['y'] + r[win] * uy
+                    halo = float(rw['halo']) if rw['halo'] is not None else np.nan
+                    clipped = fin & ~np.isfinite(c['nf'][i, a, win])
+                    head = [rw['label'], filt, rw['sca'], rw['star'], rw['x'], rw['y'],
+                            rw['n_sat'], _fmt(halo), _fmt(rw['sky']), arm, feat, round(phi, 3)]
+                    for j in np.flatnonzero(fin):
+                        w.writerow(head + [int(r[win][j]), round(float(lam[j]), 5), int(inb[j]),
+                                           round(float(xs[j]), 2), round(float(ys[j]), 2),
+                                           _fmt(f[j]), _fmt(e[j]), _fmt(f[j] / halo),
+                                           _fmt(e[j] / halo), int(clipped[j])])
+                        n += 1
+    os.replace(path + '.tmp', path)
+    _log(f'wrote {path} ({n} rows)')
+
+
+def _k0(args, feat):
+    return args.k_b if feat == 'B' and getattr(args, 'k_b', None) else args.k
 
 
 def _print_summary(sca_rows, k_feat):
@@ -1019,6 +1597,318 @@ def _arm_lines(ax, angles, r0, r1, scale=1.0, centre=(0.0, 0.0), **kw):
         ax.plot(xs, ys, color=FEATURE_COLORS[feat], lw=1.0, **kw)
 
 
+def plot_strip_check(path, img, good, stars, i, sky, out, cfg, ib):
+    """Where the strips sit on one star and what they extract: the
+    ring-residual image with each arm's strip outlined; per arm that same
+    image resampled along the arm (r along, d across; strip edges in orange, side strips
+    dotted in 'side' mode) and the extracted profile (the background box
+    green in 'box' mode)."""
+    from matplotlib.patches import Polygon
+    yc, xc, nsat = stars[i]
+    halo = out['rows'][i]['halo']
+    r, filt, angles = out['r'], out['filter'], out['angles']
+    r_ext = float(r[0])         # where the pipeline's extraction starts
+    w, bg_in, bg_out = cfg['width'], cfg['bg_in'], cfg['bg_out']
+    mode, bg_box = cfg.get('bg_mode', 'ring'), cfg.get('bg_box', BG_BOX)
+    rmax = r[-1] + bg_out + 2
+    ya, xa, sub, gd = star_box(img, good, stars, i, yc, xc, rmax)
+    # closer in than the extraction: from the first radius where any arm's
+    # strip has data (the saturated core and its edge are masked)
+    r = np.arange(float(R_LIMITS[0]), r[-1] + 1.0)
+    dd = np.arange(-w, w + 1, dtype=float)
+    has = np.zeros(r.size, bool)
+    for phi in angles.values():
+        has |= np.isfinite(sample_arm(img, good, yc, xc, phi, r, dd)).any(axis=1)
+    r = r[int(np.argmax(has)):] if has.any() else r
+    # ... but not inside the halo annulus's outer edge or the core + 3 px:
+    # closer in, the PSF core dominates and the profile is all noise
+    r_min = max(NORM_ANNULUS[1] * band(filt)[2], np.sqrt(nsat / np.pi) + 3)
+    r = r[r >= r_min] if (r >= r_min).sum() > 5 else r
+    hterm = cfg.get('halo_term', 'none')
+    ring = (ring_profile(sub, gd, yc - ya, xc - xa, r)
+            if mode == 'ring' or hterm != 'none' else None)
+    fig = _figure((16, 9))
+    gs = fig.add_gridspec(4, 3, width_ratios=[1.3, 1.5, 1.5], hspace=0.45, wspace=0.25)
+    ax = fig.add_subplot(gs[:, 0])
+    half = int(r[-1]) + 4
+    y0, x0 = int(round(yc)), int(round(xc))
+    H, W = img.shape
+    ys, ye, xs, xe = max(0, y0 - half), min(H, y0 + half), max(0, x0 - half), min(W, x0 + half)
+    z = np.where(good[ys:ye, xs:xe] > 0, img[ys:ye, xs:xe] - sky, np.nan) / halo
+    zres = _ring_residual(z)
+    ax.imshow(zres, origin='lower', cmap='magma', vmin=-3, vmax=6,
+              extent=(xs - .5, xe - .5, ys - .5, ye - .5))
+    bands = [(-w, w, '-')]
+    if mode == 'side':
+        bands += [(bg_in, bg_out, ':'), (-bg_out, -bg_in, ':')]
+    for arm, phi in angles.items():
+        c = FEATURE_COLORS[arm[0]]
+        ux, uy = np.cos(np.radians(phi)), np.sin(np.radians(phi))
+        for d0, d1, ls in bands:
+            pts = [(xc + a * ux - d * uy, yc + a * uy + d * ux) for a, d in
+                   [(r[0], d0), (r[-1], d0), (r[-1], d1), (r[0], d1)]]
+            ax.add_patch(Polygon(pts, fill=False, ec=c, ls=ls, lw=1))
+        ax.text(xc + r[-1] * ux, yc + r[-1] * uy, arm, color='w', fontsize=8)
+    ax.set_xlim(xs, xe)
+    ax.set_ylim(ys, ye)
+    bgtxt = {'ring': 'background = ring median per radius',
+             'box': f'background = strip mean over the last {bg_box} px (green)',
+             'side': f'background = side strips {bg_in}-{bg_out} px (dotted)'}[mode]
+    ax.set_title(f'{out["label"]} {filt} SCA{out["sca"]:02d} star {i}\n'
+                 f'x={xc:.0f} y={yc:.0f} n_sat={nsat}; A1 {angles["A1"]:.2f}° B1 '
+                 f'{angles["B1"]:.2f}°\nresidual from ring mean; strip ±{w} px; {bgtxt}'
+                 + ('' if hterm == 'none' else f'; halo term fitted ({hterm})'),
+                 fontsize=8)
+    d = np.arange(-bg_out, bg_out + 1, dtype=float)
+    for a, (arm, phi) in enumerate(angles.items()):
+        # the left panel's residual image, sampled along the arm
+        v = sample_arm(np.nan_to_num(zres), np.isfinite(zres).astype(np.float32),
+                       yc - ys, xc - xs, phi, r, d)
+        axr = fig.add_subplot(gs[a, 1])
+        axr.imshow(v.T, origin='lower', aspect='auto', cmap='magma', vmin=-3, vmax=6,
+                   extent=(r[0], r[-1], d[0] - .5, d[-1] + .5))
+        for dd in (-w, w):
+            axr.axhline(dd, color='tab:orange', lw=.8)
+        if mode == 'side':
+            for dd in (-bg_out, -bg_in, bg_in, bg_out):
+                axr.axhline(dd, color='w', lw=.6, ls=':')
+        axr.set_ylabel(f'{arm}  d (px)', fontsize=8)
+        f, e, _ = extract_arm(sub, gd, yc - ya, xc - xa, phi, r, w, bg_in, bg_out,
+                              mode, bg_box, ring)
+        if hterm != 'none':
+            f, _, _ = subtract_halo_term(f, e, r, (ring[0] - sky) * (2 * w + 1), filt,
+                                         start_k(cfg, arm[0]), hterm)
+        axp = fig.add_subplot(gs[a, 2])
+        if mode == 'box':
+            axp.axvspan(r[-bg_box], r[-1], color='tab:green', alpha=0.15)
+        axp.errorbar(r, f / halo, e / halo, color='k', lw=.8, elinewidth=.4)
+        axp.axhline(0, color='0.5', lw=.5)
+        axp.axvline(r_ext, color='0.5', lw=.6, ls='--')
+        # y range from the extracted radii: the inner points are much noisier
+        yv = (f / halo)[(r >= r_ext) & np.isfinite(f)]
+        if yv.size > 5:
+            lo_, hi_ = np.percentile(yv, [1, 99])
+            pad = 0.25 * (hi_ - lo_) + 1e-3
+            axp.set_ylim(min(lo_, 0) - pad, hi_ + pad)
+        axp.set_ylabel('flux / halo', fontsize=8)
+        if a == 0:
+            axr.set_title('left image along the arm (σ): r along (x), d across (y)', fontsize=9)
+            axp.set_title('extracted profile (y range from r ≥ dashed line = the '
+                          'pipeline\'s inner radius)', fontsize=8)
+        if a == 3:
+            axr.set_xlabel('r (px)')
+            axp.set_xlabel('r (px)')
+    fig.savefig(path, dpi=90, bbox_inches='tight')
+
+
+def plot_angles_fpa(path, rows, base):
+    """Focal-plane maps (WFI layout, roman_phot) of each SCA's fitted A1
+    and B1 angle minus nominal (detector frame, counter-clockwise from +x):
+    colour = offset, a line at the fitted angle with the offset drawn x10,
+    text = offset ± error of the per-file fits, S/N of the all-filter fit;
+    hatched = kept nominal (below the S/N threshold)."""
+    from roman_phot import _WFI_SCA_LAYOUT
+    from matplotlib.patches import Rectangle
+    import matplotlib as mpl
+    size = 40.88
+    by = {r['sca']: r for r in rows}
+    fig = _figure((15, 6.2))
+    for p, (feat, (a1, _)) in enumerate(FEATURES.items()):
+        ax = fig.add_axes((0.03 + 0.48 * p, 0.06, 0.40, 0.80))
+        vals = [by[s][f'd{a1}'] for s in by if by[s][f'fitted_{feat}']]
+        lim = max(0.5, float(np.nanmax(np.abs(vals)))) if vals else 1.0
+        norm = mpl.colors.Normalize(-lim, lim)
+        cmap = mpl.colormaps['RdBu_r']
+        for sca, (cx, cy, _) in _WFI_SCA_LAYOUT.items():
+            r = by.get(sca)
+            fitted = bool(r and r[f'fitted_{feat}'])
+            fc = cmap(norm(r[f'd{a1}'])) if fitted else '0.85'
+            ax.add_patch(Rectangle((cx - size / 2, cy - size / 2), size, size, fc=fc,
+                                   ec='k', lw=0.8, hatch=None if fitted else '//'))
+            ax.text(cx - size / 2 + 1.5, cy + size / 2 - 2, f'{sca}', fontsize=8,
+                    va='top', ha='left')
+            if r is None:
+                continue
+            phi = np.radians(base[a1] + 10 * r[f'd{a1}'])
+            L = 0.42 * size
+            ax.plot([cx - L * np.cos(phi), cx + L * np.cos(phi)],
+                    [cy - L * np.sin(phi), cy + L * np.sin(phi)], color='k', lw=1.4)
+            phn = np.radians(base[a1])
+            ax.plot([cx - L * np.cos(phn), cx + L * np.cos(phn)],
+                    [cy - L * np.sin(phn), cy + L * np.sin(phn)], color='0.4', lw=0.7, ls=':')
+            err = r[f'{a1}_err']
+            et = f' ± {err:.2f}' if np.isfinite(err) else ''
+            ax.text(cx, cy - size / 2 + 2, f'{r[f"d{a1}"]:+.2f}°{et}\nS/N {r[f"snr_{feat}"]:.0f}',
+                    fontsize=7.5, ha='center', va='bottom')
+        ax.set_xlim(-140, 140)
+        ax.set_ylim(-110, 70)
+        ax.set_aspect('equal')
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.set_title(f'feature {feat}: {a1} − {base[a1]:g}° (detector frame, CCW from +x)',
+                     fontsize=10)
+        cax = fig.add_axes((0.44 + 0.48 * p, 0.12, 0.012, 0.66))
+        fig.colorbar(mpl.cm.ScalarMappable(norm, cmap), cax=cax, label='offset (deg)')
+    fig.suptitle('Grating arm angles per SCA, fitted over all filters (solid: fitted angle with '
+                 'the offset x10; dotted: nominal; hatched: below S/N threshold, nominal kept). '
+                 'Error = scatter of the per-file fits / √n.', fontsize=9)
+    _save(fig, path)
+
+
+def plot_angles_filters(path, rows, per_file, base):
+    """Per-file angle fits vs filter, one panel per SCA (focal-plane
+    layout); the all-filter fit as a line. An angle that changes with
+    filter is not a single grating line."""
+    fig = _figure((16, 9))
+    axes = _fp_axes(fig, top=0.92, fill=0.78)
+    by = {r['sca']: r for r in rows}
+    fx = {f: i for i, f in enumerate(FILTER_ORDER)}
+    for sca, ax in axes.items():
+        for feat, (a1, _) in FEATURES.items():
+            q = [x for x in per_file if x['sca'] == sca and x['feature'] == feat]
+            ax.plot([fx.get(x['filter'], 8) + (0.1 if feat == 'B' else -0.1) for x in q],
+                    [x['angle'] - base[a1] for x in q], 'o', ms=3,
+                    color=FEATURE_COLORS[feat], label=feat)
+            r = by.get(sca)
+            if r and r[f'fitted_{feat}']:
+                ax.axhline(r[f'd{a1}'], color=FEATURE_COLORS[feat], lw=1)
+        ax.axhline(0, color='0.6', lw=0.5, ls=':')
+        ax.set_ylim(-4, 4)
+        ax.set_xticks(range(len(FILTER_ORDER)))
+        ax.set_xticklabels([f[1:] for f in FILTER_ORDER], fontsize=6)
+        ax.tick_params(labelsize=6)
+        ax.set_title(f'SCA {sca}', fontsize=8, pad=2)
+    axes[min(axes)].legend(fontsize=6, loc='upper left')
+    fig.suptitle('Per-file arm angle fits minus nominal (deg) vs filter (only fits at >= 5σ); '
+                 'line = all-filter fit', fontsize=10)
+    _save(fig, path)
+
+
+def compare_epochs(dirs, out_dir):
+    """Spectra from pass to pass: each DIR is a finished run (one pass,
+    its exposures averaged), given in time order. Per filter and feature:
+    the SCA means of every epoch on a common λ = r / k axis (k = median of
+    the epochs' fitted k), the change from the first epoch, the feature
+    strength per SCA vs epoch, and the all-SCA profiles. Halo units: a
+    throughput change (ice) that dims streak and halo alike cancels."""
+    import pandas as pd
+    from matplotlib import colormaps
+    os.makedirs(out_dir, exist_ok=True)
+    labels = [os.path.basename(os.path.normpath(d)) for d in dirs]
+    if len(labels) > 1:             # drop what every folder name shares
+        pre = os.path.commonprefix(labels)
+        suf = os.path.commonprefix([l[::-1] for l in labels])[::-1]
+        short = [l[len(pre):len(l) - len(suf)] or l for l in labels]
+        if len(set(short)) == len(short):
+            labels = short
+    spec, summ, kk = [], [], {'A': [], 'B': []}
+    for lab, d in zip(labels, dirs):
+        sp = pd.read_csv(os.path.join(d, 'grating_sca_spectra.csv'))
+        sp = sp[sp['arm'].isin(list(FEATURES))].assign(epoch=lab)
+        spec.append(sp)
+        summ.append(pd.read_csv(os.path.join(d, 'grating_sca_summary.csv')).assign(epoch=lab))
+        disp = pd.read_csv(os.path.join(d, 'grating_dispersion.csv'))
+        for feat in FEATURES:
+            v = disp[(disp['feature'] == feat) & (disp['filter'] == 'all')]['k_px_per_um']
+            if len(v) and np.isfinite(v.iloc[0]):
+                kk[feat].append(float(v.iloc[0]))
+    spec, summ = pd.concat(spec), pd.concat(summ)
+    k = {f: float(np.median(v)) if v else K_DEFAULT for f, v in kk.items()}
+    ref = labels[0]
+    cmap = colormaps['viridis']
+    col = {lab: cmap(i / max(len(labels) - 1, 1) * 0.92) for i, lab in enumerate(labels)}
+    filts = sorted(spec['filter'].unique(), key=_filter_key)
+    rows = []
+    for filt in filts:
+        lo, hi, _ = band(filt)
+        for feat in FEATURES:
+            sub = spec[(spec['filter'] == filt) & (spec['arm'] == feat)]
+            for kind in ('spectra', 'change'):
+                fig = _figure((16, 9))
+                axes = _fp_axes(fig, top=0.9, fill=0.78)
+                for sca, ax in list(axes.items()) + [(0, None)]:
+                    if ax is None:
+                        continue
+                    s0 = sub[(sub['sca'] == sca) & (sub['epoch'] == ref)].set_index('r_px')
+                    for lab in labels:
+                        q = sub[(sub['sca'] == sca) & (sub['epoch'] == lab)].set_index('r_px')
+                        if q.empty:
+                            continue
+                        lam = q.index.values / k[feat]
+                        if kind == 'spectra':
+                            y = q['mean'].values
+                        else:
+                            y = (q['mean'] - s0['mean'].reindex(q.index)).values
+                        ax.plot(lam, _smooth(y, 5), color=col[lab], lw=0.9)
+                    ax.axvspan(lo, hi, color='0.92', zorder=0)
+                    ax.axhline(0, color='0.6', lw=0.5)
+                    ax.set_title(f'SCA {sca}', fontsize=8, pad=2)
+                    ax.tick_params(labelsize=6)
+                from matplotlib.lines import Line2D
+                fig.legend([Line2D([], [], color=col[l]) for l in labels], labels, loc='upper right',
+                           fontsize=7, ncol=len(labels) // 2 + 1)
+                what = ('SCA mean per epoch' if kind == 'spectra'
+                        else f'SCA mean minus epoch {ref}')
+                fig.suptitle(f'{filt} feature {feat}: {what} (halo units, smoothed 5 px) vs '
+                             f'λ = r / {k[feat]:.1f} px/µm; grey = band', fontsize=10, x=0.4)
+                _save(fig, os.path.join(out_dir, f'grating_epochs_{kind}_{filt}_{feat}.png'))
+    # strengths
+    for _, r_ in summ.iterrows():
+        for feat in FEATURES:
+            rows.append({'epoch': r_['epoch'], 'filter': r_['filter'], 'sca': int(r_['sca']),
+                         'feature': feat, 'strength': r_.get(f'strength_{feat}'),
+                         'strength_err': r_.get(f'strength_err_{feat}'),
+                         'n_used': r_.get(f'n_used_{FEATURES[feat][0]}')})
+    st = pd.DataFrame(rows)
+    st0 = st[st['epoch'] == ref].set_index(['filter', 'sca', 'feature'])
+    idx = pd.MultiIndex.from_frame(st[['filter', 'sca', 'feature']])
+    st['ratio_to_first'] = st['strength'].values / st0['strength'].reindex(idx).values
+    st['ratio_err'] = np.abs(st['ratio_to_first']) * np.hypot(
+        st['strength_err'].values / st['strength'].values,
+        st0['strength_err'].reindex(idx).values / st0['strength'].reindex(idx).values)
+    st.to_csv(os.path.join(out_dir, 'grating_epochs_strength.csv'), index=False)
+    _log(f'wrote {os.path.join(out_dir, "grating_epochs_strength.csv")} ({len(st)} rows)')
+    fcol = {f: colormaps['turbo'](0.08 + 0.84 * i / max(len(filts) - 1, 1)) for i, f in enumerate(filts)}
+    x = np.arange(len(labels))
+    for feat in FEATURES:
+        fig = _figure((16, 9))
+        axes = _fp_axes(fig, top=0.9, fill=0.78)
+        for sca, ax in axes.items():
+            for filt in filts:
+                q = st[(st['sca'] == sca) & (st['filter'] == filt) & (st['feature'] == feat)]
+                q = q.set_index('epoch').reindex(labels)
+                ax.errorbar(x, q['ratio_to_first'], q['ratio_err'], color=fcol[filt], lw=0.8,
+                            marker='o', ms=2, elinewidth=0.5, label=filt)
+            ax.axhline(1, color='0.5', lw=0.5, ls='--')
+            ax.set_ylim(0.5, 1.5)
+            ax.set_xticks(x)
+            ax.set_xticklabels(labels, rotation=90, fontsize=6)
+            ax.tick_params(labelsize=6)
+            ax.set_title(f'SCA {sca}', fontsize=8, pad=2)
+        axes[min(axes)].legend(fontsize=5, ncol=2, loc='lower left')
+        fig.suptitle(f'feature {feat}: SCA strength (sum over the band) relative to epoch {ref}, '
+                     'per filter', fontsize=10, x=0.4)
+        _save(fig, os.path.join(out_dir, f'grating_epochs_strength_{feat}.png'))
+    # all-SCA profiles
+    fig = _figure((18, 9))
+    gs = fig.add_gridspec(2, len(filts), left=0.04, right=0.99, bottom=0.08, top=0.9, wspace=0.3)
+    for row, feat in enumerate(FEATURES):
+        for j, filt in enumerate(filts):
+            ax = fig.add_subplot(gs[row, j])
+            for lab in labels:
+                q = spec[(spec['filter'] == filt) & (spec['arm'] == feat) & (spec['sca'] == 0)
+                         & (spec['epoch'] == lab)]
+                ax.plot(q['r_px'] / k[feat], q['mean'], color=col[lab], lw=0.9, label=lab)
+            lo, hi, _ = band(filt)
+            ax.axvspan(lo, hi, color='0.92', zorder=0)
+            ax.axhline(0, color='0.6', lw=0.5)
+            ax.set_title(f'{filt} {feat}', fontsize=9)
+            ax.tick_params(labelsize=6)
+    fig.axes[0].legend(fontsize=5)
+    fig.suptitle('All-SCA mean per epoch (halo units) vs λ', fontsize=10)
+    _save(fig, os.path.join(out_dir, 'grating_epochs_all_scas.png'))
+
+
 def plot_star_page(path, out, order, stamps, k):
     """Brightest stars of one SCA file: ring-residual stamp with the arms
     marked + the four arms' profiles (halo units) vs radius."""
@@ -1041,12 +1931,16 @@ def plot_star_page(path, out, order, stamps, k):
         hh = st.shape[0]
         ax.imshow(z, origin='lower', cmap='magma', vmin=-2, vmax=6,
                   extent=[-hh, hh, -hh, hh], interpolation='nearest')
-        _arm_lines(ax, angles, k * lo, k * hi, ls='-', alpha=0.5)
+        for feat, arms in FEATURES.items():
+            _arm_lines(ax, {a: angles[a] for a in arms}, k[feat] * lo, k[feat] * hi,
+                       ls='-', alpha=0.5)
         ax.set_xticks([])
         ax.set_yticks([])
         ax.set_title(f'#{i}  x={rw["x"]:.0f} y={rw["y"]:.0f}  nsat={rw["n_sat"]}', fontsize=8)
         ax2 = fig.add_subplot(gs[j // ncol, 2 * (j % ncol) + 1])
-        ax2.axvspan(k * lo, k * hi, color='0.9', zorder=0)
+        for feat in FEATURES:
+            ax2.axvspan(k[feat] * lo, k[feat] * hi, color=FEATURE_COLORS[feat], alpha=0.12,
+                        zorder=0)
         for a, arm in enumerate(ARMS):
             y = out['flux'][i, a] / rw['halo'] if rw['halo'] and rw['halo'] > 0 else \
                 out['flux'][i, a] * np.nan
@@ -1065,7 +1959,7 @@ def plot_star_page(path, out, order, stamps, k):
             ax2.set_xlabel('r (px)', fontsize=8)
     fig.suptitle(f'{out["label"]} SCA {sca:02d}: brightest saturated stars '
                  f'(stamp: residual from the ring mean, σ units; profiles: halo units per px; '
-                 f'grey = band at k={k:.0f} px/µm)', fontsize=10)
+                 'shaded = band at k = ' + ', '.join(f'{f} {v:.0f}' for f, v in k.items()) + ' px/µm)', fontsize=10)
     _save(fig, path, dpi=80)
 
 
@@ -1230,20 +2124,49 @@ def plot_sca(path, filt, c, d, sca, k_feat):
     _save(fig, path, dpi=90)
 
 
+def powerlaw_fit(lam, y, err, clip=3.0, iters=5):
+    """y = A (lam / 1 µm)^-p by weighted least squares in log-log over the
+    positive points, clipped at `clip` sigma; (A, p, p_err, n used)."""
+    ok = np.isfinite(lam) & np.isfinite(y) & np.isfinite(err) & (y > 0) & (err > 0)
+    if ok.sum() < 5:
+        return np.nan, np.nan, np.nan, 0
+    x, ly, w = np.log(lam[ok]), np.log(y[ok]), (y[ok] / err[ok]) ** 2
+    keep = np.ones(x.size, bool)
+    for _ in range(iters):
+        A = np.column_stack([np.ones(keep.sum()), x[keep]])
+        c, *_ = np.linalg.lstsq(A * np.sqrt(w[keep])[:, None], ly[keep] * np.sqrt(w[keep]),
+                                rcond=None)
+        res = (ly - (c[0] + c[1] * x)) * np.sqrt(w)
+        s = 1.4826 * np.median(np.abs(res[keep]))
+        new = np.abs(res) < clip * max(s, 1e-9)
+        if new.sum() < 5 or (new == keep).all():
+            break
+        keep = new
+    A = np.column_stack([np.ones(keep.sum()), x[keep]]) * np.sqrt(w[keep])[:, None]
+    cov = np.linalg.pinv(A.T @ A) * max(s, 1e-9) ** 2
+    return float(np.exp(c[0])), float(-c[1]), float(np.sqrt(cov[1, 1])), int(keep.sum())
+
+
 def plot_all_filters(path, combos, k_feat):
-    """All-SCA average per filter vs wavelength, and divided by the filter
-    throughput (grating efficiency x stellar SED, up to normalisation)."""
+    """All-SCA average per filter vs wavelength; divided by the filter
+    throughput (grating efficiency x stellar SED, up to normalisation) with
+    a power law A λ^-p fitted over all filters; and the ratio to that power
+    law (features stand out of the smooth trend). Writes the fits to
+    grating_powerlaw.csv next to the plot."""
     from matplotlib import colormaps
     from roman_ice import throughput
     filts = sorted(combos, key=_filter_key)
     cmap = colormaps['viridis']
     cols = {f: cmap(i / max(len(filts) - 1, 1) * 0.9) for i, f in enumerate(filts)}
-    fig = _figure((16, 9))
-    gs = fig.add_gridspec(2, 2, left=0.06, right=0.98, bottom=0.08, top=0.9,
-                          hspace=0.3, wspace=0.18)
+    fig = _figure((22, 9))
+    gs = fig.add_gridspec(2, 3, left=0.05, right=0.99, bottom=0.08, top=0.9,
+                          hspace=0.3, wspace=0.2)
+    fits = []
     for row, feat in enumerate(FEATURES):
         ax1 = fig.add_subplot(gs[row, 0])
         ax2 = fig.add_subplot(gs[row, 1])
+        ax3 = fig.add_subplot(gs[row, 2])
+        curves = {}
         for f in filts:
             c = combos[f]
             lam = c['r'] / k_feat[feat]
@@ -1254,20 +2177,39 @@ def plot_all_filters(path, combos, k_feat):
             t = np.interp(lam, tl, tt / tt.max(), left=0, right=0)
             ok = t > 0.5
             with np.errstate(all='ignore'):
-                ax2.plot(lam[ok], (mean / t)[ok], color=cols[f], lw=1.3, label=f)
+                curves[f] = (lam[ok], (mean / t)[ok], (err / t)[ok])
+            ax2.plot(*curves[f][:2], color=cols[f], lw=1.3, label=f)
+        allc = [np.concatenate([v[j] for v in curves.values()]) for j in range(3)] \
+            if curves else [np.array([])] * 3
+        A, pw, pw_err, n = powerlaw_fit(*allc)
+        fits.append({'feature': feat, 'A_at_1um': A, 'p': pw, 'p_err': pw_err, 'n_points': n,
+                     'filters': ' '.join(filts)})
+        if np.isfinite(pw):
+            lg = np.linspace(min(allc[0]), max(allc[0]), 200)
+            ax2.plot(lg, A * lg ** -pw, color='k', lw=1.2, ls='--',
+                     label=f'A λ^-p, p = {pw:.2f} ± {pw_err:.2f}')
+            for f, (lam, y, e) in curves.items():
+                with np.errstate(all='ignore'):
+                    ax3.plot(lam, y / (A * lam ** -pw), color=cols[f], lw=1.3, label=f)
+            ax3.axhline(1, color='0.4', lw=0.8, ls='--')
+        for ax in (ax1, ax2, ax3):
+            ax.set_xlabel('λ = r / k (µm)')
         for ax in (ax1, ax2):
             ax.axhline(0, color='0.6', lw=0.5)
-            ax.set_xlabel('λ = r / k (µm)')
         ax1.set_ylabel('flux per radial px / halo')
         ax2.set_ylabel('… / throughput (T > 50 % of peak)')
+        ax3.set_ylabel('… / power law')
         ax1.set_title(f'feature {feat} (arms {", ".join(FEATURES[feat])}), '
                       f'k = {k_feat[feat]:.1f} px/µm, all SCAs', fontsize=10)
         ax2.set_title(f'feature {feat} divided by the filter throughput', fontsize=10)
+        ax3.set_title(f'feature {feat}: ratio to the power law (p = {pw:.2f})', fontsize=10)
         ax1.legend(fontsize=8, ncol=4)
+        ax2.legend(fontsize=8)
     fig.suptitle('Grating spectra: weighted mean over all stars and SCAs per filter. '
                  'Halo levels are measured at 20-30 px per µm of the pivot, so the '
-                 'scale between filters is approximate.', fontsize=11)
+                 'scale between filters is approximate (and so is p).', fontsize=11)
     _save(fig, path)
+    _write_csv(os.path.join(os.path.dirname(path), 'grating_powerlaw.csv'), fits)
 
 
 def plot_dispersion(path, combos, k_feat, disp_rows):
@@ -1391,32 +2333,106 @@ def main(argv=None):
                     help='SCA files read and measured at once (threads; ~0.6 GB each)')
     ap.add_argument('--min-sat', type=int, default=4,
                     help='Minimum SATURATED pixels for a star (default 4)')
-    ap.add_argument('--width', type=int, default=3,
-                    help='Half width (px) of the strip along each arm (default 3)')
+    ap.add_argument('--width', type=int, default=4,
+                    help='Half width (px) of the strip along each arm (default 4)')
+    ap.add_argument('--bg-mode', choices=('ring', 'box', 'side'), default='ring',
+                    help="Background: 'ring' = median of the full circle around the star at "
+                         "each radius (default); 'box' = mean of the strip over the last --bg-box "
+                         "radii; 'side' = median of side strips at each radius")
+    ap.add_argument('--spike-center-min', type=int, default=SPIKE_CENTER_MIN,
+                    help='Stars with at least this many saturated px get their centre from where '
+                         f'the diffraction spikes cross (default {SPIKE_CENTER_MIN}; 0 = off)')
+    ap.add_argument('--halo-term', choices=('none', 'red', 'outside'), default='none',
+                    help="Also subtract alpha x the star's halo profile (ring median - sky) "
+                         "from each arm, alpha fitted on radii outside the band: 'red' = "
+                         "beyond 1.1 x k x the red edge, 'outside' = also inside 0.9 x k x "
+                         "the blue edge (the inner bumps then pull alpha; default none)")
+    ap.add_argument('--bg-box', type=int, default=BG_BOX,
+                    help=f'Length (px) of the end-of-spectrum background box (default {BG_BOX})')
     ap.add_argument('--bg-in', type=int, default=5,
                     help='Inner offset (px) of the background side strips (default 5)')
     ap.add_argument('--bg-out', type=int, default=9,
                     help='Outer offset (px) of the background side strips (default 9)')
     ap.add_argument('--k', type=float, default=K_DEFAULT,
-                    help=f'Starting radius scale, px per µm (default {K_DEFAULT}): sets '
+                    help=f'Starting radius scale of feature A, px per µm (default {K_DEFAULT}): sets '
                          'the extracted radii and the band used to measure the arm angles')
+    ap.add_argument('--r-max', type=float, default=None, metavar='PX',
+                    help='Extract every arm out to at least this radius (px), e.g. 300 to '
+                         'look for features beyond the default band window')
+    ap.add_argument('--k-b', type=float, default=K_DEFAULT_B,
+                    help=f'Starting radius scale of feature B, px per µm (default {K_DEFAULT_B})')
+    ap.add_argument('--r-min', type=float, default=None, metavar='PX',
+                    help='Start every arm at this radius (px) instead of 0.4 x k x the blue edge')
+    ap.add_argument('--r-min-frac', type=float, default=None, metavar='F',
+                    help=f'Start each filter\'s arms at F x k x its blue half-max edge (default '
+                         f'{R_RANGE[0]}): an inner radius that scales with the filter, e.g. 0.85 to '
+                         'skip the inner k ~ 105 px/µm streaks (--r-min wins when both are given)')
     ap.add_argument('--angles', default=None, metavar='A1,A2,B1,B2',
                     help='Arm angles in deg, counter-clockwise from detector +x '
                          '(default ' + ','.join(f'{v:g}' for v in ARMS.values()) + ')')
+    ap.add_argument('--no-fit-angles', action='store_true',
+                    help='Extract along the nominal / --angles values instead of the best-fit '
+                         'angle of each arm on each SCA file (default: fit, searching ±4° '
+                         'around them on the stacked residual image)')
     ap.add_argument('--star-plots', type=int, default=STAR_PLOTS,
                     help=f'Brightest stars per SCA file drawn in stars/ (default '
                          f'{STAR_PLOTS}; 0 = none; not redrawn by --replot)')
+    ap.add_argument('--check-plots', type=int, default=CHECK_PLOTS,
+                    help=f'Strip-check pages per SCA file in check/ (default {CHECK_PLOTS}; '
+                         'stars spread over the brightest quarter; 0 = none)')
+    ap.add_argument('--check-at', action='append', metavar='X,Y',
+                    help='Also draw a check page for the saturated star nearest this detector '
+                         'position (0-based px, within 30 px; repeatable; every file with --scas)')
+    ap.add_argument('--work-dir', default=None, metavar='DIR',
+                    help='Folder for the files written by rename: files.json, parts/, '
+                         'angles.json (default --out-dir). Use local or scratch disk when '
+                         '--out-dir is on a Mountpoint-S3 mount, which cannot rename; the merged '
+                         'spectra, tables and plots still go to --out-dir')
+    ap.add_argument('--slurm-array', action='store_true',
+                    help='SLURM array task: measure only file number $SLURM_ARRAY_TASK_ID '
+                         '(see --count) and save it to --out-dir/parts/')
+    ap.add_argument('--task', type=int, default=None,
+                    help='File index for --slurm-array when not under SLURM')
+    ap.add_argument('--count', action='store_true',
+                    help='Print the number of SCA files (the --array size is 0..N-1) and exit')
+    ap.add_argument('--merge', action='store_true',
+                    help='Join the --slurm-array parts into spectra_*.npz, then combine + plot')
+    ap.add_argument('--fit-sca-angles', action='store_true',
+                    help='After the --slurm-array pass: fit one A and one B angle per SCA over '
+                         f'all filters in --out-dir/parts/, write {ANGLES_JSON} and exit')
+    ap.add_argument('--angles-file', default=None, metavar='JSON',
+                    help=f'Per-SCA angles ({ANGLES_JSON} from --fit-sca-angles) used for every '
+                         'file of that SCA instead of a per-file fit; --slurm-array / --merge '
+                         'then use --out-dir/parts_sca_angles/')
+    ap.add_argument('--compare', nargs='+', metavar='DIR', default=None,
+                    help='Compare finished runs (one per pass, in time order): spectra per SCA '
+                         'per epoch, change from the first, strength vs epoch; writes to --out-dir')
+    ap.add_argument('--traces', type=float, nargs='?', const=0.0, default=None,
+                    metavar='MIN_SNR',
+                    help='Also write traces/grating_traces_{FILTER}.csv.gz: one row per star, arm '
+                         'and radius around each feature (star centre and trace point in SCA '
+                         'pixels, λ, flux and error in DN/s and halo units); only stars whose '
+                         'feature SNR >= MIN_SNR (default all used arms). Works with --replot')
     ap.add_argument('--replot', action='store_true',
                     help='Only combine + plot from the spectra_*.npz in --out-dir')
     args = ap.parse_args(argv)
     if args.filters:
         args.filters = {f.strip().upper() for f in args.filters.split(',') if f.strip()}
+    if args.compare:
+        compare_epochs(args.compare, args.out_dir)
+        return
     if args.replot:
         report(args.out_dir, args)
         return
+    if args.fit_sca_angles:
+        fit_sca_angles(args)
+        return
+    if args.merge:
+        merge_parts(args)
+        return
     if args.program is None and not args.visit_id and not args.l2_dir:
         ap.error('give --program / --visit-id (MAST) or --l2-dir')
-    run(args)
+    (run_array_task if args.slurm_array else run)(args)
 
 
 if __name__ == '__main__':

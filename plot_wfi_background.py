@@ -24,7 +24,9 @@ Input directory layout:
   /path/to/program/LABEL_FILTER/LABEL_metadata.csv
   /path/to/program/LABEL_FILTER/LABEL_mosaic_data.npz
 
-Output: PNG file with two-panel figure (14×6, log-y by default).
+Output: PNG file with two-panel figure (14×6, log-y by default), plus a CSV
+with the per-SCA rows the figure is drawn from (`--data`, default next to the
+PNG with a .csv suffix).
 
 Key assumptions:
   - Metadata CSV contains 'pitch_deg' and 'roll_deg' columns (first row used)
@@ -69,7 +71,9 @@ MOSAIC_SUFFIX = "_mosaic_data.npz"
 # v4: rbt_mjysr / bkg_over_rbt / exp_rbt_mjysr (STScI Roman Background Tool);
 # bkg_location is the median over all SCAs on every row of an exposure.
 # v5: GRISM/PRISM bkg_mjysr from their derived DN/s -> MJy/sr conversion.
-CACHE_SCHEMA_VERSION = 5
+# v6: ra_deg / dec_deg, exp_start, gal_l/b, ecl_lon/lat (exposure-level,
+# from the metadata CSV).
+CACHE_SCHEMA_VERSION = 6
 
 # Suffixes that are NOT science filters (prism is now a filter, so removed)
 NON_SCIENCE_SUFFIXES = frozenset({"background", "image", "postage-stamp"})
@@ -143,6 +147,11 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
         meta = pd.read_csv(meta_path)
         pitch = meta["pitch_deg"].iloc[0]
         roll = meta["roll_deg"].iloc[0]
+        ra = float(meta["ra_deg"].iloc[0]) if "ra_deg" in meta.columns else np.nan
+        dec = float(meta["dec_deg"].iloc[0]) if "dec_deg" in meta.columns else np.nan
+        exp_start = str(meta["exp_start"].iloc[0]) if "exp_start" in meta.columns else ""
+        coords = {k: float(meta[k].iloc[0]) if k in meta.columns else np.nan
+                  for k in ("gal_l_deg", "gal_b_deg", "ecl_lon_deg", "ecl_lat_deg")}
     except Exception as e:
         warnings.warn(f"Failed to read metadata {meta_path}: {e}")
         return None
@@ -247,6 +256,10 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
                 "filter": filter_name,
                 "pitch_deg": pitch,
                 "roll_deg": roll,
+                "ra_deg": ra,
+                "dec_deg": dec,
+                "exp_start": exp_start,
+                **coords,
                 "exposure_idx": exposure_idx,
                 "pointing_key": pointing_key,
                 "sca": sca_idx,
@@ -282,6 +295,10 @@ def load_observation(meta_path: Path, n_sca: int = N_SCA) -> Optional[list[dict]
             "filter": filter_name,
             "pitch_deg": pitch,
             "roll_deg": roll,
+            "ra_deg": ra,
+            "dec_deg": dec,
+            "exp_start": exp_start,
+            **coords,
             "exposure_idx": exposure_idx,
             "pointing_key": pointing_key,
             "sca": sca_idx,
@@ -977,6 +994,13 @@ def main() -> None:
         help="Output PNG path",
     )
     parser.add_argument(
+        "--data",
+        type=Path,
+        default=None,
+        help="CSV path for the plotted per-SCA rows "
+             "(default: the --output path with a .csv suffix)",
+    )
+    parser.add_argument(
         "--cache",
         type=Path,
         default=Path("bkg_cache.parquet"),
@@ -1040,8 +1064,18 @@ def main() -> None:
         log_y=not args.linear_y,
     )
 
+    # Machine-readable copy of the same rows the figure is drawn from
+    data_path = args.data or args.output.with_suffix(".csv")
+    if df.empty:
+        logger.warning("Empty DataFrame; no data CSV written")
+    else:
+        data_path.parent.mkdir(parents=True, exist_ok=True)
+        df.to_csv(data_path, index=False, float_format="%.6g")
+        logger.info(f"Saved data: {data_path} ({len(df)} rows)")
+
     print(
         f"\nDone. Figure saved to:\n  {args.output}\n"
+        f"Data saved to:\n  {data_path}\n"
         f"Data cached to:\n  {args.cache}"
     )
 

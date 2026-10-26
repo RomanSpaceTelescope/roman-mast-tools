@@ -110,8 +110,9 @@ Every file in the folder starts with `{exp_label}_`:
 | `bright_stars.csv` | always | Saturated stars, measured on their wings (ePSF) |
 | `artifacts.csv` | always | Rows screened out as not real (`psf_flag` / `bs_flag` say why) |
 | `sources.csv` | always | Point + extended, the columns they share |
-| `summary.csv` | always | One row per SCA: counts, background, sky models, `zp_ab`, PSF width, ePSF stats, 5σ depth, screen counts |
-| `metadata.csv` | always | Exposure: V1 pointing, ecliptic and galactic coordinates, start time, pitch/roll (needs `roman_opup_tools`), focal-plane sky-model medians |
+| `summary.csv` | always | One row per SCA: counts, background, sky models, `zp_ab`, PSF width, ePSF stats, 5σ depth, screen counts, guiding NEA (`nea_*_mas`, same on every row) |
+| `metadata.csv` | always | Exposure: V1 pointing, ecliptic and galactic coordinates, start/end time, pitch/roll (needs `roman_opup_tools`), guiding NEA, focal-plane sky-model medians |
+| `nea.csv`, `nea.png` | MAST/`--l2-dir` input, unless `--no-nea` | Fine-guidance attitude error (ε, δ, ζ in mas) during the exposure and its noise-equivalent angle ([telemetry.md](telemetry.md#guiding-noise-equivalent-angle-nea-roman-phot-and-roman-nea)) |
 | `psf_fit.csv` | when the PSF fit ran | How well the ePSF fits this exposure's stars, per SCA zone ([epsf-library.md](epsf-library.md#fit-quality-in-every-run)) |
 | `timing.json` | unless `--no-timing` | Wall time, CPU and peak memory per stage, per SCA and for the exposure; `render_errors`. Written last: it marks the exposure as done |
 | `errors.json` | if an SCA or stage failed | Which SCA, which stage, the error |
@@ -183,11 +184,13 @@ does not redraw the zodi or rbt maps.
    the ePSF fit (below).
 6. **Extended fluxes.** Kron flux.
 7. **Zeropoint.** In MJy/sr (the default), `zp_ab` = −2.5 log10(10⁶ Ω) + 8.90
-   with Ω the file's nominal pixel area (≈ 25.31–25.35). Before 2026-10-12 it
-   was the CRDS `photmjsr` (DN/s) zeropoint applied to MJy/sr data, so
-   per-exposure magnitudes were too faint by −2.5 log10(`conversion_megajanskys`)
-   (0.1–0.65 mag, SCA-dependent; mosaic catalogs were not affected); re-run
-   roman-phot (and roman-catalog etc. after it) on older outputs. With `--DN`,
+   with Ω the file's nominal pixel area (≈ 25.28–25.35). Before 2026-10-21 it
+   was the CRDS `photmjsr` (DN/s) zeropoint applied to MJy/sr data (27.5
+   without `crds`), so per-exposure magnitudes were off by
+   −2.5 log10(`photmjsr`): too faint by 0.2–1.0 mag in most filters and
+   1.5–1.9 in F146, and within ±0.2 mag in F184/F213, per SCA (mosaic
+   catalogs were not affected). Fix older outputs in place with
+   [`roman-phot-rezp`](#fixing-older-outputs-roman-phot-rezp), no re-streaming. With `--DN`,
    `zp_ab` comes from the CRDS photometry reference file. This
    needs the `crds` package, which `pip install -e .` does **not** install
    (see [INSTALL.md](../../INSTALL.md)). Without it, or without a reachable
@@ -576,6 +579,7 @@ Details: [epsf-library.md](epsf-library.md).
 | `--gaia`, `--gaia-g-limit MAG`, `--gaia-cache-dir DIR` | off, 21 | Gaia DR3 on the overlays (queries the Gaia archive; needs the image mosaic) |
 | `--no-zodi` | on | zodipy zodiacal-light prediction |
 | `--no-rbt` | on | STScI Roman Background Tool prediction (downloads, see below) |
+| `--no-nea` | on | Guiding noise-equivalent angle from the EDB (`nea_*_mas` columns, NEA in the mosaic titles, `nea.csv`/`.png`) |
 | `--no-hist` | | Skip the histograms |
 | `--no-plot-all-sources` | | Overlays show only the 2000 brightest point and 1000 brightest extended sources |
 
@@ -614,6 +618,81 @@ Details: [epsf-library.md](epsf-library.md).
   `--no-image-mosaic` too, or use `--l2-dir` for local files.
 - **Sky positions.** `ra`/`dec` come from each SCA's WCS in the L2 file;
   check it (e.g. against Gaia in `roman-catalog`) before merging exposures.
+
+---
+
+## Fixing older outputs (`roman-phot-rezp`)
+
+roman-phot before 2026-10-21 measured MJy/sr images but used the zeropoint
+meant for DN/s (step 7 above). The fluxes were right. Every magnitude of an
+SCA was off by the same amount, −2.5 log10(`photmjsr`). That is +0.2 to
++1.0 mag (too faint) in F062–F158, +1.5 to +1.9 in F146, and −0.2 to +0.2
+in F184/F213. Where `zp_ab` was the 27.5 fallback it is about 2.2 mag. `roman-phot-rezp` shifts the
+magnitudes back in the files roman-phot wrote. It reads no images and
+streams nothing.
+
+```bash
+roman-phot-rezp /data/phot --dry-run --report rezp.csv   # what would change, per SCA
+roman-phot-rezp /data/phot                               # fix every exposure folder under the root
+roman-catalog /data/phot/01043                           # then re-run the CSV-only tools it lists
+```
+
+It finds every exposure folder under the paths given (output root, program
+or exposure folders). The pixel area Ω isn't in the outputs, so it comes
+from the SCA's CRDS photom file (`pixelareasr`, the number romancal writes
+into the L2 file), through the same JSON-RPC client as `--crowdphot`
+(no `crds` package needed; files cached in `$CRDS_PATH`). There are two
+generations of photom files: the pre-flight ones (contexts up to
+`roman_0067`) and the flight ones (`roman_0072`, 2026-09-24, on). Their Ω
+differs by 0.3 % and their `photmjsr` by up to 25 %. The stored `zp_ab`
+tells which pair roman-phot used: the tool tries each combination and keeps
+the one that reproduces it to 10⁻⁶ mag. The new zeropoint is then
+−2.5 log10(10⁶ Ω) + 8.90, which is what roman-phot computes now.
+
+| Status | What it means |
+| --- | --- |
+| `fixed` | `zp_ab` was a CRDS DN/s zeropoint; shifted exactly |
+| `fallback` | `zp_ab` was 27.5 (roman-phot ran without `crds`). Ω is the flight one, or the pre-flight one when the background columns show that generation's L2 conversion; ~3 mmag uncertain when they can't tell |
+| `ok` | already the MJy/sr zeropoint (fixed roman-phot, CrowdPhot SCAs, a folder fixed before): nothing to do |
+| `dn` | the run used `--DN` (from `roman_commands.log`, or the photometry sky equals the DN/s sky); its zeropoint was right |
+| `unknown` | nothing matches (e.g. `--mosaic-dir` outputs, which were never affected); left alone |
+| `no_zp`, `no_crds` | no zeropoint (GRISM/PRISM, failed SCA), or CRDS unreachable; left alone |
+
+What changes in each exposure folder, for the SCAs with a shift:
+
+- Every `mag_*` column that is not an error (`mag_ab`, `mag_aper`,
+  `mag_psf`, the `_dumo` ones) in the point, bright-star, extended,
+  combined and artifact CSVs and the `--per-sca` CSVs. The rest of each
+  line stays as it was, byte for byte.
+- `summary.csv`: `zp_ab`, `depth_ap`, `depth_psf` (and `_pred`), and the
+  `depth_*_sigma_ujy` columns.
+- `magnitudes.png` is re-drawn from the corrected catalogs. The zoo page
+  (`zoo/*_zoo.html`), `zoo_stamps.fits` and `digest.json`
+  (`depth_psf_median`) get the new values.
+- `{exp}_zp_fix.json` records the old and new zeropoint of each SCA and the
+  CRDS file behind it.
+
+Running it again is safe: a fixed folder reads as `ok`. Files are staged
+in a local temporary folder and then copied into place, summary last, so it
+works on a Mountpoint-S3 output root too. If a run stops half-way, the
+record stays `in_progress` and the next run skips that folder until you
+delete the record.
+
+Not changed:
+
+- The zoo PNGs (labels to 0.1 mag; re-cutting the stamps needs the images).
+- The order of the zoo page and `zoo_stamps.fits`. They are sorted brightest
+  first over the whole exposure, and the shift differs per SCA.
+- The central digest log.
+- Anything downstream. At the end the tool lists each program's `catalog/`
+  and `analysis/` folders and the command that made each one (from its
+  `roman_commands.log`). Re-run them. `roman-catalog`, `roman-catalog-plots`,
+  `roman-trend` and `roman-ext-vet` read only CSVs. `roman-catalog-force` and
+  `roman-zoo-force` re-stream as usual.
+
+Options: `--dry-run`, `--report CSV` (one row per exposure and SCA),
+`--crds-context PMAP` (repeatable; default the operational context and
+`roman_0067.pmap`), `--no-png`, `--quiet`.
 
 ---
 

@@ -73,7 +73,8 @@ This installs the following command-line tools:
 | --- | --- |
 | `roman-mast` | Query and list Roman observations from MAST |
 | `roman-fits` | Stream WFI SCAs to FITS files or a DS9 mosaic |
-| `roman-asdf` | Download the ASDF files themselves to `<root>/<program>/l2/`, names unchanged |
+| `roman-asdf` | Download the ASDF files themselves to `<root>/<program>/l2/` (or into a roman-phot exposure folder's `l2/`), names unchanged |
+| `roman-diff`, `roman-ratio` | A − B or A / B of two selections (SCAs or whole exposures, MAST or local), as L2-shaped ASDF + statistics |
 | `roman-metadata` | Export per-SCA ASDF metadata to CSV |
 | `roman-view-sca` | Stream and visualize a single SCA (DS9 or matplotlib) |
 | `roman-phot` | Batch aperture photometry across all SCAs of an exposure |
@@ -706,6 +707,13 @@ roman-phot --program 1062 --execution-plan 1 --epsf-lib ~/epsf_lib
 To add data later, run step 1 on the new exposures and step 2 again: the
 stars of every earlier run are kept in `LIB/stars/`. A run can use the
 library and add to it at once (`--epsf-lib LIB --epsf-lib-add LIB`).
+
+To choose build options, `roman-epsf-lib build LIB --out DIR ...` writes a
+build next to the library, `roman-epsf-lib compare` fits several builds (or
+roman-phot's per-exposure ePSFs, or the CRDS model from `roman-epsf-lib
+crds`) to the same held-out stars, and `roman-epsf-lib inspect` draws every
+star with its residual and flags the ones with neighbours or hits
+(docs/reference/epsf-library.md).
 
 With `--epsf-lib`, each star is fitted with the library ePSF interpolated
 to its position, and point sources are detected with the middle zone's
@@ -2200,6 +2208,8 @@ which command made a folder. Setup, sizing and retries:
 | `roman-zoom` | Tile pyramid of a mosaic or big image for the browser (HTML), map viewers (MBTiles) or BigTIFF | [stacks-and-mosaics](docs/reference/stacks-and-mosaics.md) |
 | `roman-group-batch` | `roman-fits --stack` or `roman-mosaic` as a SLURM array, one task per group | [stacks-and-mosaics](docs/reference/stacks-and-mosaics.md) |
 | `roman-phot` | Photometry of every SCA: point / extended / bright-star / artifact catalogs, ePSF fluxes, background, zodi and sky-model maps, zoo pages | [roman-phot](docs/reference/roman-phot.md) |
+| `roman-phot-rezp` | Fix the magnitudes of roman-phot outputs made before 2026-10-21 (DN/s zeropoint on MJy/sr data) in place, no re-streaming | [roman-phot](docs/reference/roman-phot.md#fixing-older-outputs-roman-phot-rezp) |
+| `roman-nea` | Guiding noise-equivalent angle (FAC telemetry) for roman-phot outputs made before it had it (`fill`), and NEA vs pitch and roll over all exposures (`map`) | [telemetry](docs/reference/telemetry.md#guiding-noise-equivalent-angle-nea-roman-phot-and-roman-nea) |
 | `roman-phot --crowdphot` | Crowded SCAs (globular clusters, galactic plane) measured by CrowdPhot.jl (Julia) | [crowdphot](docs/reference/crowdphot.md) |
 | `roman-zodi` | Predicted zodiacal light (zodipy) for any pointing, time and filter | [roman-phot](docs/reference/roman-phot.md#predicted-zodiacal-light-roman-zodi) |
 | `roman-rbt` | Predicted total sky (STScI Roman Background Tool: zodi + galactic + thermal) | [roman-phot](docs/reference/roman-phot.md#predicted-total-sky-roman-rbt) |
@@ -2207,12 +2217,14 @@ which command made a folder. Setup, sizing and retries:
 | `roman-epsf-lib-batch` | The library build as a SLURM array | [epsf-library](docs/reference/epsf-library.md) |
 | `roman-psf-grating` | Faint grating spectra (60°/240° and 0°/180° streaks) in the wings of saturated stars: per-star and per-SCA spectra, radius scale per filter | [psf-grating](docs/reference/psf-grating.md) |
 | `roman-halo` | Remove saturated stars' halos, spikes and streaks from L2 SCAs down to the background (cosmetic mosaics, faint sources near bright stars) | [halo](docs/reference/halo.md) |
+| `roman-grating-spec` | Clean spectrum of both grating features for one bright star of a roman-psf-grating run (trace fit + optimal extraction, every exposure + robust median), compared with a stellar template × λ^−2 efficiency | [grating-spec](docs/reference/grating-spec.md) |
 | `roman-phot-batch` | `roman-phot` over many exposures as a SLURM array | [program-tools](docs/reference/program-tools.md), [slurm/README.md](slurm/README.md) |
 | `roman-catalog` | Merge a program's catalogs into one source list with Roman IDs and Gaia names | [program-tools](docs/reference/program-tools.md) |
 | `roman-catalog-force` | Forced aperture + ePSF photometry of every catalog source in every covering exposure (re-streams once), filling the gaps | [program-tools](docs/reference/program-tools.md) |
 | `roman-catalog-plots` | Diagnostic plots of that catalog: Hess, colour-colour, counts, depth, repeatability, Gaia | [program-tools](docs/reference/program-tools.md) |
 | `roman-trend` | Repeatability and epoch-to-epoch photometric trends for revisited fields | [program-tools](docs/reference/program-tools.md) |
 | `roman-sky` | All programs in an output root on one all-sky map (PNG + interactive HTML) | [program-tools](docs/reference/program-tools.md) |
+| `roman-stars` | Every good star in all programs of an output root: one star catalog, Gaia/2MASS/PS1 matches, CMDs, colour terms, zeropoint checks per program and SCA | [program-tools](docs/reference/program-tools.md#roman-stars-every-good-star-in-the-whole-output-tree) |
 | `roman-ext-vet` | Flag extended sources that are detector features, persistence or deblending artifacts | [program-tools](docs/reference/program-tools.md) |
 | `roman-zoo-force` | Cutouts and forced fluxes at chosen positions in every exposure that covers them | [program-tools](docs/reference/program-tools.md) |
 | `roman-zoo-align` | The same objects in the same grid in every exposure, plus difference zoos | [program-tools](docs/reference/program-tools.md) |

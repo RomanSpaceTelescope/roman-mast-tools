@@ -173,21 +173,25 @@ def catalog_prefix(cat):
 # Gaia archive
 # ---------------------------------------------------------------------------
 
-def query_archive(ids, cache_dir, *, refresh=False):
-    """{name: DataFrame} for _QUERIES (one row per matched source_id), cached
-    as CSV per query in cache_dir (+ the ids already asked for in .ids)."""
+def query_archive(ids, cache_dir, *, refresh=False, queries=None, workers=1):
+    """{name: DataFrame} for `queries` (default _QUERIES; one row per matched
+    source_id), cached as CSV per query in cache_dir (+ the ids already asked
+    for in .ids). workers > 1: upload batches run in that many threads."""
     import pandas as pd
+    from concurrent.futures import ThreadPoolExecutor
     os.makedirs(cache_dir, exist_ok=True)
     ids = np.unique(np.asarray(ids, np.int64))
     out = {}
-    for name, q in _QUERIES.items():
+    for name, q in (queries or _QUERIES).items():
         path = os.path.join(cache_dir, f'gaia_{name}.csv')
         done = os.path.exists(path) and not refresh
         parts = [pd.read_csv(path)] if done else []
         todo = np.setdiff1d(ids, _ids_done(path)) if done else ids
         if len(todo):
             t0 = time.time()
-            new = [_tap(q, todo[i:i + TAP_BATCH]) for i in range(0, len(todo), TAP_BATCH)]
+            batches = [todo[i:i + TAP_BATCH] for i in range(0, len(todo), TAP_BATCH)]
+            with ThreadPoolExecutor(max(1, min(workers, len(batches)))) as ex:
+                new = list(ex.map(lambda b: _tap(q, b), batches))
             _log(f'Gaia archive {name}: {sum(len(p) for p in new)} of {len(todo)} matched '
                  f'({time.time() - t0:.0f} s)')
             parts += new
