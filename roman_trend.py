@@ -123,6 +123,11 @@ Usage
     roman-trend /data/phot/01043 --segments "EP4 P2=EP4 P1"  # say where the roll changed
     roman-trend /data/phot/01043 --stitch stars           # tie the rolls star by star
     roman-trend /data/phot/01043 --flux aper_dumo --ice --cell 1024   # ice growth rate maps
+    # A new pass went through roman-phot: add it to the catalog (only the new
+    # exposures are read; selection as stored with the catalog), then trend:
+    roman-trend /data/phot/01043 --update-catalog --stitch stars
+    roman-trend /data/phot/01043 --update-catalog \
+        --catalog-args "--select EP3 --select EP4 --select EP5 --exclude 'EP4 O1' --exclude 'EP5 O1'"
 
 The notebook notebooks/photometry_trending.ipynb drives the same functions
 interactively (pick filter, SCA, cell size and box).
@@ -211,6 +216,31 @@ def find_inputs(path, forced=False):
     out = (os.path.join(prog, 'analysis', 'trend_forced' if is_forced else 'trend')
            if os.path.isdir(os.path.join(prog, 'exposures')) else os.path.dirname(det))
     return det, exp, out
+
+
+def update_catalog(path, catalog_args=''):
+    """roman-catalog --update for the catalog that `path` (program folder, its
+    catalog/ folder, or a detections table) points at; returns its exit code."""
+    import shlex
+    import roman_catalog
+    path = os.path.normpath(path)
+    extra = shlex.split(catalog_args or '')
+    if os.path.isfile(path):
+        prefix, forced, cat_dir, _ = table_layout(path)
+        if forced or not prefix:
+            raise SystemExit(f'[roman_trend] --update-catalog: {path} is not a roman-catalog '
+                             f'{{prefix}}_detections table')
+        argv = [os.path.dirname(cat_dir), '--out-dir', cat_dir, '--name', prefix]
+    elif os.path.isdir(os.path.join(path, 'exposures')):
+        argv = [path]
+    elif os.path.isdir(os.path.join(os.path.dirname(path), 'exposures')):
+        argv = [os.path.dirname(path), '--out-dir', path]
+    else:
+        raise SystemExit(f'[roman_trend] --update-catalog: no roman-phot exposures/ folder at or '
+                         f'above {path}')
+    argv = argv + ['--update'] + extra
+    _log('roman-catalog ' + shlex.join(argv))
+    return roman_catalog.main(argv)
 
 
 def _read_table(path, columns=None):
@@ -2367,6 +2397,16 @@ def build_parser():
                     help='roman-catalog output: the program folder, its catalog/ folder, or '
                          'a *_detections.csv/.parquet/.fits file (or with --forced, '
                          'roman-catalog-force\'s *_forced.csv)')
+    ap.add_argument('--update-catalog', action='store_true',
+                    help='First bring the catalog up to date with roman-catalog --update (only '
+                         'exposures that are new or whose roman-phot files changed are read; '
+                         'the rest comes from the existing catalog, whose sources keep their '
+                         'IDs), then trend it. Selection = the one stored with the catalog '
+                         'unless --catalog-args gives one. No catalog yet = a normal build')
+    ap.add_argument('--catalog-args', default='', metavar='"ARGS"',
+                    help='roman-catalog options for --update-catalog, as one string, e.g. '
+                         '"--select EP3 --select EP4 --select EP5 --exclude \'EP5 O1\'" (a '
+                         'selection given here replaces the stored one: give all of it)')
     ap.add_argument('--forced', action='store_true',
                     help='Use roman-catalog-force\'s per-detection table '
                          '(catalog/forced/{prefix}_forced.csv: every catalog source measured at '
@@ -2654,6 +2694,13 @@ def main(argv=None):
     import matplotlib
     matplotlib.use('Agg')
     args = build_parser().parse_args(argv)
+    if args.update_catalog:
+        if args.forced:
+            raise SystemExit('[roman_trend] --update-catalog updates the blind catalog; the forced '
+                             'table needs roman-catalog-force after it (then --forced)')
+        rc = update_catalog(args.path, args.catalog_args)
+        if rc:
+            return rc
     det_path, exp_path, out_dir = find_inputs(args.path, forced=args.forced)
     out_dir = args.out_dir or out_dir
     prefix, forced, _, _ = table_layout(det_path)
