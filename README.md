@@ -708,6 +708,14 @@ To add data later, run step 1 on the new exposures and step 2 again: the
 stars of every earlier run are kept in `LIB/stars/`. A run can use the
 library and add to it at once (`--epsf-lib LIB --epsf-lib-add LIB`).
 
+Step 1 also saves 81 px stamps of the brightest stars, saturated ones
+included. Step 2 stacks them and joins that wing onto every zone's core,
+so one ePSF out to 40 px fits faint and saturated stars alike, and
+roman-phot fits a saturated star over a box that grows with its saturated
+core (`--no-wings` builds the old 25 px ePSFs). The build report has EE,
+ellipticity and central-pixel flux per zone (`FILTER_zones.csv`,
+`FILTER_epsf_stats.png`).
+
 To choose build options, `roman-epsf-lib build LIB --out DIR ...` writes a
 build next to the library, `roman-epsf-lib compare` fits several builds (or
 roman-phot's per-exposure ePSFs, or the CRDS model from `roman-epsf-lib

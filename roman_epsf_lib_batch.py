@@ -190,6 +190,7 @@ def cmd_run(argv):
                          'n_exposures': len(r[1]), 'n_rejected': len(r[3]),
                          'n_zone_fallback': int((zones['source'] == 'sca').sum())}
                 rec = {'zone_rows': r[0], 'exp_rows': r[1], 'rej_rows': r[3],
+                       'wing_rows': r[4] if len(r) > 4 else [],
                        'history': roman_epsf_lib.history_row(it['filter'], int(it['sca']), r, kw)}
                 # The cube as built (float64; LIB/epsf/ has float32), so the
                 # report plot is the one a single build makes.
@@ -250,7 +251,8 @@ def cmd_report(argv):
                 with open(part) as f:
                     rec = json.load(f)
                 results.setdefault(it['filter'], []).append(
-                    (int(it['sca']), (rec['zone_rows'], rec['exp_rows'], built, rec['rej_rows'])))
+                    (int(it['sca']), (rec['zone_rows'], rec['exp_rows'], built, rec['rej_rows'],
+                                      rec.get('wing_rows', []))))
                 hist.append(rec['history'])
         counts[state] = counts.get(state, 0) + 1
         rows.append({'index': it['index'], 'task': it['task'], 'filter': it['filter'],

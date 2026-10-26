@@ -552,7 +552,7 @@ Each fix can be turned off to compare with older catalogs:
 | --- | --- |
 | `--epsf-lib DIR` | Use the library in DIR for the PSF fit and as the point-source detection kernel |
 | `--no-epsf-lib-detect` | With `--epsf-lib`: keep the `--fwhm` Gaussian for detection |
-| `--epsf-lib-add DIR` | Save this exposure's clean ePSF stars to the library (catalogs unchanged) |
+| `--epsf-lib-add DIR` | Save this exposure's clean ePSF stars, and bright-star stamps for the ePSF wings, to the library (catalogs unchanged) |
 
 Details: [epsf-library.md](epsf-library.md).
 
