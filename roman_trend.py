@@ -67,6 +67,14 @@ fixed-position ePSF fit) and writes to PROGRAM/analysis/trend_forced/.
    star's change vs its colour, and the colour term (slope of change vs
    colour, with and without a magnitude term) vs time.
 
+4. Large dithers and crowding (roman_dither). When a filter has several
+   visits per epoch at different pointings (1008: five pointings 0.3-0.7 deg
+   apart in the LMC), each star's visit means are compared across visits,
+   raw and after fitting a zeropoint per SCA (--dither-cell: per cell) and a
+   grey offset per visit. Both repeatabilities are also split by the flux of
+   catalogued neighbours within --crowd-radius. {prefix}_repeat_vs_filter.png
+   sums it up per filter. Outputs: see roman_dither.
+
 Outputs (PROGRAM/analysis/trend/, prefix = 5-digit program or --name):
 
     {prefix}_repeat_filters.csv    per filter: floor, faint pull scatter,
@@ -126,6 +134,8 @@ Usage
     # A new pass went through roman-phot: add it to the catalog (only the new
     # exposures are read; selection as stored with the catalog), then trend:
     roman-trend /data/phot/01043 --update-catalog --stitch stars
+    # Large dithers (1008): across-visit repeatability, SCA / cell zeropoints, crowding
+    roman-trend /data/phot/01008 --dither-cell 1024 --crowd-radius 0.5
     roman-trend /data/phot/01043 --update-catalog \
         --catalog-args "--select EP3 --select EP4 --select EP5 --exclude 'EP4 O1' --exclude 'EP5 O1'"
 
@@ -144,6 +154,7 @@ import sys
 import numpy as np
 
 import roman_cmdlog
+import roman_dither
 import roman_ice
 
 AB_UJY_ZP = 23.9
@@ -837,6 +848,25 @@ def exposure_pointings(det_path, exp_path=None, labels=None):
     return t.astype(float).rename_axis('exp_label').reset_index()
 
 
+def roll_offsets(pa_v3, v1_ra, v1_dec):
+    """Roll of each pointing relative to the first one with a PA_V3 (deg): the
+    PA_V3 difference minus meridian convergence (dRA sin Dec, as roman_stack's
+    pointing_offset). Large dithers change PA_V3 without a roll change: 0.8 deg
+    for 1008's 0.9 deg steps in RA at Dec -69. NaN where PA is unknown; where
+    V1 is unknown the plain PA difference."""
+    pa = np.asarray(pa_v3, float)
+    ra = np.asarray(v1_ra, float)
+    dec = np.asarray(v1_dec, float)
+    ok = np.isfinite(pa)
+    if not ok.any():
+        return np.full(len(pa), np.nan)
+    i0 = int(np.argmax(ok))
+    dpa = (pa - pa[i0] + 180.0) % 360.0 - 180.0
+    dra = (ra - ra[i0] + 180.0) % 360.0 - 180.0
+    conv = dra * np.sin(np.radians((dec + dec[i0]) / 2.0))
+    return dpa - np.where(np.isfinite(conv), conv, 0.0)
+
+
 def _parse_segment_starts(spec):
     """'EP4 P2' or 'EP4 P2=EP4 P1,EP5 P1' -> [(start epoch, link epoch or None)]."""
     out = []
@@ -873,9 +903,12 @@ def find_segments(df, pointings=None, *, spec='auto', pa_tol=0.1, pointing_tol=1
     # Median PA as an angle (no wrap at 0/360: offsets from the first exposure).
     pa0 = ex['pa_v3_deg'].dropna().iloc[0] if ex['pa_v3_deg'].notna().any() else 0.0
     ex['dpa'] = (ex['pa_v3_deg'] - pa0 + 180.0) % 360.0 - 180.0
+    # Roll = PA minus meridian convergence: large dithers (1008) move PA_V3
+    # without rolling. Segments and the mixed-roll warning follow the roll.
+    ex['droll'] = roll_offsets(ex['pa_v3_deg'], ex['v1_ra_deg'], ex['v1_dec_deg'])
     g = ex.groupby(['epoch_key', 'epoch'])
-    ep = g.agg(mjd=('mjd', 'median'), dpa=('dpa', 'median'),
-               dpa_min=('dpa', 'min'), dpa_max=('dpa', 'max'),
+    ep = g.agg(mjd=('mjd', 'median'), dpa=('dpa', 'median'), droll=('droll', 'median'),
+               dpa_min=('droll', 'min'), dpa_max=('droll', 'max'),
                v1_ra_deg=('v1_ra_deg', 'median'), v1_dec_deg=('v1_dec_deg', 'median'),
                n_exposures=('exp_label', 'size')).reset_index().sort_values('epoch_key')
     ep['pa_v3_deg'] = (ep['dpa'] + pa0) % 360.0
@@ -892,7 +925,7 @@ def find_segments(df, pointings=None, *, spec='auto', pa_tol=0.1, pointing_tol=1
                  f'epoch has one roll')
         s, first = 1, 0
         for i in range(1, len(ep)):
-            dpa = abs(ep['dpa'].iloc[i] - ep['dpa'].iloc[first])
+            dpa = abs(ep['droll'].iloc[i] - ep['droll'].iloc[first])
             ra0, de0 = ep['v1_ra_deg'].iloc[first], ep['v1_dec_deg'].iloc[first]
             ra1, de1 = ep['v1_ra_deg'].iloc[i], ep['v1_dec_deg'].iloc[i]
             sep = 3600.0 * np.hypot((ra1 - ra0) * np.cos(np.radians(de0)), de1 - de0)
@@ -2499,6 +2532,22 @@ def build_parser():
                     help='Stars need a colour error below this for the colour plots')
     ap.add_argument('--min-stars', type=int, default=10,
                     help='Minimum stars per filter/epoch/region for a trend point')
+    dg = ap.add_argument_group('large dithers and crowding (roman_dither)')
+    dg.add_argument('--dither', choices=('auto', 'on', 'off'), default='auto',
+                    help='Repeatability across visits of one filter at different pointings '
+                         '(e.g. 1008): visit means compared star by star, raw and after a '
+                         'zeropoint per SCA (or --dither-cell) + grey offset per visit. auto = '
+                         'when some star is in two visits of one filter in one epoch')
+    dg.add_argument('--dither-cell', type=int, default=None, metavar='PX',
+                    help='Fit the zeropoints per cell of PX pixels (divides 4096) instead of '
+                         'per SCA: a star flat')
+    dg.add_argument('--no-dither-visit-term', action='store_true',
+                    help='No grey offset per visit in the zeropoint model')
+    dg.add_argument('--dither-boot', type=int, default=20, metavar='N',
+                    help='Bootstrap resamples (over stars) for the zeropoint errors (default 20)')
+    dg.add_argument('--crowd-radius', type=float, default=0.5, metavar='ARCSEC',
+                    help='Crowding: catalogued neighbours within this radius; repeatability per '
+                         'bin of their flux / the star\'s (default 0.5; 0 = off)')
     ap.add_argument('--out-dir', default=None,
                     help='Output folder (default: PROGRAM/analysis/trend)')
     ap.add_argument('--name', default=None, help='File prefix (default: the catalog prefix)')
@@ -2712,6 +2761,8 @@ def main(argv=None):
     title = args.title or (f'{name} (forced)' if forced else name)
     if args.cell and (args.cell < 16 or _SCA_FULL % args.cell):
         raise SystemExit('[roman_trend] --cell must divide 4096 (e.g. 128, 256, 512, 1024)')
+    if args.dither_cell and (args.dither_cell < 16 or _SCA_FULL % args.dither_cell):
+        raise SystemExit('[roman_trend] --dither-cell must divide 4096 (e.g. 512, 1024)')
 
     filters = args.filter.split(',') if args.filter else None
     kinds = [k.strip() for k in args.kinds.split(',')]
@@ -2795,6 +2846,9 @@ def main(argv=None):
         plot_repeat_exposures({'exposures': exps}, out('repeat_exposures.png'), title=title)
         print(rep['filters'].to_string(index=False, float_format=lambda v: f'{v:.2f}'))
         zp_err = epoch_zp_errors(rep['exposures'])
+    roman_dither.run(df, rep, out, det_path=det_path, title=title, args=args,
+                     pointings=exposure_pointings(det_path, exp_path,
+                                                  df['exp_label'].unique()))
 
     if df['epoch_key'].nunique() < 2:
         _log('one epoch only: no trend')

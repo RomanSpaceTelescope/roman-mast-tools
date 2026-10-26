@@ -1277,10 +1277,19 @@ def main(argv=None):
                   + (f'  {status[e.label]}' if status else ''))
         for lab in sorted(k for k, v in status.items() if v == 'dropped'):
             print(f'  -  {lab:<30} dropped from the catalog')
+        from roman_trend import roll_offsets
         pas = np.array([e.pa_v3 for e in exps])
-        if np.isfinite(pas).any() and np.nanmax(pas) - np.nanmin(pas) > 0.1:
-            _log(f'these exposures span PA_V3 {np.nanmin(pas):.2f}-{np.nanmax(pas):.2f} deg: '
-                 f'roman-trend treats each roll as its own segment and stitches them')
+        # PA_V3 minus meridian convergence: large dithers (1008) move PA_V3
+        # by up to ~1 deg without a roll change.
+        rolls = roll_offsets(pas, [e.v1_ra for e in exps], [e.v1_dec for e in exps])
+        if np.isfinite(rolls).any() and np.nanmax(rolls) - np.nanmin(rolls) > 0.1:
+            _log(f'these exposures span PA_V3 {np.nanmin(pas):.2f}-{np.nanmax(pas):.2f} deg '
+                 f'(roll range {np.nanmax(rolls) - np.nanmin(rolls):.2f} deg after meridian '
+                 f'convergence): roman-trend treats each roll as its own segment and stitches '
+                 f'them')
+        elif np.isfinite(pas).any() and np.nanmax(pas) - np.nanmin(pas) > 0.1:
+            _log(f'these exposures span PA_V3 {np.nanmin(pas):.2f}-{np.nanmax(pas):.2f} deg, '
+                 f'all meridian convergence between pointings (one roll)')
         return 0
 
     if prev is not None and state is not None and all(v == 'kept' for v in status.values()):

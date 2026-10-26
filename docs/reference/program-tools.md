@@ -489,6 +489,11 @@ roman-trend /data/phot/01043 --update-catalog --stitch stars  # new pass: roman-
 | `--sources FILE` | all | Only these stars: a CSV with a `roman_source_id` column, or one id per line (`#` comments). E.g. "clean" stars: ≥ 7 bands, a Gaia match, class star (from `{prefix}_star_colors.csv`) |
 | `--ee-correct` | off | Put every exposure × SCA on its filter/SCA's median PSF: fluxes × median EE / the exposure's own ePSF EE inside `--ee-radius` (from `{exp}_sca{NN}_epsf.fits` in the exposure folders). Needed when the PSF changes between epochs: `roman-phot`'s aperture radius is fixed and its aperture correction is a static STPSF model, so a sharper PSF reads brighter (1043 EP3 P4 → P5: up to ±0.4 % per SCA). Detections from an SCA without an ePSF file are dropped |
 | `--ee-radius PX` | 3.75 | `roman-phot`'s aperture radius in pixels (2.5 × `--fwhm` 1.5) |
+| `--dither` | `auto` | Repeatability across large dithers (see below): `auto` = when some star was measured in two visits of one filter in one epoch (1008; never on 1043), `on`, `off` |
+| `--dither-cell PX` | off | Fit the across-dither zeropoints per PX×PX cell (divides 4096) instead of per SCA: a star flat, mapped per filter |
+| `--no-dither-visit-term` | | No grey offset per visit in the zeropoint model |
+| `--dither-boot N` | 20 | Bootstrap resamples (over stars) for the zeropoint errors |
+| `--crowd-radius ARCSEC` | 0.5 | Crowding: catalogued neighbours within this radius; both repeatabilities per bin of their flux / the star's flux. 0 = off |
 | `--out-dir` | `PROGRAM/analysis/trend` | Output folder |
 | `--name`, `--title` | catalog prefix | File prefix, plot title prefix |
 
@@ -528,6 +533,14 @@ the repeatability with every exposure is printed to the log.
 | `{prefix}_trend_vs_color.png` | Each star's change vs its colour, per filter: medians in 8 equal-size colour bins per epoch, the straight-line fit dashed, the last epoch's stars as dots |
 | `{prefix}_trend_color_mag.csv`, `.png` | Change per colour group and 0.5-mag bin of the reference-epoch magnitude; the plot shows each filter's last epoch. Groups apart at the same magnitude = colour; groups that slope together = magnitude |
 | `{prefix}_color_slope.csv`, `.png` | The colour term: slope of change vs colour (% and mmag per mag of colour) per filter and epoch, whole field and per SCA, from a colour-only fit and a fit with a magnitude term (`mag_slope_mmag`) |
+| `{prefix}_repeat_vs_filter.png` | Repeatability vs filter: the back-to-back floor (one detection) and, with large dithers, the across-dither floor of one visit mean (raw and after the zeropoint model), each with what the errors predict; right panel the excess over the errors (quadrature) and the SCA zeropoint rms |
+| `{prefix}_dither_filters.csv` | With large dithers, per filter and epoch: visits, stars, `raw_*` and `model_*` floor (scatter of one visit mean, stars with error < `--floor-err`), `*_floor_expected_mmag`, `*_floor_excess_mmag`, `*_pull_sigma_faint`, `zp_rms_mmag` (SCA zeropoints), `cell_zp_rms_mmag`, `visit_rms_mmag` (visit terms), and the back-to-back floor for comparison |
+| `{prefix}_dither_mag.csv` | The same scatters per filter and 0.5 mag bin |
+| `{prefix}_dither_zp.csv`, `.png` | Per filter, epoch and unit (SCA, or `--dither-cell` cell): zeropoint in mmag (+ = the unit reads faint; mean zero over the units), bootstrap error, stars, and stars also seen on another unit (`n_linked`; fewer than `--min-stars` = no value) |
+| `{prefix}_dither_zp_cells_{filter}.png` | `--dither-cell`: focal-plane map of the cell zeropoints |
+| `{prefix}_dither_visits.csv` | Per filter, epoch and visit: grey offset (mmag), error, stars, V1 pointing and PA_V3 |
+| `{prefix}_dither_repeat.png` | Visit mean minus the star's mean over visits vs magnitude (after the model), per filter, with the raw, model and expected ±1σ curves |
+| `{prefix}_crowding.csv`, `.png` | Per filter and bin of contamination (summed flux of catalogued neighbours within `--crowd-radius` / the star's flux, from the catalog's mean fluxes): stars, back-to-back and across-dither floor with its expected value, pull scatter (all and faint) |
 | `{prefix}_ee_corr.csv` | `--ee-correct`: per exposure and SCA, the ePSF's EE at `--ee-radius` (`ee`), the filter/SCA median (`ee_ref`) and the flux factor applied |
 | `{prefix}_ice_*` | `--ice`: the ice model fit (see below) |
 
@@ -552,6 +565,46 @@ fit adds a magnitude term: when the change also depends on magnitude and
 colour and magnitude are correlated in the field, the colour-only slope
 picks that up. If the two fits disagree, check the magnitude dependence
 before calling it colour.
+
+### Large dithers (1008)
+
+Some programs measure the same stars from several pointings within one
+pass. 1008 (LMC) takes, per filter, five visits 0.3–0.7° apart, four
+sub-pixel-dithered exposures each, so a star lands on different SCAs and
+pixels from one visit to the next. Back-to-back repeatability (the
+`repeat_*` outputs) stays within one visit. With `--dither auto` (the
+default) roman-trend also compares visits:
+
+1. Per star, filter, visit and SCA: the mean flux of its back-to-back
+   detections (one *visit mean*).
+2. Raw: each visit mean minus the star's mean over its visits, scaled to the
+   scatter of one visit mean. Everything that changes with position on the
+   detector is in it: SCA zeropoints, flat field, PSF, and crowding, which
+   looks different at another pixel or PSF.
+3. Model: per filter and epoch, a least-squares fit of
+   mag = star + zeropoint(SCA, or `--dither-cell` cell) + grey offset(visit),
+   clipped at 4σ, each visit mean weighted by 1 / (error² + 5 mmag²).
+   Zeropoints are relative (mean zero over the units); only stars seen on two
+   units tie them together. What is left after the model is the
+   repeatability once the SCA (or cell) zeropoints are known.
+
+A back-to-back floor is the scatter of one detection. An across-dither
+floor is the scatter of one visit mean (four detections), so a visit-level
+systematic σ_d shows as √(σ_d² + σ_exp²/n). The `*_excess_mmag` columns
+remove what the errors explain.
+
+PA_V3 differs between the 1008 pointings by up to 0.9° only because of
+meridian convergence (ΔRA · sin Dec). `roman-catalog --list` and the segment
+finder now subtract it, so these pointings count as one roll.
+
+### Crowding
+
+`--crowd-radius` (0.5″: the ePSF fit box and the aperture) gives every star
+the summed flux of the catalogued sources around it, relative to its own
+flux in that filter, and splits both repeatabilities into bins of it
+(`{prefix}_crowding.*`). Only catalogued neighbours count. Fainter ones,
+below the detection limit, make a confusion background that this does not
+see. Build the catalog with `--max-sources 0`, or the neighbours are missing too.
 
 ### Several pointings or rolls: segments
 
