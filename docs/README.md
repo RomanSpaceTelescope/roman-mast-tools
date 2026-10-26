@@ -15,6 +15,7 @@ tool on master.
 | [photometry.md](workflows/photometry.md) | run `roman-phot` on an exposure and judge the result |
 | [program-catalog.md](workflows/program-catalog.md) | merge many exposures into one source catalog with Gaia names |
 | [zoo-artifacts.md](workflows/zoo-artifacts.md) | decide which extended sources are real (ext-vet → zoo-force → zoo-align), and label them for roman-phot (zoo-label) |
+| [epsf-1059.md](workflows/epsf-1059.md) | choose ePSF-library build options on 1059 (stars per zone, oversampling, `--zone-smooth`), compare with earlier ePSFs on held-out stars, look at every star |
 | [trending.md](workflows/trending.md) | measure repeatability and throughput trends in a revisited field (1043) |
 | [ice.md](workflows/ice.md) | from L2 to an ice growth rate per SCA and cell: data + dumo photometry, trend, thin-film ice model (1043) |
 | [mosaics.md](workflows/mosaics.md) | put dithered exposures on one sky grid and pan around it in a browser (1084) |
