@@ -336,7 +336,7 @@ on M13 and the LMC, and "extended" rows inside a cluster are mostly blends
 of stars.
 
 For crowded-field *photometry*, `--crowdphot auto` sends crowded SCAs to
-CrowdPhot.jl (Julia) instead: [crowdphot.md](crowdphot.md).
+CrowdPhot.jl (Julia) instead: [crowdphot.md](crowdphot.md). To check whether the photometry of a crowded SCA can be trusted (residual images, neighbour-subtracted refit, artificial stars): [crowded-photometry.md](crowded-photometry.md).
 
 ### Depth (5σ, per SCA)
 
