@@ -404,6 +404,10 @@ def _read_psf_fit(prog, lab, kinds):
         if kind in kinds and os.path.exists(p):
             t = pd.read_csv(p, usecols=lambda c: c in ('source_id', 'sca', 'x', 'y', 'psf_chi2r',
                                                        'psf_fit_flag'))
+            # tables from other pipelines (roman-l4) may lack the fit columns
+            for c, v in (('psf_chi2r', np.nan), ('psf_fit_flag', '')):
+                if c not in t:
+                    t[c] = v
             out.append(t.assign(exp_label=lab, kind=kind))
     return out
 
@@ -2645,8 +2649,12 @@ def apply_psf_cut(df, det_path, args, quiet=False):
     """main()'s ePSF quality cut: (df, per exposure/SCA cut table or None)."""
     if args.no_psf_cut:
         return df, None
+    # A table with no ePSF flux at all (roman-l4 --star-flux aper04) trends
+    # aperture fluxes on purpose: not having an ePSF flux is no reason to drop.
+    all_aper = 'flux_method' in df and not (df['flux_method'] == 'psf').any()
     df = attach_psf_fit(df, det_path, quiet=quiet,
-                        need_psf=getattr(args, 'flux', None) not in ('aper', 'aper_dumo'))
+                        need_psf=getattr(args, 'flux', None) not in ('aper', 'aper_dumo')
+                        and not all_aper)
     return psf_quality_cut(df, clip=args.psf_chi2r_clip, max_chi2r=args.max_psf_chi2r,
                            quiet=quiet)
 
