@@ -2219,6 +2219,7 @@ which command made a folder. Setup, sizing and retries:
 | `roman-phot-rezp` | Fix the magnitudes of roman-phot outputs made before 2026-10-21 (DN/s zeropoint on MJy/sr data) in place, no re-streaming | [roman-phot](docs/reference/roman-phot.md#fixing-older-outputs-roman-phot-rezp) |
 | `roman-nea` | Guiding noise-equivalent angle (FAC telemetry) for roman-phot outputs made before it had it (`fill`), and NEA vs pitch and roll over all exposures, also per category: imaging/grism/prism, before/after a date, filter, program (`map`) | [telemetry](docs/reference/telemetry.md#guiding-noise-equivalent-angle-nea-roman-phot-and-roman-nea) |
 | `roman-phot --crowdphot` | Crowded SCAs (globular clusters, galactic plane) measured by CrowdPhot.jl (Julia) | [crowdphot](docs/reference/crowdphot.md) |
+| `roman-crowd-check` | Is the photometry right in a crowded field? Model and residual images, neighbour-subtracted refit, an ePSF rebuilt from neighbour-subtracted stars, artificial stars, back-to-back repeatability per method | [crowded-photometry](docs/reference/crowded-photometry.md) |
 | `roman-zodi` | Predicted zodiacal light (zodipy) for any pointing, time and filter | [roman-phot](docs/reference/roman-phot.md#predicted-zodiacal-light-roman-zodi) |
 | `roman-rbt` | Predicted total sky (STScI Roman Background Tool: zodi + galactic + thermal) | [roman-phot](docs/reference/roman-phot.md#predicted-total-sky-roman-rbt) |
 | `roman-epsf-lib` | Build and check a 9-zone ePSF library per filter and SCA | [epsf-library](docs/reference/epsf-library.md) |
