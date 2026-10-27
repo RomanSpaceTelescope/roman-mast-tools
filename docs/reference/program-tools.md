@@ -1,4 +1,4 @@
-# Program-level tools: `roman-catalog`, `roman-catalog-force`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-background`, `roman-stars`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-phot-batch`
+# Program-level tools: `roman-catalog`, `roman-l4`, `roman-catalog-force`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-background`, `roman-stars`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-phot-batch`
 
 `roman-phot` works one exposure at a time. These tools run it over many
 exposures, or read what it wrote for many exposures and combine them:
@@ -6,6 +6,7 @@ exposures, or read what it wrote for many exposures and combine them:
 | Tool | What it does |
 | --- | --- |
 | [`roman-catalog`](#roman-catalog-one-catalog-per-program) | One source catalog per program: cross-matched on the sky, Roman source IDs, Gaia DR3 names, fluxes per exposure and per filter |
+| [`roman-l4`](#roman-l4-masts-own-source-catalogs-instead-of-roman-phots) | MAST's own per-SCA (L4) source catalogs, downloaded and laid out like roman-phot outputs, so `roman-catalog` / `roman-trend` run on them; and a MAST vs roman-phot comparison |
 | [`roman-catalog-force`](#roman-catalog-force-fill-the-catalogs-gaps-with-forced-photometry) | After `roman-catalog`: re-streams each covering SCA once and measures every catalog source (aperture + ePSF) in every exposure that covers it, detected there or not |
 | [`roman-catalog-plots`](#roman-catalog-plots-diagnostic-plots-for-a-program-catalog) | Standard plots and a per-filter summary of that catalog: Hess and color-color diagrams, counts, depth, repeatability, a Gaia zeropoint check |
 | [`roman-seds`](#roman-seds-measured-star-seds) | Measured SEDs of a catalog's stars (Gaia XP, 2MASS, PS1, AllWISE through the Gaia match) for the ice model's band averages, and an independent zeropoint check |
@@ -215,6 +216,151 @@ roman-trend /data/phot/01043 --update-catalog --stitch stars   # both steps in o
 - With `--max-sources`, Gaia stars whose Roman source was cut count as
   missed in `gaia_recovered_frac`. In a field with more than 10,000 sources
   brighter than about G = 20 that lowers it; use `--max-sources 0` there.
+
+---
+
+## `roman-l4`: MAST's own source catalogs instead of roman-phot's
+
+The Roman pipeline (romancal's source-catalog step) writes one catalog per
+L2 SCA file on MAST: `r{visit_id}_{exp}_wfi{NN}_{filter}_cat.parquet`
+(0.5–8 MB). Each holds PSF, aperture (0.1/0.2/0.4/0.8/1.6"), Kron and
+isophotal fluxes in nJy, a point/extended flag, fit flags and DAOFind
+shape numbers. `roman-l4` downloads them (cached) and rewrites them in the
+layout `roman-phot` uses, so `roman-catalog`, `roman-trend` and the other
+program tools run on MAST's photometry without changes. It also compares the
+two catalogs, exposure by exposure. It is the quickest way to cross-check a
+trend: it needs no image downloads and no `roman-phot` run, and covers all
+18 SCAs in ~1 s per exposure.
+
+```bash
+# The exposures roman-phot measured (cache in /data/phot/01043/l2/, folders in l4/)
+roman-l4 fetch /data/phot/01043
+# Or anything on MAST (same search flags as roman-mast; --exposures, --scas)
+roman-l4 fetch --program 1008 --observation 5 --scas 7,8,11,12 --output-root /data/phot
+
+# Then, as for roman-phot outputs
+roman-catalog /data/phot/01043/l4 --select EP3 --select EP4 --exclude "EP4 O1" --max-sources 0
+roman-trend /data/phot/01043/l4 --stitch stars --cell 1024           # -> l4/analysis/trend/
+
+# Aperture fluxes instead of PSF fluxes, next to the default (no MAST)
+roman-l4 convert /data/phot/01043 --star-flux aper04 --out-dir /data/phot/01043/l4_aper04
+
+# MAST vs roman-phot, per exposure and SCA -> l4/analysis/l4_vs_phot/
+roman-l4 compare /data/phot/01043/l4 /data/phot/01043
+```
+
+```
+<root>/<PPPPP>/
+    l2/r..._cat.parquet               the MAST files (also where roman-asdf --kinds cat_sca puts them)
+    l4/exposures/<exp_label>/         one folder per exposure, roman-phot layout
+    l4/catalog/, l4/analysis/trend/   roman-catalog, roman-trend on it
+    l4/analysis/l4_vs_phot/           roman-l4 compare
+```
+
+### What goes where
+
+| File (per exposure) | From the L4 catalog |
+| --- | --- |
+| `{exp}_point_sources.csv` | `is_extended` False. `flux_corrected` = `--star-flux` (default `psf_flux`; `aperNN` = that aperture divided by the file's encircled-energy fraction, i.e. total flux), `flux_method` (`psf` / `aper`), `psf_chi2r` = `psf_gof` (so roman-trend's fit-quality cut works), `x`/`y` (PSF position for `psf`), `l4_*` = the original columns (fluxes, flags, `psf_gof`, `sharpness`, `fwhm`, `nn_distance`, ...) |
+| `{exp}_extended_sources.csv` | `is_extended` True, Kron flux |
+| `{exp}_artifacts.csv` | point rows with sharpness > `--max-sharpness` (1.2). `roman-catalog` does not read it |
+| `{exp}_summary.csv` | per SCA: counts, `zp_ab` = 31.4 (the AB magnitude of 1 nJy), the romancal version, CRDS context, photom/flat references, `ee_fractions` |
+| `{exp}_metadata.csv` | start/end time, PA_V3, V1 pointing (for roman-catalog's segments and roman-trend's times) |
+
+Rows with a non-zero `warning_flags`, or (PSF flux) a non-zero `psf_flags`,
+are kept with NaN fluxes: roman-catalog still matches them to their source,
+and roman-trend leaves them out. `--keep-flagged` keeps their fluxes.
+
+### `compare` outputs
+
+| File | Contents |
+| --- | --- |
+| `l4_vs_phot_scas.csv` | per exposure × SCA: counts (`n_l4`, `n_l4_point`, `n_phot`, `n_phot_point`), `l4_point_matched_frac` (L4 point sources with any roman-phot source within `--match-radius` 0.1"), `phot_point_in_l4_frac` (the reverse; `_hi_` = SNR > `--snr-min` 50 only), class swaps both ways, `dmag_median` / `dmag_rsigma` (L4 − roman-phot, stars with SNR > 50 in both), median separation (mas) |
+| `l4_vs_phot_mag.csv` | per filter × 0.5 mag bin: median Δmag, its robust scatter, and the scatter expected from both quoted errors |
+| `l4_vs_phot_matches.csv` | every matched star pair |
+| `l4_vs_phot.png` | Δmag vs magnitude and the completeness fractions per SCA, one column per filter |
+
+### Real example: 1043 EP3 + EP4 (2026-10-27)
+
+The `roman-phot` set of the segments work (EP3 P1/P4/P6, EP4 P1–P3; F062,
+F158, F213; exposures 2–3; SCAs 1 and 10; 36 exposures). Fetching all 18
+SCAs (648 files, 508 MB) took 6 min, conversion 21 s. The trend below uses
+SCAs 1 and 10 on both sides, with the same roman-catalog / roman-trend
+commands (`--stitch stars --cell 1024`).
+
+Field trend, % flux change since EP3 P1:
+
+| filter | epoch | roman-phot | L4 PSF flux | L4 0.4" aperture |
+| --- | --- | --- | --- | --- |
+| F062 | EP3 P4 | +0.93 ± 0.08 | +1.00 ± 0.15 | +1.08 ± 0.13 |
+| F062 | EP3 P6 | −2.93 ± 0.47 | +1.11 ± 0.13 | −2.57 ± 0.48 |
+| F062 | EP4 P1 | −3.91 ± 0.11 | +1.10 ± 0.24 | −3.30 ± 0.16 |
+| F158 | EP3 P6 | +2.50 ± 0.06 | +4.90 ± 0.33 | +2.62 ± 0.06 |
+| F158 | EP4 P1 | +3.46 ± 0.06 | +5.87 ± 0.31 | +3.55 ± 0.05 |
+| F213 | EP3 P6 | −2.84 ± 0.04 | −0.88 ± 0.06 | −2.80 ± 0.06 |
+| F213 | EP4 P1 | −3.34 ± 0.08 | −1.46 ± 0.06 | −3.37 ± 0.07 |
+
+Back-to-back repeatability (bright-star floor, mmag; expected from the
+errors 7–8):
+
+| filter | roman-phot | L4 PSF flux | L4 0.4" aperture |
+| --- | --- | --- | --- |
+| F062 | 20.9 | 53.0 | 24.8 |
+| F158 | 11.0 | 30.3 | 12.3 |
+| F213 | 9.0 | 25.2 | 8.9 |
+
+- **MAST's aperture photometry reproduces roman-phot's trend:** within
+  0.1 % in F158 and F213 and 0.4–0.6 % in F062, with its own detection,
+  centroids and background. That is an independent confirmation of the
+  1043 trend.
+- **MAST's PSF fluxes don't trend well.** From EP3 P6 on they read 2–5 %
+  brighter than both aperture measurements, and back-to-back exposures
+  (0.7 px sub-pixel dither) repeat 2.5–3× worse. The L4 files record
+  `epsf: INCOMPLETE` and `apcorr: INCOMPLETE` as their CRDS references.
+  The PSF also changed at that point: roman-phot's F062 ePSF FWHM went
+  from 1.50 to 1.19 px between EP3 P4 and P6. A fixed or wrong PSF model
+  then gives fluxes that depend on the PSF and the pixel phase.
+- Matched stars sit 2–6 mas apart. L4 aperture magnitudes are brighter
+  than roman-phot's by 0.142 / 0.223 / 0.264 mag (F062 / F158 / F213,
+  SNR > 50, the same in every epoch to 3 mmag, scatter 7–16 mmag). That is
+  roman-phot's aperture correction, which was 1 here (no stpsf in that
+  environment): L4's own encircled energy at 0.4" gives 0.144 / 0.225 /
+  0.271. L4 PSF magnitudes are brighter by only 0.04–0.09 / 0.11–0.14 /
+  0.24–0.27, and the offset moves with the epoch: the PSF fluxes are about
+  0.1 mag below total in F062 and F158.
+- Of roman-phot's SNR > 50 point sources, 83–91 % are in L4; most of the
+  rest have an L4 source 0.2–0.5" away (deblending differs). Of L4's point
+  sources, 88–93 % have a roman-phot source.
+- **Hot pixels.** Without the sharpness cut, a third of L4's "point"
+  sources are single pixels: sharpness 1.25–1.3, FWHM 0.23", poor PSF fit
+  (`psf_gof` ~470 vs ~35), and no roman-phot source there. Real stars have
+  0.5–1.0, except F062 from EP3 P6 on (1.0–1.07, the sharper PSF): hence
+  the 1.2 default.
+
+### Things to know
+
+- Needs pyarrow (in the dependencies); pandas only for roman-trend, as usual.
+- The L4 catalogs are measured on the L2 files as MAST processed them. If
+  MAST reprocesses an exposure, `fetch --overwrite` gets the new catalog.
+  The summary's `catalog_date` and calibration references show which one
+  you have.
+- In crowded fields L4 has far fewer sources: on 1008 (LMC) ~22k per SCA,
+  about half flagged extended (blends), where roman-phot finds 105–130k.
+  But its photometry of those repeats much better than roman-phot's, whose
+  per-exposure ePSF fails there (9–19 isolated stars per SCA). 1008 F158,
+  the 6 exposures × SCAs 7, 8, 11, 12 of the dither work, same roman-trend
+  command (`--no-psf-cut --no-dither-visit-term --dither-cell 1024`):
+
+  | bright-star floor (mmag) | roman-phot | L4 PSF flux | L4 0.4" aperture | expected (L4 aperture) |
+  | --- | --- | --- | --- | --- |
+  | back-to-back | 163 | 22 | 8.9 | 6.2 |
+  | across pointings, after SCA zeropoints | 115 | 24 | 9.0 | 5.4 |
+
+  Repeatability can't show light from neighbours that is in the aperture
+  every time, and roman-trend's crowding split counts only catalogued
+  neighbours, which L4 has few of.
+- `--star-flux kron`/`segment` are there for completeness; their apertures
+  change with the source and the deblending, so they trend worse.
 
 ---
 
