@@ -113,6 +113,7 @@ Every file in the folder starts with `{exp_label}_`:
 | `summary.csv` | always | One row per SCA: counts, background, sky models, `zp_ab`, PSF width, ePSF stats, 5σ depth, screen counts, guiding NEA (`nea_*_mas`, same on every row) |
 | `metadata.csv` | always | Exposure: V1 pointing, ecliptic and galactic coordinates, start/end time, pitch/roll (needs `roman_opup_tools`), guiding NEA, focal-plane sky-model medians |
 | `nea.csv`, `nea.png` | MAST/`--l2-dir` input, unless `--no-nea` | Fine-guidance attitude error (ε, δ, ζ in mas) during the exposure and its noise-equivalent angle ([telemetry.md](telemetry.md#guiding-noise-equivalent-angle-nea-roman-phot-and-roman-nea)) |
+| `l4.csv`, `l2/r…_cat.parquet` | MAST/`--l2-dir` input, unless `--no-l4` | MAST's own (L4) source catalog of each SCA file, as MAST gives it (`l2/`) and as one CSV with the roman-phot row each L4 source matched ([below](#masts-own-catalogs-next-to-roman-phots-l4)) |
 | `psf_fit.csv` | when the PSF fit ran | How well the ePSF fits this exposure's stars, per SCA zone ([epsf-library.md](epsf-library.md#fit-quality-in-every-run)) |
 | `timing.json` | unless `--no-timing` | Wall time, CPU and peak memory per stage, per SCA and for the exposure; `render_errors`. Written last: it marks the exposure as done |
 | `errors.json` | if an SCA or stage failed | Which SCA, which stage, the error |
@@ -374,6 +375,56 @@ Things to know:
   is flagged, or not measured. `--crowdphot` SCAs get no depth.
 - Cost: under 1 s per SCA (0.5–0.6 s on 1043, 3000 positions).
 
+### MAST's own catalogs next to roman-phot's (L4)
+
+The Roman pipeline makes its own source catalog for every L2 SCA file
+(`r{visit_id}_{exp}_wfi{NN}_{filter}_cat.parquet`, 0.5–8 MB: PSF, aperture
+and Kron fluxes in nJy, a point/extended flag, fit flags). For MAST and
+`--l2-dir` runs, roman-phot puts those files in the exposure folder and
+matches them to its own catalogs, so both measurements of a source sit on
+one row (`--no-l4` turns this off):
+
+- **Where the files come from.** `<exposure>/l2/` if already there, else
+  `<program>/l2/` (where `roman-l4 fetch` and `roman-asdf --kinds cat_sca`
+  keep them) or the folder of the local `_cal.asdf`, else MAST. An SCA
+  with no catalog on MAST (404) just gets blank columns.
+- **Matching.** Per SCA file, on the sky: each roman-phot row (point
+  sources, bright stars, extended sources, artifacts) takes the nearest
+  L4 source within 0.1" (`--l4-match-radius`; extended sources 0.3"), one
+  to one: an L4 source two rows want stays with the closer one.
+
+Columns added to every catalog (blank or −1 where nothing matched):
+
+| Column | What it means |
+| --- | --- |
+| `l4_label` | The L4 `label` (its source number in that SCA file) |
+| `l4_sep_mas` | Distance to it, in mas |
+| `l4_class` | `point` or `extended` (L4's `is_extended`) |
+| `l4_mag_psf`, `l4_mag_psf_err` | AB magnitude of the L4 PSF flux |
+| `l4_mag_aper`, `l4_mag_aper_err` | The 0.4" aperture flux divided by the file's encircled-energy fraction (a total magnitude, like `mag_aper`) |
+| `l4_mag_kron`, `l4_mag_kron_err` | Kron magnitude |
+| `l4_psf_flux`, `l4_aper04_flux`, `l4_kron_flux` | The fluxes as MAST gives them (nJy; aperture not corrected) |
+| `l4_warning_flags`, `l4_psf_flags`, `l4_image_flags` | L4 flags (0 = clean). Kept as given: the magnitudes are not blanked where they are set |
+| `l4_psf_gof`, `l4_sharpness`, `l4_fwhm` | PSF fit goodness, DAOFind sharpness (hot pixels and cosmic rays: 1.25–1.3), FWHM (arcsec) |
+
+`{exp_label}_l4.csv` holds every L4 source of the exposure (the columns
+above without `l4_`, plus position, roundness, segment area) with the
+roman-phot row it matched: `phot_table` (`point`, `bright_star`,
+`extended`, `artifact` or empty), `phot_id` (`source_id`, or `label` for
+extended rows and artifacts), `phot_sep_mas`, `phot_mag_ab`. The L4
+sources roman-phot did not find are the rows with an empty `phot_table`.
+
+The summary gets, per SCA: `l4_n_sources`, `l4_n_matched`,
+`l4_matched_frac` (share of L4 sources with a roman-phot match),
+`l4_point_matched_frac` (share of roman-phot point sources with an L4
+match), `l4_dmag_psf` / `l4_dmag_aper` with `_rsigma` (median and robust
+scatter of L4 − roman-phot `mag_ab` over `l4_n_dmag` stars: roman-phot
+point sources matched to a clean L4 point source, SNR > 50 in both),
+`l4_romancal`, `l4_file`.
+
+Outputs written before this: `roman-l4 merge PHOT_DIR ...` adds the same
+files and columns ([program-tools.md](program-tools.md#roman-l4-masts-own-source-catalogs-instead-of-roman-phots)).
+
 ### Columns worth knowing
 
 - **Point sources and bright stars.** `flux_corrected`,
@@ -580,6 +631,8 @@ Details: [epsf-library.md](epsf-library.md).
 | `--no-zodi` | on | zodipy zodiacal-light prediction |
 | `--no-rbt` | on | STScI Roman Background Tool prediction (downloads, see below) |
 | `--no-nea` | on | Guiding noise-equivalent angle from the EDB (`nea_*_mas` columns, NEA in the mosaic titles, `nea.csv`/`.png`) |
+| `--no-l4` | on | MAST's L4 source catalogs next to roman-phot's (`l4_*` columns, `l4.csv`, `l2/*_cat.parquet`; [below](#masts-own-catalogs-next-to-roman-phots-l4)) |
+| `--l4-match-radius ARCSEC` | 0.1 | Match radius to the L4 catalog for point sources, bright stars and artifacts (extended sources: 0.3) |
 | `--no-hist` | | Skip the histograms |
 | `--no-plot-all-sources` | | Overlays show only the 2000 brightest point and 1000 brightest extended sources |
 
