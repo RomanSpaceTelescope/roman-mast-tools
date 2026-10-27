@@ -1079,7 +1079,7 @@ def _fp_logo_spot(side='right'):
     return 0.5 * (x_out + x_in), 0.5 * (y_top + y_bot), 0.7 * (y_top - y_bot)
 
 
-def _add_mosaic_logo(fig, ax):
+def _add_mosaic_logo(fig, ax, color='white'):
     """Roman logo in the bottom-right corner of a focal-plane mosaic whose
     axes `ax` are in focal-plane mm. Call after tight_layout."""
     import roman_logo
@@ -1087,7 +1087,7 @@ def _add_mosaic_logo(fig, ax):
     ax.apply_aspect()
     to_fig = ax.transData + fig.transFigure.inverted()
     (fx, fy), (_, fy_top) = to_fig.transform([(x, y), (x, y + h)])
-    roman_logo.add_logo(fig, fx, fy, fy_top - fy, ha='center', va='center')
+    roman_logo.add_logo(fig, fx, fy, fy_top - fy, ha='center', va='center', color=color)
 
 
 _ARTIFACT_COLS = ('label', 'x_centroid', 'y_centroid', 'detected_in', 'class',
@@ -2794,12 +2794,13 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
                         pct_lo=2, pct_hi=98, stretch_mode='symmetric',
                         ra=None, dec=None, exp_start=None, pitch=None, roll=None, nea=None,
                         quiet=False, unit='MJy/sr', dpi=None, cbar_label=None, note=None,
-                        cmap=None, vlim=None):
+                        cmap=None, vlim=None, light=False):
     """Render a WFI focal-plane background mosaic and save to a PNG.
 
     cbar_label overrides the colour-bar label; note is a line of text in the
     lower-left corner (e.g. the predicted zodi level). cmap overrides viridis;
-    vlim fixes the symmetric stretch at ±vlim.
+    vlim fixes the symmetric stretch at ±vlim. light=True draws it on white
+    with dark text, outlines and logo (roman-trend, roman-ice).
 
     Parameters
     ----------
@@ -2889,8 +2890,10 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
     aspect = (x_hi - x_lo) / (y_hi - y_lo)
     fig_w = 12.0
     fig_h = fig_w / aspect
-    fig, ax = plt.subplots(figsize=(fig_w, fig_h), facecolor='#1a1a1a')
-    ax.set_facecolor('#1a1a1a')
+    bg, ink, no_data, no_label = (('#ffffff', '#0b0b0b', '#999999', '#888888') if light else
+                                  ('#1a1a1a', 'white', '#555555', '#777777'))
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h), facecolor=bg)
+    ax.set_facecolor(bg)
     # Flip horizontal axis: positive RA goes left (East on sky)
     ax.set_xlim(x_hi, x_lo)
     ax.set_ylim(y_lo, y_hi)
@@ -2922,7 +2925,7 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
         rect = Rectangle(
             (x0, y0), x1 - x0, y1 - y0,
             linewidth=0.6,
-            edgecolor='white' if has_data else '#555555',
+            edgecolor=ink if has_data else no_data,
             facecolor='none',
             alpha=0.8 if has_data else 0.4,
         )
@@ -2937,15 +2940,15 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
             label_offset -= 5 * pixel_to_data
         ax.text(cx_mm, y1 + label_offset, f'WFI{sca_num:02d}',
                 ha='center', va='bottom', fontsize=7,
-                color='white' if has_data else '#777777',
+                color=ink if has_data else no_label,
                 alpha=0.8 if has_data else 0.4,
                 fontweight='bold')
 
     sm = cm.ScalarMappable(norm=norm, cmap=cmap)
     cbar = fig.colorbar(sm, ax=ax, fraction=0.02, pad=0.02, location='right')
-    cbar.set_label(cbar_label, color='white', fontsize=10, family='serif')
-    cbar.ax.yaxis.set_tick_params(color='white')
-    plt.setp(cbar.ax.yaxis.get_ticklabels(), color='white', family='serif')
+    cbar.set_label(cbar_label, color=ink, fontsize=10, family='serif')
+    cbar.ax.yaxis.set_tick_params(color=ink)
+    plt.setp(cbar.ax.yaxis.get_ticklabels(), color=ink, family='serif')
 
     # Build title with RA, DEC, exp_start on first line, pitch/roll on second
     # Same layout as image mosaic
@@ -2997,19 +3000,19 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
     offset_data = 100 / 300 * y_range / fig_height_inches
     ax.text(0.5 * (x_hi + x_lo), y_hi - offset_data,
             title_text,
-            color='white', fontsize=12, ha='center', va='top',
+            color=ink, fontsize=12, ha='center', va='top',
             transform=ax.transData, family='serif')
 
     # Note goes in the empty lower-left corner: the title block already
     # reaches the top SCA labels once pitch/roll are known.
     if note:
-        ax.text(0.01, 0.01, note, color='white', fontsize=9, ha='left', va='bottom',
+        ax.text(0.01, 0.01, note, color=ink, fontsize=9, ha='left', va='bottom',
                 transform=ax.transAxes, family='serif')
 
     ax.axis('off')
     fig.tight_layout()
-    _add_mosaic_logo(fig, ax)
-    _add_watermark(fig)
+    _add_mosaic_logo(fig, ax, color=ink)
+    _add_watermark(fig, dark=not light)
     fig.savefig(out_path, dpi=fig_dpi, facecolor=fig.get_facecolor())
     plt.close(fig)
     if not quiet:

@@ -1,4 +1,4 @@
-# Program-level tools: `roman-catalog`, `roman-catalog-force`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-stars`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-phot-batch`
+# Program-level tools: `roman-catalog`, `roman-catalog-force`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-background`, `roman-stars`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-phot-batch`
 
 `roman-phot` works one exposure at a time. These tools run it over many
 exposures, or read what it wrote for many exposures and combine them:
@@ -11,6 +11,7 @@ exposures, or read what it wrote for many exposures and combine them:
 | [`roman-seds`](#roman-seds-measured-star-seds) | Measured SEDs of a catalog's stars (Gaia XP, 2MASS, PS1, AllWISE through the Gaia match) for the ice model's band averages, and an independent zeropoint check |
 | [`roman-trend`](#roman-trend-photometry-trends-over-epochs) | For fields that are revisited (the 1043 ice monitor): how well back-to-back exposures repeat, and how each filter's flux changes from epoch to epoch; `--ice` (or `roman-ice`) fits an ice-growth model to it |
 | [`roman-sky`](#roman-sky-where-every-program-points-on-the-sky) | All programs in an output folder on one all-sky map |
+| [`roman-background`](#roman-background-wfi-sky-background-vs-pitch-and-roll) | Measured sky background of every exposure vs pitch and roll, with measured / zodipy and measured / rbt; re-runs read only the new exposures |
 | [`roman-stars`](#roman-stars-every-good-star-in-the-whole-output-tree) | Every good star in all programs of an output root: one cross-matched star catalog, Gaia / 2MASS / PS1 / AllWISE matches, CMDs, colour terms, per-program and per-SCA zeropoint checks, variable candidates |
 | [`roman-ext-vet`](#roman-ext-vet-flag-extended-source-artifacts-across-exposures) | Flags extended sources that are detector features, persistence, transients or deblending artifacts, using the other exposures |
 | [`roman-zoo-force`](#roman-zoo-force-forced-cutouts-wherever-a-source-is-covered) | Cutouts and forced fluxes at chosen positions in every exposure that covers them |
@@ -19,8 +20,8 @@ exposures, or read what it wrote for many exposures and combine them:
 | [`roman-phot-batch`](#roman-phot-batch-many-exposures-on-slurm) | `roman-phot` over many exposures as a SLURM job array |
 
 Most of them take the **program folder** that `roman-phot` wrote,
-`<output_root>/<PPPPP>` (e.g. `/data/phot/01062`); `roman-sky` and
-`roman-stars` take the output root itself. Only `roman-zoo-force`, `roman-catalog-force` and
+`<output_root>/<PPPPP>` (e.g. `/data/phot/01062`); `roman-sky`,
+`roman-background` and `roman-stars` take the output root itself. Only `roman-zoo-force`, `roman-catalog-force` and
 `roman-phot-batch` (MAST) and the Gaia step of `roman-catalog` need the
 network.
 
@@ -32,6 +33,7 @@ Walk-throughs on real data:
 <output_root>/
     analysis/sky/                    roman-sky (all programs)
     analysis/stars/                  roman-stars (all programs)
+    analysis/backgrounds/            roman-background (all programs)
     _runs/                           roman-phot-batch run folders (slurm/submit.sh)
     <PPPPP>/
         exposures/<exp_label>/...    roman-phot (one folder per exposure)
@@ -489,6 +491,11 @@ roman-trend /data/phot/01043 --update-catalog --stitch stars  # new pass: roman-
 | `--sources FILE` | all | Only these stars: a CSV with a `roman_source_id` column, or one id per line (`#` comments). E.g. "clean" stars: ≥ 7 bands, a Gaia match, class star (from `{prefix}_star_colors.csv`) |
 | `--ee-correct` | off | Put every exposure × SCA on its filter/SCA's median PSF: fluxes × median EE / the exposure's own ePSF EE inside `--ee-radius` (from `{exp}_sca{NN}_epsf.fits` in the exposure folders). Needed when the PSF changes between epochs: `roman-phot`'s aperture radius is fixed and its aperture correction is a static STPSF model, so a sharper PSF reads brighter (1043 EP3 P4 → P5: up to ±0.4 % per SCA). Detections from an SCA without an ePSF file are dropped |
 | `--ee-radius PX` | 3.75 | `roman-phot`'s aperture radius in pixels (2.5 × `--fwhm` 1.5) |
+| `--dither` | `auto` | Repeatability across large dithers (see below): `auto` = when some star was measured in two visits of one filter in one epoch (1008; never on 1043), `on`, `off` |
+| `--dither-cell PX` | off | Fit the across-dither zeropoints per PX×PX cell (divides 4096) instead of per SCA: a star flat, mapped per filter |
+| `--no-dither-visit-term` | | No grey offset per visit in the zeropoint model |
+| `--dither-boot N` | 20 | Bootstrap resamples (over stars) for the zeropoint errors |
+| `--crowd-radius ARCSEC` | 0.5 | Crowding: catalogued neighbours within this radius; both repeatabilities per bin of their flux / the star's flux. 0 = off |
 | `--out-dir` | `PROGRAM/analysis/trend` | Output folder |
 | `--name`, `--title` | catalog prefix | File prefix, plot title prefix |
 
@@ -528,6 +535,14 @@ the repeatability with every exposure is printed to the log.
 | `{prefix}_trend_vs_color.png` | Each star's change vs its colour, per filter: medians in 8 equal-size colour bins per epoch, the straight-line fit dashed, the last epoch's stars as dots |
 | `{prefix}_trend_color_mag.csv`, `.png` | Change per colour group and 0.5-mag bin of the reference-epoch magnitude; the plot shows each filter's last epoch. Groups apart at the same magnitude = colour; groups that slope together = magnitude |
 | `{prefix}_color_slope.csv`, `.png` | The colour term: slope of change vs colour (% and mmag per mag of colour) per filter and epoch, whole field and per SCA, from a colour-only fit and a fit with a magnitude term (`mag_slope_mmag`) |
+| `{prefix}_repeat_vs_filter.png` | Repeatability vs filter: the back-to-back floor (one detection) and, with large dithers, the across-dither floor of one visit mean (raw and after the zeropoint model), each with what the errors predict; right panel the excess over the errors (quadrature) and the SCA zeropoint rms |
+| `{prefix}_dither_filters.csv` | With large dithers, per filter and epoch: visits, stars, `raw_*` and `model_*` floor (scatter of one visit mean, stars with error < `--floor-err`), `*_floor_expected_mmag`, `*_floor_excess_mmag`, `*_pull_sigma_faint`, `zp_rms_mmag` (SCA zeropoints), `cell_zp_rms_mmag`, `visit_rms_mmag` (visit terms), and the back-to-back floor for comparison |
+| `{prefix}_dither_mag.csv` | The same scatters per filter and 0.5 mag bin |
+| `{prefix}_dither_zp.csv`, `.png` | Per filter, epoch and unit (SCA, or `--dither-cell` cell): zeropoint in mmag (+ = the unit reads faint; mean zero over the units of its `group`), bootstrap error, stars, and stars also seen on another unit (`n_linked`; fewer than `--min-stars` = no value) |
+| `{prefix}_dither_zp_cells_{filter}.png` | `--dither-cell`: focal-plane map of the cell zeropoints |
+| `{prefix}_dither_visits.csv` | Per filter, epoch and visit: grey offset (mmag), error, stars, V1 pointing and PA_V3 |
+| `{prefix}_dither_repeat.png` | Visit mean minus the star's mean over visits vs magnitude (after the model), per filter, with the raw, model and expected ±1σ curves |
+| `{prefix}_crowding.csv`, `.png` | Per filter and bin of contamination (summed flux of catalogued neighbours within `--crowd-radius` / the star's flux, from the catalog's mean fluxes): stars, back-to-back and across-dither floor with its expected value, pull scatter (all and faint) |
 | `{prefix}_ee_corr.csv` | `--ee-correct`: per exposure and SCA, the ePSF's EE at `--ee-radius` (`ee`), the filter/SCA median (`ee_ref`) and the flux factor applied |
 | `{prefix}_ice_*` | `--ice`: the ice model fit (see below) |
 
@@ -535,6 +550,11 @@ Changes are in % of flux, positive = brighter, so ice shows up as a growing
 negative %. Trend errors combine the stars' scatter with the epoch's
 zeropoint error from its exposure-to-exposure scatter; that part does not
 average down with more stars.
+
+All roman-trend plots (and the `--ice` / `roman-ice` fit plots and maps) are
+drawn on a white background: the whole field in black, one colour per SCA
+that stays readable on white, epochs from dark violet to orange, colour groups
+blue → violet → red. `roman-catalog-plots` keeps its dark background.
 
 ### Stellar colour
 
@@ -552,6 +572,51 @@ fit adds a magnitude term: when the change also depends on magnitude and
 colour and magnitude are correlated in the field, the colour-only slope
 picks that up. If the two fits disagree, check the magnitude dependence
 before calling it colour.
+
+### Large dithers (1008)
+
+Some programs measure the same stars from several pointings within one
+pass. 1008 (LMC) takes, per filter, five visits 0.3–0.7° apart, four
+sub-pixel-dithered exposures each, so a star lands on different SCAs and
+pixels from one visit to the next. Back-to-back repeatability (the
+`repeat_*` outputs) stays within one visit. With `--dither auto` (the
+default) roman-trend also compares visits:
+
+1. Per star, filter, visit and SCA: the mean flux of its back-to-back
+   detections (one *visit mean*).
+2. Raw: each visit mean minus the star's mean over its visits, scaled to the
+   scatter of one visit mean. Everything that changes with position on the
+   detector is in it: SCA zeropoints, flat field, PSF, and crowding, which
+   looks different at another pixel or PSF.
+3. Model: per filter and epoch, a least-squares fit of
+   mag = star + zeropoint(SCA, or `--dither-cell` cell) + grey offset(visit),
+   clipped at 4σ, each visit mean weighted by 1 / (error² + 5 mmag²).
+   Zeropoints are relative (mean zero over the units); only stars seen on two
+   units tie them together. Units that no chain of stars connects form
+   separate groups (`group` column), each with its own zero. Offsets the data
+   can't separate are left empty with a warning. That happens when the only
+   links pass through visits that have their own grey term (e.g. three
+   pointings, each pair of SCAs seen together in one visit only); try
+   `--no-dither-visit-term` then. What is left after the model is the
+   repeatability once the SCA (or cell) zeropoints are known.
+
+A back-to-back floor is the scatter of one detection. An across-dither
+floor is the scatter of one visit mean (four detections), so a visit-level
+systematic σ_d shows as √(σ_d² + σ_exp²/n). The `*_excess_mmag` columns
+remove what the errors explain.
+
+PA_V3 differs between the 1008 pointings by up to 0.9° only because of
+meridian convergence (ΔRA · sin Dec). `roman-catalog --list` and the segment
+finder now subtract it, so these pointings count as one roll.
+
+### Crowding
+
+`--crowd-radius` (0.5″: the ePSF fit box and the aperture) gives every star
+the summed flux of the catalogued sources around it, relative to its own
+flux in that filter, and splits both repeatabilities into bins of it
+(`{prefix}_crowding.*`). Only catalogued neighbours count. Fainter ones,
+below the detection limit, make a confusion background that this does not
+see. Build the catalog with `--max-sources 0`, or the neighbours are missing too.
 
 ### Several pointings or rolls: segments
 
@@ -958,6 +1023,74 @@ In PR #73, 4060 MAST exposures from 20 programs mapped in 1.8 s.
 - Every exposure folder is included, whatever its filter.
 - Ecliptic coordinates are astropy's barycentric true ecliptic, the same
   frame as `roman-phot`'s `ecl_lat_deg`.
+
+---
+
+## `roman-background`: WFI sky background vs pitch and roll
+
+(Was `plot_wfi_background.py`; that file still runs it, same options.)
+
+Reads the background maps `roman-phot` wrote for every exposure of the given
+programs (`*_mosaic_data.npz`, plus pitch/roll from `*_metadata.csv` and the
+MJy/sr sky and predictions from `*_summary.csv`) and plots the background vs
+pitch and roll. No MAST. Per SCA the value is the biweight location of the
+fitted background map; per exposure, the median over SCAs. When the outputs
+have the zodipy / rbt columns, two more rows show measured / predicted sky.
+Repeats at one pointing count once (the last exposure).
+
+**Updating.** Each run reads only exposures that are new, or whose
+metadata CSV, mosaic NPZ or summary CSV changed (size or modification time,
+e.g. after a `roman-phot` re-run), since the last run. The rest come from a
+cache next to the CSV. Exposures whose folder is gone are dropped. The PNGs
+and CSV are then redrawn from the whole set. When nothing changed and the
+outputs exist, nothing is written. So after new data come in, just run the
+same command again.
+
+```bash
+cd /path/above/s3-nexus
+roman-background                                   # default programs, reads only what is new
+roman-background --programs all                    # every program folder under --base-path
+roman-background --dry-run                         # what is new / changed / removed; reads nothing
+roman-background --refresh                         # re-read every exposure
+roman-background --replot --linear-y               # redraw without new data
+```
+
+| Option | Default | What it means |
+| --- | --- | --- |
+| `--programs` | 01020 01022 01043 01062 01087 01086 01084 | Program folders under `--base-path`; `all` = every folder whose name is a number |
+| `--base-path` | `s3-nexus/` | The `roman-phot` output root |
+| `--output` | `s3-nexus/analysis/backgrounds/wfi_bkg_vs_pitch.png` | Scatter figure; the heatmaps go next to it (`*_heatmaps.png`) |
+| `--data` | `--output` with `.csv` | The per-SCA rows the figures are drawn from |
+| `--cache` | `<data name>_cache.parquet` next to the CSV | Every exposure read so far (all of them, not just the plotted ones), with each one's file sizes and times |
+| `--refresh` | | Ignore the cache and read everything again |
+| `--replot` | | Redraw even when nothing is new (after a code change, say) |
+| `--dry-run` | | Only list what a run would read; writes nothing |
+| `--workers` | 8 | Threads for the file checks and reads (S3 mounts: each file is a round trip) |
+| `--linear-y` | | Linear background axis (default log) |
+
+### Outputs
+
+| File | What it shows |
+| --- | --- |
+| `wfi_bkg_vs_pitch.png` | Background (DN/s/pix) vs pitch and roll; measured / zodipy and measured / rbt rows when available. Colour = filter, marker = program |
+| `wfi_bkg_vs_pitch_heatmaps.png` | Per filter, median per 1° pitch × roll cell, same quantities |
+| `wfi_bkg_vs_pitch.csv` | One row per plotted exposure and SCA (biweight, scale, MJy/sr sky, predictions, ratios, pointing) |
+| `wfi_bkg_vs_pitch_cache.parquet` | The cache (needs `pyarrow`) |
+
+### Things to know
+
+- The terminal shows per program how many exposures were new, changed,
+  removed or taken from the cache, and the new labels.
+- Exposures that can't be read (no NPZ, say) are tried again only when one
+  of their files changes; they show as `unreadable`.
+- Programs left out of `--programs` stay in the cache, so adding them back
+  later doesn't re-read them.
+- The cache records the base path; another `--base-path` (or a cache from
+  `plot_wfi_background.py` before this change) means everything is read once
+  again.
+- "Nothing new" also needs the same programs, output paths and
+  `--linear-y` as last time; otherwise the figures are redrawn from the cache.
+- Plot code changes don't count as new data: use `--replot`.
 
 ---
 

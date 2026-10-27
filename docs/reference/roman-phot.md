@@ -802,8 +802,9 @@ roman-rbt --ra 293.84 --dec 45.96 --time 2026-09-28T05:56:04       # every filte
 roman-rbt --filter F158 --csv pointings.csv                        # columns ra, dec, time
 ```
 
-`plot_wfi_background.py` (measured / zodipy and measured / rbt vs pitch and
-roll), `plot_bkg_vs_zodi.py --model rbt` and `plot_filter_summary.py` plot
+`roman-background` (measured / zodipy and measured / rbt vs pitch and
+roll, [program-tools.md](program-tools.md#roman-background-wfi-sky-background-vs-pitch-and-roll)),
+`plot_bkg_vs_zodi.py --model rbt` and `plot_filter_summary.py` plot
 these columns across many exposures ([internals.md](internals.md#other-scripts-in-the-repo)).
 
 ## Grism and prism exposures
