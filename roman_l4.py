@@ -904,28 +904,29 @@ def add_summary_columns(summary, stats):
 # `roman-l4 merge`: the same for roman-phot folders written before
 # ---------------------------------------------------------------------------
 
-def _scan_csv(path, names):
-    """(header, {name: list of str}) of selected columns, streamed (csv module:
-    point-source tables reach several GB)."""
+def _scan_csv(path, names, text=()):
+    """(header, {name: array}) of selected columns, streamed (csv module:
+    point-source tables reach several GB). Floats (NaN where empty), except
+    the `text` columns (lists of str)."""
+    from array import array
     with open(path, newline='') as f:
         rd = csv.reader(f)
         header = next(rd, [])
         idx = {n: header.index(n) for n in names if n in header}
-        out = {n: [] for n in idx}
+        out = {n: [] if n in text else array('d') for n in idx}
         for row in rd:
+            if not row:
+                continue
             for n, i in idx.items():
-                out[n].append(row[i] if i < len(row) else '')
-    return header, out
-
-
-def _floats(v):
-    a = np.full(len(v), np.nan)
-    for i, s in enumerate(v):
-        try:
-            a[i] = float(s)
-        except ValueError:
-            pass
-    return a
+                v = row[i] if i < len(row) else ''
+                if n in text:
+                    out[n].append(v)
+                else:
+                    try:
+                        out[n].append(float(v))
+                    except ValueError:
+                        out[n].append(np.nan)
+    return header, {n: (v if n in text else np.frombuffer(v, float)) for n, v in out.items()}
 
 
 def _cell(v):
@@ -953,14 +954,14 @@ def _rewrite_csv(path, add, *, n_rows):
             w.writerow([header[i] for i in keep] + names)
         else:
             g.write(first.rstrip('\r\n') + ',' + ','.join(names) + eol)
-        cells = [[_cell(v) for v in add[n]] for n in names]
+        cols = [add[n] for n in names]
         k = 0
         for line in f:
             if not line.strip():
                 continue
             if k >= n_rows:
                 raise ValueError(f'{path}: more rows than read before')
-            extra = [c[k] for c in cells]
+            extra = [_cell(c[k]) for c in cols]
             if old:
                 row = next(csv.reader([line]))
                 w.writerow([row[i] for i in keep] + extra)
@@ -989,7 +990,7 @@ def merge_exposure(exp_dir, *, radius=MATCH_RADIUS, ext_radius=EXT_MATCH_RADIUS,
         _log(f'{label}: not a finished roman-phot exposure folder, skipped')
         return None
     _, s = _scan_csv(sp, ['sca'])
-    scas = sorted({int(float(x)) for x in s.get('sca', []) if x})
+    scas = sorted({int(x) for x in s.get('sca', []) if np.isfinite(x)})
     names = {sca: l4_filename(m['visit_id'], m['exposure'], sca, m['filter']) for sca in scas}
     prog_l2 = os.path.join(os.path.dirname(os.path.dirname(exp_dir)), 'l2')
     dest = os.path.join(exp_dir, 'l2')
@@ -1009,14 +1010,13 @@ def merge_exposure(exp_dir, *, radius=MATCH_RADIUS, ext_radius=EXT_MATCH_RADIUS,
     for suffix, kind, idc in PHOT_TABLES:
         p = os.path.join(exp_dir, f'{label}_{suffix}.csv')
         if os.path.exists(p):
-            _, t = _scan_csv(p, ['sca', 'ra', 'dec', idc, 'mag_ab', 'mag_err'])
+            _, t = _scan_csv(p, ['sca', 'ra', 'dec', idc, 'mag_ab', 'mag_err'], text=(idc,))
             n = len(next(iter(t.values()), []))
-            tabs[kind] = (p, n, dict(sca=_floats(t.get('sca', [''] * n)),
-                                     ra=_floats(t.get('ra', [''] * n)),
-                                     dec=_floats(t.get('dec', [''] * n)),
-                                     id=np.array(t.get(idc, [''] * n), object),
-                                     mag=_floats(t.get('mag_ab', [''] * n)),
-                                     mag_err=_floats(t.get('mag_err', [''] * n))))
+            nan = np.full(n, np.nan)
+            tabs[kind] = (p, n, dict(sca=t.get('sca', nan), ra=t.get('ra', nan),
+                                     dec=t.get('dec', nan),
+                                     id=np.array(t.get(idc, [''] * n)),
+                                     mag=t.get('mag_ab', nan), mag_err=t.get('mag_err', nan)))
     add = {k: empty_merge_values(n) for k, (_, n, _) in tabs.items()}
     stats, parts = {}, []
     for sca in sorted(l4s):
@@ -1047,7 +1047,7 @@ def merge_exposure(exp_dir, *, radius=MATCH_RADIUS, ext_radius=EXT_MATCH_RADIUS,
     write_l4_table(os.path.join(exp_dir, f'{label}_l4.csv'), parts)
     # summary: l4_* columns per SCA row
     _, s = _scan_csv(sp, ['sca'])
-    srows = [int(float(x)) if x else -1 for x in s.get('sca', [])]
+    srows = [int(x) if np.isfinite(x) else -1 for x in s.get('sca', [])]
     _rewrite_csv(sp, summary_values(srows, stats), n_rows=len(srows))
     if not quiet:
         tot = sum(st['l4_n_sources'] for st in stats.values())
