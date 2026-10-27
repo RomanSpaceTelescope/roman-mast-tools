@@ -336,7 +336,7 @@ on M13 and the LMC, and "extended" rows inside a cluster are mostly blends
 of stars.
 
 For crowded-field *photometry*, `--crowdphot auto` sends crowded SCAs to
-CrowdPhot.jl (Julia) instead: [crowdphot.md](crowdphot.md).
+CrowdPhot.jl (Julia) instead: [crowdphot.md](crowdphot.md). To check whether the photometry of a crowded SCA can be trusted (residual images, neighbour-subtracted refit, artificial stars): [crowded-photometry.md](crowded-photometry.md).
 
 ### Depth (5σ, per SCA)
 
@@ -802,8 +802,9 @@ roman-rbt --ra 293.84 --dec 45.96 --time 2026-09-28T05:56:04       # every filte
 roman-rbt --filter F158 --csv pointings.csv                        # columns ra, dec, time
 ```
 
-`plot_wfi_background.py` (measured / zodipy and measured / rbt vs pitch and
-roll), `plot_bkg_vs_zodi.py --model rbt` and `plot_filter_summary.py` plot
+`roman-background` (measured / zodipy and measured / rbt vs pitch and
+roll, [program-tools.md](program-tools.md#roman-background-wfi-sky-background-vs-pitch-and-roll)),
+`plot_bkg_vs_zodi.py --model rbt` and `plot_filter_summary.py` plot
 these columns across many exposures ([internals.md](internals.md#other-scripts-in-the-repo)).
 
 ## Grism and prism exposures

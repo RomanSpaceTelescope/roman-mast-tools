@@ -358,3 +358,54 @@ photom 0080, dark 0627).
   work; absolute fluxes and colours do not.
 - `--epoch-by day` groups by calendar day instead of pass. Two rolls on one
   day (1043 EP4 passes 1 and 2) then share an epoch; the tool warns.
+
+## 6. Large dithers in a crowded field (1008, LMC)
+
+1008 (2026-10-24, one pass) points at five places in the LMC bar region
+per filter, 0.3–0.7° apart, four sub-pixel-dithered exposures each. A star
+therefore lands on different SCAs from one visit to the next. `roman-trend`
+measures both scales on its own (`--dither auto`). There is one epoch, so
+there is no trend; only the repeatability.
+
+Test set (2026-10-26): F158 only, exposures 2–3 of three pointings, chosen
+so that the same stars fall on two SCAs. Pointing B's SCAs 11/12 sit about
+1′ from pointing C's SCAs 7/8, and C's 11/12 from pointing D's 7/8.
+roman-phot ran one process per SCA (~100k detections and 1.7 GB each).
+
+```bash
+roman-catalog /data/phot/01008 --max-sources 0          # 672k sources, 1.9M detections, 29 s
+roman-trend /data/phot/01008 --no-psf-cut --no-dither-visit-term --dither-cell 1024
+```
+
+| F158, stars with error < 10 mmag | scatter (mmag) | expected from errors |
+| --- | --- | --- |
+| back-to-back, one detection | 163 | 8 |
+| across pointings, one visit mean, raw | 119 | 9 |
+| across pointings, after SCA zeropoints | 115 | 9 |
+
+- **Both scales are far above the errors, at every magnitude.** Matching is
+  not the cause: the median match separation is 8 mas. Crowding by
+  *catalogued* neighbours is not the cause either: stars with neighbour
+  flux < 1 % of their own scatter just as much (`01008_crowding.png`). The
+  photometry is the cause. roman-phot builds its ePSF per exposure from
+  isolated stars (no detection within 17 px). With one detection every
+  ~13 px only 9–19 of 41k candidates pass. SCA 8 got no ePSF at all
+  (aperture fluxes), and SCA 7's ePSF has EE80 = 7.5 px (normal is ~1.8).
+  An ePSF that bad gives each star a flux error that depends on its
+  sub-pixel phase, so it changes between dithered exposures. For crowded
+  fields, try an ePSF library from a sparse field (`--epsf-lib`) or
+  `--crowdphot on`.
+- **SCA zeropoints.** SCA 7 reads 30 mmag brighter than SCA 11, and SCA 8
+  38 mmag fainter than SCA 12 (88–91k shared stars, bootstrap error
+  0.3–0.5 mmag). In this subset no star links {7, 11} to {8, 12}, so
+  they form two groups. Per 1024-px cell, SCA 7 also shows a 30 mmag
+  gradient top to bottom.
+- `--no-psf-cut` keeps SCA 8, whose stars have no ePSF fit (the default cut
+  drops them). With the per-visit grey term on, this 3-pointing subset can't
+  separate SCA from visit offsets, and the tool says so. With all 18 SCAs
+  in every visit (the full program) it can.
+- Memory: roman-trend held 1.8M detections in ~2.2 GB here. The run above
+  used `--sources` with the 323k stars brighter than F158 = 22 to fit in a
+  7 GB container shared with other jobs. The full program (18 SCAs × 160
+  exposures, ~50M detections) needs a large node, or one filter at a time.
+

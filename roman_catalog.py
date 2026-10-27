@@ -930,9 +930,38 @@ def write_table(tbl, path, fmt, quiet=False):
     elif fmt == 'parquet':
         tbl.write(path, format='parquet', overwrite=True)
     else:
-        tbl.write(path, format='ascii.csv', overwrite=True)
+        _write_csv_chunked(tbl, path)
     if not quiet:
         _log(f'{len(tbl)} rows x {len(tbl.colnames)} columns -> {path}')
+
+
+CSV_CHUNK_ROWS = 200_000
+
+
+def _write_csv_chunked(tbl, path, chunk=None):
+    """astropy's ascii.csv, CSV_CHUNK_ROWS rows at a time: the writer turns every
+    cell of the table into a Python string at once (1008 LMC, 672k sources x 60
+    columns: > 2 GB). Same bytes as one write: the comment lines and header come
+    from the first chunk, later chunks keep only their data lines."""
+    import io
+    chunk = chunk or CSV_CHUNK_ROWS
+    if len(tbl) <= chunk:
+        tbl.write(path, format='ascii.csv', overwrite=True)
+        return
+    tmp = f'{path}.tmp-{os.getpid()}'
+    with open(tmp, 'w', newline='') as f:
+        for i in range(0, len(tbl), chunk):
+            buf = io.StringIO(newline='')
+            tbl[i:i + chunk].write(buf, format='ascii.csv')
+            text = buf.getvalue()
+            if i:
+                lines = text.splitlines(keepends=True)
+                k = 0
+                while k < len(lines) and lines[k].startswith('#'):
+                    k += 1
+                text = ''.join(lines[k + 1:])
+            f.write(text)
+    os.replace(tmp, path)
 
 
 # ---------------------------------------------------------------------------
@@ -1277,10 +1306,19 @@ def main(argv=None):
                   + (f'  {status[e.label]}' if status else ''))
         for lab in sorted(k for k, v in status.items() if v == 'dropped'):
             print(f'  -  {lab:<30} dropped from the catalog')
+        from roman_trend import roll_offsets
         pas = np.array([e.pa_v3 for e in exps])
-        if np.isfinite(pas).any() and np.nanmax(pas) - np.nanmin(pas) > 0.1:
-            _log(f'these exposures span PA_V3 {np.nanmin(pas):.2f}-{np.nanmax(pas):.2f} deg: '
-                 f'roman-trend treats each roll as its own segment and stitches them')
+        # PA_V3 minus meridian convergence: large dithers (1008) move PA_V3
+        # by up to ~1 deg without a roll change.
+        rolls = roll_offsets(pas, [e.v1_ra for e in exps], [e.v1_dec for e in exps])
+        if np.isfinite(rolls).any() and np.nanmax(rolls) - np.nanmin(rolls) > 0.1:
+            _log(f'these exposures span PA_V3 {np.nanmin(pas):.2f}-{np.nanmax(pas):.2f} deg '
+                 f'(roll range {np.nanmax(rolls) - np.nanmin(rolls):.2f} deg after meridian '
+                 f'convergence): roman-trend treats each roll as its own segment and stitches '
+                 f'them')
+        elif np.isfinite(pas).any() and np.nanmax(pas) - np.nanmin(pas) > 0.1:
+            _log(f'these exposures span PA_V3 {np.nanmin(pas):.2f}-{np.nanmax(pas):.2f} deg, '
+                 f'all meridian convergence between pointings (one roll)')
         return 0
 
     if prev is not None and state is not None and all(v == 'kept' for v in status.values()):
