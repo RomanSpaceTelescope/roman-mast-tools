@@ -240,7 +240,7 @@ editable installs don't pick up new modules by themselves.
 | --- | --- |
 | `aggregate_summaries.py` | Combine many roman-phot `*_summary.csv` into one table, optionally for one execution plan |
 | `plot_filter_summary.py` | QA dashboard per filter from that table (incl. the rbt sky) |
-| `plot_wfi_background.py` | Measured background vs pitch/roll across programs, with zodi / rbt predictions; `--data` (default: the PNG path with `.csv`) writes the per-SCA rows the figure uses |
+| `plot_wfi_background.py` | Old name of `roman-background` ([program-tools.md](program-tools.md#roman-background-wfi-sky-background-vs-pitch-and-roll)); still runs it |
 | `plot_bkg_vs_zodi.py` | Measured background vs predicted sky (`--model rbt` for the rbt total), by pitch and roll, per filter |
 | `plot_prism_bkg_vs_pitch.py` | Prism background vs pitch for 1020 and 1022, with the other filters overlaid (folder paths in the script) |
 | `plot_sources_vs_gaia.py` | Sky plot of `roman-phot` sources vs Gaia DR3 and the MAST L4 catalog |

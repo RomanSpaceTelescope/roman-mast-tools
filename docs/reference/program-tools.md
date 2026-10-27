@@ -1,4 +1,4 @@
-# Program-level tools: `roman-catalog`, `roman-catalog-force`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-stars`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-phot-batch`
+# Program-level tools: `roman-catalog`, `roman-catalog-force`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-background`, `roman-stars`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-phot-batch`
 
 `roman-phot` works one exposure at a time. These tools run it over many
 exposures, or read what it wrote for many exposures and combine them:
@@ -11,6 +11,7 @@ exposures, or read what it wrote for many exposures and combine them:
 | [`roman-seds`](#roman-seds-measured-star-seds) | Measured SEDs of a catalog's stars (Gaia XP, 2MASS, PS1, AllWISE through the Gaia match) for the ice model's band averages, and an independent zeropoint check |
 | [`roman-trend`](#roman-trend-photometry-trends-over-epochs) | For fields that are revisited (the 1043 ice monitor): how well back-to-back exposures repeat, and how each filter's flux changes from epoch to epoch; `--ice` (or `roman-ice`) fits an ice-growth model to it |
 | [`roman-sky`](#roman-sky-where-every-program-points-on-the-sky) | All programs in an output folder on one all-sky map |
+| [`roman-background`](#roman-background-wfi-sky-background-vs-pitch-and-roll) | Measured sky background of every exposure vs pitch and roll, with measured / zodipy and measured / rbt; re-runs read only the new exposures |
 | [`roman-stars`](#roman-stars-every-good-star-in-the-whole-output-tree) | Every good star in all programs of an output root: one cross-matched star catalog, Gaia / 2MASS / PS1 / AllWISE matches, CMDs, colour terms, per-program and per-SCA zeropoint checks, variable candidates |
 | [`roman-ext-vet`](#roman-ext-vet-flag-extended-source-artifacts-across-exposures) | Flags extended sources that are detector features, persistence, transients or deblending artifacts, using the other exposures |
 | [`roman-zoo-force`](#roman-zoo-force-forced-cutouts-wherever-a-source-is-covered) | Cutouts and forced fluxes at chosen positions in every exposure that covers them |
@@ -19,8 +20,8 @@ exposures, or read what it wrote for many exposures and combine them:
 | [`roman-phot-batch`](#roman-phot-batch-many-exposures-on-slurm) | `roman-phot` over many exposures as a SLURM job array |
 
 Most of them take the **program folder** that `roman-phot` wrote,
-`<output_root>/<PPPPP>` (e.g. `/data/phot/01062`); `roman-sky` and
-`roman-stars` take the output root itself. Only `roman-zoo-force`, `roman-catalog-force` and
+`<output_root>/<PPPPP>` (e.g. `/data/phot/01062`); `roman-sky`,
+`roman-background` and `roman-stars` take the output root itself. Only `roman-zoo-force`, `roman-catalog-force` and
 `roman-phot-batch` (MAST) and the Gaia step of `roman-catalog` need the
 network.
 
@@ -32,6 +33,7 @@ Walk-throughs on real data:
 <output_root>/
     analysis/sky/                    roman-sky (all programs)
     analysis/stars/                  roman-stars (all programs)
+    analysis/backgrounds/            roman-background (all programs)
     _runs/                           roman-phot-batch run folders (slurm/submit.sh)
     <PPPPP>/
         exposures/<exp_label>/...    roman-phot (one folder per exposure)
@@ -958,6 +960,74 @@ In PR #73, 4060 MAST exposures from 20 programs mapped in 1.8 s.
 - Every exposure folder is included, whatever its filter.
 - Ecliptic coordinates are astropy's barycentric true ecliptic, the same
   frame as `roman-phot`'s `ecl_lat_deg`.
+
+---
+
+## `roman-background`: WFI sky background vs pitch and roll
+
+(Was `plot_wfi_background.py`; that file still runs it, same options.)
+
+Reads the background maps `roman-phot` wrote for every exposure of the given
+programs (`*_mosaic_data.npz`, plus pitch/roll from `*_metadata.csv` and the
+MJy/sr sky and predictions from `*_summary.csv`) and plots the background vs
+pitch and roll. No MAST. Per SCA the value is the biweight location of the
+fitted background map; per exposure, the median over SCAs. When the outputs
+have the zodipy / rbt columns, two more rows show measured / predicted sky.
+Repeats at one pointing count once (the last exposure).
+
+**Updating.** Each run reads only exposures that are new, or whose
+metadata CSV, mosaic NPZ or summary CSV changed (size or modification time,
+e.g. after a `roman-phot` re-run), since the last run. The rest come from a
+cache next to the CSV. Exposures whose folder is gone are dropped. The PNGs
+and CSV are then redrawn from the whole set. When nothing changed and the
+outputs exist, nothing is written. So after new data come in, just run the
+same command again.
+
+```bash
+cd /path/above/s3-nexus
+roman-background                                   # default programs, reads only what is new
+roman-background --programs all                    # every program folder under --base-path
+roman-background --dry-run                         # what is new / changed / removed; reads nothing
+roman-background --refresh                         # re-read every exposure
+roman-background --replot --linear-y               # redraw without new data
+```
+
+| Option | Default | What it means |
+| --- | --- | --- |
+| `--programs` | 01020 01022 01043 01062 01087 01086 01084 | Program folders under `--base-path`; `all` = every folder whose name is a number |
+| `--base-path` | `s3-nexus/` | The `roman-phot` output root |
+| `--output` | `s3-nexus/analysis/backgrounds/wfi_bkg_vs_pitch.png` | Scatter figure; the heatmaps go next to it (`*_heatmaps.png`) |
+| `--data` | `--output` with `.csv` | The per-SCA rows the figures are drawn from |
+| `--cache` | `<data name>_cache.parquet` next to the CSV | Every exposure read so far (all of them, not just the plotted ones), with each one's file sizes and times |
+| `--refresh` | | Ignore the cache and read everything again |
+| `--replot` | | Redraw even when nothing is new (after a code change, say) |
+| `--dry-run` | | Only list what a run would read; writes nothing |
+| `--workers` | 8 | Threads for the file checks and reads (S3 mounts: each file is a round trip) |
+| `--linear-y` | | Linear background axis (default log) |
+
+### Outputs
+
+| File | What it shows |
+| --- | --- |
+| `wfi_bkg_vs_pitch.png` | Background (DN/s/pix) vs pitch and roll; measured / zodipy and measured / rbt rows when available. Colour = filter, marker = program |
+| `wfi_bkg_vs_pitch_heatmaps.png` | Per filter, median per 1° pitch × roll cell, same quantities |
+| `wfi_bkg_vs_pitch.csv` | One row per plotted exposure and SCA (biweight, scale, MJy/sr sky, predictions, ratios, pointing) |
+| `wfi_bkg_vs_pitch_cache.parquet` | The cache (needs `pyarrow`) |
+
+### Things to know
+
+- The terminal shows per program how many exposures were new, changed,
+  removed or taken from the cache, and the new labels.
+- Exposures that can't be read (no NPZ, say) are tried again only when one
+  of their files changes; they show as `unreadable`.
+- Programs left out of `--programs` stay in the cache, so adding them back
+  later doesn't re-read them.
+- The cache records the base path; another `--base-path` (or a cache from
+  `plot_wfi_background.py` before this change) means everything is read once
+  again.
+- "Nothing new" also needs the same programs, output paths and
+  `--linear-y` as last time; otherwise the figures are redrawn from the cache.
+- Plot code changes don't count as new data: use `--replot`.
 
 ---
 
