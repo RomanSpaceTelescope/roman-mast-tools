@@ -80,6 +80,7 @@ from collections import namedtuple
 
 import numpy as np
 
+import roman_catalog_plots as cp
 import roman_cmdlog
 
 N_ICE = 1.29            # water ice, 0.6-2.3 um (porous vapour-deposited ice can be lower)
@@ -1372,17 +1373,15 @@ PIVOT_UM = {'F062': 0.620, 'F087': 0.869, 'F106': 1.060, 'F129': 1.293, 'F146': 
             'F158': 1.577, 'F184': 1.842, 'F213': 2.115}
 
 
+@cp.themed('light')
 def plot_fit(rows, rates, summary, coat, model, path, *, title=''):
     """Per filter: measured change per SCA (and the field) vs time with the model;
     then the change vs wavelength at the last epoch, and the coating reflectance."""
-    import matplotlib
     import matplotlib.pyplot as plt
-    import roman_catalog_plots as cp
     filters = [f for f in PIVOT_UM if f in set(rows['filter'].str.upper())]
     n = len(filters) + 2
     fig, axes = cp._grid(plt, n, panel=(4.0, 3.1), ncols=min(5, n))
-    tab = matplotlib.colormaps['tab20']
-    col = {s: tab((s - 1) % 20) for s in range(1, 19)}
+    col = cp.sca_colors()
     whole = rows[rows['cell_x'] < 0]
     grey = summary['grey_pct'] or {}
     t0 = float(rows['mjd_ref'].min())
@@ -1439,7 +1438,7 @@ def plot_fit(rows, rates, summary, coat, model, path, *, title=''):
     for a in last.itertuples():
         fu = a.filter.upper()
         ax.errorbar(PIVOT_UM[fu], a.pct, a.pct_err, fmt='s', color=cp._INK, ms=4, capsize=2)
-        ax.plot(PIVOT_UM[fu], a.model_pct, 'o', mfc='none', color='#e5a039', ms=7)
+        ax.plot(PIVOT_UM[fu], a.model_pct, 'o', mfc='none', color=cp._ACCENT, ms=7)
     ax.axhline(0, color=cp._TEXT, lw=0.6)
     ax.set_xlabel('wavelength (um)', fontsize=9)
     ax.set_ylabel('change at last epoch (%)', fontsize=9)
@@ -1454,13 +1453,13 @@ def plot_fit(rows, rates, summary, coat, model, path, *, title=''):
         rl = np.array([complex(free_reflection(PIVOT_UM[f], d_last, coat.r0[f], n_ice))
                        for f in filters])
         ax.plot(x, 100 * np.abs(r0) ** 2, 'o-', color=cp._TEXT, lw=1.5, ms=4)
-        ax.plot(x, 100 * np.abs(rl) ** 2, 'o--', color='#e5a039', lw=1.2, ms=3)
+        ax.plot(x, 100 * np.abs(rl) ** 2, 'o--', color=cp._ACCENT, lw=1.2, ms=3)
         phase = np.degrees(np.angle(r0))
     else:
         x = lam
         r0 = reflection_any(lam, 0.0, coat, n_ice)
         ax.plot(lam, 100 * np.abs(r0) ** 2, color=cp._TEXT, lw=1.5)
-        ax.plot(lam, 100 * r_last, '--', color='#e5a039', lw=1.2)
+        ax.plot(lam, 100 * r_last, '--', color=cp._ACCENT, lw=1.2)
         phase = np.degrees(np.angle(r0))
         if isinstance(coat, SplineSubstrate):
             ax.plot(1.0 / coat.sigma, 100 * np.abs(coat.r0(1.0 / coat.sigma)) ** 2, 'o',
@@ -1470,9 +1469,9 @@ def plot_fit(rows, rates, summary, coat, model, path, *, title=''):
     ax.set_title(f'A/R: {coating_label(coat)}',
                  fontsize=10 if not isinstance(coat, Coating) or len(coat.layers) == 1 else 8)
     ax2 = ax.twinx()
-    ax2.plot(x, phase, ':' + ('o' if free else ''), color='#3987e5', lw=1, ms=3)
-    ax2.set_ylabel('phase of r0 (deg)', fontsize=8, color='#3987e5')
-    ax2.tick_params(colors='#3987e5', labelsize=7)
+    ax2.plot(x, phase, ':' + ('o' if free else ''), color=cp._STAR, lw=1, ms=3)
+    ax2.set_ylabel('phase of r0 (deg)', fontsize=8, color=cp._STAR)
+    ax2.tick_params(colors=cp._STAR, labelsize=7)
     cp._note(ax, 'solid: bare coating R0\ndashed: + ice at last epoch\ndotted: phase of r0',
              loc='upper right')
     items = [(cp._INK, f'field ({rate:.2f} nm/d)', 's', '-')]
@@ -1490,15 +1489,14 @@ def plot_fit(rows, rates, summary, coat, model, path, *, title=''):
                ncol=min(8, len(items)))
 
 
+@cp.themed('light')
 def plot_color(fg, summary, path, *, title=''):
     """Per filter: the field's change per colour group vs time (points) with the
     model at the epochs (lines), and the reddest - bluest difference."""
-    import matplotlib
     import matplotlib.pyplot as plt
-    import roman_catalog_plots as cp
     filters = [f for f in PIVOT_UM if f in set(fg['filter'].str.upper())]
     groups = sorted(int(v) for v in set(fg['sed']))
-    cmap = matplotlib.colormaps['coolwarm']
+    cmap = cp.group_cmap()
     col = {k: cmap(i / max(1, len(groups) - 1)) for i, k in enumerate(groups)}
     temps = summary.get('sed_temp_k') or {}
     n = 2 * len(filters)
@@ -1521,7 +1519,7 @@ def plot_color(fg, summary, path, *, title=''):
                     np.hypot(hi.loc[ep, 'pct_err'], lo.loc[ep, 'pct_err']).to_numpy()[o],
                     fmt='s', ms=4, color=cp._INK, capsize=0, lw=1, label='data')
         ad.plot(x.to_numpy()[o], (hi.loc[ep, 'model_pct'] - lo.loc[ep, 'model_pct']).to_numpy()[o],
-                '-', color='#e5a039', lw=1.4, label='model')
+                '-', color=cp._ACCENT, lw=1.4, label='model')
         ax.set_title(f'{f}: change per colour group', fontsize=9)
         ad.set_title(f'{f}: group {groups[-1]} - {groups[0]}', fontsize=9)
         for a in (ax, ad):
@@ -1561,7 +1559,8 @@ def plot_rate_map(rates, cell, path, *, title, value='rate_nm_day'):
         make_bkg_mosaic_png(maps, path, superpixel=cell, stretch_mode='percentile',
                             pct_lo=2, pct_hi=98, quiet=True, title=title,
                             cbar_label='ice growth rate (nm/day)' if value == 'rate_nm_day'
-                            else 'error of the ice growth rate (nm/day)', note=note, dpi=130)
+                            else 'error of the ice growth rate (nm/day)', note=note, dpi=130,
+                            light=True)
     _log(f'wrote {path}')
     return path
 

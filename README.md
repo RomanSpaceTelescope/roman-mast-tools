@@ -840,7 +840,7 @@ roman-rbt --ra 268.0 --dec 65.5 --time 2026-09-20T12:00:00           # every fil
 roman-rbt --filter F158 --csv pointings.csv                            # columns ra, dec, time
 ```
 
-`plot_wfi_background.py` adds a row of measured / rbt vs pitch and roll under
+`roman-background` (was `plot_wfi_background.py`) adds a row of measured / rbt vs pitch and roll under
 the zodipy row; `plot_bkg_vs_zodi.py --model rbt` and `plot_filter_summary.py`
 show it too.
 

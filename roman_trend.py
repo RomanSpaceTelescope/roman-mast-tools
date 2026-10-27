@@ -153,6 +153,7 @@ import sys
 
 import numpy as np
 
+import roman_catalog_plots as cp
 import roman_cmdlog
 import roman_dither
 import roman_ice
@@ -1819,7 +1820,7 @@ def change_by_color_mag(chc, *, bin_mag=0.5, min_n=10):
 
 
 # ---------------------------------------------------------------------------
-# Plots (dark style of roman-catalog-plots)
+# Plots (roman-catalog-plots' helpers in its light theme: white background)
 # ---------------------------------------------------------------------------
 
 def filter_order(names):
@@ -1831,7 +1832,6 @@ def _done(fig, path, title, legend):
     """Legend (rows of up to 10) + title; save and close when path is given, else
     return the figure."""
     import matplotlib.pyplot as plt
-    import roman_catalog_plots as cp
     title = title.lstrip(': ')
     ncol = min(10, len(legend)) or None
     if path:
@@ -1851,7 +1851,6 @@ def _days(mjd, t0):
 def _mark_segments(ax, t, xs):
     """Dotted vertical line where each later segment starts (stitched trend,
     time axis only); True when one was drawn."""
-    import roman_catalog_plots as cp
     if 'seg_start_mjd' not in t or t.empty:
         return False
     drawn = False
@@ -1874,7 +1873,6 @@ def _seg_ref_rows(g):
 def _hollow_seg_refs(ax, g, xs, val, color, ms):
     """Redraw a line's segment-start points hollow (they repeat the link and are
     not in trend.csv); True when there was one."""
-    import roman_catalog_plots as cp
     r = _seg_ref_rows(g)
     if r.empty:
         return False
@@ -1882,11 +1880,11 @@ def _hollow_seg_refs(ax, g, xs, val, color, ms):
     return True
 
 
+@cp.themed('light')
 def plot_repeat(rep, path=None, *, title='', filters=None):
     """Scatter of one detection about its visit mean vs magnitude, per filter.
     Returns the figure when path is None (notebook), else saves it."""
     from matplotlib.colors import LogNorm
-    import roman_catalog_plots as cp
     import matplotlib.pyplot as plt
     d, mag, st = rep['offsets'], rep['mag'], rep['filters'].set_index('filter')
     filters = filters or filter_order(d['filter'].unique())
@@ -1927,13 +1925,15 @@ def _epoch_colors(keys):
     import matplotlib
     keys = sorted(set(keys))
     cmap = matplotlib.colormaps['plasma']
-    return {k: cmap(0.15 + 0.7 * i / max(1, len(keys) - 1)) for i, k in enumerate(keys)}
+    # plasma's yellow end disappears on white: dark violet to orange there
+    lo, span = (0.0, 0.68) if cp._THEME == 'light' else (0.15, 0.7)
+    return {k: cmap(lo + span * i / max(1, len(keys) - 1)) for i, k in enumerate(keys)}
 
 
+@cp.themed('light')
 def plot_repeat_exposures(rep, path=None, *, title='', filters=None):
     """Exposure zeropoint vs its visit, by exposure number, one line per epoch.
     Exposures with a non-empty `dropped` column are drawn hollow."""
-    import roman_catalog_plots as cp
     import matplotlib.pyplot as plt
     ex = rep['exposures']
     filters = filters or filter_order(ex['filter'].unique())
@@ -1965,23 +1965,21 @@ def plot_repeat_exposures(rep, path=None, *, title='', filters=None):
                             f'stars; + = fainter)', legend)
 
 
+@cp.themed('light')
 def plot_trend(tr, path=None, *, title='', filters=None, scas=None, cells=None,
                value='pct'):
     """Change vs reference vs time, one panel per filter. Draws the whole field
-    (sca 0) in white and one line per SCA in `scas` (default all); `cells` =
+    (sca 0) in black and one line per SCA in `scas` (default all); `cells` =
     list of (sca, cell_x, cell_y) adds those cells; a region table draws its box.
     A stitched table with the segments' own reference epochs (main's tr_full)
     draws those hollow: the line runs through the roll change."""
-    import roman_catalog_plots as cp
     import matplotlib.pyplot as plt
     filters = filters or filter_order(tr['filter'].unique())
     t0 = np.nanmin(tr['mjd']) if tr['mjd'].notna().any() else np.nan
     use_time = np.isfinite(t0)
     fig, axes = cp._grid(plt, len(filters), panel=(4.2, 3.2))
     sca_list = sorted(s for s in tr['sca'].unique() if s > 0) if scas is None else list(scas)
-    import matplotlib
-    tab = matplotlib.colormaps['tab20']
-    col = {s: tab((s - 1) % 20) for s in range(1, 19)}
+    col = cp.sca_colors()
     err = 'pct_err' if value == 'pct' else 'dmag_err_mmag'
     val = value if value == 'pct' else 'dmag_mmag'
     whole = tr[tr['cell_x'] < 0]
@@ -2080,16 +2078,15 @@ def plot_cell_map(tr, filt, epoch, cell, path, *, title=None, value='pct', relat
                             title=title or f'{filt.upper()} {epoch} vs {ref}, {cell}-px cells',
                             cbar_label=f'{what} {"minus whole field " if relative else ""}'
                                        f'({unit}; {sign})',
-                            note=note, dpi=130)
+                            note=note, dpi=130, light=True)
     _log(f'wrote {path}')
     return path
 
 
 def _group_colors(groups):
     """Blue-to-red colours for colour groups 1..n (bluest first)."""
-    import matplotlib
     groups = sorted(groups)
-    cmap = matplotlib.colormaps['coolwarm']
+    cmap = cp.group_cmap()
     n = len(groups)
     return {g: cmap(0.08 + 0.84 * i / max(1, n - 1)) for i, g in enumerate(groups)}
 
@@ -2107,11 +2104,11 @@ def _label_x(ax, t, t0):
         ax.set_xticklabels([dict(zip(t['epoch_key'], t['epoch']))[k] for k in keys], fontsize=7)
 
 
+@cp.themed('light')
 def plot_population(stars, chc, edges, color, path=None, *, title=''):
     """The stars behind the trend, by colour group: colour histogram,
     colour-magnitude diagram, colour-colour diagram, Gaia G - RP vs the colour,
     magnitude distribution and stars per SCA of each group."""
-    import roman_catalog_plots as cp
     import matplotlib.pyplot as plt
     name = color_name(color)
     groups = list(range(1, len(edges) + 2))
@@ -2255,11 +2252,11 @@ def plot_population(stars, chc, edges, color, path=None, *, title=''):
     return _done(fig, path, f'{title}: stars in the trend by colour ({name})', legend)
 
 
+@cp.themed('light')
 def plot_trend_color(trc, path=None, *, title='', labels=None, tr_all=None, filters=None,
                      value='pct', t0=None):
     """Change vs time per filter, one line per colour group (whole field), with
-    all stars together (tr_all, sca 0) in white."""
-    import roman_catalog_plots as cp
+    all stars together (tr_all, sca 0) in black."""
     import matplotlib.pyplot as plt
     t = trc[(trc['sca'] == 0) & (trc['cell_x'] < 0)]
     filters = filters or filter_order(t['filter'].unique())
@@ -2298,12 +2295,12 @@ def plot_trend_color(trc, path=None, *, title='', labels=None, tr_all=None, filt
                             f'(+ = brighter)', cp._legend(plt, items))
 
 
+@cp.themed('light')
 def plot_change_vs_color(chc, bins, slopes, path=None, *, title='', name='colour',
                          filters=None):
     """Each star's change vs its colour, per filter: binned medians at every
     epoch (lines), the colour-only fit (dashed) and the stars of the last epoch
     (grey dots). A flat line = the same change for every colour (grey)."""
-    import roman_catalog_plots as cp
     import matplotlib.pyplot as plt
     d = chc[(chc['color_group'] > 0) & (chc['epoch'] != chc['ref_epoch'])]
     filters = filters or filter_order(d['filter'].unique())
@@ -2354,11 +2351,11 @@ def plot_change_vs_color(chc, bins, slopes, path=None, *, title='', name='colour
                             f'(binned medians; dashed = fit)', legend)
 
 
+@cp.themed('light')
 def plot_change_color_mag(cm, path=None, *, title='', labels=None, filters=None):
     """Change vs reference-epoch magnitude at each filter's last epoch, one line
     per colour group: lines apart at the same magnitude = a colour effect;
     lines that slope together = a magnitude effect."""
-    import roman_catalog_plots as cp
     import matplotlib.pyplot as plt
     filters = filters or filter_order(cm['filter'].unique())
     groups = sorted(int(g) for g in cm['color_group'].unique())
@@ -2386,12 +2383,12 @@ def plot_change_color_mag(cm, path=None, *, title='', labels=None, filters=None)
                  legend)
 
 
+@cp.themed('light')
 def plot_color_slopes(slopes, path=None, *, title='', name='colour', filters=None, t0=None):
     """Colour term (% flux change per mag of colour) vs time, per filter, from
     the colour-only fit and the fit with a magnitude term. 0 = grey change.
     t0 = time zero (MJD; the reference epoch's, e.g. the trend table's first
     mjd; default the first fitted epoch)."""
-    import roman_catalog_plots as cp
     import matplotlib.pyplot as plt
     t = slopes[slopes['sca'] == 0]
     filters = filters or filter_order(t['filter'].unique())
