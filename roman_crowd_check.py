@@ -608,16 +608,57 @@ def ast_positions(n, shape, rng, *, min_sep=AST_MIN_SEP, edge=AST_EDGE, bad=None
     return p[:, 0], p[:, 1]
 
 
-def run_ast(a, *, n, mags, psf, zp, cat_xy, seed, phot_kwargs, quiet=True):
-    """Inject n stars (true AB mags `mags`, PSF sampler `psf`) into the L2
-    arrays, run roman-phot's SCA pipeline, return (inputs, result dict)."""
+def _rss_mb():
+    try:
+        for line in open('/proc/self/status'):
+            if line.startswith('VmRSS'):
+                return int(line.split()[1]) / 1024
+    except OSError:
+        pass
+    return float('nan')
+
+
+def _release_memory():
+    """gc + glibc malloc_trim: hand freed heap back to the OS before the
+    artificial-star roman-phot run (it needs ~1.7 GB on a 100k-source SCA)."""
+    import gc
+    gc.collect()
+    try:
+        import ctypes
+        ctypes.CDLL('libc.so.6').malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
+def crop_arrays(a, box):
+    """Copy of the L2 array dict cut to box = (x0, x1, y0, y1) (0-based,
+    end exclusive), with the SIP header's CRPIX moved to match."""
+    x0, x1, y0, y1 = box
+    b = dict(a)
+    for k in ('data', 'err', 'dq', 'dumo'):
+        if a.get(k) is not None:
+            b[k] = np.ascontiguousarray(a[k][y0:y1, x0:x1])
+    if a.get('wcs_hdr') is not None:
+        h = a['wcs_hdr'].copy()
+        h['CRPIX1'] = h['CRPIX1'] - x0
+        h['CRPIX2'] = h['CRPIX2'] - y0
+        if 'NAXIS1' in h:
+            h['NAXIS1'] = x1 - x0
+        if 'NAXIS2' in h:
+            h['NAXIS2'] = y1 - y0
+        b['wcs_hdr'] = h
+    return b
+
+
+def run_ast(a, x, y, mags, *, psf, zp, seed, phot_kwargs, quiet=True):
+    """Inject stars at (x, y) (true AB mags `mags`, PSF sampler `psf`) into
+    the L2 arrays, run roman-phot's SCA pipeline, return (inputs, result dict)."""
     import roman_phot
     from roman_pointext_demo import build_bad_pixel_mask
     rng = np.random.default_rng(seed)
     conv = a['photcal'] or 1.0
     bad = build_bad_pixel_mask(a['dq'], data=a['data'])
-    x, y = ast_positions(n, a['data'].shape, rng, bad=bad)
-    m = np.asarray(mags, float)[:len(x)]
+    m = np.asarray(mags, float)
     flux_mjy = 10.0 ** (-0.4 * (m - zp))           # total flux, MJy/sr image units
     inj = render(a['data'].shape, x, y, flux_mjy / conv, psf)   # DN/s
     k = poisson_slope(a['data'], a['err'], bad) if a['err'] is not None else 0.0
@@ -627,6 +668,7 @@ def run_ast(a, *, n, mags, psf, zp, cat_xy, seed, phot_kwargs, quiet=True):
     if a['err'] is not None:
         err = np.sqrt(a['err'].astype(float) ** 2 + np.maximum(inj, 0.0) * k).astype(np.float32)
     del inj, noise
+    a['data'] = a['err'] = None     # the injected copies replace them (memory)
     sca = int(a['detector'][-2:]) if str(a['detector'])[-2:].isdigit() else 0
     res = roman_phot.phot_one_sca_from_arrays(
         data, a['dq'], a['detector'], sca, phot_kwargs=phot_kwargs, quiet=quiet,
@@ -838,7 +880,8 @@ def plot_chi(path, chis, dens, resid_map, title):
     ax.plot(0.5 * (bins[1:] + bins[:-1]), g, 'k--', lw=0.8, label='N(0, 1)')
     ax.set_yscale('log')
     ax.set_ylim(1e-5, 1)
-    ax.set_xlabel('residual / err on 3x3 star cores (SNR 30–1000)')
+    ax.set_xlabel(f'residual / err on 3x3 star cores (SNR {PROFILE_SNR[0]:.0f}–'
+                  f'{PROFILE_SNR[1]:.0f}; clipped at ±10)')
     ax.legend(fontsize=7)
     im = axes[1].imshow(dens, origin='lower', cmap='viridis',
                         extent=(0, dens.shape[1] * DENSITY_BOX, 0, dens.shape[0] * DENSITY_BOX))
@@ -863,11 +906,13 @@ def plot_ast(path, ast, title):
     fig, axes = plt.subplots(1, 3, figsize=(15, 4.3))
     m = ast['mag_in']
     bins = np.arange(np.floor(m.min()), np.ceil(m.max()) + 0.25, 0.5)
-    crowd = ast.get('nbr_frac')
+    # crowding at the position, independent of the injected star's brightness
+    crowd = ast.get('nbr_flux', ast.get('nbr_frac'))
     groups = [('all', np.ones(len(m), bool))]
     if crowd is not None and np.isfinite(crowd).sum() > 30:
         q1, q2 = np.nanpercentile(crowd, [33.3, 66.7])
-        groups += [('least crowded third', crowd <= q1), ('most crowded third', crowd > q2)]
+        groups += [('least crowded third (catalog light in 7x7 box)', crowd <= q1),
+                   ('most crowded third', crowd > q2)]
     point = ast['recovered'] & np.isin(ast['out_table'], ('point', 'bright_star'))
     for k, (name, sel) in enumerate(groups):
         i = np.digitize(m[sel], bins)
@@ -985,6 +1030,10 @@ def build_parser():
                         'there is no rebuild), catalog, or an ePSF FITS file')
     p.add_argument('--ast-mags', nargs=2, type=float, default=None, metavar=('BRIGHT', 'FAINT'),
                    help='injected magnitude range (default: catalog 2nd percentile to 99th + 0.5)')
+    p.add_argument('--ast-box', nargs=4, type=int, default=None, metavar=('X0', 'X1', 'Y0', 'Y1'),
+                   help='run the artificial-star test on this part of the SCA only (0-based px, '
+                        'end exclusive): roman-phot\'s memory scales with the area, e.g. '
+                        '0 2048 0 2048 needs ~1/4')
     p.add_argument('--ast-seed', type=int, default=1)
     p.add_argument('--ast-phot-args', default='',
                    help='extra roman-phot flags for the artificial-star run, e.g. '
@@ -1138,6 +1187,7 @@ def main(argv=None):
         # ---- 3. ePSF rebuilt from neighbour-subtracted stars ----
         if not args.no_rebuild:
             cur = dict(x=xr, y=yr, f=fr, ok=okr, resid=resid_ns, sampler=sampler)
+            sky_tot = None
             snr_ns = np.where(okr, fr / fer, np.nan)
             for cyc in range(REBUILD_CYCLES):
                 sel = pick_rebuild_stars(cur['x'], cur['y'], cur['f'], snr_ns, cur['ok'] & small,
@@ -1148,6 +1198,8 @@ def main(argv=None):
                 # the sky under the crowd, re-estimated without the stars
                 sky = residual_sky_map(cur['resid'], mask)
                 img = cur['resid'] - sky
+                # cur['resid'] already has the earlier cycles' sky removed
+                sky = sky if sky_tot is None else sky + sky_tot
                 render(shape, cur['x'][sel], cur['y'][sel], cur['f'][sel], cur['sampler'], out=img)
                 _log(f'{tag}: rebuild {cyc + 1}/{REBUILD_CYCLES}: ePSF from {len(sel)} '
                      f'neighbour-subtracted stars')
@@ -1164,7 +1216,7 @@ def main(argv=None):
                 report.setdefault('sky_correction', []).append(dict(
                     cycle=cyc + 1, median=float(np.median(sky)),
                     p5=float(np.percentile(sky, 5)), p95=float(np.percentile(sky, 95))))
-                sky_last = sky
+                sky_tot = sky_last = sky
                 cur = dict(x=xr2, y=yr2, f=fr2, ok=okr2, resid=resid_rb, sampler=rb_sampler)
                 snr_ns = np.where(okr2, fr2 / fer2, np.nan)
                 ep_rows.append(epsf_quality_row(f'rebuilt {cyc + 1}', rb_arr, rb_os, rb_info))
@@ -1250,25 +1302,37 @@ def main(argv=None):
         pargs = roman_phot.build_parser().parse_args(
             ['--no-depth', '--no-dumo', '--no-zodi', '--no-rbt'] + shlex.split(args.ast_phot_args))
         phot_kwargs = roman_phot.phot_kwargs_from_args(pargs)
-        _log(f'{tag}: {args.ast} artificial stars ({ast_name}, mag {lo:.2f}–{hi:.2f}), '
-             f'running roman-phot on the SCA')
-        t0 = time.time()
-        inputs, res = run_ast(a, n=args.ast, mags=mag_in, psf=ast_sampler, zp=zp,
-                              cat_xy=(known_x, known_y), seed=args.ast_seed,
-                              phot_kwargs=phot_kwargs, quiet=args.quiet)
-        _log(f'  roman-phot took {time.time() - t0:.0f} s')
+        box = tuple(args.ast_box) if args.ast_box else (0, shape[1], 0, shape[0])
+        bx0, bx1, by0, by1 = box
+        ax_, ay_ = ast_positions(args.ast, (by1 - by0, bx1 - bx0),
+                                 np.random.default_rng(args.ast_seed), bad=mask[by0:by1, bx0:bx1])
+        ax_, ay_ = ax_ + bx0, ay_ + by0          # SCA pixels
+        mag_in = mag_in[:len(ax_)]
         # crowding at each injected position from the catalog model: neighbour
-        # flux in the 7x7 box / the injected star's own
-        own = own_box_sum(inputs['x'], inputs['y'],
-                          inputs['flux_in'] / (scale if np.isfinite(scale) else 1.0),
-                          sampler, FIT_HALF)
+        # flux in the 7x7 box / the injected star's own (before roman-phot runs:
+        # its ~1.7 GB has to fit next to this process)
+        own = own_box_sum(ax_, ay_, 10.0 ** (-0.4 * (mag_in - zp))
+                          / (scale if np.isfinite(scale) else 1.0), sampler, FIT_HALF)
         model_cat = render(shape, known_x, known_y, f[drawn], sampler)
-        nb = box_sums(model_cat, inputs['x'], inputs['y'], FIT_HALF) / own
-        del model_cat
-        ast = match_ast(inputs, res, (known_x, known_y), nb)
+        nb_flux = box_sums(model_cat, ax_, ay_, FIT_HALF)
+        nb = nb_flux / own
+        del model_cat, err, mask, cat, star_cols, others
+        if args.ast_box:
+            a = crop_arrays(a, box)
+        _release_memory()
+        _log(f'{tag}: {len(ax_)} artificial stars ({ast_name}, mag {lo:.2f}–{hi:.2f}), '
+             f'running roman-phot on ' + (f'x {bx0}-{bx1}, y {by0}-{by1}' if args.ast_box
+                                          else 'the SCA') + f' (this process: {_rss_mb():.0f} MB)')
+        t0 = time.time()
+        inputs, res = run_ast(a, ax_ - bx0, ay_ - by0, mag_in, psf=ast_sampler, zp=zp,
+                              seed=args.ast_seed, phot_kwargs=phot_kwargs, quiet=args.quiet)
+        _log(f'  roman-phot took {time.time() - t0:.0f} s')
+        ast = match_ast(inputs, res, (known_x - bx0, known_y - by0), nb)
+        ast['nbr_flux'] = nb_flux
+        ast['x'], ast['y'] = ast['x'] + bx0, ast['y'] + by0
         diag = (res or {}).get('diag', {}) or {}
         report['ast'] = dict(
-            n=int(len(ast['x'])), psf=ast_name, mags=[float(lo), float(hi)],
+            n=int(len(ast['x'])), psf=ast_name, mags=[float(lo), float(hi)], box=list(box),
             poisson_k=inputs['poisson_k'], seed=args.ast_seed,
             run_epsf_n_stars=diag.get('epsf_n_stars'), run_psf_flux_scale=diag.get('psf_flux_scale'),
             recovered=float(np.mean(ast['recovered'])),
@@ -1282,6 +1346,12 @@ def main(argv=None):
             v = ast['pull'][okp]
             report['ast']['pull_median'] = float(np.median(v))
             report['ast']['pull_rstd'] = float(1.4826 * np.median(np.abs(v - np.median(v))))
+        # recovery and bias in the crowding thirds (catalog light at the position)
+        q = np.nanpercentile(nb_flux, [33.3, 66.7])
+        for lab, m in (('least_crowded_third', nb_flux <= q[0]), ('most_crowded_third', nb_flux > q[1])):
+            ok_ = m & np.isfinite(ast['dmag'])
+            report['ast'][lab] = dict(recovered=float(np.mean(ast['recovered'][m])),
+                                      dmag_median=float(np.median(ast['dmag'][ok_])) if ok_.any() else None)
         _write_csv(f'{pre}_ast.csv', {k: v for k, v in ast.items()})
         plot_ast(f'{pre}_ast.png', ast, title + f': {len(ast["x"])} artificial stars '
                  f'({ast_name}) through roman-phot')
