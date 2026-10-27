@@ -538,6 +538,11 @@ negative %. Trend errors combine the stars' scatter with the epoch's
 zeropoint error from its exposure-to-exposure scatter; that part does not
 average down with more stars.
 
+All roman-trend plots (and the `--ice` / `roman-ice` fit plots and maps) are
+drawn on a white background: the whole field in black, one colour per SCA
+that stays readable on white, epochs from dark violet to orange, colour groups
+blue → violet → red. `roman-catalog-plots` keeps its dark background.
+
 ### Stellar colour
 
 A filter's median change mixes stars of every colour. If a loss depends on
