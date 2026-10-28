@@ -105,6 +105,7 @@ _SCA_META_KEYS = {
     'apcorr_ref': 'roman.meta.ref_file.apcorr',
     'catalog_date': 'source_catalog.date',
     'ee_fractions': 'source_catalog.ee_fractions',
+    'pixel_area_sr': 'roman.meta.photometry.pixel_area',
 }
 
 

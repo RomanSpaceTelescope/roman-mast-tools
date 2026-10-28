@@ -2227,6 +2227,7 @@ which command made a folder. Setup, sizing and retries:
 | `roman-psf-grating` | Faint grating spectra (60°/240° and 0°/180° streaks) in the wings of saturated stars: per-star and per-SCA spectra, radius scale per filter | [psf-grating](docs/reference/psf-grating.md) |
 | `roman-halo` | Remove saturated stars' halos, spikes and streaks from L2 SCAs down to the background (cosmetic mosaics, faint sources near bright stars) | [halo](docs/reference/halo.md) |
 | `roman-grating-spec` | Clean spectrum of both grating features for one bright star of a roman-psf-grating run (trace fit + optimal extraction, every exposure + robust median), compared with a stellar template × λ^−2 efficiency | [grating-spec](docs/reference/grating-spec.md) |
+| `roman-lflat` | Large-scale flat (L-flat) and SCA-to-SCA steps from dithered star photometry (1059), merged with new per-pixel flats into per-SCA corrections that `roman-mosaic --flat-correction` applies | [lflat](docs/reference/lflat.md) |
 | `roman-phot-batch` | `roman-phot` over many exposures as a SLURM array | [program-tools](docs/reference/program-tools.md), [slurm/README.md](slurm/README.md) |
 | `roman-catalog` | Merge a program's catalogs into one source list with Roman IDs and Gaia names | [program-tools](docs/reference/program-tools.md) |
 | `roman-catalog-force` | Forced aperture + ePSF photometry of every catalog source in every covering exposure (re-streams once), filling the gaps | [program-tools](docs/reference/program-tools.md) |
