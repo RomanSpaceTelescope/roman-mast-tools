@@ -146,3 +146,9 @@ across the SCA enter the two photometries differently.
   (1059: 90 minutes).
 * `roman-mosaic --selfcal` measures its pattern before the flat correction
   is applied (the pattern is additive and small).
+* The L-flat corrects L2 data made with the same pipeline flats (and
+  photom) as the catalogs it was fitted on; `lflat_F.json` lists them per
+  SCA (`flats`). `--flat-correction` doesn't check the inputs' flat names.
+* Check of `--flat-correction` (local 1084 F158 L2, 2 exposures, SCAs 1 +
+  2, `--sky keep`): mosaic pixels scale by 0.86-0.90 on SCA 1 and
+  0.97-0.99 on SCA 2, i.e. 1/S; header `MOSFLAT` names the file.
