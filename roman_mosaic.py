@@ -1055,10 +1055,10 @@ def _overlap_pairs(items):
     return out
 
 
-def _solve_graph(n, ij, d, err, *, clip=5.0, rounds=8):
+def _solve_graph(n, ij, d, err, *, clip=5.0, rounds=8, prior=None):
     """x (length n) with x_i − x_j ≈ d for each pair, weighted by 1/err.
     A weak ridge pins each connected set's mean to 0 (the free constant of
-    differences).
+    differences); `prior` (σ) makes it a real one: each x_i ~ 0 ± prior.
 
     `err` is statistical only; real pairs disagree by far more (PSF and
     registration differences, saturated cores; 1083: errors ~1e-4 MJy/sr,
@@ -1085,7 +1085,7 @@ def _solve_graph(n, ij, d, err, *, clip=5.0, rounds=8):
         if not len(k):
             break
         w = 1.0 / eff[k]
-        lam = 1e-3 * float(np.median(w))
+        lam = (1.0 / prior) if prior else 1e-3 * float(np.median(w))
         m = len(k)
         rows = np.r_[np.arange(m), np.arange(m), m + np.arange(n)]
         cols = np.r_[ij[k, 0], ij[k, 1], np.arange(n)]
@@ -1103,11 +1103,67 @@ def _solve_graph(n, ij, d, err, *, clip=5.0, rounds=8):
     return x, use, r, eff
 
 
+def _clipped_median(v, iters=5):
+    v = v[np.isfinite(v)].astype(np.float64)
+    if not v.size:
+        return np.nan
+    keep = np.ones(v.size, bool)
+    for _ in range(iters):
+        med = float(np.median(v[keep]))
+        s = 1.4826 * float(np.median(np.abs(v[keep] - med)))
+        if not s > 0:
+            break
+        new = np.abs(v - med) < 3.0 * s
+        if (new == keep).all():
+            break
+        keep = new
+    return float(np.median(v[keep]))
+
+
+SKY_ANCHOR_TERMS = {'plane': 3, 'quad': 6}
+
+
+def _anchor_trend(items, g, o, kind):
+    """Mosaic-scale trend (length n, mean 0) of the corrected inputs' sky
+    levels, clipped median(g·val) − o, as a `kind` polynomial in the input
+    centres. Overlap differences pin steps between neighbours well but let
+    a small bias per pair (structure inside each SCA that one offset can't
+    model) add up along chains of inputs into a mosaic-wide ramp; the
+    lowest-order modes are taken from the inputs' own sky levels instead,
+    as --sky match does, while everything finer stays as the overlaps say."""
+    lev = np.array([_clipped_median(it['val'] * gi) - oi
+                    for it, gi, oi in zip(items, g, o)])
+    yc = np.array([0.5 * (it['ys'].start + it['ys'].stop) for it in items])
+    xc = np.array([0.5 * (it['xs'].start + it['xs'].stop) for it in items])
+    u = (xc - xc.mean()) / max(np.ptp(xc), 1.0)
+    v = (yc - yc.mean()) / max(np.ptp(yc), 1.0)
+    cols = [np.ones_like(u), u, v, u * u, u * v, v * v]
+    X = np.stack(cols[:SKY_ANCHOR_TERMS[kind]], axis=1)
+    keep = np.isfinite(lev)
+    if keep.sum() < 2 * X.shape[1]:
+        return np.zeros(len(items)), None
+    for _ in range(8):
+        c = np.linalg.lstsq(X[keep], lev[keep], rcond=None)[0]
+        r = lev - X @ c
+        s = 1.4826 * float(np.median(np.abs(r[keep])))
+        new = np.isfinite(lev) & (np.abs(r) < 3.0 * s) if s > 0 else keep
+        if (new == keep).all():
+            break
+        keep = new
+    t = X[:, 1:] @ c[1:]
+    return t - t.mean(), dict(coef=c, n_used=int(keep.sum()),
+                              resid_mad=s, trend_ptp=float(np.ptp(t)))
+
+
 def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
-                out_dir=None, units=''):
+                out_dir=None, units='', anchor=None, gain_per='input',
+                gain_prior=None):
     """Measure, solve and apply the per-input corrections (see above).
     Updates each input's row (sky_offset, sky_gain, n_overlaps) and writes
-    OVERLAPS_CSV to `out_dir`. Returns a summary dict."""
+    OVERLAPS_CSV to `out_dir`. Returns a summary dict.
+    `anchor` ('plane'/'quad'): take the mosaic-scale trend from the inputs'
+    sky levels (`_anchor_trend`). `gain_per` 'sca': one gain per detector,
+    shared by all its exposures; `gain_prior`: σ of a prior on gain − 1."""
     items = store.items
     n = len(items)
     t0 = time.perf_counter()
@@ -1130,7 +1186,18 @@ def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
         fits_g = [_robust_fit(*vals(p), slope=True) for p in pairs]
         sl = np.array([f['slope'] if f else np.nan for f in fits_g])
         se = np.array([f['slope_err'] if f else np.nan for f in fits_g])
-        eps, use_g, _, _ = _solve_graph(n, ij, -sl, se)
+        if gain_per == 'sca':
+            sca = np.array([int(it['row']['in_sca']) for it in items])
+            ids, node = np.unique(sca, return_inverse=True)
+            ijs = np.array([(node[i], node[j]) for i, j in ij], int)
+            cross = ijs[:, 0] != ijs[:, 1]
+            eps_s, use_s, _, _ = _solve_graph(
+                len(ids), ijs[cross], -sl[cross], se[cross], prior=gain_prior)
+            eps = eps_s[node]
+            use_g = np.zeros(len(ij), bool)
+            use_g[np.nonzero(cross)[0]] = use_s
+        else:
+            eps, use_g, _, _ = _solve_graph(n, ij, -sl, se, prior=gain_prior)
         g = 1.0 + eps
         for r, f, u in zip(rec, fits_g, use_g):
             r.update(slope=f['slope'] if f else np.nan,
@@ -1141,6 +1208,15 @@ def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
     d = np.array([f['off'] if f else np.nan for f in fits_o])
     de = np.array([f['off_err'] if f else np.nan for f in fits_o])
     o, use, resid, eff = _solve_graph(n, ij, d, de)
+    anchor_info = None
+    if anchor and n:
+        trend, anchor_info = _anchor_trend(items, g, o, anchor)
+        o = o + trend
+        if anchor_info:
+            _log(f"sky overlap: --sky-anchor {anchor}: removed a mosaic-scale "
+                 f"trend of {anchor_info['trend_ptp']:.3g} {units} peak to "
+                 f"peak ({anchor_info['n_used']}/{n} input sky levels, "
+                 f"scatter {anchor_info['resid_mad']:.3g})")
     before, after = d[use], resid[use]
     n_pairs = np.zeros(n, int)
     for (i, j), u in zip(ij, use):
@@ -1179,7 +1255,8 @@ def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
     summ = dict(n_inputs=n, n_pairs=len(pairs), n_used=int(use.sum()),
                 n_alone=int((n_pairs == 0).sum()),
                 sigma_before=mad(before), sigma_after=mad(after),
-                offset_rms=rms(o), gain_rms=rms(g - 1.0) if gain else 0.0)
+                offset_rms=rms(o), gain_rms=rms(g - 1.0) if gain else 0.0,
+                anchor_ptp=anchor_info['trend_ptp'] if anchor_info else 0.0)
     _log(f"sky overlap: {summ['n_used']}/{len(pairs)} pair(s) used; pair "
          f"differences σ {summ['sigma_before']:.3g} → "
          f"{summ['sigma_after']:.3g} {units} (MAD); offsets rms "
@@ -1727,7 +1804,8 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
                 destripe=None, edge_trim=0, feather=0, grid_from=None,
                 tiles_mode='full', zoom=None, selfcal=False,
                 selfcal_from=None, selfcal_save=None,
-                selfcal_min_pointings=SELFCAL_MIN_POINTINGS, hips=None):
+                selfcal_min_pointings=SELFCAL_MIN_POINTINGS, hips=None,
+                overlap_opts=None):
     """Plan, accumulate and write one mosaic. Returns a summary dict.
     `selfcal`: measure the detector pattern from the group's inputs first
     (`build_patterns`; `selfcal_save` = folder for it); `selfcal_from`: a
@@ -1775,7 +1853,8 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
         del pattern
         if overlap:
             sky_overlap(store, acc, gain=sky == 'overlap-gain',
-                        out_dir=out_dir, units=units or '')
+                        out_dir=out_dir, units=units or '',
+                        **(overlap_opts or {}))
         summary = write_products(
             acc, exps, out_dir, label, members, rows, units or 'DN/s',
             _sky0(skies, sky), weight=weight, register=register, sky=sky,
@@ -1935,7 +2014,8 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
                     scratch_dir=None, display=None, destripe=None,
                     edge_trim=0, feather=0, grid_from=None, tiles_mode='full',
                     zoom=None, selfcal=False, selfcal_from=None,
-                    selfcal_save=None, selfcal_min_pointings=None, hips=None):
+                    selfcal_save=None, selfcal_min_pointings=None, hips=None,
+                    overlap_opts=None):
     """One stage of a split mosaic: 'ref', a part number (1, 2, ...) or
     'merge'. Every stage must get the same group and options. Only a saved
     pattern (`selfcal_from`), no `selfcal`."""
@@ -2668,6 +2748,24 @@ Examples:
                         "gain. Both keep every input on the scratch disk "
                         f"({_OVERLAP_BYTES_PER_PX} bytes/px) and need one "
                         "job (no --split).")
+    p.add_argument('--sky-anchor', choices=['plane', 'quad'], default=None,
+                   help="--sky overlap[-gain]: take the mosaic-scale trend "
+                        "(a plane, or a quadratic, over the input centres) "
+                        "from the inputs' clipped sky medians instead of "
+                        "the chain of overlaps, which can add small biases "
+                        "per pair into a mosaic-wide ramp. Steps between "
+                        "neighbours and anything finer still come from the "
+                        "overlaps. Default off.")
+    p.add_argument('--sky-gain-per', choices=['input', 'sca'],
+                   default='input',
+                   help="--sky overlap-gain: one gain per input SCA "
+                        "('input', default) or one per detector shared by "
+                        "all its exposures ('sca').")
+    p.add_argument('--sky-gain-prior', type=float, default=None,
+                   metavar='SIGMA',
+                   help='--sky overlap-gain: prior σ on gain − 1 (e.g. 0.01): '
+                        'gains are pulled to 1 unless the overlaps need '
+                        'them. Default: none.')
     p.add_argument('--feather', type=int, default=0, metavar='PX',
                    help='Taper each input SCA\'s weight from 0 at its '
                         '(trimmed) edge to full at PX px in (default 0 = '
@@ -3015,7 +3113,9 @@ Examples:
                 selfcal_from=args.selfcal_from,
                 selfcal_save=args.selfcal_save,
                 selfcal_min_pointings=args.selfcal_min_pointings,
-                hips=hips))
+                hips=hips, overlap_opts=dict(
+                    anchor=args.sky_anchor, gain_per=args.sky_gain_per,
+                    gain_prior=args.sky_gain_prior)))
         except (ValueError, RuntimeError) as e:
             _log(f"{name}: {e}")
             failed.append(name)

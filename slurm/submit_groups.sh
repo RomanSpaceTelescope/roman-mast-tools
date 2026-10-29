@@ -25,7 +25,8 @@
 # Knobs (env): THROTTLE max concurrent tasks (default 6; each task keeps 3
 # MAST downloads going), CPUS / MEM / TIME per task (default 4 / 16G /
 # 08:00:00, see group_array.sbatch), PARTITION, RUN_ROOT (default
-# $ROMAN_PHOT_OUTPUT_ROOT/_runs, else ./_runs).
+# $ROMAN_PHOT_OUTPUT_ROOT/_runs, else ./_runs), AFTER (job id the first array
+# waits for, afterany).
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${ROMAN_PHOT_ENV:?set ROMAN_PHOT_ENV to your env.sh (see env.sh.example)}"
@@ -88,7 +89,7 @@ TASK_OPTS=()
 [[ -n "${TIME:-}" ]] && TASK_OPTS+=(--time="$TIME")
 
 # Stages run in order: each array starts once the previous one has ended.
-DEP=
+DEP="${AFTER:-}"  # AFTER=JOBID: first array waits for that job (afterany)
 SUMMARY=()
 for stage in group ref part merge; do
     [[ -n "${ARRAYS[$stage]:-}" ]] || continue
