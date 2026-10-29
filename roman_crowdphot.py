@@ -142,31 +142,39 @@ def crds_references(detector, filter_name, start_time, reftypes=('epsf', 'area')
               'ROMAN.META.INSTRUMENT.OPTICAL_ELEMENT': str(filter_name).upper(),
               'ROMAN.META.EXPOSURE.START_TIME': str(start_time).replace('T', ' ')}
     best = _crds_rpc('get_best_references', context or crds_context(), header, list(reftypes))
-    root = Path(os.path.expanduser(os.environ.get('CRDS_PATH') or CRDS_PATH_DEFAULT))
-    refdir = root / 'references' / 'roman' / 'wfi'
-    refdir.mkdir(parents=True, exist_ok=True)
-    server = os.environ.get('CRDS_SERVER_URL', CRDS_SERVER_DEFAULT).rstrip('/')
     paths = {}
     for rt in reftypes:
         name = best.get(rt)
         if not name or str(name).upper().startswith('NOT FOUND'):
             raise RuntimeError(f'CRDS has no {rt} reference for {header}: {name}')
-        path = refdir / name
-        if not path.exists():
-            tmp = refdir / f'.{name}.{os.getpid()}.part'
-            url = f'{server}/unchecked_get/references/roman/{name}'
-            for attempt in range(3):
-                try:
-                    with urllib.request.urlopen(url, timeout=600) as resp, open(tmp, 'wb') as f:
-                        shutil.copyfileobj(resp, f, 1 << 20)
-                    os.replace(tmp, path)
-                    break
-                except OSError:
-                    if attempt == 2:
-                        raise
-                    time.sleep(5 * (attempt + 1))
+        path = crds_file(name)
         paths[rt] = str(path)
     return paths
+
+
+def crds_file(name):
+    """Local path of the CRDS reference file `name` in $CRDS_PATH,
+    downloaded once (temporary name, then renamed into place, so parallel
+    workers fetching the same file don't read a half-written one)."""
+    root = Path(os.path.expanduser(os.environ.get('CRDS_PATH') or CRDS_PATH_DEFAULT))
+    refdir = root / 'references' / 'roman' / 'wfi'
+    refdir.mkdir(parents=True, exist_ok=True)
+    server = os.environ.get('CRDS_SERVER_URL', CRDS_SERVER_DEFAULT).rstrip('/')
+    path = refdir / name
+    if not path.exists():
+        tmp = refdir / f'.{name}.{os.getpid()}.part'
+        url = f'{server}/unchecked_get/references/roman/{name}'
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(url, timeout=600) as resp, open(tmp, 'wb') as f:
+                    shutil.copyfileobj(resp, f, 1 << 20)
+                os.replace(tmp, path)
+                break
+            except OSError:
+                if attempt == 2:
+                    raise
+                time.sleep(5 * (attempt + 1))
+    return str(path)
 
 
 # ---------------------------------------------------------------------------
