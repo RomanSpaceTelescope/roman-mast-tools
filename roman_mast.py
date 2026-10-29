@@ -964,6 +964,9 @@ def compute_pitch_roll(exp: 'Exposure') -> tuple:
 
     Pitch = sun_angle − 90° (zero = boresight perpendicular to Sun).
     Roll  = off-normal rotation about the boresight (Roman OPUP sign convention).
+    Both are for the boresight (V1), not the WFI_CEN aperture 0.55° away:
+    MAST's ra_v1/dec_v1 are the L2 meta.pointing values, the WCS's V1 axis to
+    ≤ 6″ (issue #209; `roman-pitch-roll` checks stored values).
 
     Raises ``ImportError`` if ``roman_opup_tools`` is not installed.
     """

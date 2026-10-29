@@ -1070,11 +1070,11 @@ Pitch and roll come from `pitch_deg` / `roll_deg` in `*_metadata.csv` (filled by
 `roman-phot` when `roman_opup_tools` is installed). Where they are empty but
 `pa_v3_deg` is there (`roman-phot` writes it from now on; MAST gives it for older
 outputs), `roman-sky` computes
-them with the same definitions — pitch = Sun angle − 90° (negative = towards
-the Sun), roll = PA_V3 minus the PA that puts the Sun in the V1–V3 plane — using
-astropy's geocentric Sun. Against `roman_opup_tools` with the JPL Sun seen from
-Roman this is within 0.21° in pitch and 0.25° in roll (20 exposures, Sep–Oct
-2026). Repeats at one attitude share a marker (one per program and 0.5° cell);
+them with `roman_opup_tools` when it is installed (`pitch_roll_from` = opup):
+pitch = Sun angle − 90° (negative = towards the Sun), roll = PA_V3 minus the PA
+that puts the Sun in the V1–V3 plane, both for the boresight (V1). Without opup
+those exposures get none; `roman-pitch-roll --fill` writes them into the
+metadata ([telemetry.md](docs/reference/telemetry.md#pitch-and-roll-boresight-not-aperture-roman-pitch-roll)). Repeats at one attitude share a marker (one per program and 0.5° cell);
 the box is Roman's |pitch| ≤ 36°, |roll| ≤ 15°.
 
 | File | What it shows |
@@ -1082,7 +1082,7 @@ the box is Roman's |pitch| ≤ 36°, |roll| ≤ 15°.
 | `sky_equatorial.png`, `sky_galactic.png`, `sky_ecliptic.png` | Mollweide maps, east to the left, programs labelled at their biggest field |
 | `sky_map.html` | Interactive map: switch frame and projection (Mollweide, Aitoff, globe), zoom, hover a field for its range, filters, passes and dates, click legend entries to hide programs, load a CSV of RA/Dec (e.g. a target list) as an overlay. Uses plotly.js from its CDN, so it needs internet access to open |
 | `sky_pitch_roll.png` | Every exposure's pitch and off-nominal roll, program symbols as on the maps, inside Roman's limits; exposures off the ±45° / ±25° axes drawn hollow on the edge (MAST's placeholder pointing RA = Dec = PA_V3 = 1° gets no pitch/roll). Also a panel in `sky_map.html` (hover for filters, dates and an exposure label) |
-| `sky_exposures.csv` | One row per exposure: centre, RA/Dec range, galactic and ecliptic coordinates, V1 pointing, PA_V3, pitch, roll (`pitch_roll_from` = metadata or astropy), filter, time, `pos_from` (source table name, `mast` or `v1`), `sca_shift_arcsec` (how far MAST's SCA centre is from where its V1 + PA_V3 put it: ~0, 205″ for 1020/1047 and early 1028/1035/1054) |
+| `sky_exposures.csv` | One row per exposure: centre, RA/Dec range, galactic and ecliptic coordinates, V1 pointing, PA_V3, pitch, roll (`pitch_roll_from` = metadata or opup), filter, time, `pos_from` (source table name, `mast` or `v1`), `sca_shift_arcsec` (how far MAST's SCA centre is from where its V1 + PA_V3 put it: ~0, 205″ for 1020/1047 and early 1028/1035/1054) |
 | `sky_fields.csv` | One row per field: centre, range, in-CVZ flag, exposures, visits, filters, passes, first/last time |
 | `sky_programs.csv` | One row per program: fields, exposures, filters, dates, fraction in the CVZ, closest approach to the galactic plane |
 | `sky_mast_cache.csv` | MAST pointings and footprints of outputs older than the `src_*` metadata columns, one row per exposure (`--no-cache` asks MAST again) |
@@ -2218,6 +2218,7 @@ which command made a folder. Setup, sizing and retries:
 | `roman-phot` | Photometry of every SCA: point / extended / bright-star / artifact catalogs, ePSF fluxes, background, zodi and sky-model maps, zoo pages | [roman-phot](docs/reference/roman-phot.md) |
 | `roman-phot-rezp` | Fix the magnitudes of roman-phot outputs made before 2026-10-21 (DN/s zeropoint on MJy/sr data) in place, no re-streaming | [roman-phot](docs/reference/roman-phot.md#fixing-older-outputs-roman-phot-rezp) |
 | `roman-nea` | Guiding noise-equivalent angle (FAC telemetry) for roman-phot outputs made before it had it (`fill`), and NEA vs pitch and roll over all exposures, also per category: imaging/grism/prism, before/after a date, filter, program (`map`) | [telemetry](docs/reference/telemetry.md#guiding-noise-equivalent-angle-nea-roman-phot-and-roman-nea) |
+| `roman-pitch-roll` | Check that roman-phot's pitch/roll are the boresight (V1) values, not the WFI aperture's; fill them where roman-phot ran without `roman_opup_tools` (`--fill`, `--fix`) | [telemetry](docs/reference/telemetry.md#pitch-and-roll-boresight-not-aperture-roman-pitch-roll) |
 | `roman-phot --crowdphot` | Crowded SCAs (globular clusters, galactic plane) measured by CrowdPhot.jl (Julia) | [crowdphot](docs/reference/crowdphot.md) |
 | `roman-crowd-check` | Is the photometry right in a crowded field? Model and residual images, neighbour-subtracted refit, an ePSF rebuilt from neighbour-subtracted stars, artificial stars, back-to-back repeatability per method | [crowded-photometry](docs/reference/crowded-photometry.md) |
 | `roman-zodi` | Predicted zodiacal light (zodipy) for any pointing, time and filter | [roman-phot](docs/reference/roman-phot.md#predicted-zodiacal-light-roman-zodi) |

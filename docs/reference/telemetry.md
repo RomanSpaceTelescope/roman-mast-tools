@@ -1,4 +1,4 @@
-# Telemetry: `roman-telem`, `roman_telem_plot`, CAR overlays, the ice monitor, guiding NEA
+# Telemetry: `roman-telem`, `roman_telem_plot`, CAR overlays, the ice monitor, guiding NEA, pitch and roll
 
 `roman-telem` pulls Roman telemetry mnemonics from the MAST Engineering
 Database (EDB), saves them, and plots trends. Groups of mnemonics are named
@@ -9,7 +9,9 @@ in a YAML file (`tlm_groups.yaml`). Two extras sit on top:
   (1039 and 1063).
 
 The guiding noise-equivalent angle (FAC telemetry, in `roman-phot` and
-`roman-nea`) is [at the end](#guiding-noise-equivalent-angle-nea-roman-phot-and-roman-nea).
+`roman-nea`) is [near the end](#guiding-noise-equivalent-angle-nea-roman-phot-and-roman-nea),
+followed by which pointing roman-phot's pitch and roll describe
+([`roman-pitch-roll`](#pitch-and-roll-boresight-not-aperture-roman-pitch-roll)).
 
 Walk-through on real data: [workflows/telemetry.md](../workflows/telemetry.md).
 The EDB needs the same `MAST_API_TOKEN` as the science data
@@ -527,3 +529,100 @@ section plus every grism/prism WFI01 exposure on MAST since 2026-09-20),
   start of an exposure, steps between exposures and ζ's single-sample
   spikes (up to +1300 mas at 2000 mas mean) all count. The samples are in
   `{exp}_nea.csv` if a robust or detrended figure is wanted.
+
+---
+
+## Pitch and roll: boresight, not aperture (`roman-pitch-roll`)
+
+`roman-phot` writes `pitch_deg` and `roll_deg` to each exposure's
+`{exp}_metadata.csv` (issue #209 asked whether they belong to the boresight
+or to the WFI aperture). They are the **boresight (V1)** values:
+
+- `roman-phot` takes MAST's `ra_v1`, `dec_v1` and `pa_v3` for the exposure
+  and passes them to `roman_opup_tools` (`roman_mast.compute_pitch_roll`):
+  pitch = angle between V1 and the Sun (seen from Roman, JPL Horizons)
+  − 90°; roll = the PA_V3 that puts +V3 towards the Sun, minus the actual
+  PA_V3.
+- MAST's V1 is the L2 file's `meta.pointing.ra_v1/dec_v1`, and that is the V1
+  axis of the file's own WCS (V2 = V3 = 0 through the gwcs) to within 6″.
+- The WFI_CEN aperture is 0.55° from V1 (SIAF V2 = 1686.5″, V3 = −1014.7″).
+  Pitch and roll there differ from the boresight values by +0.16 to +0.39° in
+  pitch and −0.34 to +0.28° in roll (59 exposures, 13 programs). Pitch and
+  roll at an SCA's own reference point (MAST's per-SCA `ra`/`dec`) are up to
+  0.56° off.
+
+Checked on 63 exposures from 13 programs, 2026-09-15 to 10-25 (WFI01 L2
+headers):
+
+| Compared | Largest difference |
+|---|---|
+| MAST `ra_v1/dec_v1` vs the L2 `meta.pointing` | 0.003″ |
+| `meta.pointing` V1 vs the WCS's V1 | 6.3″ (early 1020/1028/1047/1054); median 0.13″ |
+| Pitch from `meta.pointing` vs from the WCS's V1 | 0.0009° |
+| Roll from `meta.pointing` vs from the WCS | 0.074° (1043's first exposure on 2026-09-20, whose WCS roll is off; PA_V3 agrees with the attitude quaternion to 0.002°); otherwise ≤ 0.015° |
+| `roman-pitch-roll` vs `roman_opup_tools` (same V1, PA_V3, start) | 0.0008° |
+
+The attitude quaternion's V1 is 16–21″ from `ra_v1/dec_v1`: velocity
+aberration (30 km/s ≈ 20″), the quaternion being the apparent pointing.
+
+### Check or fill older outputs: `roman-pitch-roll`
+
+```bash
+# Check every exposure under an output root -> ROOT/analysis/pitch_roll/
+roman-pitch-roll $ROMAN_PHOT_OUTPUT_ROOT
+# Write boresight pitch/roll into metadata that has none (opup was not installed)
+roman-pitch-roll $ROMAN_PHOT_OUTPUT_ROOT --fill
+# Also replace values that are not the boresight ones
+roman-pitch-roll $ROMAN_PHOT_OUTPUT_ROOT --fix
+```
+
+It recomputes pitch and roll from the metadata's own columns (`ra_deg`,
+`dec_deg` = V1, `pa_v3_deg`, `exp_start`), without `roman_opup_tools`: the
+Sun seen from Roman comes from JPL Horizons (`@roman`, one hourly table per
+stretch of dates, interpolated; opup asks once per exposure), and the WFI_CEN
+position from V1, PA_V3 and the SIAF offset. No MAST. Each exposure gets a
+verdict:
+
+| Verdict | What it means |
+|---|---|
+| `boresight` | Stored pitch and roll match the boresight values (within `--tol`, 0.01°) |
+| `aperture` | They match the WFI_CEN values instead |
+| `differs` | Neither |
+| `missing` | No pitch/roll stored (roman-phot ran without `roman_opup_tools`) |
+| `no_pa_v3` | No PA_V3 in the metadata: pitch checked, roll not |
+| `no_pointing` / `placeholder` | No V1 or start time / MAST's placeholder pointing (V1 RA = Dec = 1) |
+
+| Option | What it does |
+|---|---|
+| `--fill` | Write the boresight values where none are stored |
+| `--fix` | `--fill`, and replace `aperture` / `differs` values |
+| `--tol DEG` | Agreement tolerance (default 0.01°) |
+| `--programs LIST` | Only these programs under a root |
+| `--out-dir DIR` | Where `pitch_roll_check.csv` goes (default `<first PATH>/analysis/pitch_roll`) |
+
+Only `pitch_deg` and `roll_deg` change; the other cells stay byte-identical.
+`roman-background`'s cache sees the new mtime and re-reads those exposures.
+`pitch_roll_check.csv` has one row per exposure: stored, boresight and
+WFI_CEN values, the differences, the Sun angle, the verdict and what was
+written. The exit status is 3 when some exposures hold `aperture` or `differs`
+values and `--fix` was not given.
+
+On a 61-exposure test root with planted values (40 opup boresight, 10
+WFI_CEN, 9 empty, one without PA_V3, one placeholder) every verdict came out
+right; on 52 real 1043 EP3 roman-phot outputs made without opup, `--fill`
+matched opup to 0.0008° (pitch 13.1–14.8°, roll 1.6–6.5°). Both runs took a
+few seconds.
+
+### Things to know
+
+- There is no pitch/roll in `{exp}_summary.csv`: it lives in
+  `{exp}_metadata.csv`. `aggregate_summaries.py`, `roman-background`,
+  `roman-sky` and `roman-nea map` read it from there.
+- Horizons is needed (network). The L2 file's `meta.ephemeris` (Roman's
+  barycentric position, EME2000) gives the same Sun direction to within 14″
+  (pitch to 0.002°, roll to 0.004°) and could replace it offline; not used
+  yet. Astropy's geocentric Sun is 0.13–0.30° off (Roman's orbit around L2).
+- opup sends the UTC start to Horizons, which reads vector-table times as
+  TDB: 69 s, about 3″ of Sun motion. That is the 0.0008° above.
+- `ra_deg`/`dec_deg` (and the ecliptic/galactic coordinates) in the metadata
+  are also V1, about 0.55° from the WFI centre.

@@ -111,7 +111,7 @@ Every file in the folder starts with `{exp_label}_`:
 | `artifacts.csv` | always | Rows screened out as not real (`psf_flag` / `bs_flag` say why) |
 | `sources.csv` | always | Point + extended, the columns they share |
 | `summary.csv` | always | One row per SCA: counts, background, sky models, `zp_ab`, PSF width, ePSF stats, 5σ depth, screen counts, guiding NEA (`nea_*_mas`, same on every row) |
-| `metadata.csv` | always | Exposure: V1 pointing, ecliptic and galactic coordinates, start/end time, pitch/roll (needs `roman_opup_tools`), guiding NEA, focal-plane sky-model medians |
+| `metadata.csv` | always | Exposure: V1 pointing, ecliptic and galactic coordinates, start/end time, boresight pitch/roll (needs `roman_opup_tools`; `roman-pitch-roll --fill` adds them later, see [telemetry.md](telemetry.md#pitch-and-roll-boresight-not-aperture-roman-pitch-roll)), guiding NEA, focal-plane sky-model medians |
 | `nea.csv`, `nea.png` | MAST/`--l2-dir` input, unless `--no-nea` | Fine-guidance attitude error (ε, δ, ζ in mas) during the exposure and its noise-equivalent angle ([telemetry.md](telemetry.md#guiding-noise-equivalent-angle-nea-roman-phot-and-roman-nea)) |
 | `psf_fit.csv` | when the PSF fit ran | How well the ePSF fits this exposure's stars, per SCA zone ([epsf-library.md](epsf-library.md#fit-quality-in-every-run)) |
 | `timing.json` | unless `--no-timing` | Wall time, CPU and peak memory per stage, per SCA and for the exposure; `render_errors`. Written last: it marks the exposure as done |

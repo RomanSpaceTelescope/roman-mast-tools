@@ -37,7 +37,7 @@ tool on master.
 | [grating-spec.md](reference/grating-spec.md) | `roman-grating-spec` (clean grating spectrum of one bright star vs a stellar template) |
 | [program-tools.md](reference/program-tools.md) | `roman-catalog`, `roman-l4`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-stars`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-phot-batch` |
 | [calibration-and-ops.md](reference/calibration-and-ops.md) | `roman-l1-batch`, `roman-lolo`, `roman-flat`, `roman-cmdlog`, `roman-phot-digest`, `roman-s3-check` |
-| [telemetry.md](reference/telemetry.md) | `roman-telem`, `roman_telem_plot`, CAR bands, `--ice-monitor`, `roman-nea` (guiding NEA) |
+| [telemetry.md](reference/telemetry.md) | `roman-telem`, `roman_telem_plot`, CAR bands, `--ice-monitor`, `roman-nea` (guiding NEA), `roman-pitch-roll` (boresight pitch/roll check) |
 | [internals.md](reference/internals.md) | modules, streaming, settings and environment variables, dependencies, other scripts, notebooks, tips, FAQ |
 
 Also: [INSTALL.md](../INSTALL.md), [DEVELOPMENT.md](../DEVELOPMENT.md),
@@ -73,7 +73,7 @@ recommend.
 | `roman-telem` | `--mnemonics` is read as `--mnemonics-file`, and the error text still suggests `--mnemonics`; *new* `python -m roman_telem_plot` can't read Parquet/HDF5 | Use `-m`; save CSV |
 | `roman-telem --ice-monitor` | *new* 1039 passes 71–73 (from 2026-10-06) jump by up to 10 % with PD1 and PD2 disagreeing; not a known reset | `--ice-reset-after 11 57` |
 | `roman-cmdlog` | *new* `roman-l1-batch`, `roman-zoom`, `roman-s3-check`, `roman_telem_plot` and `plot_prism_bkg_vs_pitch.py` are not logged | — |
-| `roman-phot`, `roman-color` | *new* Every run prints `could not compute pitch/roll: roman_opup_tools is required for --pitch-roll` even without asking for it | Harmless; the title just has no pitch/roll |
+| `roman-phot`, `roman-color` | *new* Every run prints `could not compute pitch/roll: roman_opup_tools is required for --pitch-roll` even without asking for it | Harmless; the title just has no pitch/roll. `roman-pitch-roll --fill` adds them to the metadata afterwards |
 | `download_all_scas.sh` | *new* Uses macOS `stat -f%z`; on Linux the "already cached" check fails and everything is downloaded again | — |
 
 ## External references
