@@ -11,6 +11,7 @@ dependencies = [
     "numpy",
     "scipy",
     "pandas",
+    "pyarrow",              # parquet: roman-background cache, L4 catalogs
     "pyyaml",
     "astropy>=5.0",
     "matplotlib>=3.3",
@@ -68,6 +69,7 @@ roman-zoo-align = "roman_zoo_align:main"
 roman-catalog = "roman_catalog:main"
 roman-catalog-plots = "roman_catalog_plots:main"
 roman-catalog-force = "roman_catalog_force:main"
+roman-crowd-check = "roman_crowd_check:main"
 roman-zodi = "roman_zodi:main"
 roman-rbt = "roman_rbt:main"
 roman-ext-vet = "roman_ext_vet:main"
@@ -93,13 +95,16 @@ roman-nea = "roman_nea:main"
 roman-lolo = "roman_lolo_fit:main"
 roman-flat = "roman_flat:main"
 roman-asdf = "roman_asdf:main"
+roman-l4 = "roman_l4:main"
+roman-lflat = "roman_lflat:main"
 roman-diff = "roman_diff:main_diff"
 roman-ratio = "roman_diff:main_ratio"
 roman-psf-grating = "roman_psf_grating:main"
 roman-halo = "roman_halo:main"
 roman-grating-spec = "roman_grating_spec:main"
+roman-background = "roman_background:main"
 
 
 
 [tool.setuptools]
-py-modules = ["roman_mast", "roman_fits", "roman_metadata", "roman_view_sca", "roman_phot", "roman_telem", "roman_telem_plot", "roman_telem_mast", "roman_telem_cars", "roman_telem_ice", "photometry", "roman_color", "roman_photometry", "roman_pointext_demo", "roman_phot_batch", "roman_group_batch", "roman_l1_batch", "roman_epsf", "roman_zoo_stamps", "roman_zoo_align", "roman_catalog", "roman_catalog_plots", "roman_catalog_force", "roman_zodi", "roman_rbt", "roman_ext_vet", "roman_zoo_force", "roman_stack", "roman_logo", "roman_mosaic", "roman_sky", "roman_epsf_lib", "roman_epsf_lib_batch", "roman_destripe", "roman_drizzle", "roman_trend", "roman_ice", "roman_ice_prior", "roman_ice_rcs", "roman_seds", "roman_zoom", "roman_hips", "roman_s3", "roman_cmdlog", "roman_phot_digest", "roman_lolo_fit", "roman_crowdphot", "roman_flat", "roman_asdf", "roman_stack_depth", "roman_depth", "roman_dumo", "roman_zoo_label", "roman_psf_grating", "roman_halo", "roman_epsf_compare", "roman_diff", "roman_stars", "roman_phot_rezp", "roman_grating_spec", "roman_nea"]
+py-modules = ["roman_mast", "roman_fits", "roman_metadata", "roman_view_sca", "roman_phot", "roman_telem", "roman_telem_plot", "roman_telem_mast", "roman_telem_cars", "roman_telem_ice", "photometry", "roman_color", "roman_photometry", "roman_pointext_demo", "roman_phot_batch", "roman_group_batch", "roman_l1_batch", "roman_epsf", "roman_zoo_stamps", "roman_zoo_align", "roman_catalog", "roman_catalog_plots", "roman_catalog_force", "roman_zodi", "roman_rbt", "roman_ext_vet", "roman_zoo_force", "roman_stack", "roman_logo", "roman_mosaic", "roman_sky", "roman_epsf_lib", "roman_epsf_lib_batch", "roman_destripe", "roman_drizzle", "roman_trend", "roman_ice", "roman_ice_prior", "roman_ice_rcs", "roman_seds", "roman_zoom", "roman_hips", "roman_s3", "roman_cmdlog", "roman_phot_digest", "roman_lolo_fit", "roman_crowdphot", "roman_flat", "roman_asdf", "roman_stack_depth", "roman_depth", "roman_dumo", "roman_zoo_label", "roman_psf_grating", "roman_halo", "roman_epsf_compare", "roman_diff", "roman_stars", "roman_phot_rezp", "roman_grating_spec", "roman_nea", "roman_crowd_check", "roman_dither", "roman_background", "roman_l4", "roman_lflat"]

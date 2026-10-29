@@ -67,6 +67,14 @@ fixed-position ePSF fit) and writes to PROGRAM/analysis/trend_forced/.
    star's change vs its colour, and the colour term (slope of change vs
    colour, with and without a magnitude term) vs time.
 
+4. Large dithers and crowding (roman_dither). When a filter has several
+   visits per epoch at different pointings (1008: five pointings 0.3-0.7 deg
+   apart in the LMC), each star's visit means are compared across visits,
+   raw and after fitting a zeropoint per SCA (--dither-cell: per cell) and a
+   grey offset per visit. Both repeatabilities are also split by the flux of
+   catalogued neighbours within --crowd-radius. {prefix}_repeat_vs_filter.png
+   sums it up per filter. Outputs: see roman_dither.
+
 Outputs (PROGRAM/analysis/trend/, prefix = 5-digit program or --name):
 
     {prefix}_repeat_filters.csv    per filter: floor, faint pull scatter,
@@ -126,6 +134,8 @@ Usage
     # A new pass went through roman-phot: add it to the catalog (only the new
     # exposures are read; selection as stored with the catalog), then trend:
     roman-trend /data/phot/01043 --update-catalog --stitch stars
+    # Large dithers (1008): across-visit repeatability, SCA / cell zeropoints, crowding
+    roman-trend /data/phot/01008 --dither-cell 1024 --crowd-radius 0.5
     roman-trend /data/phot/01043 --update-catalog \
         --catalog-args "--select EP3 --select EP4 --select EP5 --exclude 'EP4 O1' --exclude 'EP5 O1'"
 
@@ -143,7 +153,9 @@ import sys
 
 import numpy as np
 
+import roman_catalog_plots as cp
 import roman_cmdlog
+import roman_dither
 import roman_ice
 
 AB_UJY_ZP = 23.9
@@ -392,11 +404,15 @@ def _read_psf_fit(prog, lab, kinds):
         if kind in kinds and os.path.exists(p):
             t = pd.read_csv(p, usecols=lambda c: c in ('source_id', 'sca', 'x', 'y', 'psf_chi2r',
                                                        'psf_fit_flag'))
+            # tables from other pipelines (roman-l4) may lack the fit columns
+            for c, v in (('psf_chi2r', np.nan), ('psf_fit_flag', '')):
+                if c not in t:
+                    t[c] = v
             out.append(t.assign(exp_label=lab, kind=kind))
     return out
 
 
-def attach_psf_fit(df, det_path, *, workers=8, quiet=False):
+def attach_psf_fit(df, det_path, *, workers=8, quiet=False, need_psf=True):
     """Adds psf_chi2r (reduced chi2 of the star's ePSF fit) and psf_bad (no
     usable ePSF fit: failed or extrapolated, flux not from the ePSF, or no
     unmasked pixel) to the star rows of df.
@@ -405,12 +421,15 @@ def attach_psf_fit(df, det_path, *, workers=8, quiet=False):
     come from roman-phot's {exp_label}_point_sources / _bright_stars.csv in
     PROGRAM/exposures/, matched on SCA, source_id and x/y (source_id alone
     repeats between detection passes). Rows without a match get NaN / False.
+    need_psf=False (trending aperture flux): a flux that is not from the ePSF
+    is not a reason to drop the row (crowded SCAs where no ePSF could be built,
+    e.g. 1008 SCA 8: 9 isolated stars of 41k candidates, all aperture).
     """
     import pandas as pd
     from concurrent.futures import ThreadPoolExecutor
     star = df['kind'].isin(_STAR_KINDS).to_numpy()
     not_psf = star & (df['flux_method'] != 'psf').to_numpy() if 'flux_method' in df \
-        else np.zeros(len(df), bool)
+        and need_psf else np.zeros(len(df), bool)
     if 'psf_chi2r' in df:                                  # forced table
         bad = not_psf | (star & ~df['psf_ok'].astype(str).str.lower().isin(['true', '1']))
         return df.assign(psf_bad=np.asarray(bad, bool))
@@ -551,6 +570,11 @@ def _ivar_mean(df, keys):
     return out[['F', 'S', 'n']]
 
 
+_OFFSET_COLS = ('roman_source_id', 'filter', 'visit_id', 'exp_label', 'exposure', 'epoch_key',
+                'epoch', 'mjd', 'sca', 'kind', 'x_det', 'y_det', 'flux', 'flux_err', 'mag',
+                'mag_err')
+
+
 def visit_offsets(df):
     """Per detection: offset from the star's mean over its back-to-back visit.
 
@@ -564,8 +588,11 @@ def visit_offsets(df):
     """
     keys = ['roman_source_id', 'filter', 'visit_id']
     m = _ivar_mean(df, keys)
-    d = df.join(m, on=keys)
-    d = d[d['n'] >= 2].copy()
+    # Only the columns the statistics and plots use: a crowded program (1008,
+    # 1.8M detections) ran out of memory copying the whole table three times.
+    cols = [c for c in df.columns if c in _OFFSET_COLS]
+    d = df[cols].join(m, on=keys)
+    d = d[d['n'] >= 2]
     var = d['flux_err'] ** 2 - d['S'] ** 2
     ok = (var > 0) & (d['F'] > 0)
     d = d[ok]
@@ -837,6 +864,25 @@ def exposure_pointings(det_path, exp_path=None, labels=None):
     return t.astype(float).rename_axis('exp_label').reset_index()
 
 
+def roll_offsets(pa_v3, v1_ra, v1_dec):
+    """Roll of each pointing relative to the first one with a PA_V3 (deg): the
+    PA_V3 difference minus meridian convergence (dRA sin Dec, as roman_stack's
+    pointing_offset). Large dithers change PA_V3 without a roll change: 0.8 deg
+    for 1008's 0.9 deg steps in RA at Dec -69. NaN where PA is unknown; where
+    V1 is unknown the plain PA difference."""
+    pa = np.asarray(pa_v3, float)
+    ra = np.asarray(v1_ra, float)
+    dec = np.asarray(v1_dec, float)
+    ok = np.isfinite(pa)
+    if not ok.any():
+        return np.full(len(pa), np.nan)
+    i0 = int(np.argmax(ok))
+    dpa = (pa - pa[i0] + 180.0) % 360.0 - 180.0
+    dra = (ra - ra[i0] + 180.0) % 360.0 - 180.0
+    conv = dra * np.sin(np.radians((dec + dec[i0]) / 2.0))
+    return dpa - np.where(np.isfinite(conv), conv, 0.0)
+
+
 def _parse_segment_starts(spec):
     """'EP4 P2' or 'EP4 P2=EP4 P1,EP5 P1' -> [(start epoch, link epoch or None)]."""
     out = []
@@ -873,9 +919,12 @@ def find_segments(df, pointings=None, *, spec='auto', pa_tol=0.1, pointing_tol=1
     # Median PA as an angle (no wrap at 0/360: offsets from the first exposure).
     pa0 = ex['pa_v3_deg'].dropna().iloc[0] if ex['pa_v3_deg'].notna().any() else 0.0
     ex['dpa'] = (ex['pa_v3_deg'] - pa0 + 180.0) % 360.0 - 180.0
+    # Roll = PA minus meridian convergence: large dithers (1008) move PA_V3
+    # without rolling. Segments and the mixed-roll warning follow the roll.
+    ex['droll'] = roll_offsets(ex['pa_v3_deg'], ex['v1_ra_deg'], ex['v1_dec_deg'])
     g = ex.groupby(['epoch_key', 'epoch'])
-    ep = g.agg(mjd=('mjd', 'median'), dpa=('dpa', 'median'),
-               dpa_min=('dpa', 'min'), dpa_max=('dpa', 'max'),
+    ep = g.agg(mjd=('mjd', 'median'), dpa=('dpa', 'median'), droll=('droll', 'median'),
+               dpa_min=('droll', 'min'), dpa_max=('droll', 'max'),
                v1_ra_deg=('v1_ra_deg', 'median'), v1_dec_deg=('v1_dec_deg', 'median'),
                n_exposures=('exp_label', 'size')).reset_index().sort_values('epoch_key')
     ep['pa_v3_deg'] = (ep['dpa'] + pa0) % 360.0
@@ -892,7 +941,7 @@ def find_segments(df, pointings=None, *, spec='auto', pa_tol=0.1, pointing_tol=1
                  f'epoch has one roll')
         s, first = 1, 0
         for i in range(1, len(ep)):
-            dpa = abs(ep['dpa'].iloc[i] - ep['dpa'].iloc[first])
+            dpa = abs(ep['droll'].iloc[i] - ep['droll'].iloc[first])
             ra0, de0 = ep['v1_ra_deg'].iloc[first], ep['v1_dec_deg'].iloc[first]
             ra1, de1 = ep['v1_ra_deg'].iloc[i], ep['v1_dec_deg'].iloc[i]
             sep = 3600.0 * np.hypot((ra1 - ra0) * np.cos(np.radians(de0)), de1 - de0)
@@ -1775,7 +1824,7 @@ def change_by_color_mag(chc, *, bin_mag=0.5, min_n=10):
 
 
 # ---------------------------------------------------------------------------
-# Plots (dark style of roman-catalog-plots)
+# Plots (roman-catalog-plots' helpers in its light theme: white background)
 # ---------------------------------------------------------------------------
 
 def filter_order(names):
@@ -1787,7 +1836,6 @@ def _done(fig, path, title, legend):
     """Legend (rows of up to 10) + title; save and close when path is given, else
     return the figure."""
     import matplotlib.pyplot as plt
-    import roman_catalog_plots as cp
     title = title.lstrip(': ')
     ncol = min(10, len(legend)) or None
     if path:
@@ -1807,7 +1855,6 @@ def _days(mjd, t0):
 def _mark_segments(ax, t, xs):
     """Dotted vertical line where each later segment starts (stitched trend,
     time axis only); True when one was drawn."""
-    import roman_catalog_plots as cp
     if 'seg_start_mjd' not in t or t.empty:
         return False
     drawn = False
@@ -1830,7 +1877,6 @@ def _seg_ref_rows(g):
 def _hollow_seg_refs(ax, g, xs, val, color, ms):
     """Redraw a line's segment-start points hollow (they repeat the link and are
     not in trend.csv); True when there was one."""
-    import roman_catalog_plots as cp
     r = _seg_ref_rows(g)
     if r.empty:
         return False
@@ -1838,11 +1884,11 @@ def _hollow_seg_refs(ax, g, xs, val, color, ms):
     return True
 
 
+@cp.themed('light')
 def plot_repeat(rep, path=None, *, title='', filters=None):
     """Scatter of one detection about its visit mean vs magnitude, per filter.
     Returns the figure when path is None (notebook), else saves it."""
     from matplotlib.colors import LogNorm
-    import roman_catalog_plots as cp
     import matplotlib.pyplot as plt
     d, mag, st = rep['offsets'], rep['mag'], rep['filters'].set_index('filter')
     filters = filters or filter_order(d['filter'].unique())
@@ -1883,13 +1929,15 @@ def _epoch_colors(keys):
     import matplotlib
     keys = sorted(set(keys))
     cmap = matplotlib.colormaps['plasma']
-    return {k: cmap(0.15 + 0.7 * i / max(1, len(keys) - 1)) for i, k in enumerate(keys)}
+    # plasma's yellow end disappears on white: dark violet to orange there
+    lo, span = (0.0, 0.68) if cp._THEME == 'light' else (0.15, 0.7)
+    return {k: cmap(lo + span * i / max(1, len(keys) - 1)) for i, k in enumerate(keys)}
 
 
+@cp.themed('light')
 def plot_repeat_exposures(rep, path=None, *, title='', filters=None):
     """Exposure zeropoint vs its visit, by exposure number, one line per epoch.
     Exposures with a non-empty `dropped` column are drawn hollow."""
-    import roman_catalog_plots as cp
     import matplotlib.pyplot as plt
     ex = rep['exposures']
     filters = filters or filter_order(ex['filter'].unique())
@@ -1921,23 +1969,21 @@ def plot_repeat_exposures(rep, path=None, *, title='', filters=None):
                             f'stars; + = fainter)', legend)
 
 
+@cp.themed('light')
 def plot_trend(tr, path=None, *, title='', filters=None, scas=None, cells=None,
                value='pct'):
     """Change vs reference vs time, one panel per filter. Draws the whole field
-    (sca 0) in white and one line per SCA in `scas` (default all); `cells` =
+    (sca 0) in black and one line per SCA in `scas` (default all); `cells` =
     list of (sca, cell_x, cell_y) adds those cells; a region table draws its box.
     A stitched table with the segments' own reference epochs (main's tr_full)
     draws those hollow: the line runs through the roll change."""
-    import roman_catalog_plots as cp
     import matplotlib.pyplot as plt
     filters = filters or filter_order(tr['filter'].unique())
     t0 = np.nanmin(tr['mjd']) if tr['mjd'].notna().any() else np.nan
     use_time = np.isfinite(t0)
     fig, axes = cp._grid(plt, len(filters), panel=(4.2, 3.2))
     sca_list = sorted(s for s in tr['sca'].unique() if s > 0) if scas is None else list(scas)
-    import matplotlib
-    tab = matplotlib.colormaps['tab20']
-    col = {s: tab((s - 1) % 20) for s in range(1, 19)}
+    col = cp.sca_colors()
     err = 'pct_err' if value == 'pct' else 'dmag_err_mmag'
     val = value if value == 'pct' else 'dmag_mmag'
     whole = tr[tr['cell_x'] < 0]
@@ -2036,16 +2082,15 @@ def plot_cell_map(tr, filt, epoch, cell, path, *, title=None, value='pct', relat
                             title=title or f'{filt.upper()} {epoch} vs {ref}, {cell}-px cells',
                             cbar_label=f'{what} {"minus whole field " if relative else ""}'
                                        f'({unit}; {sign})',
-                            note=note, dpi=130)
+                            note=note, dpi=130, light=True)
     _log(f'wrote {path}')
     return path
 
 
 def _group_colors(groups):
     """Blue-to-red colours for colour groups 1..n (bluest first)."""
-    import matplotlib
     groups = sorted(groups)
-    cmap = matplotlib.colormaps['coolwarm']
+    cmap = cp.group_cmap()
     n = len(groups)
     return {g: cmap(0.08 + 0.84 * i / max(1, n - 1)) for i, g in enumerate(groups)}
 
@@ -2063,11 +2108,11 @@ def _label_x(ax, t, t0):
         ax.set_xticklabels([dict(zip(t['epoch_key'], t['epoch']))[k] for k in keys], fontsize=7)
 
 
+@cp.themed('light')
 def plot_population(stars, chc, edges, color, path=None, *, title=''):
     """The stars behind the trend, by colour group: colour histogram,
     colour-magnitude diagram, colour-colour diagram, Gaia G - RP vs the colour,
     magnitude distribution and stars per SCA of each group."""
-    import roman_catalog_plots as cp
     import matplotlib.pyplot as plt
     name = color_name(color)
     groups = list(range(1, len(edges) + 2))
@@ -2211,11 +2256,11 @@ def plot_population(stars, chc, edges, color, path=None, *, title=''):
     return _done(fig, path, f'{title}: stars in the trend by colour ({name})', legend)
 
 
+@cp.themed('light')
 def plot_trend_color(trc, path=None, *, title='', labels=None, tr_all=None, filters=None,
                      value='pct', t0=None):
     """Change vs time per filter, one line per colour group (whole field), with
-    all stars together (tr_all, sca 0) in white."""
-    import roman_catalog_plots as cp
+    all stars together (tr_all, sca 0) in black."""
     import matplotlib.pyplot as plt
     t = trc[(trc['sca'] == 0) & (trc['cell_x'] < 0)]
     filters = filters or filter_order(t['filter'].unique())
@@ -2254,12 +2299,12 @@ def plot_trend_color(trc, path=None, *, title='', labels=None, tr_all=None, filt
                             f'(+ = brighter)', cp._legend(plt, items))
 
 
+@cp.themed('light')
 def plot_change_vs_color(chc, bins, slopes, path=None, *, title='', name='colour',
                          filters=None):
     """Each star's change vs its colour, per filter: binned medians at every
     epoch (lines), the colour-only fit (dashed) and the stars of the last epoch
     (grey dots). A flat line = the same change for every colour (grey)."""
-    import roman_catalog_plots as cp
     import matplotlib.pyplot as plt
     d = chc[(chc['color_group'] > 0) & (chc['epoch'] != chc['ref_epoch'])]
     filters = filters or filter_order(d['filter'].unique())
@@ -2310,11 +2355,11 @@ def plot_change_vs_color(chc, bins, slopes, path=None, *, title='', name='colour
                             f'(binned medians; dashed = fit)', legend)
 
 
+@cp.themed('light')
 def plot_change_color_mag(cm, path=None, *, title='', labels=None, filters=None):
     """Change vs reference-epoch magnitude at each filter's last epoch, one line
     per colour group: lines apart at the same magnitude = a colour effect;
     lines that slope together = a magnitude effect."""
-    import roman_catalog_plots as cp
     import matplotlib.pyplot as plt
     filters = filters or filter_order(cm['filter'].unique())
     groups = sorted(int(g) for g in cm['color_group'].unique())
@@ -2342,12 +2387,12 @@ def plot_change_color_mag(cm, path=None, *, title='', labels=None, filters=None)
                  legend)
 
 
+@cp.themed('light')
 def plot_color_slopes(slopes, path=None, *, title='', name='colour', filters=None, t0=None):
     """Colour term (% flux change per mag of colour) vs time, per filter, from
     the colour-only fit and the fit with a magnitude term. 0 = grey change.
     t0 = time zero (MJD; the reference epoch's, e.g. the trend table's first
     mjd; default the first fitted epoch)."""
-    import roman_catalog_plots as cp
     import matplotlib.pyplot as plt
     t = slopes[slopes['sca'] == 0]
     filters = filters or filter_order(t['filter'].unique())
@@ -2499,6 +2544,22 @@ def build_parser():
                     help='Stars need a colour error below this for the colour plots')
     ap.add_argument('--min-stars', type=int, default=10,
                     help='Minimum stars per filter/epoch/region for a trend point')
+    dg = ap.add_argument_group('large dithers and crowding (roman_dither)')
+    dg.add_argument('--dither', choices=('auto', 'on', 'off'), default='auto',
+                    help='Repeatability across visits of one filter at different pointings '
+                         '(e.g. 1008): visit means compared star by star, raw and after a '
+                         'zeropoint per SCA (or --dither-cell) + grey offset per visit. auto = '
+                         'when some star is in two visits of one filter in one epoch')
+    dg.add_argument('--dither-cell', type=int, default=None, metavar='PX',
+                    help='Fit the zeropoints per cell of PX pixels (divides 4096) instead of '
+                         'per SCA: a star flat')
+    dg.add_argument('--no-dither-visit-term', action='store_true',
+                    help='No grey offset per visit in the zeropoint model')
+    dg.add_argument('--dither-boot', type=int, default=20, metavar='N',
+                    help='Bootstrap resamples (over stars) for the zeropoint errors (default 20)')
+    dg.add_argument('--crowd-radius', type=float, default=0.5, metavar='ARCSEC',
+                    help='Crowding: catalogued neighbours within this radius; repeatability per '
+                         'bin of their flux / the star\'s (default 0.5; 0 = off)')
     ap.add_argument('--out-dir', default=None,
                     help='Output folder (default: PROGRAM/analysis/trend)')
     ap.add_argument('--name', default=None, help='File prefix (default: the catalog prefix)')
@@ -2588,7 +2649,12 @@ def apply_psf_cut(df, det_path, args, quiet=False):
     """main()'s ePSF quality cut: (df, per exposure/SCA cut table or None)."""
     if args.no_psf_cut:
         return df, None
-    df = attach_psf_fit(df, det_path, quiet=quiet)
+    # A table with no ePSF flux at all (roman-l4 --star-flux aper04) trends
+    # aperture fluxes on purpose: not having an ePSF flux is no reason to drop.
+    all_aper = 'flux_method' in df and not (df['flux_method'] == 'psf').any()
+    df = attach_psf_fit(df, det_path, quiet=quiet,
+                        need_psf=getattr(args, 'flux', None) not in ('aper', 'aper_dumo')
+                        and not all_aper)
     return psf_quality_cut(df, clip=args.psf_chi2r_clip, max_chi2r=args.max_psf_chi2r,
                            quiet=quiet)
 
@@ -2712,6 +2778,8 @@ def main(argv=None):
     title = args.title or (f'{name} (forced)' if forced else name)
     if args.cell and (args.cell < 16 or _SCA_FULL % args.cell):
         raise SystemExit('[roman_trend] --cell must divide 4096 (e.g. 128, 256, 512, 1024)')
+    if args.dither_cell and (args.dither_cell < 16 or _SCA_FULL % args.dither_cell):
+        raise SystemExit('[roman_trend] --dither-cell must divide 4096 (e.g. 512, 1024)')
 
     filters = args.filter.split(',') if args.filter else None
     kinds = [k.strip() for k in args.kinds.split(',')]
@@ -2795,6 +2863,9 @@ def main(argv=None):
         plot_repeat_exposures({'exposures': exps}, out('repeat_exposures.png'), title=title)
         print(rep['filters'].to_string(index=False, float_format=lambda v: f'{v:.2f}'))
         zp_err = epoch_zp_errors(rep['exposures'])
+    roman_dither.run(df, rep, out, det_path=det_path, title=title, args=args,
+                     pointings=exposure_pointings(det_path, exp_path,
+                                                  df['exp_label'].unique()))
 
     if df['epoch_key'].nunique() < 2:
         _log('one epoch only: no trend')

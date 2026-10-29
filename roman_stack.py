@@ -209,12 +209,14 @@ class _Input:
 
 
 def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None,
-               pattern=None):
+               pattern=None, flat=None):
     """Pull data / mask / variance / gwcs / header out of a streamed SCA.
     `destripe`: None, or keyword arguments for `roman_destripe.row_offsets`
     (row stripes are measured and subtracted on the detector grid, before
     any resampling). `pattern`: None, or a detector-grid array (DN/s, NaN =
-    unknown) subtracted first (roman-mosaic --selfcal)."""
+    unknown) subtracted first (roman-mosaic --selfcal). `flat`: None, or a
+    detector-grid array the data and err are multiplied by after that
+    (roman-mosaic --flat-correction: `roman_lflat`)."""
     from roman_fits import _sca_header_from_sip, get_sip_wcs, stack_dq_classes
 
     data = np.asarray(dm.data[...], dtype=np.float32)
@@ -238,6 +240,15 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None,
         else:
             _log(f"  {exp.visit_id}/{exp.exposure} SCA {sca:02d}: pattern "
                  f"{pattern.shape} vs data {data.shape}; not subtracted")
+    if flat is not None:
+        if flat.shape == data.shape:
+            f = np.where(np.isfinite(flat) & (flat > 0), flat, 1.0).astype(np.float32)
+            data *= f
+            if err is not None:
+                err = err * f
+        else:
+            _log(f"  {exp.visit_id}/{exp.exposure} SCA {sca:02d}: flat correction "
+                 f"{flat.shape} vs data {data.shape}; not applied")
     stripes = None
     if destripe is not None:
         from roman_destripe import log_stripes, row_offsets
@@ -270,7 +281,7 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None,
 
 def _iter_inputs(exp, missions, *, scas, weight_mode, sip_degree,
                  max_workers, want=None, keep=None, destripe=None,
-                 pattern=None):
+                 pattern=None, flat=None):
     """Stream an exposure's SCAs and yield `_Input`s as they arrive.
 
     At most `max_workers` SCAs are downloading or waiting to be consumed, so
@@ -278,7 +289,8 @@ def _iter_inputs(exp, missions, *, scas, weight_mode, sip_degree,
     `want(sca)` → False skips an SCA before streaming it; `keep(dm)` →
     False drops it after opening, before its arrays are downloaded.
     `destripe`: see `_reduce_dm`. `pattern`: None or {sca: array}, see
-    `_reduce_dm`.
+    `_reduce_dm`. `flat`: None or a callable sca -> array or None (called
+    in the worker, so only the SCAs in flight hold one).
     """
     from roman_fits import _stream_one_sca
 
@@ -292,7 +304,8 @@ def _iter_inputs(exp, missions, *, scas, weight_mode, sip_degree,
         try:
             return _reduce_dm(dm, exp, sca, weight_mode, sip_degree,
                               destripe=destripe,
-                              pattern=(pattern or {}).get(sca))
+                              pattern=(pattern or {}).get(sca),
+                              flat=flat(sca) if flat is not None else None)
         except Exception as e:
             _log(f"  SCA {sca:02d} of {exp.visit_id}/{exp.exposure}: "
                  f"could not read ({type(e).__name__}: {e}); skipped")

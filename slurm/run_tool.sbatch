@@ -39,6 +39,8 @@
 #SBATCH --mem=28G
 #SBATCH --time=04:00:00
 #SBATCH --requeue
+# Logs go to slurm/_runs/sbatch/ relative to the directory you run sbatch from (repo root); the folder must exist first
+#SBATCH --output=slurm/_runs/sbatch/slurm-%j.out
 set -euo pipefail
 : "${ROMAN_PHOT_ENV:?ROMAN_PHOT_ENV must point at your env.sh}"
 source "$ROMAN_PHOT_ENV"
@@ -58,7 +60,7 @@ TOOL="$1"
 shift
 
 case "$TOOL" in
-    roman-phot|roman-mosaic|roman-color|roman-fits|roman-flat|roman-hips|roman-lolo|roman-catalog|roman-catalog-force|roman-psf-grating|roman-stars) ;;
+    roman-phot|roman-mosaic|roman-color|roman-fits|roman-flat|roman-hips|roman-lolo|roman-catalog|roman-catalog-force|roman-psf-grating|roman-stars|roman-nea|roman-trend) ;;
     *) echo "unsupported tool: $TOOL" >&2; exit 2 ;;
 esac
 

@@ -840,7 +840,7 @@ roman-rbt --ra 268.0 --dec 65.5 --time 2026-09-20T12:00:00           # every fil
 roman-rbt --filter F158 --csv pointings.csv                            # columns ra, dec, time
 ```
 
-`plot_wfi_background.py` adds a row of measured / rbt vs pitch and roll under
+`roman-background` (was `plot_wfi_background.py`) adds a row of measured / rbt vs pitch and roll under
 the zodipy row; `plot_bkg_vs_zodi.py --model rbt` and `plot_filter_summary.py`
 show it too.
 
@@ -2219,6 +2219,7 @@ which command made a folder. Setup, sizing and retries:
 | `roman-phot-rezp` | Fix the magnitudes of roman-phot outputs made before 2026-10-21 (DN/s zeropoint on MJy/sr data) in place, no re-streaming | [roman-phot](docs/reference/roman-phot.md#fixing-older-outputs-roman-phot-rezp) |
 | `roman-nea` | Guiding noise-equivalent angle (FAC telemetry) for roman-phot outputs made before it had it (`fill`), and NEA vs pitch and roll over all exposures, also per category: imaging/grism/prism, before/after a date, filter, program (`map`) | [telemetry](docs/reference/telemetry.md#guiding-noise-equivalent-angle-nea-roman-phot-and-roman-nea) |
 | `roman-phot --crowdphot` | Crowded SCAs (globular clusters, galactic plane) measured by CrowdPhot.jl (Julia) | [crowdphot](docs/reference/crowdphot.md) |
+| `roman-crowd-check` | Is the photometry right in a crowded field? Model and residual images, neighbour-subtracted refit, an ePSF rebuilt from neighbour-subtracted stars, artificial stars, back-to-back repeatability per method | [crowded-photometry](docs/reference/crowded-photometry.md) |
 | `roman-zodi` | Predicted zodiacal light (zodipy) for any pointing, time and filter | [roman-phot](docs/reference/roman-phot.md#predicted-zodiacal-light-roman-zodi) |
 | `roman-rbt` | Predicted total sky (STScI Roman Background Tool: zodi + galactic + thermal) | [roman-phot](docs/reference/roman-phot.md#predicted-total-sky-roman-rbt) |
 | `roman-epsf-lib` | Build and check a 9-zone ePSF library per filter and SCA | [epsf-library](docs/reference/epsf-library.md) |
@@ -2226,6 +2227,7 @@ which command made a folder. Setup, sizing and retries:
 | `roman-psf-grating` | Faint grating spectra (60°/240° and 0°/180° streaks) in the wings of saturated stars: per-star and per-SCA spectra, radius scale per filter | [psf-grating](docs/reference/psf-grating.md) |
 | `roman-halo` | Remove saturated stars' halos, spikes and streaks from L2 SCAs down to the background (cosmetic mosaics, faint sources near bright stars) | [halo](docs/reference/halo.md) |
 | `roman-grating-spec` | Clean spectrum of both grating features for one bright star of a roman-psf-grating run (trace fit + optimal extraction, every exposure + robust median), compared with a stellar template × λ^−2 efficiency | [grating-spec](docs/reference/grating-spec.md) |
+| `roman-lflat` | Large-scale flat (L-flat) and SCA-to-SCA steps from dithered star photometry (1059), merged with new per-pixel flats into per-SCA corrections that `roman-mosaic --flat-correction` applies | [lflat](docs/reference/lflat.md) |
 | `roman-phot-batch` | `roman-phot` over many exposures as a SLURM array | [program-tools](docs/reference/program-tools.md), [slurm/README.md](slurm/README.md) |
 | `roman-catalog` | Merge a program's catalogs into one source list with Roman IDs and Gaia names | [program-tools](docs/reference/program-tools.md) |
 | `roman-catalog-force` | Forced aperture + ePSF photometry of every catalog source in every covering exposure (re-streams once), filling the gaps | [program-tools](docs/reference/program-tools.md) |
