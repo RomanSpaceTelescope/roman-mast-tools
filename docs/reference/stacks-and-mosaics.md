@@ -348,6 +348,9 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
   exact gwcs maps, bilinear resampling, one inverse-variance weight), plus:
   - units: DN/s × the SCA's own PHOTMJSR → **MJy/sr**, because different
     detectors land on the same pixel;
+  - **flux-scale correction** (on by default): × k[filter, SCA] from the
+    newest `calib/wfi_zp_correction_*.ecsv` (k = 10^(−0.4 dmag); see
+    [below](#flux-scale-correction---zp-correction));
   - `--sky match` (default): subtract the SCA's sigma-clipped median and add
     back the median over all inputs, so detector outlines don't show. The
     PNG colorbar says so. `--sky keep` leaves the data as calibrated;
@@ -381,6 +384,8 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
 | `--feather PX` | Taper each input SCA's weight from 0 at its (trimmed) edge to full at PX px in (default 0 = off) |
 | `--destripe`, `--destripe-window ROWS` | Row destriping, see [below](#row-destriping---stack-destripe---destripe) |
 | `--selfcal`, `--selfcal-save DIR`, `--selfcal-from DIR`, `--selfcal-min-pointings N` | Measure and subtract the fixed detector pattern, see [below](#fixed-detector-pattern---selfcal) |
+| `--flat-correction PATH` | Multiply every input SCA by a `roman-lflat` correction (L-flat JSON or `merge` folder), see [lflat.md](lflat.md) |
+| `--zp-correction PATH`, `--no-zp-correction` | WFI flux-scale correction table (default: the newest `calib/wfi_zp_correction_*.ecsv`, on), or none, see [below](#flux-scale-correction---zp-correction) |
 | `--no-register`, `--max-shift PX` | Trust the WCS; largest correction accepted (default 50) |
 | `--tile-size PX` | Full-resolution FITS tiles (default 4096; 0 = no tiles, binned products only) |
 | `--tiles full\|sci\|none` | What the tiles hold: SCI + ERR + NEXP (default), SCI only (enough for roman-zoom, roman-color, `--from-tiles`; ~2–3 bytes/px with `--compress`), or no tiles (`--zoom` and the HiPS still work) |
@@ -404,12 +409,12 @@ label plus the number of exposures, e.g.
 
 | File | Contents |
 | --- | --- |
-| `tiles/<label>_xNNyNN.fits` | Full resolution, 4096-px tiles: SCI, ERR, NEXP (exposures per pixel), MJy/sr. Header: `MOSNX`/`MOSNY` (whole grid), `MOSSKY`, `SKYLEVEL`, `MOSDSTRP`, `MOSREF`, ... |
+| `tiles/<label>_xNNyNN.fits` | Full resolution, 4096-px tiles: SCI, ERR, NEXP (exposures per pixel), MJy/sr. Header: `MOSNX`/`MOSNY` (whole grid), `MOSSKY`, `SKYLEVEL`, `MOSDSTRP`, `MOSREF`, `MOSFLAT`, `MOSZPCOR` (correction table or `off`), `MOSZPMOD` (`sca`, `level` or `off`), ... |
 | `<label>_binN.fits` | Whole mosaic, block-averaged: SCI + NEXP |
 | `<label>_binN.png` | Grayscale quick look: title, colorbar, N/E compass |
 | `<label>_nexp_binN.png` | Exposures per pixel, to see how well the gaps are filled |
 | `mosaic_members.csv` | Exposures, pointing offsets, `missing_scas` (never streamed) |
-| `mosaic_inputs.csv` | One row per input SCA: PHOTMJSR, sky subtracted, weight, registration shift, `stripe_rms`, used or left out, seconds; with `--sky overlap`: `sky_offset` (MJy/sr, subtracted), `sky_gain`, `n_overlaps` |
+| `mosaic_inputs.csv` | One row per input SCA: PHOTMJSR, `zp_k` / `zp_dmag` (flux-scale correction applied; 1 / 0 = none), sky subtracted, weight, registration shift, `stripe_rms`, used or left out, seconds; with `--sky overlap`: `sky_offset` (MJy/sr, subtracted), `sky_gain`, `n_overlaps` |
 | `mosaic_overlaps.csv` | `--sky overlap` only: one row per overlapping pair of input SCAs: blocks used, measured difference ± error, scatter, used in the solve, residual after it |
 | `mosaic_selfcal.csv` | `--selfcal` only: one row per SCA: files, pointings, pattern rms (DN/s), fraction of pixels measured and masked as sources, minutes |
 | `mosaic_footprint.csv` | The first exposure's SCA outlines on the grid (written first, so it survives a crash); used by `--clip-to-scas`, `roman-color --sca` and the zoom overlay |
@@ -465,6 +470,49 @@ The exit code is 1 if any group failed, so batch jobs notice.
   exposures-per-pixel PNG has been killed for memory, and then the CSVs are
   missing too. `--no-png` avoids it (re-render later with `--from-tiles`).
 - `--destripe-window` does nothing without `--destripe`.
+
+### Flux-scale correction (`--zp-correction`)
+
+L2 images read too faint or too bright, differently per filter and SCA:
+the CRDS flats are not normalised to 1 per SCA (medians 0.88–1.22) while
+photom already carries each SCA's level, and photom is built on the
+end-of-life throughput. Uncorrected, neighbouring SCAs in a mosaic differ
+by up to ~20 % in flux (sky and stars alike), and the filter's level is
+3–12 % off. The table `calib/wfi_zp_correction_YYYY-MM-DD.ecsv` (one row per
+filter × SCA, checked on 6 CALSPEC standards: per-SCA scatter 71–85 →
+22–42 mmag; `notes/zp_correction_roman_phot_plan_2026-11-04.md`) gives
+`dmag` (add to AB magnitudes) and `k` = 10^(−0.4 dmag) (multiply fluxes and
+images by it). roman-mosaic multiplies every input SCA's MJy/sr data and
+err by k before resampling (its weight follows, 1/err²). It is the same
+`dmag` that roman-phot adds to `zp_ab`, so a star measured on a corrected
+mosaic and on the corrected L2 exposure agree.
+
+```bash
+# Default: the newest table in calib/
+roman-mosaic --program 1084 --filter F158 --pass 2
+# A given table, or none (the L2 MJy/sr as they are)
+roman-mosaic --program 1084 --filter F158 --zp-correction my_table.ecsv
+roman-mosaic --program 1084 --filter F158 --no-zp-correction
+```
+
+- **With `--flat-correction`** only the filter's focal-plane level is
+  applied: one k per filter, the geometric mean of its 18 SCAs
+  (`MOSZPMOD = level`). A roman-lflat L-flat's SCA steps are the same
+  per-SCA levels (1059 F158: the L-flat's steps and the table's k agree to
+  2.3 % rms over 18 SCAs, correlation 0.95, against 6–7 % spread), so
+  applying both would correct them twice. The L-flat's own gauge (mean over
+  its star detections = 0) is not exactly the mean over SCAs, so the level
+  can differ by a few tenths of a percent.
+- Filters not in the table (GRISM, PRISM, DARK) and inputs without PHOTMJSR
+  (DN/s mosaics) are not corrected (`zp_k` = 1).
+- The table is valid for the CRDS flat/photom files it lists; the inputs'
+  own reference files are not checked.
+- Split runs (`--split-stage`): every stage needs the same correction; the
+  merge stage refuses parts made with another table or mode.
+- `--sky match` subtracts the sky after the correction, so `SKYLEVEL` is the
+  corrected sky.
+- Mosaics made before this (no `MOSZPCOR` header) are uncorrected; there is
+  no in-place fix: make them again.
 
 ### Sky levels on structured backgrounds (`--sky overlap`)
 
