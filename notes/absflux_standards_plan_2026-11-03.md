@@ -89,7 +89,49 @@
 - Within one SCA, 4 back-to-back exposures scatter by 13.7 mmag (median), against a quoted error of 4.0 mmag. Some is position on the SCA (flat), some is not explained.
 - Ice should make stars fainter with time, but WD1657 reads 6-30 mmag *brighter* on Oct 31 than on Oct 29 (different pointing,
   SCA mix differs). Not explained yet. Its Oct 15 (1093) F087/F146 values are wrong matches (to check);
-  Oct 15 (1093) F087/F146 numbers are wrong matches (to check).
 - data + dumo (job 40783, `mag_psf_dumo`): 0-4 mmag brighter than data alone (median −1.6, F062 −3.7, F184/F213 −0.5); SCA pattern unchanged.
   Exposure-to-exposure scatter within an SCA drops from 13.5 to 8.7 mmag (median 5 JUMP_DET px per star).
   Plots `standards_ratio_sca_dumo_{grid,filters}.png` (`plot_ratio_all.py SRC OUT dmag_model_dumo`).
+
+## Log (added 2026-11-04: catch-up, the earlier entries were incomplete)
+- Job 40778 (`roman-stars --after 2026-10-01`, strict cuts, 16 workers, 100 G): read 7834 exposures (43 from cache), matched
+  154.5 M detections → 34.8 M stars (194 s), Gaia 1.94 M matched within 0.3″ (837 s), archive queries done (gaia 1.98 M,
+  2MASS 289 k, PS1 1.20 M, WISE 71 k). **Then OOM-killed** (`oom_kill event`, the archive/merge stage). No `stars_catalog.csv`
+  was written; `analysis/stars_absflux/` holds only the cache and the log. Rerun needs more memory (≥ 200 G on a bigger node) or
+  `--no-plots`/fewer workers; not yet resubmitted.
+- Jobs 40782, 40784, 40785, 40787, 40788: plotting only (`plot_ratio_all.py`, `plot_seds.py`), outputs in `analysis/absflux/`:
+  `standards_ratio_sca_{grid,filters}.png`, `standards_ratio_sca_dumo_{grid,filters}.png`, `standards_seds{,_dumo}.png`.
+- `plot_seds.py` fixes (2026-11-04): top/bottom panels separated per star; bottom-row legends moved to lower right (single
+  column) for the G stars; model smoothed to R≈300; `np.trapz` → `np.trapezoid`.
+- EE/COG question (not decided): the offset is a zeropoint offset from `ap_corr` (1/EE(3.75 px) from STPSF) plus the per-SCA
+  pattern. Proposed check: `roman-cog` on 1009 vs STPSF EE, plus a large-aperture standard measurement. Not submitted.
+- Gaia/field comparison: blocked on a successful catalog rebuild.
+- 2026-11-04: resubmitted the catalog rebuild with more memory (partition mem-big-st, 32 CPU, 500 G, 12 h), same command as
+  job 40778, reusing `analysis/stars_absflux/cache`. Log: `analysis/stars_absflux/slurm-rerun-*.out`.
+
+## Own zeropoints from the published effective areas (2026-11-04)
+- Inputs: roman-technical-information `WideFieldInstrument/Imaging/EffectiveAreas/Roman_effarea_v8_SCA*_20240301.ecsv`
+  (m², per SCA) and, for the flight-QE variant, `FPSPerformance/WFI_Quantum_efficiency.ecsv` (pre-flight DCL QE, SCU n = WFIn)
+  + the ice-work flight QE `/mnt/roman-science-internal/eswitzer/QE_reference/QE2a_flight_qe_sca256_v3.h5` (`qe_median`):
+  A_flight = A_v8 × QE_flight / QE_preflight. Local copies in `~/absflux/effarea_v8/`.
+- Script `notes/work_absflux/effarea_zp.py` (jobs 40845/40846; 40837/40841 failed: astropy can't parse the ecsv YAML, blank `sca` rows,
+  then a missing Ω term). Per SCA × filter: R0 = 3631 Jy/h ∫A dλ/λ (e⁻/s at AB 0), zp_e = 2.5 log R0;
+  dzp = mag_own − mag_roman-phot = zp_e − zp_ab + 2.5 log(photmjsr/gain), CRDS photom (operational, 0080-0083) and the median CRDS gain;
+  `gain_implied` = gain that would make dzp = 0. Standards' synthetic mags redone with the same effective-area band.
+  Outputs in `analysis/absflux/`: `effarea_zp_{v8,v8qe}.csv`, `effarea_standards_sca_{v8,v8qe}.csv`, `effarea_standards_detections_{v8,v8qe}.csv`.
+
+### Findings
+- **v8: dzp = −0.103 mag for every SCA and filter (rms 0.000).** So the CRDS photom is v8 effective area × the CRDS gain × one
+  constant: gain_implied / gain = 0.909 everywhere. Our own v8 zeropoint therefore does not remove the per-SCA pattern, and
+  makes the standards read 0.10 mag *more* bright (median residual −0.18 to −0.25 mag instead of −0.08 to −0.15).
+  Where the 10 % comes from (photom gain/area convention, a 1.1 factor?) is not known; ask whoever made photom 0080+.
+- Flight QE: dzp −0.13 (F062) to −0.075 (F184), per-SCA spread 1-2 % (rms 0.009-0.021 mag). It lowers the standards' per-SCA
+  rms only a little (F158 0.071 → 0.068, F106 0.074 → 0.069). The QE is not what causes the ±0.18 mag pattern.
+- **The per-SCA pattern follows the CRDS gain.** Regressing the standards' per-SCA residual (old, CRDS zp) on −2.5 log10(gain_median):
+  corr +0.71 (F062) to +0.90 (F213), slope 0.80-1.10 (≈ 1), rms 0.071-0.085 → 0.035-0.058 mag after the gain term.
+  SCA 1 (gain 2.10) reads brightest, SCAs 17/18 (1.63/1.65) faintest. A slope of 1 is what you'd get if the gain entered the flux
+  scale twice, or if the gain reference's SCA-to-SCA level is wrong (e.g. it doesn't match the gain the flats/L1 → L2 actually used). To check:
+  the gain in the L2 `meta.ref_file.gain` vs CRDS 0038/0044; the gain in the photom derivation; how romancal applies gain (DN/s L2).
+- Next: measure the gain ourselves from flats. Formalism: [gain_from_flats_formalism_2026-11-04.md](gain_from_flats_formalism_2026-11-04.md)
+  (resultant-averaged photon transfer, A − B differencing, IPC/BFE via the covariance sum, linearised-DN gain, Δzp = 2.5 log g_CRDS/g_true).
+  Program: 1027 (latest pass), see that note.
