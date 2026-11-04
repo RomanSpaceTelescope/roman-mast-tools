@@ -35,7 +35,11 @@ for Julia plus the packages. These steps follow the CrowdPhot README.
    `juliaup default 1.12` makes it the default. To leave your shell
    profile alone, install with
    `curl -fsSL https://install.julialang.org | sh -s -- --yes --add-to-path no`
-   and roman-phot finds `~/.juliaup/bin/julia` by itself.
+   and roman-phot finds `~/.juliaup/bin/julia` by itself. roman-phot takes
+   the first candidate that answers `julia --version`: `$ROMAN_JULIA`, then
+   `~/.juliaup/bin/julia`, then `julia` on `PATH`. A leftover juliaup backup
+   (`~/.juliaup/.juliaup-backup-*/old/julia`) can sit first on `PATH` and
+   fail with "failed to load a configuration file"; it is skipped.
 
 2. **Install CrowdPhot into this repo's Julia project.** `julia/crowdphot/`
    is a Julia "project" (Julia's version of a virtual environment). Its
@@ -69,7 +73,7 @@ for Julia plus the packages. These steps follow the CrowdPhot README.
 
 | Environment variable | What it means |
 | --- | --- |
-| `ROMAN_JULIA` | Path to the `julia` launcher, if it is not on `PATH` (else `~/.juliaup/bin/julia` is tried) |
+| `ROMAN_JULIA` | Path to the `julia` launcher, tried first (set in `~/env.sh` to `~/.juliaup/bin/julia`); else `~/.juliaup/bin/julia`, then `PATH` |
 | `ROMAN_CROWDPHOT_PROJECT` | Use another Julia project than `julia/crowdphot` (e.g. one with a newer CrowdPhot) |
 | `JULIA_DEPOT_PATH` | Where Julia keeps packages and compiled code (default `~/.julia`); set it the same way for the install and the runs |
 | `CRDS_PATH` | Reference-file cache (default `~/crds_cache`) |
@@ -123,6 +127,7 @@ galaxy) are why the check uses a share of boxes, not the maximum.
 | `--crowdphot-fit-rad PX` | 5 | Fitting box half-width |
 | `--crowdphot-sigma N` | 5 | Detection threshold |
 | `--crowdphot-max-iter N` | 3 | Detect + fit passes at most |
+| `--crowdphot-image data\|dumo` | data | Image CrowdPhot fits: the L2 data (optimal ramp fit) or data + dumo (uniform-weight fit, JUMP_DET pixels as `--dumo-jumps`). The crowding check always uses data; summary `phot_method` says `crowdphot (data+dumo)`. Catalog columns are the same either way (no `*_dumo` columns from CrowdPhot) |
 | `--crowdphot-keep DIR` | | Keep each SCA's job folder (inputs, `catalog.csv`, `run.toml`, `residual.f32`) for debugging |
 
 ### What comes out

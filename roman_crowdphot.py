@@ -72,10 +72,21 @@ _FIT_DEFAULTS = dict(blend_threshold=0.25, blend_threshold_initial=0.5, blend_pa
 # ---------------------------------------------------------------------------
 
 def find_julia():
-    """Path of the julia launcher: $ROMAN_JULIA, `julia` on PATH, or juliaup's."""
-    for cand in (os.environ.get('ROMAN_JULIA'), shutil.which('julia'),
-                 os.path.expanduser('~/.juliaup/bin/julia')):
-        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+    """Path of the first working julia launcher: $ROMAN_JULIA, juliaup's, then PATH.
+
+    A candidate must run `--version` successfully: a stale juliaup backup
+    (old/julia) exists and is executable but exits with a config-file error.
+    """
+    cands = (os.environ.get('ROMAN_JULIA'), os.path.expanduser('~/.juliaup/bin/julia'),
+             shutil.which('julia'))
+    for cand in cands:
+        if not (cand and os.path.isfile(cand) and os.access(cand, os.X_OK)):
+            continue
+        try:
+            ok = subprocess.run([cand, '--version'], capture_output=True, timeout=60).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+        if ok:
             return cand
     return None
 
