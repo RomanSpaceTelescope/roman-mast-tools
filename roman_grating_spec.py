@@ -58,6 +58,7 @@ TELLURIC_DEFAULT = '1.345-1.42,1.80-1.95'   # µm: SpeX water bands, NaN or nois
 TEMPLATE_CACHE = os.environ.get('ROMAN_GRATING_TEMPLATES',
                                 os.path.expanduser('~/.cache/roman-grating-spec'))
 EDGE_MARGIN = 0.015                          # µm inside the half-max band edges for fits
+TEMPLATE_HALF = 25                           # px: cross-strip half range of --bg-mode template
 
 
 def _log(msg):
@@ -167,10 +168,20 @@ def sample_trace(img, good, y, x, phi, r, d, c):
 
 
 def extract_arm(images, stars, phi, r, ib, *, width=4, bg_in=8, bg_out=12,
-                bg_smooth=15, min_cov=0.6, fit_trace=True, iters=4):
+                bg_smooth=15, min_cov=0.6, fit_trace=True, iters=4,
+                bg_mode='side', band_windows=(), band_half=TEMPLATE_HALF):
     """Optimal extraction of one arm in every exposure. Returns dict with
     flux (n_exp, n_r) in halo units, the trace line, the template P(d) and
-    its rms width."""
+    its rms width.
+
+    bg_mode='template': the trace and P(d) come from the side-strip pass as
+    usual, then the background is refitted per radius over ±band_half px as
+    a + b·d + Σ c_j·B_j(d), with P(d) fitted alongside (clipped at 3σ, on a
+    running median over bg_smooth radii); B_j = the cross-strip profile in
+    each (r0, r1) of band_windows (out of band), minus a line through its
+    outer 20 %. For broad star-centred light along the arm (1028 F087 SCA 18
+    B: a 23 px band off-centre to one side) that side strips can't see under
+    the trace."""
     d = np.arange(-bg_out, bg_out + 1, dtype=float)
     on, side = np.abs(d) <= width, np.abs(d) >= bg_in
     c = np.zeros(2)
@@ -216,7 +227,111 @@ def extract_arm(images, stars, phi, r, ib, *, width=4, bg_in=8, bg_out=12,
         cov = (ok * P).sum(axis=2)
         flux = np.where(cov >= min_cov, num / np.where(den > 0, den, 1.0), np.nan)
     sig = float(np.sqrt((P * d[on] ** 2).sum()))
-    return {'flux': flux, 'trace': c, 'template': P, 'sigma_px': sig, 'd': d[on]}
+    out = {'flux': flux, 'trace': c, 'template': P, 'sigma_px': sig, 'd': d[on]}
+    if bg_mode == 'template':
+        out.update(_template_background(images, stars, phi, r, c, P, width, band_windows,
+                                        band_half, bg_smooth, min_cov))
+    elif bg_mode != 'side':
+        raise ValueError(f'bg_mode must be side or template, not {bg_mode!r}')
+    return out
+
+
+def _clipped_lstsq(X, y, nsig=3.0, iters=5):
+    ok = np.isfinite(y)
+    c = None
+    for _ in range(iters):
+        if ok.sum() < X.shape[1] + 4:
+            return None
+        c, *_ = np.linalg.lstsq(X[ok], y[ok], rcond=None)
+        res = y - X @ c
+        s = 1.4826 * np.nanmedian(np.abs(res[ok]))
+        new = np.isfinite(y) & (np.abs(res) <= nsig * max(s, 1e-12))
+        if (new == ok).all():
+            break
+        ok = new
+    return c
+
+
+def _template_background(images, stars, phi, r, c, P, width, windows, half, smooth, min_cov):
+    """Flux with the band-template background (see extract_arm), plus the
+    templates (n_d, n_windows) and their d."""
+    d = np.arange(-half, half + 1, dtype=float)
+    on = np.abs(d) <= width
+    Pf = np.zeros_like(d)
+    Pf[on] = P
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        V = np.array([sample_trace(img, good, s['y'], s['x'], phi, r, d, c) / s['halo']
+                      for (img, good), s in zip(images, stars)])
+        outer = np.abs(d) >= 0.8 * half
+        B = []
+        for r0, r1 in windows:
+            sel = (r >= r0) & (r <= r1)
+            if sel.sum() < 10:
+                continue
+            t = np.nanmedian(V[:, sel], axis=(0, 1))
+            ok = outer & np.isfinite(t)
+            if ok.sum() < 4:
+                continue
+            t = t - np.polyval(np.polyfit(d[ok], t[ok], 1), d)
+            B.append(np.where(np.isfinite(t), t, 0.0))
+        B = np.array(B).T.reshape(d.size, -1)
+        X = np.c_[Pf, B, np.ones_like(d), d]
+        flux = []
+        for v in V:
+            vs = np.array([g._running_nanmedian(v[:, j], smooth) for j in range(d.size)]).T
+            bg = np.full(v.shape, np.nan)
+            for i in range(v.shape[0]):
+                cc = _clipped_lstsq(X, vs[i])
+                if cc is not None:
+                    bg[i] = X[:, 1:] @ cc[1:]
+            w = (v - bg)[:, on]
+            ok = np.isfinite(w)
+            num = (np.where(ok, w, 0.0) * P).sum(axis=1)
+            den = (ok * P ** 2).sum(axis=1)
+            cov = (ok * P).sum(axis=1)
+            flux.append(np.where(cov >= min_cov, num / np.where(den > 0, den, 1.0), np.nan))
+    return {'flux': np.array(flux), 'band_templates': B, 'band_d': d}
+
+
+def band_windows(k, filt):
+    """(r0, r1) windows for the band templates, out of the feature's band:
+    λ = blue edge − 0.13 … − 0.02 µm and red edge + 0.03 … + 0.18 µm."""
+    lo, hi, _ = g.band(filt)
+    return ((k * (lo - 0.13), k * (lo - 0.02)), (k * (hi + 0.03), k * (hi + 0.18)))
+
+
+def dark_rows_mask(images, stars, half, thresh=0.85, min_len=30, grow=2):
+    """Pixels on dark, row-like lines in the median of the star frames:
+    image ÷ its 41-px running median along y below `thresh`, connected pieces
+    longer than `min_len` px in x and flatter than 0.3 in y/x, grown `grow`
+    px, inside ±half px of the median star position. 1028 F087 SCA 18: two
+    rows 35 % low under the star's light only (not in sky frames)."""
+    from scipy import ndimage
+    ny, nx = images[0][0].shape
+    x0 = float(np.median([s['x'] for s in stars]))
+    y0 = float(np.median([s['y'] for s in stars]))
+    X0, X1 = max(0, int(x0 - half)), min(nx, int(x0 + half))
+    Y0, Y1 = max(0, int(y0 - half)), min(ny, int(y0 + half))
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        R = []
+        for img, good in images:
+            a = np.where(good[Y0:Y1, X0:X1] > 0, img[Y0:Y1, X0:X1], np.nan)
+            fill = np.where(np.isfinite(a), a, np.nanmedian(a))
+            R.append(a / ndimage.median_filter(fill, size=(41, 1), mode='nearest'))
+        M = np.nanmedian(R, axis=0)
+    lab, n = ndimage.label(np.nan_to_num(M, nan=1.0) < thresh)
+    keep = np.zeros(M.shape, bool)
+    for i, sl in enumerate(ndimage.find_objects(lab), start=1):
+        h, w = sl[0].stop - sl[0].start, sl[1].stop - sl[1].start
+        if w > min_len and h < 0.3 * w:
+            keep[sl] |= lab[sl] == i
+    if grow:
+        keep = ndimage.binary_dilation(keep, iterations=grow)
+    full = np.zeros((ny, nx), bool)
+    full[Y0:Y1, X0:X1] = keep
+    return full
 
 
 def robust_median(F, min_n=8):
@@ -361,6 +476,12 @@ def run_filter(args, filt, read):
         images.append((np.where(good > 0, data, 0.0).astype(np.float32), good))
         _log(f'  read {i + 1}/{len(stars)} {s["label"]}')
     lo, hi, _ = g.band(filt)
+    n_dark = 0
+    if args.mask_dark_rows:
+        dark = dark_rows_mask(images, stars, half=max(k.values()) * (hi + 0.25))
+        n_dark = int(dark.sum())
+        images = [(img, np.where(dark, 0.0, good).astype(np.float32)) for img, good in images]
+        _log(f'  dark-row mask: {n_dark} px')
     angles = cfg.get('angles', g.ARMS)
     angles = {**angles, **(cfg.get('angles_by_sca') or {}).get(str(sca), {})}   # run made with --angles-file
     r_max = args.r_max or max(k.values()) * (hi + 0.25)
@@ -373,6 +494,7 @@ def run_filter(args, filt, read):
                     'labels': [s['label'] for s in stars],
                     'star_xy': [[s['x'], s['y']] for s in stars],
                     'efficiency_power': args.efficiency_power,
+                    'bg_mode': args.bg_mode, 'mask_dark_rows': bool(args.mask_dark_rows), 'n_dark_masked': n_dark,
                     'template': tmpl[2] if tmpl else None, 'arms': {}, 'features': {}}
     for feat in 'AB':
         lam = r / k[feat]
@@ -382,7 +504,8 @@ def run_filter(args, filt, read):
         for arm in arms:
             ex[arm] = extract_arm(images, stars, float(angles[arm]), r, ib, width=args.width,
                                   bg_in=args.bg_in, bg_out=args.bg_out, bg_smooth=args.bg_smooth,
-                                  min_cov=args.min_cov, fit_trace=not args.no_fit_trace)
+                                  min_cov=args.min_cov, fit_trace=not args.no_fit_trace,
+                                  bg_mode=args.bg_mode, band_windows=band_windows(k[feat], filt))
             e = ex[arm]
             _log(f'  {arm}: trace offset {e["trace"][1]:+.2f} px {e["trace"][0]:+.4f} px/px, '
                  f'σ {e["sigma_px"]:.2f} px, radii lost in every exposure '
@@ -466,6 +589,12 @@ def main(argv=None):
     ap.add_argument('--bg-out', type=float, default=12, help='Side-strip outer offset, px (12)')
     ap.add_argument('--bg-smooth', type=int, default=15,
                     help='Running median of the background over radii (15)')
+    ap.add_argument('--bg-mode', choices=('side', 'template'), default='side',
+                    help='Background: side-strip median (side, default), or a per-radius fit of '
+                         'line + band templates measured out of band (template; see extract_arm)')
+    ap.add_argument('--mask-dark-rows', action='store_true',
+                    help='Mask dark row-like lines found in the median of the star frames '
+                         '(1028 F087 SCA 18: rows 35 %% low under the star light only)')
     ap.add_argument('--min-cov', type=float, default=0.6,
                     help="Minimum good fraction of the template's weight per radius (0.6)")
     ap.add_argument('--min-traces', type=int, default=8,
