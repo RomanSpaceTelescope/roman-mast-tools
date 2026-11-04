@@ -513,6 +513,11 @@ roman-mosaic --program 1084 --filter F158 --no-zp-correction
   corrected sky.
 - Mosaics made before this (no `MOSZPCOR` header) are uncorrected; there is
   no in-place fix: make them again.
+- Check (1084 F158, 2 exposures, SCAs 1 + 2, local L2): with the correction
+  the mosaic pixels are exactly k × the uncorrected ones (0.848 on SCA 1,
+  0.928 on SCA 2), and the sky step between the two SCAs drops from 10.8 %
+  (0.1595 vs 0.1439 MJy/sr) to 1.3 % (0.1353 vs 0.1336). `--no-zp-correction`
+  reproduces the earlier mosaics byte for byte.
 
 ### Sky levels on structured backgrounds (`--sky overlap`)
 
