@@ -32,6 +32,9 @@
 # --workers = --cpus-per-task (and enough --mem for the matching) does the rest:
 #   sbatch --dependency=afterany:JOB --mem=100G --cpus-per-task=16 slurm/run_tool.sbatch roman-stars ROOT --workers 16
 #
+# roman-cog (per-exposure aperture corrections): `roman-cog PROG --count` -> N; then
+#   sbatch --array=0-N slurm/run_tool.sbatch roman-cog PROG --slurm-array ; then --merge
+#
 # Same resource settings as phot_array.sbatch (18 CPUs, 60G, 4h).
 #SBATCH --job-name=roman-tool
 #SBATCH --partition=cpun-2xlg
@@ -60,7 +63,7 @@ TOOL="$1"
 shift
 
 case "$TOOL" in
-    roman-phot|roman-mosaic|roman-color|roman-fits|roman-flat|roman-hips|roman-lolo|roman-catalog|roman-catalog-force|roman-psf-grating|roman-stars|roman-nea|roman-trend) ;;
+    roman-phot|roman-mosaic|roman-color|roman-fits|roman-flat|roman-hips|roman-lolo|roman-catalog|roman-catalog-force|roman-psf-grating|roman-stars|roman-nea|roman-trend|roman-cog) ;;
     *) echo "unsupported tool: $TOOL" >&2; exit 2 ;;
 esac
 

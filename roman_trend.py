@@ -2477,6 +2477,13 @@ def build_parser():
     ap.add_argument('--ee-radius', type=float, default=3.75, metavar='PX',
                     help="roman-phot's aperture radius in pixels (2.5 x --fwhm 1.5; "
                          "default: %(default)s)")
+    ap.add_argument('--cog-correct', nargs='?', const='auto', default=None, metavar='CSV',
+                    help="Scale each exposure/SCA's fluxes by roman-cog's measured aperture "
+                         "ratio F(3.75 px)/F(--cog-radius) of its own stars, relative to the "
+                         "filter/SCA median (CSV default: PROGRAM/analysis/cog/cog_ratios.csv). "
+                         "Multiplies with --ee-correct when both are given")
+    ap.add_argument('--cog-radius', type=float, default=10.0, metavar='PX',
+                    help='Large radius of the roman-cog ratio (default: %(default)s)')
     ap.add_argument('--filter', default=None, help='Filters, e.g. F158,F213 (default: all)')
     ap.add_argument('--scas', default=None, help='SCAs to use, e.g. 1,10 (default: all)')
     ap.add_argument('--kinds', default='point',
@@ -2621,6 +2628,31 @@ def ee_corrections(df, det_path, radius, *, workers=16, quiet=False):
         _log(f'EE({radius:g} px) from {int(t["ee"].notna().sum())} of {len(t)} exposure/SCA '
              f'ePSFs; factor {np.nanmin(t["factor"]):.4f}-{np.nanmax(t["factor"]):.4f}, '
              f'{int(t["ee"].isna().sum())} without an ePSF (their detections are dropped)')
+    return t
+
+
+def cog_corrections(df, det_path, path, radius, *, quiet=False):
+    """Per (exp_label, sca): factor = ratio_ref / ratio, ratio = roman-cog's median
+    F(3.75 px) / F(radius) of the exposure's own stars, ratio_ref = median over the
+    filter and SCA's exposures. NaN = not measured (detections dropped)."""
+    import pandas as pd
+    if path == 'auto':
+        prog = os.path.dirname(table_layout(det_path)[2])
+        path = os.path.join(prog, 'analysis', 'cog', 'cog_ratios.csv')
+    col = f'ratio_r{radius:g}'
+    c = pd.read_csv(path)
+    if col not in c:
+        raise SystemExit(f'--cog-correct: no {col} in {path}')
+    keys = df[['exp_label', 'sca', 'filter']].drop_duplicates()
+    t = keys.merge(c[['exp_label', 'sca', col, 'n_stars']], on=['exp_label', 'sca'], how='left')
+    t = t.rename(columns={col: 'ratio'})
+    t['ratio_ref'] = t.groupby(['filter', 'sca'])['ratio'].transform('median')
+    t['factor'] = t['ratio_ref'] / t['ratio']
+    if not quiet:
+        _log(f'--cog-correct {path} (r = {radius:g} px): {int(t["ratio"].notna().sum())} of '
+             f'{len(t)} exposure/SCAs, factor {np.nanmin(t["factor"]):.4f}-'
+             f'{np.nanmax(t["factor"]):.4f}, {int(t["ratio"].isna().sum())} without '
+             f'(their detections are dropped)')
     return t
 
 
@@ -2785,10 +2817,13 @@ def main(argv=None):
         _log(f'--sources: {len(keep)} ids, {df["roman_source_id"].nunique()} found; '
              f'{len(df)} of {n0} detections kept')
     df, psf_cut = apply_psf_cut(df, det_path, args)
-    ee_corr = None
+    corrections = {}                 # kind -> factor table; EE and COG multiply if both
     if args.ee_correct and not df.empty:
-        ee_corr = ee_corrections(df, det_path, args.ee_radius)
-        df = apply_ee_correction(df, ee_corr)
+        corrections['ee_corr'] = ee_corrections(df, det_path, args.ee_radius)
+        df = apply_ee_correction(df, corrections['ee_corr'])
+    if args.cog_correct and not df.empty:
+        corrections['cog_corr'] = cog_corrections(df, det_path, args.cog_correct, args.cog_radius)
+        df = apply_ee_correction(df, corrections['cog_corr'])
     if df.empty:
         _log('no detections left after the selection')
         return 1
@@ -2797,9 +2832,9 @@ def main(argv=None):
     if psf_cut is not None:
         psf_cut.to_csv(out('psf_cut.csv'), index=False)
         _log(f'wrote {out("psf_cut.csv")}')
-    if ee_corr is not None:
-        ee_corr.to_csv(out('ee_corr.csv'), index=False, float_format='%.6f')
-        _log(f'wrote {out("ee_corr.csv")}')
+    for kind, corr in corrections.items():
+        corr.to_csv(out(f'{kind}.csv'), index=False, float_format='%.6f')
+        _log(f'wrote {out(kind + ".csv")}')
 
     ep = epochs_table(df)
     _log('epochs:\n' + ep.to_string(index=False))
