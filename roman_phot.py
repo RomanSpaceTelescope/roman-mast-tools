@@ -1177,6 +1177,11 @@ def _maybe_crowdphot(data_dn, err_dn, dq, detector, sca_num, filter_name, start_
         'crowdphot_epsf': run.get('epsf_ref', ''),
         'crowdphot_t_fit': run.get('t_fit', float('nan')),
     }
+    # Quality flags (roman_crowdphot.quality_flags): rows per cp_flag.
+    fc = run.get('flag_counts') or {}
+    info['crowdphot_n_good'] = fc.get('good', len(pts))
+    for k in rcp.FLAG_REASONS:
+        info[f'crowdphot_n_{k}'] = fc.get(k, 0)
     info['phot_method'] = method
     return (pts, Table(), diag), info
 
@@ -2607,13 +2612,30 @@ def make_extended_zoo_png(stamps, out_path, *, title=None, ncols=20, page=None,
         print(f'[roman_phot] extended zoo -> {out_path}', file=sys.stderr)
 
 
+def _scatter_dots(ax, tbl, color, label, *, decimation, ny_full, px=2.5, fig_dpi=150):
+    """One filled dot per row, about `px` output pixels across (overlay PNGs
+    are saved at `fig_dpi`): crowded catalogs, where circles cover the image."""
+    if tbl is None or len(tbl) == 0:
+        return
+    x = np.asarray(tbl['x'], dtype=float) / decimation
+    y = (ny_full - decimation) / decimation - np.asarray(tbl['y'], dtype=float) / decimation
+    size = (px * 72.0 / fig_dpi) ** 2          # marker area in points^2
+    ax.scatter(x, y, s=size, marker='o', c=color, linewidths=0, alpha=0.9,
+               label=label, rasterized=True)
+
+
 def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
                          art_table=None, bs_table=None,
                          sca_num=None, detector=None, title=None, unit='MJy/sr',
                          decimation=2, quiet=False, gaia_xy=None,
                          max_point=None, max_extended=None,
-                         bkg_level=None, bkg_rms=None):
+                         bkg_level=None, bkg_rms=None, crowdphot_mode='good'):
     """Render a single-SCA image with detected sources overlaid and save to PNG.
+
+    CrowdPhot rows (flux_method 'crowdphot', --crowdphot) are drawn as one
+    small dot each instead of a circle (an M13 SCA has ~350k of them):
+    `crowdphot_mode` 'good' = only rows without a cp_flag
+    (roman_crowdphot.quality_flags), 'all' = flagged rows too, in grey.
 
     Parameters
     ----------
@@ -2739,9 +2761,32 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
                 if max_extended is not None and n_ext_total > n_ext_plot
                 else f'Extended ({n_ext_total})')
 
-    _scatter(pt_plot,  '#ff00ff', 'o', _pt_label(),  30)
-    _draw_extended_ellipses(ax, ext_plot, '#ff4dd2', _ext_label(),
-                            decimation=decimation, ny_full=_ny_full)
+    # CrowdPhot rows: dots, not circles; flagged rows hidden unless 'all'.
+    cp_mask = None
+    if (pt_regular is not None and len(pt_regular) and 'flux_method' in pt_regular.colnames):
+        cp_mask = np.asarray(pt_regular['flux_method']).astype(str) == 'crowdphot'
+        if not cp_mask.any():
+            cp_mask = None
+    if cp_mask is not None:
+        import roman_crowdphot as _rcp
+        cp_tbl = pt_regular[cp_mask]
+        good = _rcp.good_rows(cp_tbl)
+        n_cp, n_good = len(cp_tbl), int(good.sum())
+        if crowdphot_mode == 'all' and n_good < n_cp:
+            _scatter_dots(ax, cp_tbl[~good], '#9a9a9a', f'CrowdPhot flagged ({n_cp - n_good})',
+                          decimation=decimation, ny_full=_ny_full)
+        _scatter_dots(ax, cp_tbl[good], '#ff00ff',
+                      (f'CrowdPhot ({n_cp})' if n_good == n_cp
+                       else f'CrowdPhot, no cp_flag ({n_good} of {n_cp})'),
+                      decimation=decimation, ny_full=_ny_full)
+        pt_plot = _brightest(pt_regular[~cp_mask], max_point)
+        n_pt_total = int((~cp_mask).sum())
+        n_pt_plot = len(pt_plot) if pt_plot is not None else 0
+    if n_pt_total or cp_mask is None:
+        _scatter(pt_plot,  '#ff00ff', 'o', _pt_label(),  30)
+    if n_ext_total or cp_mask is None:   # CrowdPhot SCAs have no extended table
+        _draw_extended_ellipses(ax, ext_plot, '#ff4dd2', _ext_label(),
+                                decimation=decimation, ny_full=_ny_full)
     # _scatter(art_table, '#ff00ff', 'x',
     #          f'Artifact ({0 if art_table is None else len(art_table)})', 30)
     # Bright stars last (on top) and large enough to see over a saturated core.
@@ -3890,7 +3935,10 @@ def load_uri_file(path):
 # ---------------------------------------------------------------------------
 
 _CROWD_KEYS = ('crowd_density_median', 'crowd_density_p90', 'crowd_density_max',
-               'crowd_box_frac', 'glat', 'crowdphot_t_fit')
+               'crowd_box_frac', 'glat', 'crowdphot_t_fit',
+               # rows per roman_crowdphot cp_flag (NaN on pipeline SCAs)
+               'crowdphot_n_good', 'crowdphot_n_no_flux', 'crowdphot_n_low_snr',
+               'crowdphot_n_bad_fit', 'crowdphot_n_near_bright', 'crowdphot_n_too_sharp')
 
 
 def _depth_defaults():
@@ -4536,7 +4584,9 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                                       quiet=args.quiet, bkg_level=_bkg_level,
                                       bkg_rms=_bkg_rms,
                                       max_point=None if plot_all else 2000,
-                                      max_extended=None if plot_all else 1000)))
+                                      max_extended=None if plot_all else 1000,
+                                      crowdphot_mode=getattr(args, 'crowdphot_overlay',
+                                                             'good'))))
 
     # Effective PSFs: one FITS per SCA and a mosaic PNG.
     epsfs = {r['sca']: r.get('epsf') for r in results if r.get('epsf') and r['epsf'][0] is not None}
@@ -5027,6 +5077,26 @@ def build_parser():
     cp.add_argument('--crowdphot-keep', default=None, metavar='DIR',
                     help='keep each SCA\'s CrowdPhot job folder (inputs, catalog.csv, '
                          'residual.f32) under DIR, for debugging')
+    cp.add_argument('--crowdphot-min-snr', type=float, default=10.0, metavar='N',
+                    help='quality flags: cp_flag low_snr below this PSF SNR '
+                         '(default: %(default)s)')
+    cp.add_argument('--crowdphot-max-chisq-rel', type=float, default=3.0, metavar='R',
+                    help='quality flags: cp_flag bad_fit when cp_chisq is more than R '
+                         'times the SCA\'s median cp_chisq at that magnitude '
+                         '(cp_chisq_rel; default: %(default)s)')
+    cp.add_argument('--crowdphot-max-bright-q', type=float, default=1.0, metavar='Q',
+                    help='quality flags: cp_flag near_bright when a brighter neighbour\'s '
+                         'flux ratio x r_px^-3 (its PSF wing at the source vs the source; '
+                         'cp_bright_q) exceeds Q: peaks on spikes and halos, close blends '
+                         '(default: %(default)s)')
+    cp.add_argument('--crowdphot-min-spread', type=float, default=-0.005, metavar='S',
+                    help='quality flags: cp_flag too_sharp when cp_spread_model < S '
+                         '(sharper than the PSF: cosmic rays, hot pixels; default: '
+                         '%(default)s)')
+    cp.add_argument('--crowdphot-overlay', choices=('good', 'all'), default='good',
+                    help='CrowdPhot SCAs in the overlay PNGs: one small dot per source, '
+                         'only rows without a cp_flag (good) or every row (all; flagged '
+                         'ones in grey) (default: %(default)s)')
     ap.add_argument('--no-psf-phot', action='store_true',
                     help='Measure point sources and bright stars with aperture photometry '
                          '(the pre-2026-09-29 fluxes) instead of the ePSF fit. Bright-star '
@@ -5360,7 +5430,11 @@ def phot_kwargs_from_args(args):
             crowd_max_glat=args.crowd_max_glat, fit_type=args.crowdphot_fit,
             fit_rad=args.crowdphot_fit_rad, detect_sigma=args.crowdphot_sigma,
             max_iter=args.crowdphot_max_iter,
-            keep=(os.path.abspath(args.crowdphot_keep) if args.crowdphot_keep else None)),
+            keep=(os.path.abspath(args.crowdphot_keep) if args.crowdphot_keep else None),
+            flags=dict(min_snr=args.crowdphot_min_snr,
+                       max_chisq_rel=args.crowdphot_max_chisq_rel,
+                       max_bright_q=args.crowdphot_max_bright_q,
+                       min_spread=args.crowdphot_min_spread)),
     )
 
 
