@@ -3335,6 +3335,13 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
                    help='--stack-destripe: running-median length along y '
                         '(rows, default 513). Structure slower than this '
                         'is kept as sky.')
+    p.add_argument('--stack-dumo', action='store_true',
+                   help='Stack (and drizzle) data + dumo, the uniform-weight '
+                        'ramp fit, instead of data: each input SCA gets its '
+                        'L2 dumo added on its own detector grid before '
+                        'resampling, JUMP_DET pixels as roman-phot\'s *_dumo '
+                        'columns (roman_dumo, --dumo-jumps clip). Header '
+                        'STKDUMO. Off by default.')
     p.add_argument('--stack-max-shift', type=float, default=50.0, metavar='PX',
                    help='Largest registration correction (px) accepted; '
                         'inputs needing more are left out. Default 50.')
@@ -3563,6 +3570,8 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
             first = exps[0]
             # Dir name: visit prefix + group tag (when grouping) + stackNN.
             stack_label = _stack_label(first, label, len(exps), group_by)
+            if args.stack_dumo:
+                stack_label += '_dumo'   # never overwrite the data stack
             if use_program_layout:
                 program = (f'{first.program:05d}' if first.program is not None
                            else first.visit_id[:5])
@@ -3585,8 +3594,12 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
                     destripe=destripe,
                     oversample=args.stack_oversample,
                     pixfrac=args.stack_pixfrac, box=args.stack_box,
+                    dumo=(dict(jumps='clip') if args.stack_dumo else None),
                 )
                 continue
+            if args.stack_dumo:
+                raise SystemExit('[roman_fits] ERROR: --stack-dumo needs a reprojected '
+                                 'stack (--stack-reproject always)')
 
             stacked = stack_exposures_same_sca(
                 exps, res.missions, scas=scas,

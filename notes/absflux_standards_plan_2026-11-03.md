@@ -1,0 +1,95 @@
+# Plan: Roman photometry vs. external standards (WDs / CALSPEC, Gaia, 2MASS) — 2026-11-03
+
+## What exists
+- `s3-nexus/analysis/stars_strict/` (= /mnt/smdc-rom-com-ops/rrn-ops/mrizzo/analysis/stars_strict):
+  `roman-stars --max-chi2r 3 --no-saturated --no-zp-fallback --no-crowded`, run 2026-10-23 (SLURM 33977).
+  27.6 M stars, 83.5 M detections, 4254 exposures. It has Gaia (G/BP/RP, plx, RUWE, GSP-Phot teff/logg),
+  2MASS (J/H/Ks + AB), PS1, W1 for each star. `stars_color_terms.csv` = median Roman − ref vs colour per filter
+  (refs: gaia_g, ps1 for F062–F106, 2mass for F106–F213).
+- **Program 1009 is not in it.** It was observed 2026-10-27 to 31 (2697 exposures under `s3-nexus/01009/exposures`, all 8 filters).
+- 1009 pointings (one row per observation, from `*_metadata.csv` src centre):
+
+| obs | RA, Dec (deg) | possible target (check) |
+|---|---|---|
+| 02 001–008 | 120.01, −10.89 | ? |
+| 02 009–013 | 164.93, +71.55 | ? |
+| 02 014–018 | 239.26, +55.81 | ? |
+| 02 019–026 | 244.75, +55.62 | SNAP-2 (16:19:46 +55:34) |
+| 02 027–034, 03 035–042 | 254.63, +34.39 / 254.66, +34.25 | **WD 1657+343** (CALSPEC DA WD, 16:58:51 +34:18) |
+| 03 043–050 | 74.72, −56.69 | ? |
+
+  It looks like an absolute-flux standards program. The targets should be checked against the CALSPEC table, not guessed.
+
+## Update 2026-11-03 (user answers)
+- The 1009 targets are a subset of: WD1657+343, WD1057+719, WDFS0458-56, SNAP-2, C26202, SF1615+001A, NGC2506-G31, WDFS1557+55.
+  Matched to the pointings: 120.0 −10.9 = NGC2506-G31, 164.9 +71.6 = WD1057+719, 239.3 +55.8 = WDFS1557+55,
+  244.75 +55.6 = SNAP-2, 254.6 +34.3 = WD1657+343, 74.7 −56.7 = WDFS0458-56. C26202 and SF1615+001A are not in the
+  50 observations on disk (01009 obs 02 001 to 03 050). Search the other programs for them too.
+- Unsaturated detections only (strict cuts stay). Standards that saturate in a filter are reported as such, not measured.
+- No preference between Gaia XP synthetic photometry and colour terms: do both, XP as the main route where it covers the band.
+- Two analyses: (a) the field Gaia stars, (b) just the standards. **Only exposures from 2026-10-01 on.**
+- stars_strict is out of date: on disk vs in stars_strict, 1009 2697 vs 0, 1043 433 vs 162, 1054 867 vs 588, 1055 796 vs 615.
+  Programs with ≥ 2026-10-01 exposures in stars_strict (exposures, summed Gaia-matched detections): 1054 (588, 2.1 M),
+  1055 (615, 0.94 M), 1093 (156, 0.49 M), 1043 (162, 0.49 M), 1028 (100), 1053 (54, 0.11 M), 1024 (34, 0.17 M),
+  1087, 1035, 1083, 1084, 1088, 1086, 1036, 1022, 1062 and a few small ones.
+- Ice: the zeropoint drifts by up to a few % per filter over October (1043 trend). So: (i) each comparison is made per exposure
+  (or per day) × SCA, never pooled over time first; (ii) the zp offset vs Gaia is fitted as a function of time per filter × SCA,
+  and its ice-free value is the extrapolation to the decontamination / first-epoch time, or the 1043 / roman-ice-public
+  correction is applied first (`icecorr`) and the residual drift checked to be flat; (iii) the standards are compared at their
+  own epoch against the field Gaia zp of the same day.
+
+## Plan
+1. **Find the standards (no streaming).** Get the CALSPEC target list with coordinates and proper motions (STScI CALSPEC page),
+   plus a WD list (Gentile Fusillo 2021 Gaia EDR3 WD catalog, VizieR J/MNRAS/508/3877, P_WD > 0.75).
+   Propagate each one to the epoch of every exposure. Test it against the SCA footprints from the roman-phot point-source
+   sky→pixel maps (as roman-catalog-force plans files), over **all** programs in the root, not only 1009.
+   Output: a table of (star, exposure, SCA, x, y, expected mag, saturated?).
+   Caveat: CALSPEC stars are V ≈ 11–13, so their cores probably saturate in most filters. Check `psf_masked_frac`/`nsat` for each one.
+   The `--no-saturated` cut would drop them from stars_strict.
+2. **Add 1009 to the star catalog.** Run `roman-catalog s3-nexus/01009`, or re-run roman-stars on SLURM with `--count`/array
+   (the cache only reads new exposures). Also make a second, non-strict run that keeps saturated stars, so the bright standards survive.
+3. **Photometry of each standard.**
+   - Unsaturated: catalog ePSF mags, repeatability over all detections, per SCA.
+   - Saturated: the ePSF wing fit (epsf-lib wings, issue #191) or a large aperture on data + dumo. Compare the two.
+   - Prediction: CALSPEC SED (or a TLUSTY/Koester DA model for the WDs) × per-SCA stpsf throughput (same machinery as roman_ice/roman_seds),
+     AB synthetic mags. Residual = measured − synthetic, per filter × SCA. This gives an absolute zeropoint check
+     that doesn't depend on colour terms.
+4. **Statistical comparison to Gaia / 2MASS with colour terms**, on stars_strict + 1009.
+   - Better than one median offset: synthetic Roman mags from Gaia XP spectra (roman_seds already fetches XP and computes `syn_{f}`)
+     for F062/F087 (and F106 where XP covers it), and SED fits for F106–F213 (XP + 2MASS).
+   - Otherwise fit Roman − ref = a + b·c + c2·c² against G−RP / J−Ks, per filter and SCA. Use low extinction (|b| > 20 or E(B−V) cut),
+     RUWE < 1.4, not variable, 2MASS ph_qual A, 0.1–0.5 mag away from saturation in both surveys.
+     Report the offset at a fixed colour (as roman-catalog-plots does at G−RP 0.8) and the scatter.
+   - Split by program, epoch (before/after ice, 1043 trend) and SCA. The ice and flat errors reach ~1 %, so state the epoch with every zp.
+   - Cross-check: WD zeropoints vs Gaia/2MASS colour-term zeropoints. Two independent routes that should agree to a few %.
+5. **Deliverables:** `analysis/absflux/` with standards table, per-filter × SCA zp offsets (WD/CALSPEC, Gaia-XP, 2MASS),
+   colour-term fits, plots; a docs page. If it turns out reusable, a small `roman-standards` tool.
+
+## Open questions for the user
+- Do you have the 1009 APT target list? It would replace step 1's guessing.
+- Should saturated standards be measured (more work: wings / dumo), or only stars unsaturated in Roman?
+- Which reference to prefer: Gaia XP synthetic photometry or plain colour terms?
+
+## Log
+- 2026-11-03: job 40778 (cpun-2xlg, 16 CPU, 100G, 10 h): copy stars_strict/cache → analysis/stars_absflux/cache
+  (cache is per exposure, `--after` filters after it, so it is reused), then
+  `roman-stars ROOT --after 2026-10-01 --max-chi2r 3 --no-saturated --no-zp-fallback --no-crowded --out-dir analysis/stars_absflux --workers 16`.
+- 2026-11-03: job 40780 = `notes/work_absflux/standards.py` (CALSPEC files in ~/absflux/calspec, model + STIS) →
+  `analysis/absflux/standards_{detections,summary,synthetic}.csv`; `notes/work_absflux/sca_table.py` for the tables.
+  Found 6 standards (C26202, SF1615+001A not observed since Oct 1). WD1657+343 also in 1093 (Oct 15). All 18 SCAs × 4 exposures each,
+  SNR 200-400, unsaturated (ePSF; psf_masked_frac mostly < 0.3).
+
+## Findings: standards (exposures ≥ 2026-10-01)
+- Roman reads **bright** vs CALSPEC in every filter, the same for WDs and G stars, so it's a zeropoint, not a colour term.
+  Median over standards and SCAs (mmag): F062 −67, F087 −82, F106 −103, F129 −154, F146 −121, F158 −141, F184 −156, F213 −125.
+  Model vs STIS SED differ by ≤ 15 mmag (WD1057 F184/F213: STIS is NICMOS-limited).
+- **Per-SCA pattern of ±0.18 mag, identical for all 6 standards** (pattern correlation 0.99). Relative to the median SCA:
+  SCA 17 +0.18, 18 +0.17, 6 +0.05, 8 +0.04; SCA 1 −0.12, 15 −0.09, 3 −0.06, 7 −0.05. Same sign in every filter, size varies with filter.
+  zp_ab varies only through the pixel area (25.28-25.35), so this is the L2 PHOTMJSR / flat per SCA (CRDS photom), not roman-phot.
+- Within one SCA, 4 back-to-back exposures scatter by 13.7 mmag (median), against a quoted error of 4.0 mmag. Some is position on the SCA (flat), some is not explained.
+- Ice should make stars fainter with time, but WD1657 reads 6-30 mmag *brighter* on Oct 31 than on Oct 29 (different pointing,
+  SCA mix differs). Not explained yet. Its Oct 15 (1093) F087/F146 values are wrong matches (to check);
+  Oct 15 (1093) F087/F146 numbers are wrong matches (to check).
+- data + dumo (job 40783, `mag_psf_dumo`): 0-4 mmag brighter than data alone (median −1.6, F062 −3.7, F184/F213 −0.5); SCA pattern unchanged.
+  Exposure-to-exposure scatter within an SCA drops from 13.5 to 8.7 mmag (median 5 JUMP_DET px per star).
+  Plots `standards_ratio_sca_dumo_{grid,filters}.png` (`plot_ratio_all.py SRC OUT dmag_model_dumo`).

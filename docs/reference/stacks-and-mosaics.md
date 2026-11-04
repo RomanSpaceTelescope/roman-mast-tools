@@ -152,6 +152,7 @@ measured pairs were within 0.15 px (PR #42).
 | `--stack-pad PX` | Reprojected: grow each output SCA by PX on every side so gap-filling dithers fill the chip gaps (default 0). Neighbouring padded SCAs overlap, so sources near a gap appear twice |
 | `--no-stack-register`, `--stack-max-shift PX` | Registration off; largest correction accepted (default 50) |
 | `--stack-destripe`, `--stack-destripe-window ROWS` | Remove row stripes from each input first, see [Row destriping](#row-destriping---stack-destripe---destripe) |
+| `--stack-dumo` | Stack (and drizzle) data + dumo, the uniform-weight ramp fit: each input SCA gets its L2 `dumo` added on its own detector grid before resampling (JUMP_DET pixels as roman-phot's `*_dumo` columns, `roman_dumo` clip). Reprojected stacks only; folder name ends in `_dumo` so it never overwrites the data stack; header `STKDUMO`. Saturated-core pixels read lower than in data (1055 F213: brightest 0.1 % of pixels −8.6 %) |
 | `--stack-oversample N`, `--stack-pixfrac F`, `--stack-box X0 X1 Y0 Y1` | Drizzle onto a finer grid, see [below](#drizzle-onto-a-finer-grid---stack-oversample) |
 | `--scas SPEC` | Reprojected: which **output** SCAs to make; every input SCA that overlaps them is streamed |
 | `--to fits\|ds9`, `--compress`, `--sip-degree`, `--workers N` | As for plain `roman-fits` ([data-access.md](data-access.md)). Reprojected stacks stream at most 3 SCAs at once |
