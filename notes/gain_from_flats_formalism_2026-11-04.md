@@ -441,3 +441,5 @@ level measured on sky in F213, would test it.
   (Roman/CALSPEC after k: 0.95–1.08 by filter; per-SCA rms 2.2–4.3 %).
   Wording (user): not a "grey" term: BOL/v8 is a separate throughput ratio for each filter (1.03–1.12). "Grey" in the earlier sections of this
   note means "the overall level of a filter", not one factor shared by all filters.
+- roman-phot implementation: plan for another session in `notes/zp_correction_roman_phot_plan_2026-11-04.md`; table copied to
+  `calib/wfi_zp_correction_2026-11-04.ecsv` (repo).
