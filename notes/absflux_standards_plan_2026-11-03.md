@@ -134,4 +134,17 @@
   the gain in the L2 `meta.ref_file.gain` vs CRDS 0038/0044; the gain in the photom derivation; how romancal applies gain (DN/s L2).
 - Next: measure the gain ourselves from flats. Formalism: [gain_from_flats_formalism_2026-11-04.md](gain_from_flats_formalism_2026-11-04.md)
   (resultant-averaged photon transfer, A − B differencing, IPC/BFE via the covariance sum, linearised-DN gain, Δzp = 2.5 log g_CRDS/g_true).
-  Program: 1027 (latest pass), see that note.
+  Program: 1027 pass 18. Result: measured gain = 0.908 × CRDS (IPC), = the photom 0.909; the per-SCA pattern tracks the gain itself (see that note).
+- 2026-11-04: job 40835 (500 G) got through the matching (161.4 M good detections → 39.2 M stars, 147 s), then crashed in the
+  Gaia stage: `Table.read` of a cached cone (`cache/gaia_cones/*.ecsv`) raised InconsistentTableError ("# %ECSV not found").
+  Checked afterwards: all 2486 cached cones read back fine (SLURM job 40885, `notes/work_absflux/check_cones.py`), so the bad read
+  was probably a cone being written by another thread at the same moment (cell shared by two tasks). Resubmitted the same command
+  as job stars-absflux3 (the cones are reused). The MAST Gaia cone failed here and the run fell back to the ESA archive.
+
+## Per-SCA pattern = CRDS flat level (2026-11-04)
+The ±0.18 mag per-SCA pattern of the standards is the CRDS flats' per-SCA median level (flats not normalised to 1 per SCA, photom
+doesn't account for it): corr 0.88–0.95 in every filter, rms 71–85 → 22–42 mmag after dmag − 2.5 log10(flat median). F146 flats = F158's,
+F213 = F184's. Not a gain problem (the gain refs are right SCA to SCA to ~3 %). Plots: `analysis/absflux/flatcorr/`. Details, tables
+and caveats: `gain_from_flats_formalism_2026-11-04.md` (last sections).
+- Grey level (2026-11-04): v8 effective areas = the EOL CBE throughput (to 1–4 %); with the BOL CBE the standards go from 1.07–1.16 to
+  0.95–1.08 (mean 1.027). Ice (v3 public model) doesn't remove the rest. Details: `gain_from_flats_formalism_2026-11-04.md`, last section.
