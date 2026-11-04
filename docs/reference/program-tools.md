@@ -490,6 +490,7 @@ roman-trend /data/phot/01043 --update-catalog --stitch stars  # new pass: roman-
 | `--min-stars` | 10 | Fewest stars per filter, epoch and region for a trend point |
 | `--sources FILE` | all | Only these stars: a CSV with a `roman_source_id` column, or one id per line (`#` comments). E.g. "clean" stars: ≥ 7 bands, a Gaia match, class star (from `{prefix}_star_colors.csv`) |
 | `--ee-correct` | off | Put every exposure × SCA on its filter/SCA's median PSF: fluxes × median EE / the exposure's own ePSF EE inside `--ee-radius` (from `{exp}_sca{NN}_epsf.fits` in the exposure folders). Needed when the PSF changes between epochs: `roman-phot`'s aperture radius is fixed and its aperture correction is a static STPSF model, so a sharper PSF reads brighter (1043 EP3 P4 → P5: up to ±0.4 % per SCA). Detections from an SCA without an ePSF file are dropped |
+| `--cog-correct [CSV]` | off | Same idea as `--ee-correct`, measured on the stars instead of the ePSF: fluxes × the filter/SCA median / the exposure's own ratio F(3.75 px)/F(`--cog-radius`, default 10 px) from `roman-cog` (default CSV `PROGRAM/analysis/cog/cog_ratios.csv`). The ePSF is normalised over its own footprint, so `--ee-correct` misses light moving into or out of the far wings. 1043 v3-corrected: P5 per-SCA grey scatter 0.20 → 0.08 % (EE: 0.12 %), median per-SCA rms 0.152 → 0.111 %. 15 px: no better (noisier). Not with `--ee-correct` (EE wins) |
 | `--ee-radius PX` | 3.75 | `roman-phot`'s aperture radius in pixels (2.5 × `--fwhm` 1.5) |
 | `--dither` | `auto` | Repeatability across large dithers (see below): `auto` = when some star was measured in two visits of one filter in one epoch (1008; never on 1043), `on`, `off` |
 | `--dither-cell PX` | off | Fit the across-dither zeropoints per PX×PX cell (divides 4096) instead of per SCA: a star flat, mapped per filter |
@@ -544,6 +545,7 @@ the repeatability with every exposure is printed to the log.
 | `{prefix}_dither_repeat.png` | Visit mean minus the star's mean over visits vs magnitude (after the model), per filter, with the raw, model and expected ±1σ curves |
 | `{prefix}_crowding.csv`, `.png` | Per filter and bin of contamination (summed flux of catalogued neighbours within `--crowd-radius` / the star's flux, from the catalog's mean fluxes): stars, back-to-back and across-dither floor with its expected value, pull scatter (all and faint) |
 | `{prefix}_ee_corr.csv` | `--ee-correct`: per exposure and SCA, the ePSF's EE at `--ee-radius` (`ee`), the filter/SCA median (`ee_ref`) and the flux factor applied |
+| `{prefix}_cog_corr.csv` | `--cog-correct`: per exposure and SCA, roman-cog's ratio, the filter/SCA median (`ratio_ref`), `n_stars` and the flux factor applied |
 | `{prefix}_ice_*` | `--ice`: the ice model fit (see below) |
 
 Changes are in % of flux, positive = brighter, so ice shows up as a growing
@@ -1828,3 +1830,26 @@ last, so a killed task leaves the exposure to be planned again). With
 - **`plan --snr-threshold X` breaks the plan**: it is passed to `roman-phot`
   as one argument, `"--snr-threshold X"`, which `roman-phot` rejects. Pass
   it after `--` instead: `plan ... -- --snr-threshold 5`.
+
+
+## roman-cog
+
+`roman-cog PROGRAM_DIR`: per-exposure aperture corrections for `roman-trend --cog-correct`. For each (exposure, SCA) it re-reads the L2 file (MAST), takes up to `--max-stars` 150 of roman-phot's brightest point sources (SNR ≥ `--min-snr` 100, no `psf_masked_frac`, no `bs_flag`, no other detection with > 1 % of the flux within 25 px, ≥ 32 px from the edge), and measures them in radii 3.75 (roman-phot's aperture), 5, 7.5, 10 and 15 px with one sky annulus (20–30 px, 3σ-clipped median). Bad pixels (STACK_BAD_BITS | SATURATED) inside 3.75 px reject the star; outside it they count as sky, up to 2 % of the 15 px aperture. `--dumo` measures data + dumo (the `aper_dumo` fluxes). Writes `analysis/cog/cog_ratios.csv`: per (exposure, SCA) `n_stars`, `ratio_r{R}` = median F(3.75)/F(R) and its error, plus `parts/{exp}_stars.csv.gz` (every star's fluxes).
+
+| option | default | what it means |
+|---|---|---|
+| `--select PREFIX ...` | all | exposure labels starting with these (e.g. `0104303 0104304`) |
+| `--scas` | all | SCAs |
+| `--min-snr`, `--max-stars`, `--min-stars` | 100, 150, 10 | star selection |
+| `--dumo` | off | data + dumo |
+| `--workers` | 6 | SCA threads per exposure |
+| `--count` / `--slurm-array` / `--merge` | | SLURM: count (saves `todo.json`) → one exposure per array task → merge |
+
+1043 EP3 + EP4 (357 exposures, 6426 SCA files): median 112 stars per SCA, ~15–50 s per exposure with 6 threads; an array of 40 at a time took ~25 min.
+
+```bash
+N=$(roman-cog s3-nexus/01043 --select 0104303 0104304 --dumo --count | tail -1)
+sbatch --array=0-$((N-1))%40 slurm/run_tool.sbatch roman-cog s3-nexus/01043 --select 0104303 0104304 --dumo --slurm-array
+roman-cog s3-nexus/01043 --merge
+roman-trend s3-nexus/01043/catalog_ice --flux aper_dumo --cog-correct ...
+```
