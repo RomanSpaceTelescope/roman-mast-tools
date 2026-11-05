@@ -507,6 +507,8 @@ as `UNK`.
 
 ## Things to know
 
+- `--clean` masks bad pixels and fills saturated star cores on L2 input, then fills
+  what it masked (one exposure has no dither to do that). For display only: [clean.md](clean.md).
 - **Memory.** Streamed RGB `--mosaic` holds 54 SCAs plus a full-frame FFT
   per SCA being aligned (about 1.5 GB each, `--workers` at a time). It was
   killed for lack of memory on 7–8 GB machines even with `--workers 1` and 3

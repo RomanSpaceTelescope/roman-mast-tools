@@ -113,6 +113,7 @@ exposures; --clip-to-scas keeps only the first exposure's SCA outlines:
 from __future__ import annotations
 
 import argparse
+import atexit
 import datetime
 import io
 import os
@@ -2915,6 +2916,10 @@ def main():
                    'red': args.red_mosaic}
     global CLEANER
     CLEANER = cleaner_from_args(args, ap.error)
+    if CLEANER is not None:
+        # Every run path ends differently; the record of what was filled
+        # must land whichever one this is.
+        atexit.register(CLEANER.write_csv, args.out_dir or os.getcwd())
     if CLEANER is not None and (args.from_cache or args.mosaic_dir
                                 or getattr(args, 'stack_dir', None)
                                 or any(mosaic_dirs.values())

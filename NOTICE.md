@@ -32,6 +32,16 @@ respective project for details.
   keyring, python-dotenv    (MIT / BSD-3-Clause)
 
 --------------------------------------------------------------------------
+Methods From Other Work
+--------------------------------------------------------------------------
+
+roman_clean.py uses the methods of flo by Dario Fadda
+(https://github.com/darioflute/flo): replacing saturated star cores with a
+scaled PSF, the guide-window offsets, and the positions of round detector
+defects. flo is GPL-licensed. No flo source code or data file is included
+in this project; roman_clean.py is a separate implementation.
+
+--------------------------------------------------------------------------
 Acknowledgment of AI-Assisted Development
 --------------------------------------------------------------------------
 
