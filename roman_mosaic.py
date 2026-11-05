@@ -559,7 +559,7 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                      sky='match', max_workers=3, retry_waits=(60, 180),
                      destripe=None, edge_trim=0, feather=0, start=0,
                      ref_exp=None, n_total=None, store=None, pattern=None,
-                     flat=None):
+                     flat=None, clean=None):
     """Resample every SCA of `exposures` onto `grid` and add it to `acc`.
     SCAs that fail to stream (MAST has 401/5xx spells lasting minutes) are
     tried again after each wait in `retry_waits` (seconds). `destripe`:
@@ -569,7 +569,8 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
     every accumulated input for --sky overlap. `pattern`: {sca: detector
     pattern (DN/s)} subtracted from every input first (--selfcal).
     `flat`: callable sca -> correction array (--flat-correction), the
-    data and err multiplied by it on the detector grid.
+    data and err multiplied by it on the detector grid. `clean`: a
+    `roman_clean.Cleaner` run on every input SCA as it streams (--clean).
 
     A split run (`run_split_stage`) passes one chunk of the group:
     `exposures` are members `start`, `start` + 1, ... of a group of
@@ -603,7 +604,8 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
         for inp in _inputs_with_retry(exp, missions, expected, seen,
                                       weight=weight, max_workers=max_workers,
                                       waits=retry_waits, destripe=destripe,
-                                      pattern=pattern, flat=flat):
+                                      pattern=pattern, flat=flat,
+                                      clean=clean):
             t_in = time.perf_counter()
             seen.add(inp.sca)
             if mjy is None:
@@ -653,6 +655,8 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                 if store is not None:
                     store.add(res, inp.weight, row)
             row.pop('out_sca', None)
+            if clean is not None:
+                row.update(clean.row_for(exp, inp.sca))
             row.update(photmjsr=cal, sky=round(level, 6),
                        x0=res[1].start if res is not None else -1,
                        y0=res[0].start if res is not None else -1,
@@ -1284,7 +1288,8 @@ def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
 
 
 def _inputs_with_retry(exp, missions, expected, seen, *, weight, max_workers,
-                       waits, destripe=None, pattern=None, flat=None):
+                       waits, destripe=None, pattern=None, flat=None,
+                       clean=None):
     """`_iter_inputs` over the `expected` SCAs; the ones not yet in `seen`
     (filled by the caller) get another round after each wait."""
     todo = sorted(expected)
@@ -1298,7 +1303,8 @@ def _inputs_with_retry(exp, missions, expected, seen, *, weight, max_workers,
             time.sleep(waits[k - 1])
         yield from _iter_inputs(exp, missions, scas=todo, weight_mode=weight,
                                 sip_degree=4, max_workers=max_workers,
-                                destripe=destripe, pattern=pattern, flat=flat)
+                                destripe=destripe, pattern=pattern, flat=flat,
+                                clean=clean)
 
 
 def _borrowed(fits_done):
@@ -1697,7 +1703,8 @@ def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
                    weight='ivar', register=True, sky='match', destripe=None,
                    edge_trim=0, tile=4096, bin_='auto', max_side=8192, png=True,
                    compress=False, display=None, tiles_mode='full',
-                   zoom=None, selfcal=None, hips=None, flat=None) -> dict:
+                   zoom=None, selfcal=None, hips=None, flat=None,
+                   clean=None) -> dict:
     """Tiles, binned FITS, PNGs and CSVs of a filled grid, and with `zoom`
     (roman_zoom.export keyword arguments) the deep-zoom pyramid and with
     `hips` (roman_hips.export_mosaic keyword arguments) the HiPS, both
@@ -1726,6 +1733,8 @@ def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
                     'Detector pattern subtracted (--selfcal)'),
         'MOSFLAT': (str(getattr(flat, 'path', None) or 'off')[-68:],
                     'Flat correction applied (--flat-correction)'),
+        'MOSCLEAN': (clean.describe()[-68:] if clean is not None else 'off',
+                     'Cosmetic clean-up: model pixels (--clean)'),
         'SKYLEVEL': (round(sky0, 6), f'Common sky level [{units}]'),
         'MOSREF': (f'{exps[0].visit_id}_{exps[0].exposure:04d}',
                    'First exposure (registration reference)'),
@@ -1814,14 +1823,15 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
                 tiles_mode='full', zoom=None, selfcal=False,
                 selfcal_from=None, selfcal_save=None,
                 selfcal_min_pointings=SELFCAL_MIN_POINTINGS, hips=None,
-                overlap_opts=None, flat=None):
+                overlap_opts=None, flat=None, clean=None):
     """Plan, accumulate and write one mosaic. Returns a summary dict.
     `selfcal`: measure the detector pattern from the group's inputs first
     (`build_patterns`; `selfcal_save` = folder for it); `selfcal_from`: a
     saved pattern folder instead. `hips`: roman_hips.export_mosaic keyword
     arguments for the HiPS folder, None = no HiPS. `flat`: a
     `roman_lflat.FlatCorrection` (or any callable sca -> array) applied to
-    every input SCA."""
+    every input SCA. `clean`: a `roman_clean.Cleaner`; its CSVs land in
+    `out_dir`."""
     t0 = time.perf_counter()
     exps = list(exps)
     grid, predicted = plan_mosaic(
@@ -1860,7 +1870,7 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
             weight=weight, register=register, max_shift_reg=max_shift_reg,
             sky=sky, max_workers=workers, destripe=destripe,
             edge_trim=edge_trim, feather=feather, store=store,
-            pattern=pattern, flat=flat)
+            pattern=pattern, flat=flat, clean=clean)
         del pattern
         if overlap:
             sky_overlap(store, acc, gain=sky == 'overlap-gain',
@@ -1872,7 +1882,9 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
             destripe=destripe, edge_trim=edge_trim, tile=tile, bin_=bin_,
             max_side=max_side, png=png, compress=compress, display=display,
             tiles_mode=tiles_mode, zoom=zoom, selfcal=tag, hips=hips,
-            flat=flat)
+            flat=flat, clean=clean)
+        if clean is not None:
+            clean.write_csv(out_dir)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     el = time.perf_counter() - t0
@@ -2027,7 +2039,7 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
                     edge_trim=0, feather=0, grid_from=None, tiles_mode='full',
                     zoom=None, selfcal=False, selfcal_from=None,
                     selfcal_save=None, selfcal_min_pointings=None, hips=None,
-                    overlap_opts=None, flat=None):
+                    overlap_opts=None, flat=None, clean=None):
     """One stage of a split mosaic: 'ref', a part number (1, 2, ...) or
     'merge'. Every stage must get the same group and options. Only a saved
     pattern (`selfcal_from`), no `selfcal`."""
@@ -2048,7 +2060,7 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
                   max_shift_reg=max_shift_reg, sky=sky, max_workers=workers,
                   destripe=destripe, edge_trim=edge_trim, feather=feather,
                   n_total=len(exps),
-                  ref_exp=exps[0], flat=flat)
+                  ref_exp=exps[0], flat=flat, clean=clean)
     if selfcal_from and stage != 'merge':
         acc_kw['pattern'] = load_patterns(selfcal_from)
 
@@ -2100,7 +2112,7 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
                                    png=png, compress=compress,
                                    display=display, tiles_mode=tiles_mode,
                                    zoom=zoom, selfcal=selfcal_from, hips=hips,
-                                   flat=flat)
+                                   flat=flat, clean=clean)
         else:
             a, b = parts[k]
             if k:
@@ -2122,6 +2134,9 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
             acc.flush()
             _save_part(acc, split_dir, k, a, b, members, rows, units, skies,
                        ref=(k == 0))
+            if clean is not None:
+                # Per-star tables stay per stage; mosaic_inputs.csv has the sums.
+                clean.write_csv(os.path.join(out_dir, f'clean_part{k:03d}'))
             summary = dict(label=label, part=k, n_inputs=len(rows))
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -2790,6 +2805,8 @@ Examples:
                         'SCA (default 7): DQ misses a bright, noisy band '
                         'along some SCA edges that stitches in as lines. '
                         '0 = keep them.')
+    from roman_clean import add_clean_args
+    add_clean_args(p)
     p.add_argument('--destripe', action='store_true',
                    help="Subtract each input SCA's row stripes (offsets "
                         "common to a whole detector row) before resampling. "
@@ -3012,6 +3029,10 @@ Examples:
         except (OSError, ValueError, KeyError) as e:
             p.error(f'--flat-correction {args.flat_correction}: {e}')
         _log(f'--flat-correction: {flat.describe()}')
+    from roman_clean import cleaner_from_args
+    clean = cleaner_from_args(args, p.error)
+    if clean is not None:
+        _log(f'--clean: {clean.describe()}')
     if args.grid_from and not os.path.exists(args.grid_from):
         p.error(f'--grid-from {args.grid_from}: no such file')
     if args.split_stage is not None and not args.list:
@@ -3147,7 +3168,7 @@ Examples:
                 selfcal_from=args.selfcal_from,
                 selfcal_save=args.selfcal_save,
                 selfcal_min_pointings=args.selfcal_min_pointings,
-                hips=hips, flat=flat, overlap_opts=dict(
+                hips=hips, flat=flat, clean=clean, overlap_opts=dict(
                     anchor=args.sky_anchor, gain_per=args.sky_gain_per,
                     gain_prior=args.sky_gain_prior)))
         except (ValueError, RuntimeError) as e:
