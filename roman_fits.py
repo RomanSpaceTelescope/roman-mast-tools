@@ -3387,6 +3387,8 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
                         'value for no limit.')
 
     args = p.parse_args()
+    if args.clean and not args.stack:
+        p.error('--clean works on stacks here (--stack); roman-clean apply cleans single SCAs')
 
     # Parse --dq-flags into (name, bit, color) tuples up front so any bad
     # flag name errors before we hit the network.

@@ -2984,6 +2984,8 @@ Examples:
                         order=args.hips_order, display=display)
         except ValueError as e:
             p.error(f'--hips-format: {e}')
+    if args.from_tiles and args.clean:
+        p.error('--clean works on L2 files as they stream, not on finished tiles')
     if args.from_tiles:
         if args.png and len(args.from_tiles) > 1:
             p.error('--png takes one --from-tiles folder')

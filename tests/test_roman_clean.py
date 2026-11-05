@@ -213,6 +213,24 @@ def test_defect_map_ignores_noise_above_the_fixed_limits():
     assert C.defect_map(v)[115, 115]
 
 
+def test_each_group_gets_only_its_own_rows(tmp_path):
+    c = C.Cleaner(steps=('badpix',))
+    c.stats['a.asdf'] = dict(file='a.asdf')
+    c.write_csv(tmp_path / 'g1')
+    c.stats['b.asdf'] = dict(file='b.asdf')
+    c.write_csv(tmp_path / 'g2')
+    text = (tmp_path / 'g2' / 'clean_scas.csv').read_text()
+    assert 'b.asdf' in text and 'a.asdf' not in text
+
+
+def test_missing_mask_folder_is_an_error(tmp_path):
+    class Args:
+        clean, clean_steps, clean_psf = True, 'badpix', 'crds'
+        clean_mask = str(tmp_path / 'nope')
+    with pytest.raises(SystemExit):
+        C.cleaner_from_args(Args)
+
+
 def test_cleaner_survives_a_broken_file():
     class Broken:
         @property

@@ -722,6 +722,9 @@ class Cleaner:
             else:
                 psf = self.bank.get(element, sca, _meta(dm, 'exposure', 'start_time'))
         mask = read_mask(self.mask_dir, sca) if self.mask_dir else None
+        if self.mask_dir and mask is None:
+            _log(f'SCA {int(sca):02d}: no badpixels_{int(sca):02d}.fits[.gz] in '
+                 f'{self.mask_dir}')
         info, rows, filled = clean_sca(data, dq, err, sca=sca, guide_star=gs, psf=psf,
                                        steps=steps, mask=mask, cfg=self.cfg)
         _put(dm, 'data', data)
@@ -749,10 +752,14 @@ class Cleaner:
                     clean_filled=info.get('n_filled', 0))
 
     def write_csv(self, out_dir):
-        """clean_scas.csv and clean_stars.csv in `out_dir`."""
+        """clean_scas.csv and clean_stars.csv in `out_dir`, then start over:
+        one Cleaner serves every group of a run, each with its own folder."""
         os.makedirs(out_dir, exist_ok=True)
-        _write_rows(os.path.join(out_dir, 'clean_scas.csv'), list(self.stats.values()))
-        _write_rows(os.path.join(out_dir, 'clean_stars.csv'), self.stars)
+        with self._lock:
+            stats, stars = list(self.stats.values()), self.stars
+            self.stats, self.stars = {}, []
+        _write_rows(os.path.join(out_dir, 'clean_scas.csv'), stats)
+        _write_rows(os.path.join(out_dir, 'clean_stars.csv'), stars)
 
 
 def _write_rows(path, rows):
@@ -796,6 +803,11 @@ def cleaner_from_args(args, error=None):
         raise SystemExit(msg)
     if args.clean_psf != 'crds' and not os.path.isdir(args.clean_psf):
         msg = f'--clean-psf {args.clean_psf}: no such folder'
+        if error:
+            error(msg)
+        raise SystemExit(msg)
+    if args.clean_mask and not os.path.isdir(args.clean_mask):
+        msg = f'--clean-mask {args.clean_mask}: no such folder'
         if error:
             error(msg)
         raise SystemExit(msg)
