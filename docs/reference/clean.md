@@ -118,6 +118,24 @@ measure it.
   there. Our reader matches flo's own block sum to 0.1 %, so that is the file and
   not the conversion. Only that one filter and SCA were compared.
 
+## Are the defects real?
+
+Checked against minimum images of dithered 1084 F158 exposures (12 for SCAs 5
+and 8, 4 for SCAs 12, 13, 14 and 18). flo's positions are very good.
+
+| SCA | Result |
+|---|---|
+| 5 | All three confirmed. The third is r = 66: flo also lists 25, which leaves most of it in |
+| 8 | Both confirmed. The second is solid to r ≈ 32 with a sideways tail to ~80 that no circle fits; flo lists 16 and 145. Run `badmap` for the tail |
+| 13 | Confirmed: a sparse speckled ring round a solid core |
+| 14 | Confirmed: an annulus with a small core |
+| 18 | Confirmed |
+| 3 | Seen on undithered 1055 only (4 exposures of M13), which is a weaker test: all three stand out from their surroundings, but the third is in a busy region |
+| 12 | The guide-window ghost is real: same rows as the window in all 4 exposures, always columns 2646-2667 |
+
+SCA 12 also has two blocks at y = 12-28 (x = 2647-2667, 4060-4075) in all four
+exposures. They are not explained. `badmap` masks them; the table does not.
+
 ## Defect masks: `roman-clean badmap`
 
 Takes the running minimum of the selected exposures per SCA, after removing row
@@ -130,7 +148,8 @@ and drop out; what stays is on the detector. Groups of more than 100 px beyond
 - The limits never go below 5 x the minimum image's own scatter. Fixed limits
   marked 84 % of an SCA on 4 exposures of 1055 F146.
 - It writes no mask for more than `--max-frac` (5 %) of an SCA, and needs
-  `--min-files` (3) exposures.
+  `--min-files` (3) exposures. `--max-files N` uses N evenly spaced exposures.
+- 1084 F158, 12 dithered exposures: 0.11 % of SCA 5 and 0.02 % of SCA 8 masked.
 
 ## Options
 

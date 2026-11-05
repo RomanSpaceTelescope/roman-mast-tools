@@ -98,14 +98,18 @@ GW_OFFSET = (-3, -5)
 GW_OFFSET_3RD = (-5, -3)
 GW_MIN_SIZE = 16
 GW_GHOST_SCA = 12
-GW_GHOST_COLS = (2647, 2667)
+GW_GHOST_COLS = (2646, 2668)   # same columns in every exposure, the box's rows
 
 # Round defects DQ does not flag: {sca: [(x, y, radius px), ...]}, 0-based L2
-# pixels. Positions as measured by Dario Fadda for flo.
+# pixels. Positions as measured by Dario Fadda for flo. Radii checked against
+# the minimum of 12 dithered 1084 F158 exposures: flo gives two radii for two
+# of these. SCA 5's third is 66 px (not 25: clean just outside 66); SCA 8's
+# second is neither 16 nor 145: solid to ~32 px, then a sideways tail to ~80 px
+# that is no circle, for `roman-clean badmap` to catch.
 DEFECT_CIRCLES = {
     3: [(1663, 270, 23), (2047, 864, 35), (2369, 3404, 19)],
-    5: [(2896, 2678, 23), (4033, 2771, 35), (3771, 2051, 25)],
-    8: [(1766, 353, 16), (4027, 2134, 16)],
+    5: [(2896, 2678, 23), (4033, 2771, 35), (3771, 2051, 66)],
+    8: [(1766, 353, 16), (4027, 2134, 32)],
     13: [(2255, 3420, 46)],
     14: [(1526, 963, 36)],
     18: [(3231, 1291, 21)],
@@ -201,7 +205,7 @@ def bad_pixel_masks(data, dq, err, sca, guide_star=None, extra=None, cfg=None):
             m = np.zeros(data.shape, bool)
             m[y0:y1, x0:x1] = True
             if int(sca) == GW_GHOST_SCA:
-                m[y0:y1 - 1, GW_GHOST_COLS[0]:GW_GHOST_COLS[1]] = True
+                m[y0:y1, GW_GHOST_COLS[0]:GW_GHOST_COLS[1]] = True
             out['guide_window'] = m
     if cfg.circles and int(sca) in DEFECT_CIRCLES:
         out['circles'] = circle_mask(sca, data.shape)
@@ -907,6 +911,9 @@ def run_badmap(args):
     for f in files:
         by_sca.setdefault(f[2], []).append(f)
     for sca, items in sorted(by_sca.items()):
+        if args.max_files and len(items) > args.max_files:
+            keep = np.linspace(0, len(items) - 1, args.max_files).round().astype(int)
+            items = [items[i] for i in keep]
         low, n = None, 0
         for filename, _filt, _s, label in items:
             _, dm = _stream_one_sca(sca, filename, missions)
@@ -967,6 +974,8 @@ def main(argv=None):
     _selection_args(b)
     b.add_argument('--min-files', type=int, default=3,
                    help='Fewest exposures for a mask (default 3)')
+    b.add_argument('--max-files', type=int, default=None,
+                   help='Use at most this many exposures per SCA, evenly spaced')
     b.add_argument('--max-frac', type=float, default=0.05,
                    help='Write no mask above this fraction of the SCA (default 0.05)')
     b.add_argument('--no-circles', action='store_true',

@@ -51,6 +51,16 @@ def test_guide_window_offsets():
     assert C.guide_window(None, 1) is None
 
 
+def test_ghost_of_the_guide_window_only_on_wfi12():
+    gs = dict(window_xstart=2579, window_xstop=2594, window_ystart=965, window_ystop=980)
+    data = np.ones((C.SCA_SIZE, C.SCA_SIZE), np.float32)
+    dq = np.zeros(data.shape, np.uint32)
+    m = C.bad_pixel_masks(data, dq, None, 12, gs)['guide_window']
+    assert m[962, 2646] and m[977, 2667] and not m[978, 2667] and not m[970, 2668]
+    m = C.bad_pixel_masks(data, dq, None, 11, gs)['guide_window']
+    assert not m[970, 2650]
+
+
 def test_negative_pixels_need_significance():
     data = np.full((64, 64), 0.1, np.float32)
     err = np.full((64, 64), 0.1, np.float32)
@@ -76,7 +86,7 @@ def test_circles_stay_on_their_sca():
 
 def test_circle_radius():
     m = C.circle_mask(8)
-    assert m[2134, 4027] and m[2134, 4043] and not m[2134, 4044]
+    assert m[2134, 4027] and m[2134, 4059] and not m[2134, 4060]
 
 
 def test_fill_recovers_a_saturated_core():
