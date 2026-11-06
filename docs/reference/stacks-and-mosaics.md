@@ -478,14 +478,24 @@ the CRDS flats are not normalised to 1 per SCA (medians 0.88–1.22) while
 photom already carries each SCA's level, and photom is built on the
 end-of-life throughput. Uncorrected, neighbouring SCAs in a mosaic differ
 by up to ~20 % in flux (sky and stars alike), and the filter's level is
-3–12 % off. The table `calib/wfi_zp_correction_YYYY-MM-DD.ecsv` (one row per
-filter × SCA, checked on 6 CALSPEC standards: per-SCA scatter 71–85 →
-22–42 mmag; `notes/zp_correction_roman_phot_plan_2026-11-04.md`) gives
+6–15 % off. The table `calib/wfi_zp_correction_YYYY-MM-DD.ecsv` (one row per
+filter × SCA) gives
 `dmag` (add to AB magnitudes) and `k` = 10^(−0.4 dmag) (multiply fluxes and
 images by it). roman-mosaic multiplies every input SCA's MJy/sr data and
 err by k before resampling (its weight follows, 1/err²). It is the same
 `dmag` that roman-phot adds to `zp_ab`, so a star measured on a corrected
 mosaic and on the corrected L2 exposure agree.
+
+The current table (`2026-11-06`) is measured on the CALSPEC DA white dwarfs
+(WD1657+343, WDFS1557+55, WD1057+719, WDFS0458-56; programs 1009 + 1093,
+October 2026): k = CALSPEC / Roman per filter × SCA (roman-phot PSF
+photometry on data + dumo, median per WD, then over WDs; every SCA has at
+least one WD). The two non-WD standards, held out, read Roman/CALSPEC
+0.99–1.01 after k in every filter but F062 (1.027); before, 1.08–1.16.
+It replaces the `2026-11-04` model table (k = CRDS flat median / BOL-over-v8
+throughput, kept as column `k_model`), which left the filters' absolute
+levels −5…+8 % off; the two differ by 0–80 mmag per filter (median) and
+22–45 mmag rms per SCA. Script: `notes/work_absflux/make_std_zp_table.py`.
 
 ```bash
 # Default: the newest table in calib/
@@ -515,8 +525,10 @@ roman-mosaic --program 1084 --filter F158 --no-zp-correction
   no in-place fix: make them again.
 - Check (1084 F158, 2 exposures, SCAs 1 + 2, local L2): with the correction
   the mosaic pixels are exactly k × the uncorrected ones (0.848 on SCA 1,
-  0.928 on SCA 2), and the sky step between the two SCAs drops from 10.8 %
-  (0.1595 vs 0.1439 MJy/sr) to 1.3 % (0.1353 vs 0.1336). `--no-zp-correction`
+  0.928 on SCA 2 with the 2026-11-04 table), and the sky step between the
+  two SCAs drops from 10.8 % (0.1595 vs 0.1439 MJy/sr) to 1.3 % (0.1353 vs
+  0.1336); with the 2026-11-06 standards table (k 0.785 / 0.874) it is
+  0.4 % (computed from the same sky levels, not re-run). `--no-zp-correction`
   reproduces the earlier mosaics byte for byte.
 
 ### Sky levels on structured backgrounds (`--sky overlap`)
