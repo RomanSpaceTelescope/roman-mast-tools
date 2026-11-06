@@ -38,7 +38,9 @@ whole focal plane changes every star by the same amount per exposure, so it
 is degenerate with free per-exposure zeropoints. In space the zeropoint
 should not change between back-to-back dithers, so the default is none
 (`--zp none`); `--zp visit|exposure` fits them (the tilt is then poorly
-constrained: the solver reports the near-null modes). The per-exposure
+constrained: the solver reports the near-null modes). `--zp program` = one
+per program, for several programs fitted together (no tilt degeneracy:
+the dithers within a program still pin it). The per-exposure
 median residual is always written, as a check.
 
 Outputs (`OUT`, default `<program>/analysis/lflat/`), per filter F:
@@ -490,6 +492,11 @@ def fit_filter(data, *, degree=4, zp='none', floor=0.005, clip=4.0, n_iter=5, ra
     elif zp == 'visit':
         vids = sorted({e['visit_id'] for e in exps})
         zkey = np.array([vids.index(e['visit_id']) for e in exps])
+    elif zp == 'program':
+        # one per program (visit_id digits 1-5): several programs taken
+        # weeks apart that share stars (1028 + 1008 on the LMC)
+        progs = sorted({e['visit_id'][:5] for e in exps})
+        zkey = np.array([progs.index(e['visit_id'][:5]) for e in exps])
     else:
         zkey = None
     n_zp = 0 if zkey is None else int(zkey.max()) + 1
@@ -1077,7 +1084,7 @@ def main(argv=None):
     f.add_argument('--filters', default=None, help='Only these filters (F158,F062)')
     f.add_argument('--degree', type=int, default=4,
                    help='Legendre total degree per SCA (default 4: 15 terms)')
-    f.add_argument('--zp', choices=('none', 'visit', 'exposure'), default='none',
+    f.add_argument('--zp', choices=('none', 'program', 'visit', 'exposure'), default='none',
                    help='Free zeropoints (default none; see the help text)')
     f.add_argument('--snr-min', type=float, default=50.0)
     f.add_argument('--snr-max', type=float, default=None,
