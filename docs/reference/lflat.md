@@ -62,6 +62,9 @@ Per filter, every detection:
   exposure` on 1059: 2 null modes; the SCA steps then move by up to ±3.5 %
   along the tilt). Without them, the per-exposure median residual is
   within ±2.2 mmag, so the space-based assumption holds.
+  `--zp program` (one zeropoint per program, for several programs fitted
+  together) avoids the tilt degeneracy, because the dithers within each
+  program still pin it.
 
 ## Outputs (`<program>/analysis/lflat/`, or `--out-dir`)
 
