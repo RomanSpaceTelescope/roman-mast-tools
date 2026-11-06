@@ -74,7 +74,7 @@
 - 2026-11-03: job 40778 (cpun-2xlg, 16 CPU, 100G, 10 h): copy stars_strict/cache → analysis/stars_absflux/cache
   (cache is per exposure, `--after` filters after it, so it is reused), then
   `roman-stars ROOT --after 2026-10-01 --max-chi2r 3 --no-saturated --no-zp-fallback --no-crowded --out-dir analysis/stars_absflux --workers 16`.
-- 2026-11-03: job 40780 = `notes/work_absflux/standards.py` (CALSPEC files in ~/absflux/calspec, model + STIS) →
+- 2026-11-03: job 40780 = `notes/work_absflux/standards.py` (CALSPEC files now in `analysis/absflux/calspec/` (moved from ~/absflux/calspec 2026-11-04), model + STIS) →
   `analysis/absflux/standards_{detections,summary,synthetic}.csv`; `notes/work_absflux/sca_table.py` for the tables.
   Found 6 standards (C26202, SF1615+001A not observed since Oct 1). WD1657+343 also in 1093 (Oct 15). All 18 SCAs × 4 exposures each,
   SNR 200-400, unsaturated (ePSF; psf_masked_frac mostly < 0.3).
@@ -113,7 +113,7 @@
 - Inputs: roman-technical-information `WideFieldInstrument/Imaging/EffectiveAreas/Roman_effarea_v8_SCA*_20240301.ecsv`
   (m², per SCA) and, for the flight-QE variant, `FPSPerformance/WFI_Quantum_efficiency.ecsv` (pre-flight DCL QE, SCU n = WFIn)
   + the ice-work flight QE `/mnt/roman-science-internal/eswitzer/QE_reference/QE2a_flight_qe_sca256_v3.h5` (`qe_median`):
-  A_flight = A_v8 × QE_flight / QE_preflight. Local copies in `~/absflux/effarea_v8/`.
+  A_flight = A_v8 × QE_flight / QE_preflight. Local copies in `analysis/absflux/effarea_v8/` (moved from ~/absflux 2026-11-04).
 - Script `notes/work_absflux/effarea_zp.py` (jobs 40845/40846; 40837/40841 failed: astropy can't parse the ecsv YAML, blank `sca` rows,
   then a missing Ω term). Per SCA × filter: R0 = 3631 Jy/h ∫A dλ/λ (e⁻/s at AB 0), zp_e = 2.5 log R0;
   dzp = mag_own − mag_roman-phot = zp_e − zp_ab + 2.5 log(photmjsr/gain), CRDS photom (operational, 0080-0083) and the median CRDS gain;
@@ -148,3 +148,50 @@ F213 = F184's. Not a gain problem (the gain refs are right SCA to SCA to ~3 %). 
 and caveats: `gain_from_flats_formalism_2026-11-04.md` (last sections).
 - Grey level (2026-11-04): v8 effective areas = the EOL CBE throughput (to 1–4 %); with the BOL CBE the standards go from 1.07–1.16 to
   0.95–1.08 (mean 1.027). Ice (v3 public model) doesn't remove the rest. Details: `gain_from_flats_formalism_2026-11-04.md`, last section.
+- 2026-11-04: Gaia field offsets from the new catalog (job 41106, `notes/work_absflux/gaia_offsets.py`, output
+  `analysis/absflux/gaia/`). Cuts: Gaia G/BP/RP present, RUWE < 1.4, |b| > 20, not variable, f_mag_err < 0.02.
+  Cubic colour term in BP−RP, 3σ clip. Results (mmag, median Roman − Gaia-G-residual): F062 −19, F087 −11, F106 −7,
+  F129 +16, F146 −148 (few stars, unreliable), F158 −14, F184 +14, F213 +13. Scatter after clip 98–650 mmag, far above the
+  4–6 mmag error. Interpretation (not yet checked): the catalog star mean combines exposures from every SCA, and the
+  standards show a ±0.18 mag SCA-to-SCA pattern, so the scatter is mostly that pattern (plus mismatches). Next: fit per SCA
+  and per exposure using the detection caches (sca per detection) matched to Gaia positions, not the star means.
+
+## WD-to-WD consistency on the same SCA (2026-11-04)
+
+Scripts: `notes/work_absflux/plot_wd_ratio.py SRC OUT [col] [A] [B]` (ratio of two standards' Roman/CALSPEC per SCA),
+`plot_wd_norm.py SRC OUT [col] [F1,F2]` (WDs only, each SCA ÷ its median over WDs). Jobs 41134-41136, outputs in
+`analysis/absflux/wd_ratio_343_55*`, `wd_ratio_343_0458*`, `wd_norm_F062_F213*` (.png/.csv; `_dumo` = dmag_model_dumo).
+WDs with all 8 filters: WD1657+343 (18 SCAs) and WDFS0458-56 (5 SCAs). WDFS1557+55 = F062-F146, WD1057+719 = F106-F213.
+
+Pairwise same-SCA differences (data + dumo): offsets between WDs ≤ 9 mmag in every filter and pair except WDFS0458-56
+in F213 (−53 / −66 mmag vs 343 / 1057; 72 mmag errors: faint in F213, 5 SCAs) and 1057 vs 0458 in F158 (+11).
+SCA-to-SCA scatter of the difference 6–17 mmag, chi2r 1–3 (errors ~ std/√4 per star underestimate, or a ~5 mmag
+per-SCA term); F146 the worst (14–17 mmag, chi2r 4–8). Data alone: F087 343−1557 85 mmag rms (outlier SCA), fixed by dumo.
+- Per-visit version (`BY_VISIT=1 plot_wd_norm.py ... F062,F213 WDFS0458-56`, job 41139, `wd_norm_F062_F213_no0458_byvisit*`):
+  error = std/√n over one visit's 4 back-to-back dithers (~1 px apart), not pooled over days. Each SCA is its own visit
+  (the star is put on each SCA in turn); WD1657+343 F062 = 10-29 (18 SCAs) + 10-31 (5), F213 = 10-28 (11) + 10-29 (7) + 10-31 (5).
+  On SCAs with two 343 visits the SCA median is over 3 star-visits. Per-day medians agree to ≤ 0.3 % (343 F213 10-31 vs 10-28/29).
+  Job 41140: markers = observing session per standard (new session after a > 12 h gap, label = session's first UTC day),
+  so WD1657+343's 10-28 22:56 → 10-29 visits are one session (F213: 18 SCAs, median 0.9974; F062 also in it).
+  Job 41141 (`REF=WD1657+343@2026-10-28`, `wd_norm_F062_F213_no0458_ref343*`): each SCA ÷ WD1657+343's 10-28-session
+  value. dumo: F062 WDFS1557+55 −0.27 % (SCA 7 +3.7 %, SCA 13 −2.2 %), 343 10-31 −0.4 %; F213 WD1057+719 +0.65 %
+  (16/18 SCAs > 1; SCA 7 +2.5 %, 9 +1.7 %), 343 10-31 SCAs 2, 7 at −1.1 / −0.8 %.
+
+## Personal WD-only per-SCA correction table (2026-11-04)
+`notes/work_absflux/make_wd_sca_table.py` (job 41159) → `/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/analysis/absflux/wd_sca_correction_2026-11-04.ecsv`.
+Not for distribution (the release table stays `calib/wfi_zp_correction_2026-11-04.ecsv`). DA WDs only, data+dumo PSF mags vs CALSPEC,
+median per WD × filter × SCA, then median over WDs (WDFS0458-56 dropped in F213). Applies to the uncorrected L2:
+flux × k, mag_AB + dmag; `k_rel`/`dmag_rel` = per-SCA part only. Median k per filter 0.87–0.94 (Roman reads 6–15 % bright vs WDs);
+per-SCA robust rms 38–68 mmag (largest F184/F213).
+
+## Release table from the standards (2026-11-06)
+The WD-only calibration (previous section) is now the release table read by roman-mosaic (newest `calib/wfi_zp_correction_*.ecsv`):
+`notes/work_absflux/make_std_zp_table.py STANDARDS_DETECTIONS MODEL_TABLE OUT` (job 41354) → `calib/wfi_zp_correction_2026-11-06.ecsv`.
+k = 1 / median over WDs of (median Roman/CALSPEC per WD × filter × SCA), dmag_model_dumo, WDFS0458-56 out in F213; all 144 rows have ≥ 1 WD
+(fallback `k_source = model` never used). Columns: k, dmag, k_err, n_wd, n_det, wds, k_model (old table), held-out check on NGC2506-G31 + SNAP-2.
+- Median k per filter: F062 0.938, F087 0.919, F106 0.906, F129 0.869, F146 0.893, F158 0.879, F184 0.872, F213 0.898 (model: 0.88–0.97).
+- Held-out non-WD standards, Roman/CALSPEC before → after: F062 1.102→1.027, F087 1.075→0.987, F106 1.121→1.010, F129 1.146→0.993,
+  F146 1.126→1.006, F158 1.142→1.005, F184 1.163→1.005, F213 1.129→1.013.
+- dmag − dmag_model, median per filter (mmag): F062 −65, F087 +1, F106 +16, F129 +76, F146 +31, F158 +56, F184 +34, F213 +81; per-SCA rms 22–45.
+- 1084 F158 SCA 1/2 sky step (from the mosaic check's sky levels): 1.3 % with the model k → 0.4 % with the standards k.
+- The 2026-11-04 model table stays in calib/ (older date, so no longer the default); pass it with `--zp-correction` to reproduce old mosaics.

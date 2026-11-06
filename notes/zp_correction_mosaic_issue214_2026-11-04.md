@@ -46,3 +46,8 @@ exposures 3+4, SCAs 1+2; outputs in `~/claude-issue-runs/issue-214/`)
 - Unify with `roman_zp_correct` once PR #216 is merged.
 - Stars across SCAs were not compared (no SCA 1 / SCA 2 overlap in the
   2-exposure set); the sky step is the evidence.
+
+## Update 2026-11-06: table now from the standards
+`calib/wfi_zp_correction_2026-11-06.ecsv` (CALSPEC DA white dwarfs, `notes/work_absflux/make_std_zp_table.py`) is now the newest table, so
+roman-mosaic uses it by default; no code change (it reads filter/sca/dmag only, loads 144 rows). The 2026-11-04 model table can still be
+passed with `--zp-correction`. Numbers: `notes/absflux_standards_plan_2026-11-03.md`, last section.
