@@ -1100,8 +1100,13 @@ _ARTIFACT_COLS = ('label', 'x_centroid', 'y_centroid', 'detected_in', 'class',
 
 
 def _maybe_crowdphot(data_dn, err_dn, dq, detector, sca_num, filter_name, start_time,
-                     photmjsr, pixel_area, wcs_hdr, phot_kwargs, quiet, timer, record):
+                     photmjsr, pixel_area, wcs_hdr, phot_kwargs, quiet, timer, record,
+                     dumo_dn=None):
     """--crowdphot: crowding check, then CrowdPhot.jl on a crowded SCA.
+
+    --crowdphot-image dumo: CrowdPhot fits data + dumo (the uniform-weight ramp
+    fit, JUMP_DET pixels handled as for the *_dumo columns: roman_dumo); the
+    crowding check stays on data. No dumo array -> data, recorded as an error.
 
     Returns ((point_table, ext_table, diag) or None, crowd_info). None = run
     roman-phot's own pipeline (not crowded, or CrowdPhot failed: recorded as
@@ -1131,10 +1136,25 @@ def _maybe_crowdphot(data_dn, err_dn, dq, detector, sca_num, filter_name, start_
               file=sys.stderr)
     if not use:
         return None, info
+    image, method = data_dn, 'crowdphot'
+    if phot_kwargs.get('crowdphot_image', 'data') == 'dumo':
+        if dumo_dn is None:
+            record('crowdphot_dumo', RuntimeError('no dumo array in the L2 file'),
+                   'CrowdPhot on data + dumo (fitting data instead)')
+        else:
+            import roman_dumo
+            d = DEFAULT_PHOT_PARAMS
+            delta, _, _ = roman_dumo.uniform_delta(
+                data_dn, dumo_dn, dq, err_dn,
+                jumps=phot_kwargs.get('dumo_jumps', d['dumo_jumps']),
+                nsigma=float(phot_kwargs.get('dumo_cr_nsigma', d['dumo_cr_nsigma'])),
+                frac=float(phot_kwargs.get('dumo_cr_frac', d['dumo_cr_frac'])))
+            image, method = data_dn + delta, 'crowdphot (data+dumo)'
+            del delta
     with _stage(timer, 'crowdphot'):
         try:
             pts, run = rcp.run_sca(
-                data_dn, err_dn, dq, detector=detector, filter_name=filter_name,
+                image, err_dn, dq, detector=detector, filter_name=filter_name,
                 start_time=start_time, photmjsr=photmjsr, pixel_area=pixel_area,
                 opts=opts, quiet=quiet, sca_tag=f'sca{sca_num:02d}')
         except Exception as exc:
@@ -1157,7 +1177,7 @@ def _maybe_crowdphot(data_dn, err_dn, dq, detector, sca_num, filter_name, start_
         'crowdphot_epsf': run.get('epsf_ref', ''),
         'crowdphot_t_fit': run.get('t_fit', float('nan')),
     }
-    info['phot_method'] = 'crowdphot'
+    info['phot_method'] = method
     return (pts, Table(), diag), info
 
 
@@ -1175,6 +1195,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
     """
     data_dn = data  # keep DN/s copy for background maps
     err_dn = err    # and of err, for --crowdphot
+    dumo_dn = dumo  # and of dumo, for --crowdphot-image dumo
     if use_mjy and conversion_megajanskys is not None:
         data = data * conversion_megajanskys
         if dumo is not None:
@@ -1228,7 +1249,8 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
             and not _bkg_only and not phot_kwargs.get('use_legacy')):
         crowd_res, crowd_info = _maybe_crowdphot(data_dn, err_dn, dq, detector, sca_num, filter_name,
                                      start_time, conversion_megajanskys, pixel_area,
-                                     wcs_hdr, phot_kwargs, quiet, timer, _record)
+                                     wcs_hdr, phot_kwargs, quiet, timer, _record,
+                                     dumo_dn=dumo_dn)
     if crowd_res is not None:
         pts_phot, ext_phot, diag = crowd_res
     elif _is_spectroscopic or _bkg_only:
@@ -4998,6 +5020,10 @@ def build_parser():
                     help='CrowdPhot detection threshold (default: %(default)s)')
     cp.add_argument('--crowdphot-max-iter', type=int, default=3, metavar='N',
                     help='CrowdPhot detect/fit passes at most (default: %(default)s)')
+    cp.add_argument('--crowdphot-image', choices=('data', 'dumo'), default='data',
+                    help='image CrowdPhot fits: the L2 data (optimal ramp fit) or data + '
+                         'dumo (uniform-weight fit; JUMP_DET pixels as --dumo-jumps). The '
+                         'crowding check always uses data (default: %(default)s)')
     cp.add_argument('--crowdphot-keep', default=None, metavar='DIR',
                     help='keep each SCA\'s CrowdPhot job folder (inputs, catalog.csv, '
                          'residual.f32) under DIR, for debugging')
@@ -5328,6 +5354,7 @@ def phot_kwargs_from_args(args):
         psf_ext_nsigma=args.psf_ext_nsigma,
         crowded=not (args.no_crowded or args.legacy_classify),
         crowdphot=getattr(args, 'crowdphot', 'off'),
+        crowdphot_image=getattr(args, 'crowdphot_image', 'data'),
         crowdphot_opts=dict(
             crowd_density=args.crowd_density, crowd_min_frac=args.crowd_min_frac,
             crowd_max_glat=args.crowd_max_glat, fit_type=args.crowdphot_fit,

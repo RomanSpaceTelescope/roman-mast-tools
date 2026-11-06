@@ -782,10 +782,20 @@ def _smooth(y, n=5):
         return np.where(den >= n / 2, num / den, np.nan)
 
 
-def edges(r, prof, filt, k0):
+EDGE_BASELINE_UM = (0.012, 0.035)   # µm outside the band's half-max edges: the 'local' zero level
+
+
+def edges(r, prof, filt, k0, baseline='zero'):
     """(r_blue, r_red): radii where the smoothed profile falls to half its
     in-band median, walking inward and outward from its in-band maximum
-    (linear interpolation; None when it never does or the median is <= 0)."""
+    (linear interpolation; None when it never does or the median is <= 0).
+
+    baseline='local': half-way between the in-band median and the level just
+    outside each edge (median of the smoothed profile EDGE_BASELINE_UM × k0
+    px outside that side's plain half-level edge) instead, so a
+    pedestal left by the background (1028 F087 SCA 18 B: 0.24 / 0.12 of the
+    in-band level) doesn't push the edges outward. Falls back to zero when
+    that side has no finite profile."""
     p = _smooth(prof)
     ib = in_band(r, filt, k0) & np.isfinite(p)
     if ib.sum() < 5:
@@ -793,10 +803,27 @@ def edges(r, prof, filt, k0):
     plateau = np.median(p[ib])
     if not plateau > 0:
         return None, None
-    half = plateau / 2
+    if baseline == 'step':
+        return _edges_step(r, prof, filt, k0)
+    base = {-1: 0.0, 1: 0.0}
+    if baseline == 'local':
+        # windows anchored on the plain half-level edges, not on the band at k0:
+        # a k0 a few % off (one k for every SCA) put the red window inside the band
+        e0 = edges(r, prof, filt, k0)
+        a, b = (k0 * v for v in EDGE_BASELINE_UM)
+        for step, e in zip((-1, 1), e0):
+            if e is None:
+                continue
+            sel = (r > e - b) & (r < e - a) if step < 0 else (r > e + a) & (r < e + b)
+            v = p[sel & np.isfinite(p)]
+            if v.size:
+                base[step] = float(np.median(v))
+    elif baseline != 'zero':
+        raise ValueError(f'baseline must be zero, local or step, not {baseline!r}')
     i0 = np.flatnonzero(ib)[np.nanargmax(p[ib])]
     out = []
     for step in (-1, 1):
+        half = 0.5 * (plateau + base[step])
         i = i0
         hit = None
         while 0 <= i + step < r.size:
@@ -808,6 +835,45 @@ def edges(r, prof, filt, k0):
                 break
             i = j
         out.append(hit)
+    return out[0], out[1]
+
+
+EDGE_STEP_HALF_UM = 0.040   # µm (× k0 px) either side of an edge for the step fit
+
+
+def _edges_step(r, prof, filt, k0):
+    """edges(baseline='step'): per side, fit an error-function step from a
+    flat outside level to a sloped inside line, base + (p0 + p1·(r − e) −
+    base)·Φ(±(r − e)/w), over ±EDGE_STEP_HALF_UM·k0 px around the 'local'
+    edge; the edge is e, the step's 50 % point. A spectrum sloped across the
+    band (1028 F087: 1.25 at the blue edge, 0.8 at the red) puts one half
+    level low on the blue step and high on the red one, so both edges read
+    bluer. Falls back to the 'local' edge when the fit fails or leaves the
+    window."""
+    from scipy.optimize import curve_fit
+    from scipy.special import erf
+    e0 = edges(r, prof, filt, k0, baseline='local')
+    half = EDGE_STEP_HALF_UM * k0
+    out = []
+    for s, e in zip((1, -1), e0):
+        if e is None:
+            out.append(None)
+            continue
+        sel = np.isfinite(prof) & (np.abs(r - e) < half)
+        x, y = r[sel], prof[sel]
+        inner = y[s * (x - e) > 10]
+        if x.size < 15 or inner.size < 5:
+            out.append(e)
+            continue
+
+        def f(x, base, p0, p1, ee, w):
+            return base + (p0 + p1 * (x - ee) - base) * 0.5 * (1 + erf(s * (x - ee) / (w * np.sqrt(2))))
+        try:
+            p, _ = curve_fit(f, x, y, p0=[0.0, float(np.median(inner)), 0.0, e, 2.0], maxfev=20000)
+            ok = abs(p[3] - e) < 0.5 * half and 0.2 < abs(p[4]) < half
+            out.append(float(p[3]) if ok else e)
+        except (RuntimeError, ValueError):
+            out.append(e)
     return out[0], out[1]
 
 

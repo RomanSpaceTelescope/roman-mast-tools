@@ -56,6 +56,19 @@ Per arm, over all the star's exposures:
    it moves < 0.03 px; the strip is then sampled along that line.
 2. **Background.** Median of the side strips (`--bg-in`…`--bg-out` px either
    side) per radius, then a running median over `--bg-smooth` radii.
+   With `--bg-mode template` this pass only sets the trace and P(d); the
+   background is then refitted per radius over ±25 px as a + b·d + c₁·B₁(d) +
+   c₂·B₂(d), with P(d) fitted alongside (3σ clipped, on a running median
+   over `--bg-smooth` radii). B₁, B₂ = the median cross-strip profile at
+   λ = blue edge − 0.13…−0.02 µm and red edge + 0.03…+0.18 µm (out of band),
+   each minus a line through its outer 20 %. Use it when broad light along
+   the arm sits under the trace: 1028 F087 SCA 18 B has a 23 px band off to
+   one side that side strips read as a 0.24 pedestal.
+   `--mask-dark-rows` first masks dark row-like lines found in the median of
+   the star frames (÷ a 41-px running median along y < 0.85, > 30 px long,
+   grown 2 px): SCA 18 has two rows 35 % low under the star light only, not
+   in sky frames, so no calibration file removes them. Count in the fit JSON
+   (`n_dark_masked`).
 3. **Optimal extraction.** Template P(d) = median of the in-band rows with
    every strip pixel good (normalised to sum 1). Each radius is the
    least-squares amplitude of P fitted to its good pixels only, so a missing
@@ -89,6 +102,8 @@ p = 0 means the assumed efficiency law plus template describe the data.
 | `--star-at X,Y`, `--star-tol` | Star nearest this pixel (within 5 px) instead of the most saturated one |
 | `--l2-dir`, `--cache DIR`, `--server` | Where the files come from; `.npy` cache for reruns |
 | `--width` (4), `--bg-in` (8), `--bg-out` (12), `--bg-smooth` (15) | Strip half width and side-strip background, px |
+| `--bg-mode side\|template` (side) | Side-strip median, or a per-radius fit with out-of-band templates of the broad light along the arm |
+| `--mask-dark-rows` | Mask dark row-like lines that appear only under the star's light |
 | `--min-cov` (0.6), `--min-traces` (8) | Coverage of P's weight per radius; traces needed for the median |
 | `--no-fit-trace` | Strip on the nominal arm line |
 | `--r-min` (100), `--r-max` | Radius range, px (default outer = k_max × (red edge + 0.25 µm)) |
