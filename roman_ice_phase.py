@@ -102,6 +102,10 @@ class Sample:
         self.amp = m._amp[self.sp]
         self.m, self.core = m, core
         self.leds = None
+        mu, V = core.basis_at(m.wavelength_nm, m._mean, m._modes, PHYS_LAM)
+        pick = np.linspace(0, self.sp.size - 1, PHYS_N).astype(int)
+        self.phys_V = V
+        self.phys_r = mu[None, :] + self.amp[pick] @ V                 # (PHYS_N, Lp)
 
     def set_rcs(self, rcs_times):
         """LED band quadrature (the release's led_bands, no SED) at the RCS epochs used
@@ -232,7 +236,15 @@ VARIANTS = {
     'm10': dict(k='none', phase=0, modes=10, rcs=True),
     'm10stars': dict(k='none', phase=0, modes=10, rcs=False),
     'm5': dict(k='none', phase=0, modes=5, rcs=True),
+    # physical m10 (framework review item 1, 2026-11-07): m10 + a soft penalty, on
+    # 480-2340 nm (the blue end no LED sees included), on R = |r|^2 above the
+    # release's own max and on |dphi| / |d ln r| beyond phys_bound / phys_amp
+    'm10p': dict(k='none', phase=0, modes=10, rcs=True, phys=True, phys_bound=0.5, phys_amp=0.3),
+    'm10pl': dict(k='none', phase=0, modes=10, rcs=True, phys=True, phys_bound=1.0, phys_amp=0.5),
 }
+
+PHYS_LAM = np.arange(480.0, 2341.0, 20.0)     # penalty grid (nm), inside the model grid 475-2350
+PHYS_N = 16                                   # superpixels per SCA in the penalty
 
 
 def n_params(v, episodes):
@@ -269,6 +281,38 @@ class Problem:
         for s, smp in samples.items():
             if smp.leds is not None:
                 self.led0[s] = smp.led_response()
+        self.r2max = float(max(np.nanmax(np.abs(smp.phys_r) ** 2) for smp in samples.values()))
+
+    def phys_resid(self, p, v):
+        """Soft guard rail on the mode shift: zero while R <= the release's max and
+        |dphi| <= phys_bound, |d ln|r|| <= phys_amp; steep beyond."""
+        dm = self.dmode(unpack(p, v, self.episodes)[3], v)
+        out = []
+        for smp in self.samples.values():
+            r0 = smp.phys_r
+            r1 = r0 + (dm[None, :] @ smp.phys_V)
+            q = r1 / r0
+            out += [np.maximum(np.abs(r1) ** 2 - self.r2max, 0) / 0.01,
+                    np.maximum(np.abs(np.angle(q)) - v['phys_bound'], 0) / 0.05,
+                    np.maximum(np.abs(np.log(np.abs(q))) - v['phys_amp'], 0) / 0.03]
+        return np.concatenate([o.ravel() for o in out])
+
+    def phys_check(self, p, v, out):
+        """Report max R, |dphi|, |d ln r| of the fitted shift on the penalty grid,
+        in and below 600 nm."""
+        dm = self.dmode(unpack(p, v, self.episodes)[3], v)
+        R, ph, la = [], [], []
+        for smp in self.samples.values():
+            r0 = smp.phys_r
+            r1 = r0 + (dm[None, :] @ smp.phys_V)
+            R.append(np.abs(r1) ** 2)
+            ph.append(np.abs(np.angle(r1 / r0)))
+            la.append(np.abs(np.log(np.abs(r1 / r0))))
+        R, ph, la = (np.concatenate(x) for x in (R, ph, la))
+        blue = PHYS_LAM < 600
+        out.update(phys_r2_max=float(R.max()), phys_r2_release_max=self.r2max,
+                   phys_dphi_max=float(ph.max()), phys_dphi_max_blue=float(ph[:, blue].max()),
+                   phys_dlnr_max=float(la.max()), phys_dlnr_max_blue=float(la[:, blue].max()))
 
     def dmode(self, mp, v):
         if mp is None:
@@ -327,7 +371,9 @@ class Problem:
 
         def resid(p):
             r = self.predict(p, v, train) / sig
-            return np.r_[r, self.rcs_resid(p, v)] if v.get('rcs') else r
+            if v.get('rcs'):
+                r = np.r_[r, self.rcs_resid(p, v)]
+            return np.r_[r, self.phys_resid(p, v)] if v.get('phys') else r
 
         if nm2:
             lo, hi = np.full(npar, -3.0), np.full(npar, 3.0)
@@ -441,6 +487,7 @@ def run_one(job):
         rr = P.rcs_resid(p, v).reshape(18, 6, -1) * P.rcs_sig[None, :, None] * 100
         out['rcs_change_rms_pct_per_led'] = np.sqrt(np.mean(rr ** 2, axis=(0, 2))).tolist()
         out['rcs_change_max_pct'] = float(np.max(np.abs(rr)))
+        P.phys_check(p, v, out)
     rows = []
     for which, mask, pred in (('train', tr, pred_tr), ('test', te, pred_te)):
         if not mask.any():

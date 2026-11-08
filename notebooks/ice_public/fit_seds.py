@@ -122,21 +122,51 @@ def type_teff(st):
     return hi + (lo - hi) * min(sub, 9.5) / 9.5
 
 
-def load_phot(src_csv, factors=None):
-    """(ids, bands, mags (n, B), errs (n, B), is_roman (B,)) of every star."""
+def zp_dmag(det, table):
+    """Per star x filter median dmag (AB mag correction) over the SCAs of its detections,
+    from a calib/wfi_zp_correction_*.ecsv table (filter, sca, dmag)."""
+    from astropy.table import Table
+    z = Table.read(table, format='ascii.ecsv').to_pandas()[['filter', 'sca', 'dmag']]
+    z['filter'] = z['filter'].str.lower()
+    d = det[['roman_source_id', 'filter', 'sca']].copy()
+    d['filter'] = d['filter'].astype(str).str.lower()
+    d['sca'] = d['sca'].astype(int)
+    d = d.merge(z, on=['filter', 'sca'], how='left')
+    miss = d.dmag.isna().mean()
+    if miss:
+        print(f'zp correction: {100 * miss:.2f} % of detections have no (filter, SCA) row', flush=True)
+    return d.groupby(['roman_source_id', 'filter']).dmag.median().unstack()
+
+
+def load_phot(src_csv, factors=None, zp_table=None, out=None):
+    """(ids, bands, mags (n, B), errs (n, B), is_roman (B,)) of every star.
+    zp_table: add each star's per-SCA flux-scale correction (needs factors for the SCAs);
+    the per-star dmag table goes to out/roman_zp_dmag.csv."""
     t = pd.read_csv(src_csv)
     ids = t.roman_source_id.to_numpy()
     bands, mags, errs = [], [], []
-    corr = None
+    corr = dm = None
+    if zp_table and not factors:
+        raise SystemExit('--zp-correction needs --factors (the SCA of every detection)')
     if factors:
-        f = pd.read_parquet(factors, columns=['roman_source_id', 'filter', 'factor'])
+        f = pd.read_parquet(factors, columns=['roman_source_id', 'filter', 'sca', 'factor'])
+        f['filter'] = f['filter'].astype(str).str.lower()
         corr = f.groupby(['roman_source_id', 'filter']).factor.median().unstack()
         corr = corr.reindex(ids)
+        if zp_table:
+            dm = zp_dmag(f, zp_table).reindex(ids)
+            if out is not None:
+                dm.rename(columns=lambda c: f'dmag_{c}').rename_axis('roman_source_id') \
+                  .reset_index().to_csv(Path(out) / 'roman_zp_dmag.csv', index=False)
+            print('zp correction, median dmag per filter: ' +
+                  ' '.join(f'{c}:{dm[c].median():+.3f}' for c in dm), flush=True)
     for b in ROMAN:
         m = t[f'{b}_aper_dumo_mag'].to_numpy(float)
         e = t[f'{b}_aper_dumo_mag_err'].to_numpy(float)
         if corr is not None and b in corr:
             m = m + 2.5 * np.log10(corr[b].to_numpy(float))
+        if dm is not None and b in dm:
+            m = m + dm[b].to_numpy(float)
         bands.append(b), mags.append(m), errs.append(e)
     for b, (mc, ec, _, off) in EXTERNAL.items():
         m = t[mc].to_numpy(float) + off if mc in t else np.full(len(t), np.nan)
@@ -190,6 +220,9 @@ def main():
     ap.add_argument('out')
     ap.add_argument('--factors')
     ap.add_argument('--prefix', default='01043')
+    ap.add_argument('--zp-correction', metavar='ECSV',
+                    help='calib/wfi_zp_correction_*.ecsv: per filter x SCA dmag added to the Roman '
+                         'mags (per star: median over its detections; needs --factors)')
     ap.add_argument('--no-external', action='store_true', help='Roman bands only')
     a = ap.parse_args()
     out = Path(a.out)
@@ -197,7 +230,8 @@ def main():
 
     names, types, lam, flam = pickles()
     pb = passbands()
-    ids, bands, M, E, is_roman = load_phot(a.sources, a.factors)
+    ids, bands, M, E, is_roman = load_phot(a.sources, a.factors, a.zp_correction, out)
+    M_all = M.copy()
     if a.no_external:
         M[:, ~is_roman] = np.nan
     B = len(bands)
@@ -219,6 +253,10 @@ def main():
               ' '.join(f'{b}:{1e3 * s:+.0f}' for b, s in zip(bands, step)), flush=True)
         if it < 4:
             zp = zp + step
+    if a.no_external:      # held-out bands: observed - prediction of the Roman-only best fit
+        Sf = S.reshape(-1, B)[np.ravel_multi_index((r['it'], r['ia']), S.shape[:2])]
+        held = M_all[:, ~is_roman] - Sf[:, ~is_roman] - r['off'][:, None]
+        r['resid'][:, ~is_roman] = held
     pd.DataFrame(dict(band=bands, zp_offset_mag=zp, n_good=[int(np.isfinite(r['resid'][good, k]).sum())
                                                             for k in range(B)])).to_csv(out / 'sed_fit_zp.csv', index=False)
 
