@@ -29,7 +29,7 @@ tool on master.
 | [data-access.md](reference/data-access.md) | `roman-mast`, `roman-fits` (incl. L3 `--coadd`), `roman-asdf`, `roman-diff`/`roman-ratio`, `roman-metadata`, `roman-view-sca`, `--l2-dir`; selecting data; Python API; MAST quirks |
 | [stacks-and-mosaics.md](reference/stacks-and-mosaics.md) | `roman-fits --stack` (repeats, reprojected dithers, drizzle, destripe), `roman-mosaic` (+ `--selfcal` detector pattern), `roman-stack-depth`, `roman-zoom`, `roman-hips`, `roman-group-batch` |
 | [roman-color.md](reference/roman-color.md) | `roman-color` (RGB and grayscale; single SCA, focal plane, stacks, mosaic folders) |
-| [roman-phot.md](reference/roman-phot.md) | `roman-phot`, `roman-phot-rezp` (fix older zeropoints), `roman-zodi`, `roman-rbt`, grism/prism sky |
+| [roman-phot.md](reference/roman-phot.md) | `roman-phot`, `roman-phot-rezp` (fix older zeropoints), `roman-zp-correct` (WFI zp correction on finished outputs), `roman-zodi`, `roman-rbt`, grism/prism sky |
 | [epsf-library.md](reference/epsf-library.md) | `roman-epsf-lib`, `roman-epsf-lib-batch`, `roman-phot --epsf-lib` |
 | [psf-grating.md](reference/psf-grating.md) | `roman-psf-grating` (grating spectra in saturated-star wings) |
 | [halo.md](reference/halo.md) | `roman-halo` (remove saturated-star halos down to the background) |

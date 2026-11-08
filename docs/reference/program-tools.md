@@ -264,7 +264,7 @@ roman-l4 compare /data/phot/01043/l4 /data/phot/01043
 | `{exp}_point_sources.csv` | `is_extended` False. `flux_corrected` = `--star-flux` (default `psf_flux`; `aperNN` = that aperture divided by the file's encircled-energy fraction, i.e. total flux), `flux_method` (`psf` / `aper`), `psf_chi2r` = `psf_gof` (so roman-trend's fit-quality cut works), `x`/`y` (PSF position for `psf`), `l4_*` = the original columns (fluxes, flags, `psf_gof`, `sharpness`, `fwhm`, `nn_distance`, ...) |
 | `{exp}_extended_sources.csv` | `is_extended` True, Kron flux |
 | `{exp}_artifacts.csv` | point rows with sharpness > `--max-sharpness` (1.2). `roman-catalog` does not read it |
-| `{exp}_summary.csv` | per SCA: counts, `zp_ab` = 31.4 (the AB magnitude of 1 nJy), the romancal version, CRDS context, photom/flat references, `ee_fractions` |
+| `{exp}_summary.csv` | per SCA: counts, `zp_ab` = 31.4 (the AB magnitude of 1 nJy) + the WFI flux-scale correction (`zp_correction_dmag`, `zp_correction_table`; as roman-phot, issue #213; `--no-zp-correction` = 31.4), the romancal version, CRDS context, photom/flat references, `ee_fractions` |
 | `{exp}_metadata.csv` | start/end time, PA_V3, V1 pointing (for roman-catalog's segments and roman-trend's times) |
 
 Rows with a non-zero `warning_flags`, or (PSF flux) a non-zero `psf_flags`,
