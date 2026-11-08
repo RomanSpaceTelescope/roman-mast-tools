@@ -33,6 +33,7 @@ tool on master.
 | [epsf-library.md](reference/epsf-library.md) | `roman-epsf-lib`, `roman-epsf-lib-batch`, `roman-phot --epsf-lib` |
 | [psf-grating.md](reference/psf-grating.md) | `roman-psf-grating` (grating spectra in saturated-star wings) |
 | [halo.md](reference/halo.md) | `roman-halo` (remove saturated-star halos down to the background) |
+| [clean.md](reference/clean.md) | `--clean` / `roman-clean` (mask bad pixels and fill saturated star cores for display) |
 | [program-tools.md](reference/program-tools.md) | `roman-catalog`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-phot-batch` |
 | [grating-spec.md](reference/grating-spec.md) | `roman-grating-spec` (clean grating spectrum of one bright star vs a stellar template) |
 | [program-tools.md](reference/program-tools.md) | `roman-catalog`, `roman-l4`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-stars`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-phot-batch` |
