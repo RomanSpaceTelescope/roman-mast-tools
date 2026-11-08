@@ -2944,7 +2944,7 @@ Examples:
                         'along some SCA edges that stitches in as lines. '
                         '0 = keep them.')
     from roman_clean import add_clean_args
-    add_clean_args(p)
+    add_clean_args(p, default=True)
     p.add_argument('--destripe', action='store_true',
                    help="Subtract each input SCA's row stripes (offsets "
                         "common to a whole detector row) before resampling. "
@@ -3134,8 +3134,9 @@ Examples:
                         order=args.hips_order, display=display)
         except ValueError as e:
             p.error(f'--hips-format: {e}')
-    if args.from_tiles and args.clean:
-        p.error('--clean works on L2 files as they stream, not on finished tiles')
+    if args.from_tiles:
+        # --clean (default on) works on L2 files as they stream: nothing to do on tiles
+        args.clean = False
     if args.from_tiles:
         if args.png and len(args.from_tiles) > 1:
             p.error('--png takes one --from-tiles folder')
