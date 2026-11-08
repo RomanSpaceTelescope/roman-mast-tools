@@ -1,6 +1,6 @@
 # Plan: apply the WFI flux-scale correction in roman-phot by default (2026-11-04)
 
-Status: **not implemented**. This note is the hand-off for whoever implements it.
+Status: **implemented** (issue #213, branch issue-213; see notes/zp_correction_issue213_2026-11-04.md). The fix-in-place tool for older outputs is `roman-zp-correct`.
 
 ## Why
 CRDS photom and the CRDS flats disagree on who carries each SCA's response level. The flats aren't

@@ -560,6 +560,16 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
                 zp_info = {'error': str(_zp_exc)}
     if not _np.isfinite(zp_ab):
         zp_ab = 27.5
+    # WFI flux-scale correction per filter x SCA (issue #213, roman_zp_correct):
+    # on the CRDS-based zeropoint (MJy/sr or --DN), not on mosaic tiles (they
+    # mix SCAs) or the 27.5 fallback. Every magnitude below uses this zp_ab.
+    if phot_kwargs.get('zp_ab_fixed') is None:
+        import roman_zp_correct
+        dmag, table = roman_zp_correct.lookup(phot_kwargs.get('zp_correction'),
+                                              filter_name, detector, zp_ab)
+        zp_ab = float(zp_ab) + dmag
+        diag['zp_correction_dmag'] = dmag
+        diag['zp_correction_table'] = table
     diag['zeropoint'] = zp_info
     diag['zp_ab_used'] = float(zp_ab)
 
@@ -1253,6 +1263,18 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                                      dumo_dn=dumo_dn)
     if crowd_res is not None:
         pts_phot, ext_phot, diag = crowd_res
+        # CrowdPhot's own zeropoint gets the same WFI correction (issue #213).
+        import roman_zp_correct
+        dmag, table = roman_zp_correct.lookup(phot_kwargs.get('zp_correction'),
+                                              filter_name, detector, diag.get('zp_ab_used'))
+        if dmag:
+            for c in pts_phot.colnames:
+                if c.startswith('mag_') and not c.endswith('_err'):
+                    pts_phot[c] = np.asarray(pts_phot[c], float) + dmag
+            pts_phot.meta['zp_ab'] = float(pts_phot.meta.get('zp_ab', float('nan'))) + dmag
+            diag['zp_ab_used'] = float(diag['zp_ab_used']) + dmag
+        diag['zp_correction_dmag'] = dmag
+        diag['zp_correction_table'] = table
     elif _is_spectroscopic or _bkg_only:
         pts_phot, ext_phot, diag = _no_phot()
     else:
@@ -3965,6 +3987,10 @@ def build_summary(results, sca_maps_full_fit=None):
                 'snr_median':  snr_median,
                 'snr_max':     snr_max,
                 'zp_ab':       float(diag.get('zp_ab_used', float('nan'))),
+                # WFI flux-scale correction already in zp_ab (issue #213;
+                # roman-zp-correct reads these to move outputs to a new table).
+                'zp_correction_dmag': float(diag.get('zp_correction_dmag', 0.0)),
+                'zp_correction_table': str(diag.get('zp_correction_table', '')),
                 # Measured PSF FWHM (Fix D; NaN if off or too few stars): a free
                 # per-SCA image-quality monitor.
                 'fwhm_psf':    float(diag.get('fwhm_psf', float('nan'))),
@@ -4912,7 +4938,8 @@ def build_parser():
              'comes from the MJy/sr pixel area. Writes to '
              '<root>/<program>/mosaic_phot/<label>/; image/background '
              'mosaics and sky models are off. Mutually exclusive with the '
-             'other inputs.',
+             'other inputs. The WFI zp correction (--zp-correction) is not '
+             'applied: a tile mixes SCAs, so it belongs in the images.',
     )
     ap.add_argument('--mosaic-pad', type=int, default=128, metavar='PX',
                     help='--mosaic-dir: neighbour pixels around each tile (default 128)')
@@ -5032,6 +5059,8 @@ def build_parser():
                          '(the pre-2026-09-29 fluxes) instead of the ePSF fit. Bright-star '
                          'aperture fluxes are unreliable: their cores sit under the saturation '
                          'mask.')
+    import roman_zp_correct
+    roman_zp_correct.add_cli_options(ap, what='magnitudes and depths')
     ap.add_argument('--no-depth', action='store_true',
                     help='Skip the 5-sigma depth per SCA (random empty-sky apertures and '
                          'ePSF fits; depth_* columns in the summary stay NaN).')
@@ -5309,6 +5338,12 @@ def exposure_output_dir(job, output_root):
     return os.path.join(output_root, program, _job_subdir(job), exp_label), exp_label
 
 
+def _zp_correction_from_args(args):
+    import roman_zp_correct
+    return roman_zp_correct.from_cli(getattr(args, 'zp_correction', None),
+                                     getattr(args, 'no_zp_correction', False))
+
+
 def phot_kwargs_from_args(args):
     return dict(
         fwhm_pix=args.fwhm,
@@ -5352,6 +5387,8 @@ def phot_kwargs_from_args(args):
         class_model_action=getattr(args, 'class_model_action', 'flag'),
         conc_ext_nsigma=args.conc_ext_nsigma,
         psf_ext_nsigma=args.psf_ext_nsigma,
+        # Loaded once here: workers get a plain {(filter, sca): dmag} dict.
+        zp_correction=_zp_correction_from_args(args),
         crowded=not (args.no_crowded or args.legacy_classify),
         crowdphot=getattr(args, 'crowdphot', 'off'),
         crowdphot_image=getattr(args, 'crowdphot_image', 'data'),
