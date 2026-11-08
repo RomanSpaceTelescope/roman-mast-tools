@@ -96,8 +96,11 @@ groups:
 
 Used by `--plot-groups`/`--select-groups` in `roman-telem` to filter and label subplots.
 
+- `notes/m13_ep2_pipeline_2026-11-07.md` — M13 (1055) EP2 handoff: SCA 14 only, super catalog via roman-catalog on per-exposure CrowdPhot (data+dumo rerun in `01055/analysis/m13_ep2/phot_sca14`, because a SCA-only roman-phot rerun overwrites the exposure summary), mosaics, F146 DIA plan.
+
 ## Dev workflow
 
+- The roman-phot watch cycles (`_runs/watch-*.out`) run the working tree: an uncommitted edit can stop all automatic reduction silently. If new data isn't reduced, look there first (notes/ice_1043_ep4_p6_p7_2026-11-06.md).
 - After adding/removing a top-level `.py` module used as a script or import target, update `py-modules` in `pyproject.toml`, then run `pip install -e .` to pick up the change (editable installs don't auto-discover new modules).
 
 ## Pull request descriptions
