@@ -324,6 +324,31 @@ def _read_run_toml(path):
     return out
 
 
+_LAUNCHER_ERRORS = ('failed to load a configuration file', 'juliaupself.json')
+
+
+def _run_julia(cmd, timeout, tries=4, wait=20.0):
+    """subprocess.run for the Julia runner, retried when the juliaup launcher itself
+    fails ('failed to load a configuration file': juliaup was being updated or
+    switched while many tasks started julia; 1816 of 1825 CrowdPhot failures in
+    program 1008 on 2026-10-24). A real CrowdPhot error is returned as is."""
+    for i in range(tries):
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if proc.returncode == 0 or i == tries - 1 or \
+                not any(s in (proc.stderr or '') for s in _LAUNCHER_ERRORS):
+            return proc
+        time.sleep(wait * (i + 1))
+    return proc
+
+
+def _error_summary(proc, n_tail=12):
+    """First `ERROR:`/exception line plus the last lines of the Julia output (the
+    last 15 lines alone were all stack frames, without the exception message)."""
+    lines = (proc.stderr or proc.stdout or '').strip().splitlines()
+    head = [l for l in lines if l.startswith(('ERROR:', 'Error:')) or 'Exception' in l][:3]
+    return '\n'.join(head + (['...'] if head else []) + lines[-n_tail:])
+
+
 def run_sca(data, err, dq, *, detector, filter_name, start_time, photmjsr, pixel_area,
             opts=None, quiet=False, sca_tag=''):
     """CrowdPhot on one SCA. `data`/`err` in L2 units (DN/s), `dq` the L2 DQ.
@@ -357,10 +382,10 @@ def run_sca(data, err, dq, *, detector, filter_name, start_time, photmjsr, pixel
         if not quiet:
             print(f'[crowdphot] {sca_tag} {detector} {filter_name}: julia CrowdPhot '
                   f'({o["fit_type"]}), ePSF {Path(refs["epsf"]).name}', file=sys.stderr)
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=o['timeout'])
+        proc = _run_julia(cmd, o['timeout'])
         if proc.returncode != 0:
-            tail = '\n'.join((proc.stderr or proc.stdout).strip().splitlines()[-15:])
-            raise RuntimeError(f'CrowdPhot failed (exit {proc.returncode}):\n{tail}')
+            raise RuntimeError(f'CrowdPhot failed (exit {proc.returncode}):\n'
+                               f'{_error_summary(proc)}')
         run = _read_run_toml(jobdir / 'run.toml')
         cat = Table.read(jobdir / 'catalog.csv', format='ascii.csv')
     finally:

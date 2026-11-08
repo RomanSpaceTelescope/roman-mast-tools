@@ -37,7 +37,8 @@ const FIT_KEYS = Dict(
     "blend_threshold" => Float64, "blend_threshold_initial" => Float64,
     "blend_passes" => Int, "max_iter" => Int, "min_iter" => Int,
     "few_sources" => Int, "λ_init" => Float64, "max_step" => Float64,
-    "prune" => Bool, "prune_snr_min" => Float64, "min_separation" => Float64)
+    "prune" => Bool, "prune_snr_min" => Float64, "min_separation" => Float64,
+    "linear_iterations" => Int, "linear_tol" => Float64)
 
 # Python writes C order (row = y), Julia reads column major: read (nx, ny) and
 # transpose to CrowdPhot's (y, x).
