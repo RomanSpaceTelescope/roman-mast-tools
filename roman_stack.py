@@ -299,7 +299,7 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None,
 
 def _iter_inputs(exp, missions, *, scas, weight_mode, sip_degree,
                  max_workers, want=None, keep=None, destripe=None,
-                 pattern=None, flat=None, dumo=None):
+                 pattern=None, flat=None, dumo=None, clean=None):
     """Stream an exposure's SCAs and yield `_Input`s as they arrive.
 
     At most `max_workers` SCAs are downloading or waiting to be consumed, so
@@ -309,7 +309,8 @@ def _iter_inputs(exp, missions, *, scas, weight_mode, sip_degree,
     `destripe`: see `_reduce_dm`. `pattern`: None or {sca: array}, see
     `_reduce_dm`. `flat`: None or a callable sca -> array or None (called
     in the worker, so only the SCAs in flight hold one). `dumo`: see
-    `_reduce_dm` (also fetches the dumo array).
+    `_reduce_dm` (also fetches the dumo array). `clean`: a
+    `roman_clean.Cleaner` run on each SCA as it streams (--clean).
     """
     from roman_fits import _stream_one_sca
 
@@ -318,7 +319,8 @@ def _iter_inputs(exp, missions, *, scas, weight_mode, sip_degree,
 
     def work(sca, fname):
         _, dm = _stream_one_sca(sca, fname, missions, keep=keep,
-                                extra_attrs=('dumo',) if dumo is not None else ())
+                                extra_attrs=('dumo',) if dumo is not None else (),
+                                clean=clean)
         if dm is None:
             return None
         try:
@@ -755,6 +757,7 @@ def stack_exposures_reproject(
     pixfrac: float = 0.7,
     box=None,
     dumo: Optional[dict] = None,
+    clean=None,
 ) -> dict:
     """Reproject + co-add `exposures` onto the first one's SCA grids.
 
@@ -844,7 +847,8 @@ def stack_exposures_reproject(
                                         weight_mode=weight,
                                         sip_degree=sip_degree,
                                         max_workers=max_workers,
-                                        destripe=destripe, dumo=dumo):
+                                        destripe=destripe, dumo=dumo,
+                                        clean=clean):
                     out = outputs[inp.sca] = _Output(inp, pad, scratch)
                     res = _resample(out, inp, identity=True)
                     _accumulate(out, res, inp.weight)
@@ -877,7 +881,7 @@ def stack_exposures_reproject(
             for inp in _iter_inputs(
                     exp, missions, scas=None, weight_mode=weight,
                     sip_degree=sip_degree, max_workers=max_workers,
-                    destripe=destripe, dumo=dumo,
+                    destripe=destripe, dumo=dumo, clean=clean,
                     want=want,
                     keep=lambda dm: any(_may_overlap(o, _dm_center(dm))
                                         for o in outputs.values())):

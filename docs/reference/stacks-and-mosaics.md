@@ -152,6 +152,7 @@ measured pairs were within 0.15 px (PR #42).
 | `--stack-pad PX` | Reprojected: grow each output SCA by PX on every side so gap-filling dithers fill the chip gaps (default 0). Neighbouring padded SCAs overlap, so sources near a gap appear twice |
 | `--no-stack-register`, `--stack-max-shift PX` | Registration off; largest correction accepted (default 50) |
 | `--stack-destripe`, `--stack-destripe-window ROWS` | Remove row stripes from each input first, see [Row destriping](#row-destriping---stack-destripe---destripe) |
+| `--clean`, `--clean-steps`, `--clean-psf`, `--clean-mask` | Mask bad pixels and fill saturated star cores first, for display: [clean.md](clean.md) |
 | `--stack-dumo` | Stack (and drizzle) data + dumo, the uniform-weight ramp fit: each input SCA gets its L2 `dumo` added on its own detector grid before resampling (JUMP_DET pixels as roman-phot's `*_dumo` columns, `roman_dumo` clip). Reprojected stacks only; folder name ends in `_dumo` so it never overwrites the data stack; header `STKDUMO`. Saturated-core pixels read lower than in data (1055 F213: brightest 0.1 % of pixels −8.6 %) |
 | `--stack-oversample N`, `--stack-pixfrac F`, `--stack-box X0 X1 Y0 Y1` | Drizzle onto a finer grid, see [below](#drizzle-onto-a-finer-grid---stack-oversample) |
 | `--scas SPEC` | Reprojected: which **output** SCAs to make; every input SCA that overlaps them is streamed |
@@ -383,6 +384,7 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
 | `--sky match\|keep\|overlap\|overlap-gain` | Common sky level (default), as calibrated, one offset per SCA fitted on the overlaps, or an offset and a gain per SCA ([below](#sky-levels-on-structured-backgrounds---sky-overlap)) |
 | `--feather PX` | Taper each input SCA's weight from 0 at its (trimmed) edge to full at PX px in (default 0 = off) |
 | `--destripe`, `--destripe-window ROWS` | Row destriping, see [below](#row-destriping---stack-destripe---destripe) |
+| `--clean`, `--clean-steps`, `--clean-psf`, `--clean-mask` | Mask bad pixels and fill saturated star cores first, for display: [clean.md](clean.md) |
 | `--selfcal`, `--selfcal-save DIR`, `--selfcal-from DIR`, `--selfcal-min-pointings N` | Measure and subtract the fixed detector pattern, see [below](#fixed-detector-pattern---selfcal) |
 | `--flat-correction PATH` | Multiply every input SCA by a `roman-lflat` correction (L-flat JSON or `merge` folder), see [lflat.md](lflat.md) |
 | `--zp-correction PATH`, `--no-zp-correction` | WFI flux-scale correction table (default: the newest `calib/wfi_zp_correction_*.ecsv`, on), or none, see [below](#flux-scale-correction---zp-correction) |
