@@ -1,4 +1,4 @@
-For every request, always document your work in a dedicated markdown file as you go. 
+For every request, always document your work in a dedicated markdown file as you go. Make appropriate use of flow diagrams to describe the code you write and actions you take. Explain everything at the level that a graduate student can easily follow and explain themselves. When writing notes, be explicit about what commands were sent, including any SLURM parameters.
 
 If it exists, load the ~/env.sh and activate the roman-mast-tools conda environment if you run the functions below.
 
@@ -7,6 +7,8 @@ Before any `sbatch` submission, `source ~/env.sh` in the same shell, then export
 When you find it pertinent, augment this markdown with links to lessons learned that may be useful in the future. 
 
 cd to the repo root before executing code in roman-mast-tools. The MAST token is in mast_api_token.txt and the config.ini sets where to save all outputs (typically, an S3 bucket)
+
+You are usually on the login node. Do any non-trivial processing through SLURM. 
 
 ## Issue routine (unattended)
 
