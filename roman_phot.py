@@ -1225,6 +1225,19 @@ def _crowdphot_refit(rcp, pts, diag, info, image, err_dn, dq, detector, sca_num,
     """--crowdphot-refit-epsf: CrowdPhot again with the SCA's rebuilt ePSF (only when the
     rebuild succeeded, epsf_source 'crowdphot'); the first fit's rows otherwise."""
     arr, einfo = diag.get('epsf') or (None, {})
+    if opts.get('refit_psf_file'):
+        # a given ePSF (roman_epsf FITS layout) instead of this SCA's rebuild
+        from astropy.io import fits as _fits
+        with _fits.open(opts['refit_psf_file']) as h:
+            arr = np.asarray(h[0].data, float)
+            einfo = {'source': 'crowdphot', 'oversampling': int(h[0].header['OVERSAMP'])}
+        info['crowdphot_refit_psf'] = os.path.basename(opts['refit_psf_file'])
+        import roman_crowd_epsf as _rce
+        # report the ePSF that was fitted (epsf_* columns, _epsf.fits), source 'file'
+        file_epsf = (arr, {**_rce._metrics(arr, einfo['oversampling']),
+                           'oversampling': einfo['oversampling'], 'n_stars': 0, 'source': 'file'})
+    else:
+        file_epsf = None
     if arr is None or (einfo or {}).get('source') != 'crowdphot':
         record('crowdphot_refit', RuntimeError(f"no rebuilt ePSF ({(einfo or {}).get('source')})"),
                'CrowdPhot refit with the own ePSF (keeping the CRDS-ePSF fit)')
@@ -1239,6 +1252,8 @@ def _crowdphot_refit(rcp, pts, diag, info, image, err_dn, dq, detector, sca_num,
         except Exception as exc:
             record('crowdphot_refit', exc, 'CrowdPhot refit with the own ePSF (keeping the CRDS-ePSF fit)')
             return pts
+    if file_epsf is not None:
+        diag['epsf'] = file_epsf   # report the ePSF that was fitted (epsf_* columns, _epsf.fits)
     conv = photmjsr if photmjsr else float('nan')
     info['crowdphot_n_first_fit'] = len(pts)
     diag.update(n_sources=len(new), n_point_final=len(new),
@@ -5282,6 +5297,10 @@ def build_parser():
                          'stars instead of the CRDS model (+1.5-3 min per SCA). For defocused '
                          'or otherwise off-model PSFs: 1055 EP2 F213 EP1-EP2 scatter 0.07 -> 0.02 '
                          'mag. phot_method becomes "crowdphot own-ePSF ..."')
+    cp.add_argument('--crowdphot-refit-psf', default=None, metavar='FITS',
+                    help='with --crowdphot-refit-epsf: refit with this ePSF (roman_epsf FITS: '
+                         'OVERSAMP header, sum / OVERSAMP**2 = 1) instead of the SCA\'s rebuild, e.g. '
+                         'the median of good exposures when a rebuild fails (one SCA per run: use --scas)')
     cp.add_argument('--crowdphot-epsf-cycles', type=int, default=2, metavar='N',
                     help='neighbour-subtracted rebuild cycles of that ePSF (default: '
                          '%(default)s)')
@@ -5665,6 +5684,7 @@ def phot_kwargs_from_args(args):
             max_iter=args.crowdphot_max_iter,
             epsf=not args.no_crowdphot_epsf, epsf_cycles=args.crowdphot_epsf_cycles,
             refit_epsf=getattr(args, 'crowdphot_refit_epsf', False),
+            refit_psf_file=(os.path.abspath(args.crowdphot_refit_psf) if getattr(args, 'crowdphot_refit_psf', None) else None),
             epsf_stars=args.crowdphot_epsf_stars,
             keep=(os.path.abspath(args.crowdphot_keep) if args.crowdphot_keep else None),
             flags=dict(min_snr=args.crowdphot_min_snr,
