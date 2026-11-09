@@ -215,9 +215,14 @@ does not redraw the zodi or rbt maps.
    SCAs get it too. It is **not** applied to `--mosaic-dir` tiles (a tile
    mixes SCAs: the correction belongs in the images, × k per input SCA,
    before mosaicking), to GRISM/PRISM, or to SCAs on the 27.5 fallback.
-   The sky in MJy/sr (`bkg_*`, the zodi/rbt ratios) is off by the same
-   factor and is left as it is. `--no-zp-correction` gives the CRDS
-   calibration as before. Older outputs, and outputs made with an older
+   The image mosaics (`*_image_mosaic.png`, stamp and per-SCA overlay
+   images) and the background products (`bkg_*` maps, summary `bkg_level_mjysr`,
+   `bkg_rms`, `bkg_fit_*`, the zodi/rbt ratios, `*_mosaic_data.npz`) are
+   multiplied by the same flux factor k = 10^(−0.4·dmag), so the sky levels
+   and the focal-plane brightness agree with the corrected magnitudes (the
+   photometry itself is not scaled twice: its `zp_ab` already has dmag).
+   `--no-zp-correction` gives the CRDS calibration as before. Outputs made
+   before this change keep uncorrected images and sky levels. Older outputs, and outputs made with an older
    table: [`roman-zp-correct`](#wfi-zp-correction-on-finished-outputs-roman-zp-correct).
 8. **Depth.** The 5σ point-source depth on empty sky, in aperture and in
    ePSF photometry (below; `--no-depth` skips it).

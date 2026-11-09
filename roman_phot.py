@@ -1508,6 +1508,22 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                 res_finite = bkg_map_residual[np.isfinite(bkg_map_residual)]
                 diag['bkg_rms_median'] = float(np.median(np.abs(res_finite))) if len(res_finite) > 0 else float('nan')
 
+    # WFI flux-scale correction (issue #213) on the image and background
+    # products too, so the focal-plane PNGs and the sky levels (summary,
+    # zodi/rbt ratios, mosaic_data.npz) agree with the corrected zp_ab. The
+    # photometry itself is not scaled: its zp_ab already carries dmag.
+    zp_k = _zp_image_scale(diag, phot_kwargs, filter_name, detector)
+    if zp_k != 1.0:
+        data = data * np.float32(zp_k) if data.dtype == np.float32 else data * zp_k
+        bkg_map_fit, bkg_map_residual, bkg_map_full_fit, bkg_map_full_residual = (
+            None if m is None else m * zp_k
+            for m in (bkg_map_fit, bkg_map_residual, bkg_map_full_fit,
+                      bkg_map_full_residual))
+        for key in ('bkg_level', 'bkg_rms_median'):
+            if key in diag:
+                diag[key] = float(diag[key]) * zp_k
+    diag['zp_correction_images_k'] = float(zp_k)
+
     thumb = data[::2, ::2].astype(np.float32) if image_mosaic else None
     stamp = data[::4, ::4].astype(np.float32) if image_mosaic else None
     # Full-resolution copy for the per-SCA overlay so every pixel is visible;
@@ -1538,6 +1554,21 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
         'filter': filter_name,
         'stage_errors': stage_errors,
     }
+
+
+def _zp_image_scale(diag, phot_kwargs, filter_name, detector):
+    """Flux factor 10^(-0.4 dmag) of the WFI correction for this SCA's images
+    and background maps (1.0 when off, GRISM/PRISM, 27.5 fallback or a fixed
+    zeropoint). Uses the dmag the photometry recorded, else looks it up."""
+    dmag = diag.get('zp_correction_dmag')
+    if dmag is None:
+        if phot_kwargs.get('zp_ab_fixed') is not None:
+            return 1.0
+        import roman_zp_correct
+        dmag, _ = roman_zp_correct.lookup(phot_kwargs.get('zp_correction'),
+                                          filter_name, detector,
+                                          diag.get('zp_ab_used'))
+    return float(10.0 ** (-0.4 * float(dmag)))
 
 
 def _finish_timing(res, timer, sca_num):
