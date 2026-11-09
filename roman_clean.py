@@ -776,14 +776,16 @@ def _write_rows(path, rows):
         w.writerows(rows)
 
 
-def add_clean_args(p):
-    """--clean and its options, shared by the image tools."""
+def add_clean_args(p, default=False):
+    """--clean and its options, shared by the image tools. `default=True`
+    (roman-mosaic) turns it on unless --no-clean."""
     g = p.add_argument_group('cosmetic clean-up (roman_clean; display only)')
-    g.add_argument('--clean', action='store_true',
+    g.add_argument('--clean', action=argparse.BooleanOptionalAction, default=default,
                    help='Clean each L2 SCA first: mask bad pixels the DQ array misses '
                         '(guide window, defects, negative pixels) and fill saturated '
                         'star cores from a PSF. Filled pixels are a model: for images '
-                        'to look at, not to measure.')
+                        'to look at, not to measure.'
+                        + (' On by default here; --no-clean turns it off.' if default else ''))
     g.add_argument('--clean-steps', default=','.join(STEPS), metavar='STEPS',
                    help=f"--clean: comma-separated, of {', '.join(STEPS)} (default both)")
     g.add_argument('--clean-psf', default='crds', metavar='SOURCE',

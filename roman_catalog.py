@@ -1335,8 +1335,32 @@ def main(argv=None):
         if len(new['ra']):
             new['exp'] = np.asarray(read, np.int32)[new['exp']]
         det = concat_detections([old, new])
-        names_old, src_old = np.unique(old_ids, return_inverse=True)
-        prior_src = np.concatenate([src_old.ravel(), np.full(len(new['ra']), -1, np.int64)])
+        # A changed exposure's re-read detections keep their old source where
+        # the old table has the same row (exposure, SCA, kind, catalog id) at
+        # the same position (e.g. only magnitudes changed: roman-zp-correct).
+        new_ids = np.full(len(new['ra']), '', object)
+        changed = {e.label: i for i, e in enumerate(exps) if status[e.label] == 'changed'}
+        if changed and len(new['ra']):
+            oc, oc_ids = detections_from_table(prev[0], changed)
+            key = lambda d: list(zip(d['exp'].tolist(), d['sca'].tolist(),
+                                     d['kind'].tolist(), d['id'].tolist()))
+            lookup = {k: j for j, k in enumerate(key(oc)) if k[3] >= 0}
+            for i, k in enumerate(key(new)):
+                j = lookup.get(k)
+                if j is not None:
+                    dra = (new['ra'][i] - oc['ra'][j]) * np.cos(np.radians(oc['dec'][j]))
+                    if np.hypot(dra, new['dec'][i] - oc['dec'][j]) * 3600 < 0.01:
+                        new_ids[i] = oc_ids[j]
+            n_kept = int((new_ids != '').sum())
+            _log(f'changed exposures: {n_kept} of {len(new_ids)} re-read detections keep '
+                 f'their source (same row and position as before)')
+        names_old, src_all = np.unique(np.concatenate([old_ids.astype(object),
+                                                       new_ids[new_ids != '']]).astype(str),
+                                       return_inverse=True)
+        src_all = src_all.ravel()
+        src_new = np.full(len(new['ra']), -1, np.int64)
+        src_new[new_ids != ''] = src_all[len(old_ids):]
+        prior_src = np.concatenate([src_all[:len(old_ids)], src_new])
         if det:
             # Rows in exposure order, as a rebuild writes them.
             o = np.argsort(det['exp'], kind='stable')

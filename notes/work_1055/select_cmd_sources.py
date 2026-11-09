@@ -64,6 +64,11 @@ def save(fig, name):
     plt.close(fig)
 
 
+def xlim(x):
+    # blue side from the 0.01 percentile so the blue HB fits (F087 − F213 out to −2)
+    return np.nanpercentile(x, 0.01) - 0.3, np.nanpercentile(x, 99.8) + 0.3
+
+
 pairs = list(itertools.combinations(FILTERS, 2))
 cmd_all = []
 for a, b in pairs:
@@ -73,7 +78,7 @@ for a, b in pairs:
         cmd_all.append((a, b, yf, x, y))
         fig, ax = plt.subplots(figsize=(7, 9), facecolor='white')
         scatter(ax, x, y, len(k))
-        ax.set_xlim(np.nanpercentile(x, 0.2) - 0.3, np.nanpercentile(x, 99.8) + 0.3)
+        ax.set_xlim(xlim(x))
         ax.set_ylim(np.nanmax(y) + 0.3, np.nanmin(y) - 0.3)
         ax.set_xlabel(f'{F(a)} − {F(b)} (AB)')
         ax.set_ylabel(f'{F(yf)} (AB)')
@@ -83,7 +88,7 @@ for a, b in pairs:
 fig, axs = plt.subplots(3, 4, figsize=(20, 18), facecolor='white')
 for ax, (a, b, yf, x, y) in zip(axs.flat, cmd_all):
     scatter(ax, x, y, len(x))
-    ax.set_xlim(np.nanpercentile(x, 0.2) - 0.3, np.nanpercentile(x, 99.8) + 0.3)
+    ax.set_xlim(xlim(x))
     ax.set_ylim(np.nanmax(y) + 0.3, np.nanmin(y) - 0.3)
     ax.set_xlabel(f'{F(a)} − {F(b)}')
     ax.set_ylabel(F(yf))
