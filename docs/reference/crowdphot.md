@@ -128,6 +128,11 @@ galaxy) are why the check uses a share of boxes, not the maximum.
 | `--crowdphot-sigma N` | 5 | Detection threshold |
 | `--crowdphot-max-iter N` | 3 | Detect + fit passes at most |
 | `--crowdphot-image data\|dumo` | data | Image CrowdPhot fits: the L2 data (optimal ramp fit) or data + dumo (uniform-weight fit, JUMP_DET pixels as `--dumo-jumps`). The crowding check always uses data; summary `phot_method` says `crowdphot (data+dumo)`. Catalog columns are the same either way (no `*_dumo` columns from CrowdPhot) |
+| `--no-crowdphot-epsf` | (on) | Skip the SCA's own ePSF estimate ([below](#the-epsf-of-a-crowdphot-sca)) |
+| `--crowdphot-epsf-cycles N` | 2 | Neighbour-subtracted rebuild cycles of that ePSF |
+| `--crowdphot-epsf-stars N` | 300 | Stars per rebuild cycle |
+| `--crowdphot-mem GB` | 16 | Memory of one crowded SCA (Julia fit 4–5 GB + worker up to 13 GB, measured on 1008 F062). Under SLURM, at most (allocated − workers × `--mem-per-worker`) / (this − `--mem-per-worker`) crowded SCAs run at once on the node (4 on 18 CPUs / 120 GB); the other workers keep going on ordinary SCAs. Peaks per SCA: summary `crowdphot_julia_rss_mb`, `crowdphot_slot_wait_s` |
+| `--crowdphot-slots N` | from `--crowdphot-mem` | Crowded SCAs at once, explicit (0 = no limit) |
 | `--crowdphot-keep DIR` | | Keep each SCA's job folder (inputs, `catalog.csv`, `run.toml`, `residual.f32`) for debugging |
 | `--crowdphot-min-snr N` | 10 | Quality flags: `low_snr` below this PSF SNR (see [Quality flags](#quality-flags-cp_flag)) |
 | `--crowdphot-max-chisq-rel R` | 3 | Quality flags: `bad_fit` when `cp_chisq` is more than R times the SCA's typical `cp_chisq` at that magnitude |
@@ -248,6 +253,33 @@ In `{exp}_summary.csv` (only when `--crowdphot` is on): `phot_method`
 `crowdphot_n_no_flux/low_snr/bad_fit/near_bright/too_sharp` (NaN on SCAs
 that went through the roman-phot pipeline). If CrowdPhot fails on an SCA, the normal pipeline
 runs instead and the error is in `errors.json`.
+
+### The ePSF of a CrowdPhot SCA
+
+roman-phot's standard ePSF needs isolated stars and is contaminated by
+neighbours on the SCAs that go to CrowdPhot. So these SCAs get an ePSF
+estimated from their own stars instead (`roman_crowd_epsf.py`), reported
+where the standard one would be: `{exp}_sca{NN}_epsf.fits`, the ePSF mosaic
+PNG and the `epsf_*` summary columns, with `epsf_source = crowdphot`
+(`crowdphot-seed` if only the first step worked; `epsf_reason` or
+`errors.json` say why). It does **not** feed the CrowdPhot fit, which still
+uses the CRDS ePSF.
+
+1. **Seed**, in the same Julia run: CrowdPhot's own builder
+   (`CrowdPhot.PSF.fit_psf`, Anderson & King residual stacking) on the bright
+   stars that dominate their cutout (every catalogued neighbour within 9.5 px
+   at least 30× fainter), found with CrowdPhot's matched filter. No starting
+   PSF. It has no neighbour subtraction, so its wings carry neighbour light.
+2. **Rebuild**, in Python, [roman-crowd-check](crowded-photometry.md)'s
+   method made local: the seed models every CrowdPhot source, the sky under
+   the crowd is re-estimated on the star-subtracted image, and around the
+   `--crowdphot-epsf-stars` brightest clean stars (≥ 13 px apart) the
+   neighbours within 26 px are refitted and subtracted. The ePSF is rebuilt
+   from those stamps (photutils EPSFBuilder), `--crowdphot-epsf-cycles` times.
+
+Cost: about 2 min extra per crowded SCA. 1008 F062 SCA 18 (384k sources):
+seed EE80 2.25 px / EE90 4.5 px, rebuilt EE80 2.0 px / EE90 3.9 px, FWHM
+1.3 px. Notes: `notes/crowdphot_upgrade_2026-11-08.md`.
 
 ## How it works
 
