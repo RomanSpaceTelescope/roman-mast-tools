@@ -14,7 +14,9 @@ or a console script:
 
 1. Add it to `py-modules` and/or `[project.scripts]` in `pyproject.toml`.
 2. Run `pip install -e .` again.
-3. Add a line to the file map in `CLAUDE.md` and to the tools table in
+3. Add one line to the file map in `CLAUDE.md`, a section with the details
+   (design, defaults, test results, traps) to
+   `docs/reference/module-notes.md`, and a line to the tools table in
    `README.md`; document it under `docs/reference/`.
 
 To run a branch checked out somewhere else (e.g. a git worktree) with an
