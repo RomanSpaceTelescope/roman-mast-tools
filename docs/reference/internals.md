@@ -89,7 +89,8 @@ Where each tool is documented: [data-access.md](data-access.md),
 [stacks-and-mosaics.md](stacks-and-mosaics.md), [roman-color.md](roman-color.md),
 [roman-phot.md](roman-phot.md), [epsf-library.md](epsf-library.md),
 [program-tools.md](program-tools.md), [telemetry.md](telemetry.md),
-[calibration-and-ops.md](calibration-and-ops.md).
+[calibration-and-ops.md](calibration-and-ops.md). Design decisions, test
+results and traps per module: [module-notes.md](module-notes.md).
 
 ### Streaming
 
