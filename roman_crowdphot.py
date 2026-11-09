@@ -27,6 +27,7 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
+from contextlib import contextmanager
 
 import numpy as np
 
@@ -59,6 +60,9 @@ DEFAULT_OPTS = dict(
     bkg_box_size=25,
     max_iter=3,
     timeout=3600.0,
+    epsf=True,         # estimate the SCA's ePSF from its own stars (roman_crowd_epsf)
+    epsf_cycles=2,     # neighbour-subtracted rebuild cycles
+    epsf_stars=300,    # stars per rebuild cycle
     keep=None,
     flags=None,        # quality_flags thresholds (None = FLAG_DEFAULTS)
 )
@@ -306,7 +310,8 @@ def _write_job(jobdir, data, err, dq, refs, opts, write_residual):
                fit_type=opts['fit_type'], fit_rad=float(opts['fit_rad']),
                detect_sigma=float(opts['detect_sigma']), kernel_rad=int(opts['kernel_rad']),
                bkg_box_size=int(opts['bkg_box_size']), max_iter=int(opts['max_iter']),
-               write_residual=bool(write_residual), **_FIT_DEFAULTS)
+               write_residual=bool(write_residual), epsf_seed=bool(opts.get('epsf', False)),
+               **_FIT_DEFAULTS)
     with open(jobdir / 'job.toml', 'w') as f:
         for k, v in job.items():
             f.write(f'{k} = {json.dumps(v)}\n')   # JSON scalars are valid TOML here
@@ -333,12 +338,74 @@ def _run_julia(cmd, timeout, tries=4, wait=20.0):
     switched while many tasks started julia; 1816 of 1825 CrowdPhot failures in
     program 1008 on 2026-10-24). A real CrowdPhot error is returned as is."""
     for i in range(tries):
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        proc = _run_measured(cmd, timeout)
         if proc.returncode == 0 or i == tries - 1 or \
                 not any(s in (proc.stderr or '') for s in _LAUNCHER_ERRORS):
             return proc
         time.sleep(wait * (i + 1))
     return proc
+
+
+def _run_measured(cmd, timeout):
+    """subprocess.run(capture_output, text) that also records the child's peak RSS
+    (os.wait4 rusage, Linux KB) as proc.peak_rss_mb: the Julia process is not in
+    the worker's own ru_maxrss, and RUSAGE_CHILDREN is a max over every child."""
+    import tempfile as _tf
+    with _tf.TemporaryFile('w+') as fo, _tf.TemporaryFile('w+') as fe:
+        p = subprocess.Popen(cmd, stdout=fo, stderr=fe, text=True)
+        t_end = time.monotonic() + timeout if timeout else None
+        while True:
+            pid, status, ru = os.wait4(p.pid, os.WNOHANG)
+            if pid:
+                break
+            if t_end and time.monotonic() > t_end:
+                p.kill()
+                os.wait4(p.pid, 0)
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            time.sleep(0.5)
+        p.returncode = os.waitstatus_to_exitcode(status)
+        fo.seek(0), fe.seek(0)
+        proc = subprocess.CompletedProcess(cmd, p.returncode, fo.read(), fe.read())
+    proc.peak_rss_mb = ru.ru_maxrss / 1024.0
+    return proc
+
+
+@contextmanager
+def heavy_slot(quiet=True, tag=''):
+    """Node-wide limit on concurrent CrowdPhot SCAs (CrowdPhot + ePSF rebuild).
+
+    roman-phot sizes its pool for ordinary SCAs (--mem-per-worker); a crowded
+    SCA takes several times that, and 18 of them at once OOM-killed program
+    1008 (array 42795). The parent sets ROMAN_CROWD_SLOT_DIR + ROMAN_CROWD_SLOTS
+    before spawning workers; each slot is an flock on one file there (released
+    by the kernel if the worker dies). Yields the wait in s; no-op when unset."""
+    d, n = os.environ.get('ROMAN_CROWD_SLOT_DIR'), int(os.environ.get('ROMAN_CROWD_SLOTS') or 0)
+    if not d or n <= 0:
+        yield 0.0
+        return
+    import fcntl
+    os.makedirs(d, exist_ok=True)
+    t0, fh, said = time.time(), None, False
+    while fh is None:
+        for k in range(n):
+            f = open(os.path.join(d, f'slot_{k:02d}.lock'), 'w')
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fh = f
+                break
+            except OSError:
+                f.close()
+        if fh is None:
+            if not quiet and not said:
+                print(f'[crowdphot] {tag}: waiting for one of {n} CrowdPhot slots',
+                      file=sys.stderr)
+                said = True
+            time.sleep(2.0)
+    try:
+        yield time.time() - t0
+    finally:
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        fh.close()
 
 
 def _error_summary(proc, n_tail=12):
@@ -387,11 +454,57 @@ def run_sca(data, err, dq, *, detector, filter_name, start_time, photmjsr, pixel
             raise RuntimeError(f'CrowdPhot failed (exit {proc.returncode}):\n'
                                f'{_error_summary(proc)}')
         run = _read_run_toml(jobdir / 'run.toml')
+        run['julia_peak_rss_mb'] = round(getattr(proc, 'peak_rss_mb', float('nan')), 1)
         cat = Table.read(jobdir / 'catalog.csv', format='ascii.csv')
+        seed_path = jobdir / 'epsf_seed.f32'
+        if seed_path.exists():
+            run['epsf_seed'] = (
+                np.fromfile(seed_path, np.float32).reshape(
+                    int(run['epsf_seed_ny']), int(run['epsf_seed_nx'])).astype(float),
+                int(run['epsf_seed_oversampling']))
     finally:
         if not keep:
             shutil.rmtree(jobdir, ignore_errors=True)
     run.update(t_crds=t_crds, t_wall=time.time() - t0, epsf_ref=Path(refs['epsf']).name,
+               area_ref=Path(refs['area']).name if refs.get('area') else '')
+    pts = to_point_table(cat, photmjsr, pixel_area)
+    if len(pts):
+        run['flag_counts'] = quality_flags(pts, o.get('flags'))
+    return pts, run
+
+
+def refit_sca(data, err, dq, psf_arr, oversampling, *, detector, filter_name, start_time,
+              photmjsr, pixel_area, opts=None, quiet=False, sca_tag=''):
+    """CrowdPhot on one SCA again, with `psf_arr` (the SCA's own ePSF, roman_epsf layout:
+    sum / oversampling**2 = 1) instead of the CRDS ePSF; same fit settings, bad-pixel
+    mask and area map as run_sca. For SCAs whose PSF differs from the CRDS model
+    (1055 EP2 was out of focus: F213 SCA 14 EE80 4.07 px; EP1-EP2 scatter 0.07 ->
+    0.02 mag, notes/m13_ep2_pipeline_2026-11-07.md).
+
+    Returns (point_table, run) like run_sca.
+    """
+    o = {**DEFAULT_OPTS, **(opts or {})}
+    refs = crds_references(detector, filter_name, start_time)
+    bad = np.zeros(data.shape, np.uint8) if dq is None else \
+        ((np.asarray(dq).astype(np.int64) & BAD_DQ_BITS) != 0).astype(np.uint8)
+    fit = dict(fit_type=o['fit_type'], fit_rad=float(o['fit_rad']),
+               detect_sigma=float(o['detect_sigma']), kernel_rad=int(o['kernel_rad']),
+               bkg_box_size=int(o['bkg_box_size']), max_iter=int(o['max_iter']), **_FIT_DEFAULTS)
+    stamp = np.asarray(psf_arr, float)
+    stamp = stamp / stamp.sum() * int(oversampling) ** 2
+    keep = o.get('keep')
+    jobdir = (Path(keep) / f'crowdphot_refit_{sca_tag or detector}') if keep else None
+    if not quiet:
+        print(f'[crowdphot] {sca_tag} {detector} {filter_name}: refit with the SCA\'s own ePSF',
+              file=sys.stderr)
+    t0 = time.time()
+    cat, run = run_psf_job(data, err, bad, stamp, int(oversampling), area=refs.get('area', ''),
+                           fit=fit, jobdir=jobdir, write_residual=bool(keep),
+                           timeout=float(o['timeout']))
+    # run_psf_job returns 0-based x, y; to_point_table expects CrowdPhot's 1-based ones
+    cat['x'] = np.asarray(cat['x'], float) + 1.0
+    cat['y'] = np.asarray(cat['y'], float) + 1.0
+    run.update(t_wall=time.time() - t0, epsf_ref='own ePSF (refit)',
                area_ref=Path(refs['area']).name if refs.get('area') else '')
     pts = to_point_table(cat, photmjsr, pixel_area)
     if len(pts):

@@ -1161,6 +1161,19 @@ def _maybe_crowdphot(data_dn, err_dn, dq, detector, sca_num, filter_name, start_
                 frac=float(phot_kwargs.get('dumo_cr_frac', d['dumo_cr_frac'])))
             image, method = data_dn + delta, 'crowdphot (data+dumo)'
             del delta
+    slot = rcp.heavy_slot(quiet=quiet, tag=f'sca{sca_num:02d}')
+    info['crowdphot_slot_wait_s'] = round(slot.__enter__(), 1)
+    try:
+        return _crowdphot_in_slot(rcp, image, method, err_dn, dq, detector, sca_num,
+                                  filter_name, start_time, photmjsr, pixel_area, opts,
+                                  quiet, timer, record, info)
+    finally:
+        slot.__exit__(None, None, None)
+
+
+def _crowdphot_in_slot(rcp, image, method, err_dn, dq, detector, sca_num, filter_name,
+                       start_time, photmjsr, pixel_area, opts, quiet, timer, record, info):
+    """CrowdPhot + its ePSF rebuild on one SCA, inside a heavy_slot."""
     with _stage(timer, 'crowdphot'):
         try:
             pts, run = rcp.run_sca(
@@ -1193,7 +1206,91 @@ def _maybe_crowdphot(data_dn, err_dn, dq, detector, sca_num, filter_name, start_
     for k in rcp.FLAG_REASONS:
         info[f'crowdphot_n_{k}'] = fc.get(k, 0)
     info['phot_method'] = method
+    info['crowdphot_julia_rss_mb'] = run.get('julia_peak_rss_mb', float('nan'))
+    if timer is not None:
+        timer.add('crowdphot_julia', run.get('t_wall', float('nan')),
+                  peak_rss_mb=run.get('julia_peak_rss_mb', float('nan')))
+    if opts.get('epsf', True):
+        diag['epsf'] = _crowdphot_epsf(pts, run, image, err_dn, dq, photmjsr, opts, quiet,
+                                       timer, record)
+        if opts.get('refit_epsf'):
+            pts = _crowdphot_refit(rcp, pts, diag, info, image, err_dn, dq, detector, sca_num,
+                                   filter_name, start_time, photmjsr, pixel_area, opts, quiet,
+                                   timer, record, method)
     return (pts, Table(), diag), info
+
+
+def _crowdphot_refit(rcp, pts, diag, info, image, err_dn, dq, detector, sca_num, filter_name,
+                     start_time, photmjsr, pixel_area, opts, quiet, timer, record, method):
+    """--crowdphot-refit-epsf: CrowdPhot again with the SCA's rebuilt ePSF (only when the
+    rebuild succeeded, epsf_source 'crowdphot'); the first fit's rows otherwise."""
+    arr, einfo = diag.get('epsf') or (None, {})
+    if arr is None or (einfo or {}).get('source') != 'crowdphot':
+        record('crowdphot_refit', RuntimeError(f"no rebuilt ePSF ({(einfo or {}).get('source')})"),
+               'CrowdPhot refit with the own ePSF (keeping the CRDS-ePSF fit)')
+        return pts
+    with _stage(timer, 'crowdphot_refit'):
+        try:
+            new, run = rcp.refit_sca(image, err_dn, dq, arr, int(einfo['oversampling']),
+                                     detector=detector, filter_name=filter_name,
+                                     start_time=start_time, photmjsr=photmjsr,
+                                     pixel_area=pixel_area, opts=opts, quiet=quiet,
+                                     sca_tag=f'sca{sca_num:02d}')
+        except Exception as exc:
+            record('crowdphot_refit', exc, 'CrowdPhot refit with the own ePSF (keeping the CRDS-ePSF fit)')
+            return pts
+    conv = photmjsr if photmjsr else float('nan')
+    info['crowdphot_n_first_fit'] = len(pts)
+    diag.update(n_sources=len(new), n_point_final=len(new),
+                zp_ab_used=float(new.meta.get('zp_ab', diag.get('zp_ab_used', float('nan')))),
+                bkg_rms_median=1.4826 * float(run.get('residual_mad', float('nan'))) * conv,
+                crowdphot_passes=run.get('n_passes', 0), crowdphot_failed_fits=run.get('n_failed', 0),
+                crowdphot_epsf='own ePSF (refit)', crowdphot_t_fit=run.get('t_fit', float('nan')))
+    fc = run.get('flag_counts') or {}
+    info['crowdphot_n_good'] = fc.get('good', len(new))
+    for k in rcp.FLAG_REASONS:
+        info[f'crowdphot_n_{k}'] = fc.get(k, 0)
+    info['phot_method'] = method.replace('crowdphot', 'crowdphot own-ePSF', 1)
+    return new
+
+
+def _crowdphot_epsf(pts, run, image, err_dn, dq, photmjsr, opts, quiet, timer, record):
+    """(array, info) for a CrowdPhot SCA, in the layout of the standard path's
+    diag['epsf'] (roman_crowd_epsf): CrowdPhot's own seed ePSF, rebuilt from
+    neighbour-subtracted stars. (None, {'error': ...}) when that fails."""
+    seed = run.get('epsf_seed')
+    if seed is None:
+        return None, {'error': run.get('epsf_seed_error') or 'no seed ePSF from CrowdPhot',
+                      'source': 'crowdphot'}
+    import roman_crowd_epsf as rce
+    with _stage(timer, 'crowd_epsf'):
+        try:
+            conv = float(photmjsr) if photmjsr and np.isfinite(photmjsr) else 1.0
+            good = np.ones(len(pts), bool)
+            if 'cp_flag' in pts.colnames:
+                good = np.asarray(pts['cp_flag']).astype(str) == ''
+            flux = np.where(good, np.asarray(pts['flux_psf'], float), np.nan)
+            mask, _ = roman_epsf_mask(dq, image)
+            return rce.estimate(
+                np.asarray(image, float) * conv, np.asarray(err_dn, float) * conv, mask,
+                np.asarray(pts['x'], float), np.asarray(pts['y'], float), flux,
+                np.asarray(pts['snr'], float), seed,
+                cycles=int(opts.get('epsf_cycles', 2)),
+                max_stars=int(opts.get('epsf_stars', 300)), quiet=quiet)
+        except Exception as exc:
+            record('crowd_epsf', exc, 'CrowdPhot ePSF rebuild (reporting the seed ePSF)')
+            return seed[0], rce.seed_info(seed[0], seed[1], run)
+
+
+def roman_epsf_mask(dq, image):
+    """(mask, saturated) of the pixels left out of the ePSF fits: DQ bad bits,
+    saturation grown, non-finite pixels."""
+    import roman_epsf
+    import roman_crowdphot as rcp
+    bad = ~np.isfinite(image)
+    if dq is not None:
+        bad |= (np.asarray(dq).astype(np.int64) & rcp.BAD_DQ_BITS) != 0
+    return roman_epsf.psf_fit_mask(dq, bad)
 
 
 def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
@@ -1268,6 +1365,15 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                                      dumo_dn=dumo_dn)
     if crowd_res is not None:
         pts_phot, ext_phot, diag = crowd_res
+        # The ePSF estimated from the SCA's own stars stands in for the standard
+        # path's (same files, mosaic and epsf_* columns; epsf_source 'crowdphot').
+        epsf = diag.pop('epsf', None)
+        if epsf is not None:
+            for k in ('fwhm_pix', 'ee50_pix', 'ee80_pix', 'ellipticity', 'n_stars',
+                      'oversampling'):
+                diag[f'epsf_{k}'] = epsf[1].get(k, float('nan'))
+            diag['epsf_reason'] = epsf[1].get('reason') or epsf[1].get('error') or ''
+            diag['epsf_source'] = epsf[1].get('source', 'crowdphot') if epsf[0] is not None else ''
         # CrowdPhot's own zeropoint gets the same WFI correction (issue #213).
         import roman_zp_correct
         dmag, table = roman_zp_correct.lookup(phot_kwargs.get('zp_correction'),
@@ -3303,6 +3409,38 @@ def _allocated_mem_gb():
     return None
 
 
+def crowd_slots(n_workers, mem_gb, mem_per_worker_gb, crowd_mem_gb):
+    """Crowded SCAs that fit at once next to n_workers - k ordinary ones in 90 %
+    of mem_gb: k·C + (n - k)·w <= 0.9 M. 0 = no limit (outside SLURM / unknown)."""
+    if not mem_gb or not crowd_mem_gb:
+        return 0
+    w = float(mem_per_worker_gb or 0)
+    extra = max(crowd_mem_gb - w, 0.1)
+    k = int((0.9 * mem_gb - n_workers * w) // extra)
+    return max(1, min(k, n_workers)) if k < n_workers else 0
+
+
+def _setup_crowd_slots(args, n_workers):
+    """Set ROMAN_CROWD_SLOT_DIR / _SLOTS before the spawn pool starts (workers
+    inherit them; roman_crowdphot.heavy_slot reads them)."""
+    if getattr(args, 'crowdphot', 'off') == 'off':
+        return
+    n = args.crowdphot_slots
+    if n is None:
+        n = crowd_slots(n_workers, _allocated_mem_gb(), args.mem_per_worker,
+                        args.crowdphot_mem)
+    if n <= 0:
+        os.environ.pop('ROMAN_CROWD_SLOTS', None)
+        return
+    import tempfile
+    d = tempfile.mkdtemp(prefix='roman_crowd_slots_')
+    os.environ['ROMAN_CROWD_SLOT_DIR'], os.environ['ROMAN_CROWD_SLOTS'] = d, str(n)
+    if not args.quiet:
+        print(f'[roman_phot] CrowdPhot: at most {n} crowded SCA(s) at once '
+              f'(--crowdphot-mem {args.crowdphot_mem:g} GB, {_allocated_mem_gb() or 0:.0f} GB '
+              f'allocated)', file=sys.stderr)
+
+
 def resolve_workers(requested=None, mem_per_worker_gb=None):
     """Worker count: explicit --workers, else CPUs capped by memory headroom."""
     n = int(requested) if requested else default_workers()
@@ -3960,7 +4098,9 @@ _CROWD_KEYS = ('crowd_density_median', 'crowd_density_p90', 'crowd_density_max',
                'crowd_box_frac', 'glat', 'crowdphot_t_fit',
                # rows per roman_crowdphot cp_flag (NaN on pipeline SCAs)
                'crowdphot_n_good', 'crowdphot_n_no_flux', 'crowdphot_n_low_snr',
-               'crowdphot_n_bad_fit', 'crowdphot_n_near_bright', 'crowdphot_n_too_sharp')
+               'crowdphot_n_bad_fit', 'crowdphot_n_near_bright', 'crowdphot_n_too_sharp',
+               # memory sizing (--crowdphot-mem): Julia child peak, slot wait
+               'crowdphot_julia_rss_mb', 'crowdphot_slot_wait_s')
 
 
 def _depth_defaults():
@@ -5101,6 +5241,31 @@ def build_parser():
                     help='image CrowdPhot fits: the L2 data (optimal ramp fit) or data + '
                          'dumo (uniform-weight fit; JUMP_DET pixels as --dumo-jumps). The '
                          'crowding check always uses data (default: %(default)s)')
+    cp.add_argument('--no-crowdphot-epsf', action='store_true',
+                    help='CrowdPhot SCAs: skip estimating their ePSF from the SCA\'s own '
+                         'stars (CrowdPhot seed + neighbour-subtracted rebuild, '
+                         'roman_crowd_epsf; it replaces the standard path\'s ePSF in '
+                         '{exp}_sca{NN}_epsf.fits, the ePSF mosaic and the epsf_* columns)')
+    cp.add_argument('--crowdphot-refit-epsf', action='store_true',
+                    help='CrowdPhot SCAs: fit again with the ePSF rebuilt from the SCA\'s own '
+                         'stars instead of the CRDS model (+1.5-3 min per SCA). For defocused '
+                         'or otherwise off-model PSFs: 1055 EP2 F213 EP1-EP2 scatter 0.07 -> 0.02 '
+                         'mag. phot_method becomes "crowdphot own-ePSF ..."')
+    cp.add_argument('--crowdphot-epsf-cycles', type=int, default=2, metavar='N',
+                    help='neighbour-subtracted rebuild cycles of that ePSF (default: '
+                         '%(default)s)')
+    cp.add_argument('--crowdphot-epsf-stars', type=int, default=300, metavar='N',
+                    help='stars per rebuild cycle (default: %(default)s)')
+    cp.add_argument('--crowdphot-mem', type=float, default=16.0, metavar='GB',
+                    help='memory of one CrowdPhot SCA (Julia fit + ePSF rebuild + the '
+                         'worker): under SLURM, at most (allocated - workers x '
+                         '--mem-per-worker) / (this - --mem-per-worker) crowded SCAs run '
+                         'at once on the node, the other workers keep going on ordinary '
+                         'SCAs (default: %(default)s; measured peaks: '
+                         'crowdphot_julia_rss_mb in the summary, timing.json)')
+    cp.add_argument('--crowdphot-slots', type=int, default=None, metavar='N',
+                    help='crowded SCAs at once, overriding the --crowdphot-mem estimate '
+                         '(0 = no limit)')
     cp.add_argument('--crowdphot-keep', default=None, metavar='DIR',
                     help='keep each SCA\'s CrowdPhot job folder (inputs, catalog.csv, '
                          'residual.f32) under DIR, for debugging')
@@ -5467,6 +5632,9 @@ def phot_kwargs_from_args(args):
             crowd_max_glat=args.crowd_max_glat, fit_type=args.crowdphot_fit,
             fit_rad=args.crowdphot_fit_rad, detect_sigma=args.crowdphot_sigma,
             max_iter=args.crowdphot_max_iter,
+            epsf=not args.no_crowdphot_epsf, epsf_cycles=args.crowdphot_epsf_cycles,
+            refit_epsf=getattr(args, 'crowdphot_refit_epsf', False),
+            epsf_stars=args.crowdphot_epsf_stars,
             keep=(os.path.abspath(args.crowdphot_keep) if args.crowdphot_keep else None),
             flags=dict(min_snr=args.crowdphot_min_snr,
                        max_chisq_rel=args.crowdphot_max_chisq_rel,
@@ -5738,6 +5906,7 @@ def run_exposures(args, jobs, *, output_root=None, missions=None):
     if not args.quiet:
         print(f'[roman_phot] {len(jobs)} exposure(s), {n_workers} worker process(es)',
               file=sys.stderr)
+    _setup_crowd_slots(args, n_workers)
 
     failed = []
     pending = None
