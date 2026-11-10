@@ -197,6 +197,33 @@ does not redraw the zodi or rbt maps.
    CRDS server, every SCA gets `zp_ab` = 27.5. Only a Python warning says
    so, and `--quiet` hides even that. `roman-catalog` then warns that the
    fluxes are not calibrated. Check `zp_ab` in `summary.csv`.
+
+   **WFI flux-scale correction (default since 2026-11-04, issue #213).**
+   The CRDS calibration reads 0.05–0.3 mag faint, differently per filter
+   and SCA: the CRDS flats are not normalised to 1 per SCA (medians
+   0.88–1.22) while photom already carries the per-SCA level, and photom is
+   built on the end-of-life throughput. roman-phot adds `dmag` from
+   `calib/wfi_zp_correction_*.ecsv` (one row per filter × SCA; the newest
+   file by name, or `--zp-correction PATH`) to the zeropoint above, in
+   MJy/sr and with `--DN`, so every magnitude and the depths follow; the
+   fluxes in the CSVs don't change. `summary.csv` records what was applied
+   per SCA: `zp_correction_dmag` (0 = none) and `zp_correction_table` (the
+   file name). Against 6 CALSPEC standards it takes the per-SCA rms from
+   71–85 to 22–42 mmag and the per-filter Roman/CALSPEC level from
+   1.07–1.16 to 0.95–1.08 (the table's header lists what it does not
+   correct; notes/zp_correction_roman_phot_plan_2026-11-04.md). CrowdPhot
+   SCAs get it too. It is **not** applied to `--mosaic-dir` tiles (a tile
+   mixes SCAs: the correction belongs in the images, × k per input SCA,
+   before mosaicking), to GRISM/PRISM, or to SCAs on the 27.5 fallback.
+   The image mosaics (`*_image_mosaic.png`, stamp and per-SCA overlay
+   images) and the background products (`bkg_*` maps, summary `bkg_level_mjysr`,
+   `bkg_rms`, `bkg_fit_*`, the zodi/rbt ratios, `*_mosaic_data.npz`) are
+   multiplied by the same flux factor k = 10^(−0.4·dmag), so the sky levels
+   and the focal-plane brightness agree with the corrected magnitudes (the
+   photometry itself is not scaled twice: its `zp_ab` already has dmag).
+   `--no-zp-correction` gives the CRDS calibration as before. Outputs made
+   before this change keep uncorrected images and sky levels. Older outputs, and outputs made with an older
+   table: [`roman-zp-correct`](#wfi-zp-correction-on-finished-outputs-roman-zp-correct).
 8. **Depth.** The 5σ point-source depth on empty sky, in aperture and in
    ePSF photometry (below; `--no-depth` skips it).
 9. **Background maps and sky models** (unless `--no-bkg-mosaic`): a fine
@@ -521,6 +548,8 @@ Options, outputs, results and the SLURM build: [epsf-library.md](epsf-library.md
 | `--no-stpsf` | | No STPSF aperture correction (factor 1.0) |
 | `--no-depth` | | Skip the 5σ depth (`depth_*` summary columns NaN) |
 | `--depth-apertures N` | 3000 | Empty-sky measurements per SCA for the depth |
+| `--zp-correction ECSV` | newest `calib/wfi_zp_correction_*.ecsv` | WFI flux-scale correction added to `zp_ab` per filter × SCA (step 7) |
+| `--no-zp-correction` | | CRDS calibration as it is (`zp_correction_dmag` = 0) |
 | `--no-pam` | | Has no effect at present: `roman-phot` never applies the pixel-area map, it only reads the zeropoint from CRDS |
 | `--DN` | | Keep DN/s instead of converting to MJy/sr |
 | `--synth-err` | | Ignore the L2 `err` array and use √(data + rms²) |
@@ -693,6 +722,69 @@ Not changed:
 Options: `--dry-run`, `--report CSV` (one row per exposure and SCA),
 `--crds-context PMAP` (repeatable; default the operational context and
 `roman_0067.pmap`), `--no-png`, `--quiet`.
+
+Outputs that carry the WFI correction (`zp_correction_dmag` in the summary)
+are solved on `zp_ab` − `zp_correction_dmag`, and the correction is kept in
+the new `zp_ab`: the two tools can run in either order.
+
+---
+
+## WFI zp correction on finished outputs (`roman-zp-correct`)
+
+Brings roman-phot (and `roman-l4`) exposure folders to a correction table
+in place, with no images (step 7 above). Per SCA the shift is the table's
+`dmag` minus the `zp_correction_dmag` already in `summary.csv` (none = 0).
+So:
+
+- outputs made before the correction get the whole `dmag`;
+- running it again changes nothing;
+- when a newer table lands in `calib/` (the default is the newest
+  `wfi_zp_correction_YYYY-MM-DD.ecsv`), the same command moves everything
+  by the difference, and new roman-phot runs use it too;
+- `--remove` takes the correction out again.
+
+```bash
+roman-zp-correct /data/phot --dry-run --report zp.csv          # what would change, per SCA
+roman-zp-correct /data/phot --update-catalogs                  # every folder, then the catalogs
+roman-zp-correct /data/phot/01043 --table calib/wfi_zp_correction_2026-12-01.ecsv
+roman-zp-correct /data/phot/01043 --remove                     # back to the CRDS calibration
+```
+
+The files it changes are the ones roman-phot-rezp changes (every `mag_*`
+that is not an error, `zp_ab` and the depths in `summary.csv`,
+`magnitudes.png`, zoo page and stamps FITS, `digest.json`), plus the
+`zp_correction_dmag` / `zp_correction_table` summary columns (added when
+missing). Same staging and `in_progress` guard. `{exp}_zp_correction.json`
+keeps the history: one entry per run with the table and the old/new `dmag`
+of each SCA.
+
+| Status | What it means |
+| --- | --- |
+| `applied` | first correction on this SCA |
+| `updated` | another table (or another `dmag`) than the one applied |
+| `removed` | `--remove`, or the table no longer covers this filter/SCA |
+| `current` | already at the table: nothing to do |
+| `fallback` | `zp_ab` is the 27.5 fallback: left alone (roman-phot-rezp first, then this again) |
+| `not_in_table` | filter not in the table (GRISM, PRISM, DARK) |
+| `mosaic` | a roman-phot `--mosaic-dir` output: never corrected |
+| `no_zp` | no zeropoint (failed SCA) |
+
+`--update-catalogs` then redoes every roman-catalog catalog under the
+changed programs' `catalog/` folders from its `_catalog_state.json`
+(inputs, selection, match radius, `--max-sources`, ID prefix, format, Gaia
+cache). By default it is a rebuild, so the `--max-sources` cap is
+re-evaluated on the corrected fluxes; the IDs come from the positions,
+which the zeropoint doesn't move (1043 F062 test: the same 10000 IDs, every
+flux × k exactly). `--catalog-mode update` runs `roman-catalog --update`
+instead, which keeps the stored µJy cap: sources whose flux went down can
+drop out (8173 of 10000 in the same test). The state file doesn't record
+`--no-gaia`: pass it with `--catalog-args=--no-gaia`. The other outputs
+made from the old numbers (`analysis/`, `catalog/forced/`, ...) are listed
+at the end with the commands that made them, as roman-phot-rezp does.
+
+Options: `--table ECSV`, `--remove`, `--update-catalogs`, `--catalog-mode
+rebuild|update`, `--catalog-args "..."`, `--dry-run`, `--report CSV`,
+`--no-png`, `--quiet`.
 
 ---
 

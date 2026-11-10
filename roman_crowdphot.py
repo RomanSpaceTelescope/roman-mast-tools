@@ -27,6 +27,7 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
+from contextlib import contextmanager
 
 import numpy as np
 
@@ -59,7 +60,11 @@ DEFAULT_OPTS = dict(
     bkg_box_size=25,
     max_iter=3,
     timeout=3600.0,
+    epsf=True,         # estimate the SCA's ePSF from its own stars (roman_crowd_epsf)
+    epsf_cycles=2,     # neighbour-subtracted rebuild cycles
+    epsf_stars=300,    # stars per rebuild cycle
     keep=None,
+    flags=None,        # quality_flags thresholds (None = FLAG_DEFAULTS)
 )
 
 # Fitter keywords from the CrowdPhot Roman example (examples/roman/single-image).
@@ -305,7 +310,8 @@ def _write_job(jobdir, data, err, dq, refs, opts, write_residual):
                fit_type=opts['fit_type'], fit_rad=float(opts['fit_rad']),
                detect_sigma=float(opts['detect_sigma']), kernel_rad=int(opts['kernel_rad']),
                bkg_box_size=int(opts['bkg_box_size']), max_iter=int(opts['max_iter']),
-               write_residual=bool(write_residual), **_FIT_DEFAULTS)
+               write_residual=bool(write_residual), epsf_seed=bool(opts.get('epsf', False)),
+               **_FIT_DEFAULTS)
     with open(jobdir / 'job.toml', 'w') as f:
         for k, v in job.items():
             f.write(f'{k} = {json.dumps(v)}\n')   # JSON scalars are valid TOML here
@@ -323,6 +329,93 @@ def _read_run_toml(path):
     return out
 
 
+_LAUNCHER_ERRORS = ('failed to load a configuration file', 'juliaupself.json')
+
+
+def _run_julia(cmd, timeout, tries=4, wait=20.0):
+    """subprocess.run for the Julia runner, retried when the juliaup launcher itself
+    fails ('failed to load a configuration file': juliaup was being updated or
+    switched while many tasks started julia; 1816 of 1825 CrowdPhot failures in
+    program 1008 on 2026-10-24). A real CrowdPhot error is returned as is."""
+    for i in range(tries):
+        proc = _run_measured(cmd, timeout)
+        if proc.returncode == 0 or i == tries - 1 or \
+                not any(s in (proc.stderr or '') for s in _LAUNCHER_ERRORS):
+            return proc
+        time.sleep(wait * (i + 1))
+    return proc
+
+
+def _run_measured(cmd, timeout):
+    """subprocess.run(capture_output, text) that also records the child's peak RSS
+    (os.wait4 rusage, Linux KB) as proc.peak_rss_mb: the Julia process is not in
+    the worker's own ru_maxrss, and RUSAGE_CHILDREN is a max over every child."""
+    import tempfile as _tf
+    with _tf.TemporaryFile('w+') as fo, _tf.TemporaryFile('w+') as fe:
+        p = subprocess.Popen(cmd, stdout=fo, stderr=fe, text=True)
+        t_end = time.monotonic() + timeout if timeout else None
+        while True:
+            pid, status, ru = os.wait4(p.pid, os.WNOHANG)
+            if pid:
+                break
+            if t_end and time.monotonic() > t_end:
+                p.kill()
+                os.wait4(p.pid, 0)
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            time.sleep(0.5)
+        p.returncode = os.waitstatus_to_exitcode(status)
+        fo.seek(0), fe.seek(0)
+        proc = subprocess.CompletedProcess(cmd, p.returncode, fo.read(), fe.read())
+    proc.peak_rss_mb = ru.ru_maxrss / 1024.0
+    return proc
+
+
+@contextmanager
+def heavy_slot(quiet=True, tag=''):
+    """Node-wide limit on concurrent CrowdPhot SCAs (CrowdPhot + ePSF rebuild).
+
+    roman-phot sizes its pool for ordinary SCAs (--mem-per-worker); a crowded
+    SCA takes several times that, and 18 of them at once OOM-killed program
+    1008 (array 42795). The parent sets ROMAN_CROWD_SLOT_DIR + ROMAN_CROWD_SLOTS
+    before spawning workers; each slot is an flock on one file there (released
+    by the kernel if the worker dies). Yields the wait in s; no-op when unset."""
+    d, n = os.environ.get('ROMAN_CROWD_SLOT_DIR'), int(os.environ.get('ROMAN_CROWD_SLOTS') or 0)
+    if not d or n <= 0:
+        yield 0.0
+        return
+    import fcntl
+    os.makedirs(d, exist_ok=True)
+    t0, fh, said = time.time(), None, False
+    while fh is None:
+        for k in range(n):
+            f = open(os.path.join(d, f'slot_{k:02d}.lock'), 'w')
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fh = f
+                break
+            except OSError:
+                f.close()
+        if fh is None:
+            if not quiet and not said:
+                print(f'[crowdphot] {tag}: waiting for one of {n} CrowdPhot slots',
+                      file=sys.stderr)
+                said = True
+            time.sleep(2.0)
+    try:
+        yield time.time() - t0
+    finally:
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        fh.close()
+
+
+def _error_summary(proc, n_tail=12):
+    """First `ERROR:`/exception line plus the last lines of the Julia output (the
+    last 15 lines alone were all stack frames, without the exception message)."""
+    lines = (proc.stderr or proc.stdout or '').strip().splitlines()
+    head = [l for l in lines if l.startswith(('ERROR:', 'Error:')) or 'Exception' in l][:3]
+    return '\n'.join(head + (['...'] if head else []) + lines[-n_tail:])
+
+
 def run_sca(data, err, dq, *, detector, filter_name, start_time, photmjsr, pixel_area,
             opts=None, quiet=False, sca_tag=''):
     """CrowdPhot on one SCA. `data`/`err` in L2 units (DN/s), `dq` the L2 DQ.
@@ -330,9 +423,10 @@ def run_sca(data, err, dq, *, detector, filter_name, start_time, photmjsr, pixel
     Returns (point_table, info): an astropy Table in roman-phot's point-source
     layout (x, y 0-based; flux_psf / flux_corrected in the MJy/sr image units
     roman-phot uses, mag_ab from the L2 photometric calibration) with
-    CrowdPhot's fit and morphology columns as cp_*, and a dict of counts and
-    timings. With opts['keep'] (a folder) the job folder, residual included,
-    is kept there.
+    CrowdPhot's fit and morphology columns as cp_*, the quality flags
+    cp_chisq_rel / cp_flag (quality_flags, thresholds from opts['flags']),
+    and a dict of counts and timings ('flag_counts': rows per cp_flag). With
+    opts['keep'] (a folder) the job folder, residual included, is kept there.
     """
     from astropy.table import Table
     o = {**DEFAULT_OPTS, **(opts or {})}
@@ -355,18 +449,67 @@ def run_sca(data, err, dq, *, detector, filter_name, start_time, photmjsr, pixel
         if not quiet:
             print(f'[crowdphot] {sca_tag} {detector} {filter_name}: julia CrowdPhot '
                   f'({o["fit_type"]}), ePSF {Path(refs["epsf"]).name}', file=sys.stderr)
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=o['timeout'])
+        proc = _run_julia(cmd, o['timeout'])
         if proc.returncode != 0:
-            tail = '\n'.join((proc.stderr or proc.stdout).strip().splitlines()[-15:])
-            raise RuntimeError(f'CrowdPhot failed (exit {proc.returncode}):\n{tail}')
+            raise RuntimeError(f'CrowdPhot failed (exit {proc.returncode}):\n'
+                               f'{_error_summary(proc)}')
         run = _read_run_toml(jobdir / 'run.toml')
+        run['julia_peak_rss_mb'] = round(getattr(proc, 'peak_rss_mb', float('nan')), 1)
         cat = Table.read(jobdir / 'catalog.csv', format='ascii.csv')
+        seed_path = jobdir / 'epsf_seed.f32'
+        if seed_path.exists():
+            run['epsf_seed'] = (
+                np.fromfile(seed_path, np.float32).reshape(
+                    int(run['epsf_seed_ny']), int(run['epsf_seed_nx'])).astype(float),
+                int(run['epsf_seed_oversampling']))
     finally:
         if not keep:
             shutil.rmtree(jobdir, ignore_errors=True)
     run.update(t_crds=t_crds, t_wall=time.time() - t0, epsf_ref=Path(refs['epsf']).name,
                area_ref=Path(refs['area']).name if refs.get('area') else '')
-    return to_point_table(cat, photmjsr, pixel_area), run
+    pts = to_point_table(cat, photmjsr, pixel_area)
+    if len(pts):
+        run['flag_counts'] = quality_flags(pts, o.get('flags'))
+    return pts, run
+
+
+def refit_sca(data, err, dq, psf_arr, oversampling, *, detector, filter_name, start_time,
+              photmjsr, pixel_area, opts=None, quiet=False, sca_tag=''):
+    """CrowdPhot on one SCA again, with `psf_arr` (the SCA's own ePSF, roman_epsf layout:
+    sum / oversampling**2 = 1) instead of the CRDS ePSF; same fit settings, bad-pixel
+    mask and area map as run_sca. For SCAs whose PSF differs from the CRDS model
+    (1055 EP2 was out of focus: F213 SCA 14 EE80 4.07 px; EP1-EP2 scatter 0.07 ->
+    0.02 mag, notes/m13_ep2_pipeline_2026-11-07.md).
+
+    Returns (point_table, run) like run_sca.
+    """
+    o = {**DEFAULT_OPTS, **(opts or {})}
+    refs = crds_references(detector, filter_name, start_time)
+    bad = np.zeros(data.shape, np.uint8) if dq is None else \
+        ((np.asarray(dq).astype(np.int64) & BAD_DQ_BITS) != 0).astype(np.uint8)
+    fit = dict(fit_type=o['fit_type'], fit_rad=float(o['fit_rad']),
+               detect_sigma=float(o['detect_sigma']), kernel_rad=int(o['kernel_rad']),
+               bkg_box_size=int(o['bkg_box_size']), max_iter=int(o['max_iter']), **_FIT_DEFAULTS)
+    stamp = np.asarray(psf_arr, float)
+    stamp = stamp / stamp.sum() * int(oversampling) ** 2
+    keep = o.get('keep')
+    jobdir = (Path(keep) / f'crowdphot_refit_{sca_tag or detector}') if keep else None
+    if not quiet:
+        print(f'[crowdphot] {sca_tag} {detector} {filter_name}: refit with the SCA\'s own ePSF',
+              file=sys.stderr)
+    t0 = time.time()
+    cat, run = run_psf_job(data, err, bad, stamp, int(oversampling), area=refs.get('area', ''),
+                           fit=fit, jobdir=jobdir, write_residual=bool(keep),
+                           timeout=float(o['timeout']))
+    # run_psf_job returns 0-based x, y; to_point_table expects CrowdPhot's 1-based ones
+    cat['x'] = np.asarray(cat['x'], float) + 1.0
+    cat['y'] = np.asarray(cat['y'], float) + 1.0
+    run.update(t_wall=time.time() - t0, epsf_ref='own ePSF (refit)',
+               area_ref=Path(refs['area']).name if refs.get('area') else '')
+    pts = to_point_table(cat, photmjsr, pixel_area)
+    if len(pts):
+        run['flag_counts'] = quality_flags(pts, o.get('flags'))
+    return pts, run
 
 
 def run_psf_job(data, err, bad, psf_stamp, oversampling, *, sources=None, area='',
@@ -425,6 +568,168 @@ def run_psf_job(data, err, bad, psf_stamp, oversampling, *, sources=None, area='
     return cat, run
 
 
+# ---------------------------------------------------------------------------
+# Per-detection quality flags (issue #212)
+# ---------------------------------------------------------------------------
+
+# CrowdPhot fits every peak it finds; many rows are poor fits (blends, PSF
+# mismatch, peaks on bright stars' spikes and halos, noise). cp_flag = the
+# first failing test, in this order ('' = passes all). Rows are flagged,
+# never dropped. Thresholds from 8 F213 exposures of a 1024 px box of 1055
+# WFI02 (M13, ~26k rows each) and 1043 WFI01 F062: notes/crowdphot_flags_2026-11-04.md.
+FLAG_REASONS = ('no_flux', 'low_snr', 'bad_fit', 'near_bright', 'too_sharp')
+FLAG_DEFAULTS = dict(
+    min_snr=10.0,          # snr_psf below this: 'low_snr'
+    max_chisq_rel=3.0,     # cp_chisq / typical cp_chisq at that magnitude: 'bad_fit'
+    max_bright_q=1.0,      # brighter neighbour: (F_nbr / F) * r_px^-3 above this: 'near_bright'
+    min_spread=-0.005,     # cp_spread_model below this (sharper than the PSF): 'too_sharp'
+    bin_rows=100,          # typical cp_chisq: about this many magnitude bins ...
+    min_bin_count=25,      # ... of at least this many rows each
+)
+NEAR_BRIGHT_MAX_R = 60.0   # px searched around each bright source
+
+
+def chisq_trend(mag, chisq, *, bin_rows=100, min_bin_count=25):
+    """Typical cp_chisq at each row's magnitude on one SCA.
+
+    CrowdPhot's chi^2 grows with flux (the PSF model doesn't match the
+    in-flight PSF; 1055 F213: median 3.8 at mag 22, 29 at 18, 880 at 14), so
+    a fixed threshold is a magnitude cut: cp_chisq < 5 on 1055 F213 removed
+    everything brighter than 19.2. The trend = median log cp_chisq in bins of
+    equal row counts along magnitude (max(min_bin_count, n / bin_rows) rows,
+    so the sparse bright end still gets bins), linearly interpolated in
+    magnitude between bin centres and extrapolated past the end bins with the
+    slope of the outer three. NaN where mag is not finite or no bin can be
+    formed (fewer than min_bin_count rows with finite mag and chisq > 0).
+    """
+    mag = np.asarray(mag, float)
+    chisq = np.asarray(chisq, float)
+    out = np.full(mag.shape, np.nan)
+    ok = np.isfinite(mag) & np.isfinite(chisq) & (chisq > 0)
+    n = int(ok.sum())
+    if n < min_bin_count:
+        return out
+    order = np.argsort(mag[ok], kind='stable')
+    m, lc = mag[ok][order], np.log(chisq[ok][order])
+    size = max(int(min_bin_count), n // max(int(bin_rows), 1))
+    nb = max(n // size, 1)
+    edges = np.linspace(0, n, nb + 1).astype(int)
+    centres = np.array([np.median(m[a:b]) for a, b in zip(edges[:-1], edges[1:])])
+    meds = np.array([np.median(lc[a:b]) for a, b in zip(edges[:-1], edges[1:])])
+    fin = np.isfinite(mag)          # trend at every finite magnitude
+    x = mag[fin]
+    y = np.interp(x, centres, meds)
+    if nb >= 3:
+        for sl, side in ((slice(0, 3), x < centres[0]), (slice(-3, None), x > centres[-1])):
+            if side.any() and np.ptp(centres[sl]) > 0:
+                k, c0 = np.polyfit(centres[sl], meds[sl], 1)
+                y[side] = k * x[side] + c0
+    out[fin] = np.exp(y)
+    return out
+
+
+def bright_neighbour_q(x, y, flux, *, max_r=NEAR_BRIGHT_MAX_R, min_q=1e-2):
+    """Per row: max over brighter rows within `max_r` px of (F_nbr / F) * r^-3.
+
+    The light of a brighter neighbour's wing (PSF ~ r^-3 in the halo; r in
+    px, at least 1) relative to the row's own flux: q > 1 = the row is
+    fainter than its neighbour's wing at its position (spike and halo peaks,
+    close blends). Each row is searched out to the radius where it could
+    still reach `min_q` on the faintest row, so values below min_q may read
+    0. 0 where no brighter row is near.
+    """
+    import itertools
+    x, y, f = (np.asarray(a, float) for a in (x, y, flux))
+    q = np.zeros(x.size)
+    ok = np.isfinite(x) & np.isfinite(y) & np.isfinite(f) & (f > 0)
+    if ok.sum() < 2:
+        return q
+    from scipy.spatial import cKDTree
+    ii = np.flatnonzero(ok)
+    xy = np.c_[x[ii], y[ii]]
+    fi = f[ii]
+    # Row b reaches q >= min_q on a row of flux F at r only if F_b / F >= min_q r^3.
+    rad = np.minimum(max_r, np.cbrt(fi / fi.min() / min_q))
+    hits = cKDTree(xy).query_ball_point(xy, r=rad)
+    nper = np.fromiter((len(h) for h in hits), np.int64, len(hits))
+    nb = np.fromiter(itertools.chain.from_iterable(hits), np.int64, int(nper.sum()))
+    br = np.repeat(np.arange(ii.size), nper)
+    keep = fi[nb] < fi[br]
+    nb, br = nb[keep], br[keep]
+    if nb.size:
+        r = np.maximum(np.hypot(xy[nb, 0] - xy[br, 0], xy[nb, 1] - xy[br, 1]), 1.0)
+        qi = np.zeros(ii.size)
+        np.maximum.at(qi, nb, fi[br] / fi[nb] / r ** 3)
+        q[ii] = qi
+    return q
+
+
+def quality_flags(t, opts=None):
+    """Add cp_chisq_rel, cp_bright_q and cp_flag to a CrowdPhot point table of ONE SCA, in place.
+
+    cp_chisq_rel = cp_chisq / chisq_trend (the typical cp_chisq at the row's
+    magnitude on this SCA); cp_bright_q = bright_neighbour_q. cp_flag = first
+    failing test of FLAG_REASONS:
+
+      no_flux      flux <= 0 or not finite, or no finite error (no magnitude)
+      low_snr      snr_psf < min_snr
+      bad_fit      cp_chisq_rel > max_chisq_rel (NaN chisq counts as bad)
+      near_bright  cp_bright_q > max_bright_q (on a brighter star's wing/spike)
+      too_sharp    cp_spread_model < min_spread (cosmic ray, hot pixel)
+
+    A threshold of None switches its test off. Returns {reason: count} with
+    'good' for rows that pass.
+    """
+    o = {**FLAG_DEFAULTS, **{k: v for k, v in (opts or {}).items()}}
+    n = len(t)
+    cols = t.colnames if hasattr(t, 'colnames') else list(t.keys())
+
+    def col(name):
+        return (np.asarray(t[name], float) if name in cols
+                else np.full(n, np.nan))
+
+    def on(key):
+        return o.get(key) is not None
+
+    flux, ferr = col('flux_psf'), col('flux_psf_err')
+    snr, mag = col('snr_psf'), col('mag_ab')
+    chisq = col('cp_chisq')
+    with np.errstate(divide='ignore', invalid='ignore'):
+        rel = chisq / chisq_trend(mag, chisq, bin_rows=o['bin_rows'],
+                                  min_bin_count=o['min_bin_count'])
+    q = bright_neighbour_q(col('x'), col('y'), flux)
+    ones = np.ones(n, bool)
+    tests = {
+        'no_flux': np.isfinite(flux) & (flux > 0) & np.isfinite(ferr) & (ferr > 0),
+        'low_snr': ~(snr < o['min_snr']) if on('min_snr') else ones,
+        # NaN rel (no chisq, or no trend) fails only when the column exists.
+        'bad_fit': ((rel <= o['max_chisq_rel']) | ('cp_chisq' not in cols)
+                    if on('max_chisq_rel') else ones),
+        'near_bright': ~(q > o['max_bright_q']) if on('max_bright_q') else ones,
+        'too_sharp': ~(col('cp_spread_model') < o['min_spread']) if on('min_spread') else ones,
+    }
+    flag = np.full(n, '', dtype=object)
+    for r in FLAG_REASONS:
+        flag[(flag == '') & ~tests[r]] = r
+    t['cp_chisq_rel'] = rel
+    t['cp_bright_q'] = q
+    t['cp_flag'] = np.asarray(flag, dtype=str) if n else np.zeros(0, dtype='U1')
+    counts = {r: int((flag == r).sum()) for r in FLAG_REASONS}
+    counts['good'] = int((flag == '').sum())
+    return counts
+
+
+def good_rows(t):
+    """Boolean mask: CrowdPhot rows that pass cp_flag (all rows if there is no cp_flag)."""
+    n = len(t)
+    if n == 0 or 'cp_flag' not in t.colnames:
+        return np.ones(n, bool)
+    c = t['cp_flag']
+    # Read back from CSV, empty cells are masked (their data is not '').
+    f = np.asarray(c.filled('') if hasattr(c, 'filled') else c).astype(str)
+    return f == ''
+
+
 def to_point_table(cat, photmjsr, pixel_area):
     """CrowdPhot's to_table CSV -> roman-phot point-source rows."""
     from astropy.table import Table
@@ -466,3 +771,181 @@ def to_point_table(cat, photmjsr, pixel_area):
         t[f'cp_{c}'] = v
     t.meta['zp_ab'] = zp
     return t
+
+
+# ---------------------------------------------------------------------------
+# roman-crowdphot-flag: add the quality flags to existing outputs
+# ---------------------------------------------------------------------------
+
+def _point_csvs(paths):
+    """`*_point_sources.csv` files: given directly, or anywhere under a folder
+    (exposure, exposures/ or program folder; `.tmp-*` folders skipped)."""
+    out = []
+    for p in paths:
+        p = Path(p)
+        if p.is_file():
+            out.append(p)
+            continue
+        for root, dirs, files in os.walk(p):
+            dirs[:] = sorted(d for d in dirs if not d.startswith('.tmp-'))
+            out += [Path(root) / f for f in sorted(files) if f.endswith('_point_sources.csv')]
+    return out
+
+
+def _fmt_float(v):
+    return '' if not np.isfinite(v) else repr(float(v))
+
+
+def flag_csv(path, opts=None, *, dry_run=False):
+    """Add/refresh cp_chisq_rel, cp_bright_q and cp_flag in one roman-phot point-source CSV.
+
+    Flags are computed per SCA over its CrowdPhot rows (flux_method
+    'crowdphot'); other rows get empty cells. Every other cell is copied as
+    text, unchanged. Files without CrowdPhot rows are left alone. Returns
+    {sca: counts} (empty = nothing to do).
+    """
+    import csv
+    path = Path(path)
+    need = ('x', 'y', 'flux_psf', 'flux_psf_err', 'snr_psf', 'mag_ab', 'cp_chisq',
+            'cp_spread_model')
+    new_cols = ('cp_chisq_rel', 'cp_bright_q', 'cp_flag')
+    with open(path, newline='') as fh:
+        rd = csv.reader(fh)
+        header = next(rd, None)
+        if header is None or 'flux_method' not in header:
+            return {}
+        idx = {c: i for i, c in enumerate(header)}
+        im, isca = idx['flux_method'], idx.get('sca')
+        rows_by_sca, vals = {}, {c: [] for c in need}
+        n = 0
+        for row in rd:
+            if row[im] != 'crowdphot':
+                continue
+            sca = row[isca] if isca is not None else ''
+            rows_by_sca.setdefault(sca, []).append(n)
+            for c in need:
+                j = idx.get(c)
+                try:
+                    vals[c].append(float(row[j]) if j is not None and row[j] != '' else np.nan)
+                except ValueError:
+                    vals[c].append(np.nan)
+            n += 1
+    if n == 0:
+        return {}
+    arr = {c: np.asarray(v, float) for c, v in vals.items() if c in idx}
+    rel = np.full(n, np.nan)
+    bq = np.zeros(n)
+    flag = np.full(n, '', dtype=object)
+    counts = {}
+    for sca, ii in rows_by_sca.items():
+        ii = np.asarray(ii)
+        t = _DictTable({c: a[ii] for c, a in arr.items()}, len(ii))
+        counts[sca] = quality_flags(t, opts)
+        rel[ii] = t['cp_chisq_rel']
+        bq[ii] = t['cp_bright_q']
+        flag[ii] = t['cp_flag']
+    if dry_run:
+        return counts
+    keep_cols = [c for c in header if c not in new_cols]
+    keep_idx = [idx[c] for c in keep_cols]
+    tmp = path.with_name(f'.tmp-{os.getpid()}-{path.name}')
+    if tmp.exists():
+        tmp.unlink()
+    try:
+        with open(path, newline='') as fh, open(tmp, 'w', newline='') as out:
+            rd, wr = csv.reader(fh), csv.writer(out, lineterminator='\n')
+            next(rd)
+            wr.writerow(keep_cols + list(new_cols))
+            k = 0
+            for row in rd:
+                cells = [row[j] for j in keep_idx]
+                if row[im] == 'crowdphot':
+                    cells += [_fmt_float(rel[k]), _fmt_float(bq[k]), flag[k]]
+                    k += 1
+                else:
+                    cells += ['', '', '']
+                wr.writerow(cells)
+        try:
+            os.replace(tmp, path)
+        except OSError:          # another filesystem / Mountpoint-S3: copy over
+            shutil.copyfile(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return counts
+
+
+class _DictTable(dict):
+    """Minimal table for quality_flags on plain arrays (flag_csv)."""
+    def __init__(self, cols, n):
+        super().__init__(cols)
+        self._n = n
+
+    def __len__(self):
+        return self._n
+
+    @property
+    def colnames(self):
+        return list(self.keys())
+
+
+def _flag_parser():
+    import argparse
+    d = FLAG_DEFAULTS
+    ap = argparse.ArgumentParser(
+        prog='roman-crowdphot-flag',
+        description='Add (or recompute) the CrowdPhot quality flags cp_chisq_rel, '
+                    'cp_bright_q and cp_flag in roman-phot point-source CSVs made with '
+                    '--crowdphot, in place. Other cells are copied unchanged.')
+    ap.add_argument('paths', nargs='+', metavar='PATH',
+                    help='point_sources.csv files, or folders searched for them '
+                         '(exposure, exposures/ or program folder)')
+    ap.add_argument('--min-snr', type=float, default=d['min_snr'],
+                    help='low_snr below this snr_psf (default: %(default)s)')
+    ap.add_argument('--max-chisq-rel', type=float, default=d['max_chisq_rel'],
+                    help='bad_fit above this cp_chisq / typical cp_chisq at the magnitude '
+                         '(default: %(default)s)')
+    ap.add_argument('--max-bright-q', type=float, default=d['max_bright_q'],
+                    help='near_bright above this brighter-neighbour (F_nbr / F) r^-3 '
+                         '(default: %(default)s)')
+    ap.add_argument('--min-spread', type=float, default=d['min_spread'],
+                    help='too_sharp below this cp_spread_model (default: %(default)s)')
+    ap.add_argument('--dry-run', action='store_true', help='print the counts, write nothing')
+    return ap
+
+
+def _flag_main(argv=None):
+    args = _flag_parser().parse_args(argv)
+    opts = dict(min_snr=args.min_snr, max_chisq_rel=args.max_chisq_rel,
+                max_bright_q=args.max_bright_q, min_spread=args.min_spread)
+    files = _point_csvs(args.paths)
+    if not files:
+        sys.exit('[crowdphot-flag] no *_point_sources.csv found')
+    tot = dict.fromkeys(('good',) + FLAG_REASONS, 0)
+    n_files = 0
+    for f in files:
+        counts = flag_csv(f, opts, dry_run=args.dry_run)
+        if not counts:
+            continue
+        n_files += 1
+        for sca, c in sorted(counts.items()):
+            n = sum(c.values())
+            print(f'{f.name} SCA {sca}: {n} CrowdPhot rows, {c["good"]} good, '
+                  + ', '.join(f'{r} {c[r]}' for r in FLAG_REASONS))
+            for k in tot:
+                tot[k] += c[k]
+    n = sum(tot.values())
+    print(f'[crowdphot-flag] {n_files} of {len(files)} files had CrowdPhot rows'
+          f'{" (dry run)" if args.dry_run else ""}: {n} rows, '
+          f'{tot["good"]} good ({tot["good"] / max(n, 1):.0%}), '
+          + ', '.join(f'{r} {tot[r]}' for r in FLAG_REASONS))
+
+
+def flag_main(argv=None):
+    """roman-crowdphot-flag console script."""
+    import roman_cmdlog
+    return roman_cmdlog.logged('roman-crowdphot-flag')(_flag_main)(argv)
+
+
+if __name__ == '__main__':
+    flag_main()

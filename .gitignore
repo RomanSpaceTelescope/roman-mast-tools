@@ -36,3 +36,6 @@ tree.txt
 *.out
 s3-east2
 julia/crowdphot/Manifest.toml
+
+# Local run outputs (watch cycles, repro runs)
+_runs/

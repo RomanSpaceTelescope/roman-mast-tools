@@ -3,7 +3,7 @@ CrowdPhot = "ad925fdb-984f-459a-854d-8ffe66f81286"
 TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 
 [sources]
-CrowdPhot = {url = "https://github.com/crowdphot/CrowdPhot.jl", rev = "f0b7254ee0242a88eafaef9a3159b8fb9c778cea"}
+CrowdPhot = {url = "https://github.com/crowdphot/CrowdPhot.jl", rev = "8aabb6af1e000b98c63d4da9c058b2364c51a86c"}
 
 [compat]
 TOML = "1"
