@@ -1,4 +1,4 @@
-For every request, always document your work in a dedicated markdown file as you go. Make appropriate use of flow diagrams to describe the code you write and actions you take. Explain everything at the level that a graduate student can easily follow and explain themselves. When writing notes, be explicit about what commands were sent, including any SLURM parameters.
+For every request, always document your work in a dedicated markdown file as you go. Make appropriate use of flow diagrams to describe the code you write and actions you take. Explain everything at the level that a graduate student can easily follow and explain themselves. When writing notes, be explicit about what commands were sent, including any SLURM parameters. Add frequent plots including convincing "money plots". 
 
 If it exists, load the ~/env.sh and activate the roman-mast-tools conda environment if you run the functions below.
 
@@ -90,6 +90,8 @@ One line per module; details in `docs/reference/module-notes.md` (same groups an
 ## Dev workflow
 
 - The roman-phot watch cycles (`_runs/watch-*.out`) run the working tree: an uncommitted edit can stop all automatic reduction silently. If new data isn't reduced, look there first (notes/ice_1043_ep4_p6_p7_2026-11-06.md).
+- The CAR-201 modulated bundle (`rges-pit/ice_model/*_modulated.npz`) holds the colleague's fitted a_j/φ_j; basis = sin² bumps between LED wavelengths; replication in notes/stellar_modfit_2026-11-10.md.
+- Ice correction default (2026-11-10): CAR-201 bundle + their recipe (`paterson_factors.py --recipe car201`); why and scorecard: notes/car201_recipe_correction_2026-11-10.md.
 - After adding/removing a top-level `.py` module used as a script or import target, update `py-modules` in `pyproject.toml`, then run `pip install -e .` to pick up the change (editable installs don't auto-discover new modules).
 
 ## Pull request descriptions
@@ -107,5 +109,4 @@ End with the `🤖 Generated with [Claude Code](https://claude.com/claude-code)`
 
 ## MAST EDB constraints
 
-- `--server mast` (default) hits `mast.stsci.edu`; `--server int` hits `mastint.stsci.edu` (internal/test server).
 - API tokens come from `MAST_API_TOKEN` (mast) / `MAST_API_TOKEN_INT` (int) env vars, or `--api-token`.
