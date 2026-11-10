@@ -16,7 +16,7 @@ ap.add_argument('--radius', type=float, default=0.1)
 ap.add_argument('--prefix', default='01055')
 a = ap.parse_args()
 cn = f'{a.new}/{a.prefix}_catalog.csv'; dn = f'{a.new}/{a.prefix}_detections.csv'
-new = pd.read_csv(cn, dtype={'roman_source_id': str}, low_memory=False)
+new = pd.read_csv(cn, usecols=['roman_source_id', 'ra', 'dec'], dtype={'roman_source_id': str})
 old = pd.read_csv(f'{a.old}/{a.prefix}_catalog.csv', usecols=['roman_source_id', 'ra', 'dec'],
                   dtype={'roman_source_id': str})
 dec0 = np.radians(np.median(new.dec)); ra0 = np.median(new.ra)
@@ -30,7 +30,7 @@ ids = new.roman_source_id.values.copy()
 ids[ok] = old.roman_source_id.values[i1[ok]]
 taken = set(ids[ok])
 oldset = set(old.roman_source_id)
-clash = ~ok & np.isin(ids, list(oldset))
+clash = ~ok & pd.Series(ids).isin(oldset).values
 ids[clash] = [s + '_n' for s in ids[clash]]
 assert len(set(ids)) == len(ids), 'duplicate ids after carry-over'
 m = pd.DataFrame({'new_id': new.roman_source_id.values, 'id': ids, 'carried': ok,
@@ -38,13 +38,24 @@ m = pd.DataFrame({'new_id': new.roman_source_id.values, 'id': ids, 'carried': ok
 m.to_csv(f'{a.new}/{a.prefix}_id_map.csv', index=False)
 print(f'{ok.sum()} of {len(new)} new sources take an old id ({ok.sum() / len(old):.1%} of {len(old)} old); '
       f'{clash.sum()} renamed _n; sep p50/p99 {np.nanpercentile(m.sep_arcsec, [50, 99]).round(4)}')
-lut = dict(zip(m.new_id, m.id))
-os.replace(cn, cn.replace('.csv', '.orig_ids.csv'))
-new['roman_source_id'] = ids
-new.to_csv(cn, index=False)
-os.replace(dn, dn.replace('.csv', '.orig_ids.csv'))
-first = True
-for ch in pd.read_csv(dn.replace('.csv', '.orig_ids.csv'), dtype={'roman_source_id': str}, chunksize=2_000_000):
-    ch['roman_source_id'] = ch.roman_source_id.map(lut).fillna(ch.roman_source_id)
-    ch.to_csv(dn, index=False, mode='w' if first else 'a', header=first); first = False
-print('rewrote', cn, dn)
+lut = {a: b for a, b in zip(m.new_id, m.id) if a != b}
+
+
+def swap_first_column(path):
+    """Replace the first CSV field (roman_source_id, no quotes/commas in IAU names) line by line."""
+    orig = path.replace('.csv', '.orig_ids.csv')
+    os.replace(path, orig)
+    n = 0
+    with open(orig) as fi, open(path + '.tmp', 'w') as fo:
+        fo.write(fi.readline())
+        for line in fi:
+            k, sep, rest = line.partition(',')
+            if k in lut:
+                line = lut[k] + sep + rest; n += 1
+            fo.write(line)
+    os.replace(path + '.tmp', path)
+    print('rewrote', path, n, 'ids changed')
+
+
+swap_first_column(cn)
+swap_first_column(dn)
