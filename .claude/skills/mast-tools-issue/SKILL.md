@@ -49,7 +49,8 @@ this), don't do it. Mention it in the PR questions.
   Do all work there. If it already has commits (`git log origin/master..`) or
   changes (`git status`), this is a retry: pick up where the last attempt
   stopped.
-- **Orientation.** Read this repo's `CLAUDE.md` file map. Load the
+- **Orientation.** Read this repo's `CLAUDE.md` file map, then the sections of
+  `docs/reference/module-notes.md` for the modules the issue touches. Load the
   `roman-mast-tools` skill if the issue touches the modules it covers.
 - **Personal notes.** If `~/.claude/projects/-workspace-roman-mast-tools/memory/MEMORY.md`
   exists, read it, plus any note that matches the issue. It records traps
@@ -94,8 +95,9 @@ reproducer, a diagnosis with numbers, or the part that is clear.
 ## 3. Do the work
 
 - Match the surrounding code and keep the change to what the issue needs.
-- New top-level module: add it to `py-modules` in `pyproject.toml` and to the
-  `CLAUDE.md` file map.
+- New top-level module: add it to `py-modules` in `pyproject.toml`, one line to
+  the `CLAUDE.md` file map, and its details to `docs/reference/module-notes.md`.
+  Keep `CLAUDE.md` short: details never go there.
 - Run the tests that exist. Add tests where the repo already has them for
   that area.
 - If the change affects outputs, run it on real data, kept small: one

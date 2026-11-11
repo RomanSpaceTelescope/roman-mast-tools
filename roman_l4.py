@@ -12,7 +12,8 @@ rest run on MAST's photometry unchanged:
     <root>/<program>/l4/exposures/<exp_label>/
         {exp_label}_point_sources.csv     is_extended False
         {exp_label}_extended_sources.csv  is_extended True (Kron flux)
-        {exp_label}_summary.csv           per SCA: counts, zp_ab = 31.4 (nJy)
+        {exp_label}_summary.csv           per SCA: counts, zp_ab = 31.4 (nJy) + the WFI
+                                          zp correction (--no-zp-correction: none)
         {exp_label}_metadata.csv          start time, PA_V3, V1 pointing
 
 psf_chi2r in the point tables is the L4 `psf_gof`, so roman-trend's ePSF
@@ -115,6 +116,7 @@ _SCA_META_KEYS = {
     'apcorr_ref': 'roman.meta.ref_file.apcorr',
     'catalog_date': 'source_catalog.date',
     'ee_fractions': 'source_catalog.ee_fractions',
+    'pixel_area_sr': 'roman.meta.photometry.pixel_area',
 }
 
 
@@ -203,10 +205,15 @@ def _write_csv(path, header, columns):
 
 
 def convert_exposure(label, files, out_dir, *, star='psf', keep_flagged=False,
-                     max_sharpness=1.2):
+                     max_sharpness=1.2, zp_corr=None):
     """Write the four roman-phot-style CSVs of one exposure from its L4
-    parquets ({sca: path}). Returns the summary rows."""
+    parquets ({sca: path}). Returns the summary rows.
+
+    zp_corr: roman_zp_correct spec; the WFI flux-scale correction is added to
+    each SCA's zp_ab (31.4 nJy) and so to every mag_ab, as in roman-phot."""
+    import roman_zp_correct
     os.makedirs(out_dir, exist_ok=True)
+    filt = label.rsplit('_', 1)[-1].upper()
     point, ext, art, summary = [], [], [], []
     meta0 = None
     for sca in sorted(files):
@@ -233,18 +240,21 @@ def convert_exposure(label, files, out_dir, *, star='psf', keep_flagged=False,
         extra = [np.asarray(cols[c]) if c in cols else np.full(n, np.nan) for c in _EXTRA]
         sharp = np.asarray(cols.get('sharpness', np.full(n, np.nan)), float)
         artifact = ~is_ext & ok & (sharp > max_sharpness) if max_sharpness else np.zeros(n, bool)
+        dmag, table = roman_zp_correct.lookup(zp_corr, filt, f'WFI{sca:02d}')
+        zp = NJY_ZP + dmag
         for sel, out, f, e in ((~is_ext & ok & ~artifact, point, sflux, serr),
                                (is_ext & ok, ext, kflux, kerr), (artifact, art, sflux, serr)):
             i = np.flatnonzero(sel)
             fi, ei = f[i], e[i]
             with np.errstate(divide='ignore', invalid='ignore'):
                 snr = np.where(ei > 0, fi / ei, np.nan)
-                mag = np.where(fi > 0, NJY_ZP - 2.5 * np.log10(fi), np.nan)
+                mag = np.where(fi > 0, zp - 2.5 * np.log10(fi), np.nan)
             out.append([np.full(len(i), sca), cols['label'][i], x[i], y[i],
                         np.asarray(cols['ra'], float)[i], np.asarray(cols['dec'], float)[i],
                         fi, ei, snr, mag] + [a[i] for a in extra])
         sm = {k: meta.get(v, '') for k, v in _SCA_META_KEYS.items()}
-        summary.append(dict(sca=sca, detector=f'WFI{sca:02d}', zp_ab=NJY_ZP,
+        summary.append(dict(sca=sca, detector=f'WFI{sca:02d}', zp_ab=zp,
+                            zp_correction_dmag=dmag, zp_correction_table=table,
                             psf_flux_scale=1.0, n_sources=int(ok.sum()),
                             n_point=int((~is_ext & ok & ~artifact).sum()),
                             n_extended=int((is_ext & ok).sum()), n_artifact=int(artifact.sum()),
@@ -300,14 +310,14 @@ def cached_catalogs(cache_dir, *, wanted=None, scas=None):
 
 
 def convert(cache_dir, l4_dir, *, wanted=None, scas=None, star='psf', keep_flagged=False,
-            max_sharpness=1.2, quiet=False):
+            max_sharpness=1.2, quiet=False, zp_corr=None):
     """Every cached exposure (or the `wanted` ones) -> l4_dir/exposures/<label>/."""
     groups = cached_catalogs(cache_dir, wanted=wanted, scas=scas)
     t0 = time.time()
     for i, (lab, files) in enumerate(sorted(groups.items()), 1):
         rows = convert_exposure(lab, files, os.path.join(l4_dir, 'exposures', lab),
                                 star=star, keep_flagged=keep_flagged,
-                                max_sharpness=max_sharpness)
+                                max_sharpness=max_sharpness, zp_corr=zp_corr)
         if not quiet:
             _log(f'[{i}/{len(groups)}] {lab}: {len(files)} SCA(s), '
                  f'{sum(r["n_point"] for r in rows)} point / '
@@ -317,7 +327,8 @@ def convert(cache_dir, l4_dir, *, wanted=None, scas=None, star='psf', keep_flagg
          f'({time.time() - t0:.0f}s)')
     with open(os.path.join(l4_dir, 'l4_settings.json'), 'w') as f:
         json.dump(dict(star_flux=star, keep_flagged=keep_flagged, max_sharpness=max_sharpness,
-                       cache=cache_dir, zp_ab=NJY_ZP), f, indent=1)
+                       cache=cache_dir, zp_ab=NJY_ZP,
+                       zp_correction=zp_corr['table'] if zp_corr else None), f, indent=1)
     return groups
 
 
@@ -1095,6 +1106,13 @@ def _add_convert_args(p):
     p.add_argument('--max-sharpness', type=float, default=1.2,
                    help='Point rows sharper than this (DAOFind sharpness; hot pixels, cosmic '
                         'rays ~1.25-1.3) go to the artifacts table (default 1.2; 0 = off)')
+    import roman_zp_correct
+    roman_zp_correct.add_cli_options(p, what='mag_ab values')
+
+
+def _zp_corr(args):
+    import roman_zp_correct
+    return roman_zp_correct.from_cli(args.zp_correction, args.no_zp_correction)
 
 
 def _fetch(args, ap):
@@ -1160,7 +1178,7 @@ def _fetch(args, ap):
     for prog in programs:
         convert(os.path.join(root, prog, 'l2'), os.path.join(root, prog, 'l4'),
                 wanted=got, scas=scas, star=args.star_flux, keep_flagged=args.keep_flagged,
-                max_sharpness=args.max_sharpness)
+                max_sharpness=args.max_sharpness, zp_corr=_zp_corr(args))
         print(f'MAST L4 program folder: {os.path.join(root, prog, "l4")}')
     return 1 if counts['failed'] else 0
 
@@ -1238,7 +1256,8 @@ def main(argv=None):
         prog = os.path.normpath(args.program_dir)
         groups = convert(os.path.join(prog, 'l2'), args.out_dir or os.path.join(prog, 'l4'),
                          scas=set(parse_int_spec(args.scas) or []), star=args.star_flux,
-                         keep_flagged=args.keep_flagged, max_sharpness=args.max_sharpness)
+                         keep_flagged=args.keep_flagged, max_sharpness=args.max_sharpness,
+                         zp_corr=_zp_corr(args))
         return 0 if groups else 1
     out = args.out_dir or os.path.join(args.l4_dir, 'analysis', 'l4_vs_phot')
     compare(args.l4_dir, args.phot_dir, out, radius=args.match_radius, snr_min=args.snr_min,

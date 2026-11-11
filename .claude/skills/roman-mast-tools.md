@@ -35,8 +35,8 @@ production MAST on 2026-10-01 and win where the two disagree. In particular:
   only. Elsewhere use `pip install -e .`; see `INSTALL.md`.
 - **Not covered here.** `roman_telem*.py`, `roman_color.py`,
   `roman_catalog.py`, `roman_ext_vet.py`, `roman_zoo_*.py`, `roman_zodi.py`,
-  `roman_epsf.py`, `roman_phot_batch.py`. See `docs/reference/` and the
-  `CLAUDE.md` file map.
+  `roman_epsf.py`, `roman_phot_batch.py`. See `docs/reference/`, the
+  `CLAUDE.md` file map and `docs/reference/module-notes.md`.
 
 ## Big picture
 
@@ -414,7 +414,7 @@ roman-mast-tools/
 |-- roman_phot.py           <- exposure-wide photometry. phot_one_sca, phot_exposure,
 |                              background_map_one_sca, make_bkg_mosaic_png, build_summary.
 |-- photometry.py           <- fit_background, run_aperture_photometry (roman-view-sca --phot, --legacy-phot)
-|-- (many more: see the CLAUDE.md file map and docs/reference/internals.md)
+|-- (many more: see the CLAUDE.md file map and docs/reference/module-notes.md)
 |-- docs/                   <- user documentation (workflows + reference)
 |-- .claude/skills/roman-mast-tools.md   <- this file (also mirrored to ~/.claude/skills/)
 |

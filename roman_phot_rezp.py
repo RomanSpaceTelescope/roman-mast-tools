@@ -276,6 +276,11 @@ def plan_exposure(folder, label, photom):
         zp_old = _float(row.get('zp_ab'))
         base = dict(sca=sca, detector=det, filter=filt, zp_old=zp_old, zp_new=zp_old,
                     delta=0.0, file='', context='', area=None)
+        # roman-zp-correct / roman-phot's WFI correction (issue #213) sits on
+        # top of the CRDS zeropoint: solve without it, keep it in zp_new.
+        applied = _float(row.get('zp_correction_dmag')) or 0.0
+        if applied:
+            base['zp_correction_dmag'] = applied
         conv, ratio = _conv_estimates(row)
         if dn_log or (conv and ratio and abs(math.log(conv)) > math.log(1.15)
                       and abs(math.log(ratio)) < abs(math.log(ratio / conv))):
@@ -289,7 +294,9 @@ def plan_exposure(folder, label, photom):
         except Exception as exc:
             out[sca] = dict(base, status='no_crds', note=f'{type(exc).__name__}: {exc}')
             continue
-        out[sca] = dict(base, **solve_sca(zp_old, cands, conv))
+        res = solve_sca(zp_old - applied, cands, conv)
+        res['zp_old'], res['zp_new'] = zp_old, res['zp_new'] + applied
+        out[sca] = dict(base, **res)
     return out, dict(filter=filt, start=start)
 
 
@@ -355,24 +362,46 @@ class _CsvLine:
         self.text += s
 
 
-def shift_summary(src, dst, sol):
-    """Summary with the new zp_ab and depths for the SCAs in `sol` with a shift."""
+def shift_summary(src, dst, sol, cols=None):
+    """Summary with the new zp_ab and depths for the SCAs in `sol` with a shift.
+
+    cols = {column: (default, {sca: value})} also sets those columns (strings)
+    on the SCAs given, appending the column (default on the other rows) when
+    the summary has none yet (roman-zp-correct)."""
     with open(src, newline='') as fh:
         lines = fh.read().splitlines(keepends=True)
     header = next(csv.reader([lines[0]]))
+    cols = cols or {}
+    new = [c for c in cols if c not in header]
+    if new:
+        eol = lines[0][len(lines[0].rstrip('\r\n')):]
+        header += new
+        buf = _CsvLine()
+        csv.writer(buf, lineterminator='').writerow(header)
+        lines[0] = buf.text + eol
     idx = {c: i for i, c in enumerate(header)}
     out = [lines[0]]
     for line in lines[1:]:
         body = line.rstrip('\r\n')
         vals = next(csv.reader([body])) if body else []
         try:
-            r = sol.get(int(float(vals[idx['sca']])))
+            sca = int(float(vals[idx['sca']]))
         except (KeyError, ValueError, IndexError):
-            r = None
-        if not r or not r['delta']:
+            sca = None
+        r = sol.get(sca) if sca is not None else None
+        if not body or (not new and not (r and (r['delta'] or cols))):
             out.append(line)
             continue
-        d = r['delta']
+        vals += [cols[c][0] for c in new]
+        for c, (_, per_sca) in cols.items():
+            if sca in per_sca:
+                vals[idx[c]] = per_sca[sca]
+        d = r['delta'] if r else 0.0
+        if not d:
+            buf = _CsvLine()
+            csv.writer(buf, lineterminator='').writerow(vals)
+            out.append(buf.text + line[len(body):])
+            continue
         vals[idx['zp_ab']] = _fmt(r['zp_new'])
         for c in DEPTH_MAG_COLS:
             if c in idx and _float(vals[idx[c]]) is not None:
@@ -458,16 +487,21 @@ def _install(tmp, final):
         os.remove(tmp)
 
 
-def apply_exposure(folder, label, sol, *, png=True):
+def apply_exposure(folder, label, sol, *, png=True, record=None, record_suffix=RECORD_SUFFIX,
+                   summary_cols=None):
     """Rewrite the exposure's outputs for the SCAs with a shift. Everything is
     staged in a local temporary folder first, then put in place (summary
     last); a record marked in_progress meanwhile stops a second run from
-    shifting twice after a crash."""
+    shifting twice after a crash.
+
+    record / record_suffix / summary_cols (shift_summary's cols): another
+    tool's record and summary columns (roman-zp-correct); default = this
+    tool's {label}_zp_fix.json."""
     deltas = {s: r['delta'] for s, r in sol.items() if r['delta']}
-    if not deltas:
+    if not deltas and not summary_cols:
         return {}
     p = lambda name: os.path.join(folder, name)
-    rec_path = p(label + RECORD_SUFFIX)
+    rec_path = p(label + record_suffix)
     with tempfile.TemporaryDirectory(prefix='rezp-') as stage:
         jobs = []      # (original, staged copy)
         counts = {}
@@ -493,8 +527,9 @@ def apply_exposure(folder, label, sol, *, png=True):
                     counts[os.path.relpath(path, folder)] = n
         summ = p(f'{label}_summary.csv')
         t_summ = os.path.join(stage, os.path.basename(summ))
-        shift_summary(summ, t_summ, sol)
-        record = dict(tool='roman-phot-rezp', issue=171, state='in_progress',
+        shift_summary(summ, t_summ, sol, cols=summary_cols)
+        record = dict(record, state='in_progress', files=counts) if record is not None else dict(
+                      tool='roman-phot-rezp', issue=171, state='in_progress',
                       time=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
                       code=_code_version(), exp_label=label,
                       scas={str(s): {k: r.get(k) for k in ('detector', 'filter', 'status',
@@ -508,7 +543,7 @@ def apply_exposure(folder, label, sol, *, png=True):
         for final, t in jobs:
             _install(t, final)
         _install(t_summ, summ)
-    counts[os.path.basename(summ)] = len(deltas)
+    counts[os.path.basename(summ)] = len(deltas) or len(sol)
     # Derived outputs, from the corrected files.
     dig = p(f'{label}_digest.json')
     if os.path.exists(dig):

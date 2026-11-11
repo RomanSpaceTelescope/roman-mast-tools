@@ -1062,12 +1062,15 @@ def _filter_by_date(results, *, days=None, start_date=None):
 # MAST caps a single query_criteria response at 5000 rows. When we hit the cap
 # we don't know which rows were dropped, so silently truncating is dangerous.
 # _query_criteria_paginated recursively splits the search on the next available
-# visit_id component (pass → segment → observation → visit) whenever a subquery
+# visit_id component (program → pass → segment → observation → visit) whenever a subquery
 # comes back at the cap, and vstacks the pieces.
 _MAST_ROW_CAP = 5000
 
 # Order matters: split on the coarsest component the user hasn't already pinned.
-_SPLIT_KEYS = ('pass', 'segment', 'observation', 'visit')
+# 'program' first: an all-program search (roman-phot-batch --days N) split on
+# pass mixes programs, and the deeper splits ended in an InvalidQueryError
+# from MAST (watch cycles 41322, 41326).
+_SPLIT_KEYS = ('program', 'pass', 'segment', 'observation', 'visit')
 _SPLIT_EMPTY_RUN = 3
 
 
@@ -1086,6 +1089,96 @@ def _split_values(table, key):
     return sorted(out)
 
 
+_VISIT_KEY_ORDER = ('program', 'execution_plan', 'pass', 'segment', 'observation', 'visit')
+
+
+def _ordered_search(search):
+    """MAST's search is order-sensitive (2026-11-10, program 1006): the same
+    filters give 'invalid input' or the right rows depending on the order of
+    the conditions (e.g. pass, segment, detector fails; detector, pass,
+    segment works). Every tested combination worked with the other fields
+    first, then program and the visit_id fields coarse to fine."""
+    rest = {k: v for k, v in search.items() if k not in _VISIT_KEY_ORDER}
+    rest.update((k, search[k]) for k in _VISIT_KEY_ORDER if k in search)
+    return rest
+
+
+_QUERY_RETRIES = 4          # attempts per query_criteria call
+_QUERY_RETRY_WAIT = 20.0    # seconds, doubled after each failure
+
+
+def _client_time_cut(table, cond):
+    """Apply a MAST-style 'exposure_start_time' condition ('>= T', '< T', ...) client-side.
+
+    MAST times are ISO strings ('2026-11-05T09:29:58.1100000'), so string order
+    is time order.
+    """
+    import numpy as np
+    cond = str(cond).strip()
+    for op in ('>=', '<=', '>', '<', '='):
+        if cond.startswith(op):
+            t = cond[len(op):].strip().replace(' ', 'T')
+            break
+    else:
+        op, t = '=', cond.replace(' ', 'T')
+    raw = np.asarray(table['exposure_start_time'])
+    try:        # MJD floats, possibly as an object/masked column (watch 41801)
+        num = raw.astype(float) if raw.dtype.kind not in 'US' else None
+    except (TypeError, ValueError):
+        num = None
+    if num is not None:
+        raw = num
+        # Some MAST responses give the time as MJD floats (watch cycles 41353-41576
+        # crashed comparing them with the ISO string): compare in MJD instead.
+        from astropy.time import Time
+        col = raw.astype(float)
+        t = Time(t, format='isot', scale='utc').mjd if 'T' in t else Time(t).mjd
+        if op == '=':
+            op = '>='     # a date prefix: same day or later, cut at the next day
+            col = np.where(col < t + 1, col, -np.inf)
+    else:
+        col = np.array([str(v) for v in table['exposure_start_time']])
+    keep = {'>=': lambda: col >= t, '<=': lambda: col <= t, '>': lambda: col > t,
+            '<': lambda: col < t, '=': lambda: np.char.startswith(col, t)}[op]()
+    return table[keep]
+
+
+def _query_criteria_retry(missions, **kwargs):
+    """missions.query_criteria, robust to MAST's InvalidQueryError on valid searches.
+
+    MAST rejects some searches that combine product_type + optical_element
+    '!= DARK' + exposure_start_time (any two are fine), intermittently: the
+    narrow 1055 pass/segment/observation searches of the watch cycles
+    (41322, 41326, tests 41335/41336, 2026-11-05). When a search with a time
+    condition is rejected, it is run without it and the time cut applied to
+    the rows here. Other failures are retried with a growing wait.
+    """
+    import time
+    wait = _QUERY_RETRY_WAIT
+    for attempt in range(1, _QUERY_RETRIES + 1):
+        try:
+            return missions.query_criteria(**kwargs)
+        except Exception as e:      # astroquery's InvalidQueryError, timeouts, 5xx
+            if type(e).__name__ == 'InvalidQueryError' and 'exposure_start_time' in kwargs:
+                cond = kwargs['exposure_start_time']
+                sub = {k: v for k, v in kwargs.items() if k != 'exposure_start_time'}
+                cols = list(sub.get('select_cols') or [])
+                if cols and 'exposure_start_time' not in cols:
+                    sub['select_cols'] = cols + ['exposure_start_time']
+                _log(f"query_criteria rejected (InvalidQueryError); running it without "
+                     f"exposure_start_time {cond!r} and cutting on time here")
+                try:
+                    return _client_time_cut(missions.query_criteria(**sub), cond)
+                except Exception as e2:
+                    e = e2
+            if attempt == _QUERY_RETRIES:
+                raise e
+            _log(f"query_criteria failed ({type(e).__name__}), attempt {attempt}/"
+                 f"{_QUERY_RETRIES}; retrying in {wait:.0f}s")
+            time.sleep(wait)
+            wait *= 2
+
+
 def _query_criteria_paginated(missions, search, *, select_cols, _depth=0):
     """Run query_criteria; if it hits the 5000-row cap, split and recurse.
 
@@ -1097,7 +1190,26 @@ def _query_criteria_paginated(missions, search, *, select_cols, _depth=0):
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
-        results = missions.query_criteria(**search, select_cols=select_cols)
+        try:
+            results = _query_criteria_retry(missions, **_ordered_search(search),
+                                            select_cols=select_cols)
+        except Exception as e:      # astroquery errors vary
+            if 'detector' in search:
+                raise
+            _log(f"query failed ({type(e).__name__}); search {search}; "
+                 f"splitting it on detector (depth {_depth})")
+            pieces = [
+                _query_criteria_paginated(
+                    missions, dict(search, detector=f'WFI{n:02d}'),
+                    select_cols=select_cols, _depth=_depth + 1)
+                for n in range(1, 19)
+            ]
+            pieces = [t for t in pieces if len(t) > 0]
+            if not pieces:
+                return _query_criteria_retry(
+                    missions, **_ordered_search(dict(search, detector='WFI01')),
+                    select_cols=select_cols)[:0]
+            return vstack(pieces, join_type='outer', metadata_conflicts='silent')
         capped = (
             len(results) >= _MAST_ROW_CAP
             or any('MaxResultsWarning' in type(w.category).__name__
@@ -1124,10 +1236,16 @@ def _query_criteria_paginated(missions, search, *, select_cols, _depth=0):
     values = set(_split_values(results, split_key))
     if 'detector' not in search:
         try:
-            probe = missions.query_criteria(**search, detector='WFI01', select_cols=[split_key])
+            probe = _query_criteria_retry(
+                missions, **_ordered_search(dict(search, detector='WFI01')),
+                select_cols=[split_key])
             values |= set(_split_values(probe, split_key))
         except Exception as e:      # astroquery errors vary
             _log(f"split probe on {split_key!r} failed ({e!r}); using the capped rows only")
+    if not values and split_key == 'program':
+        _log("WARNING: no program values found to split on; results are truncated. "
+             f"Search: {search}")
+        return results
     if not values:
         # pass/segment/observation/visit are all 3-digit fields in the visit_id.
         values = set(range(1, 1000))
@@ -1146,7 +1264,8 @@ def _query_criteria_paginated(missions, search, *, select_cols, _depth=0):
 
     for v in sorted(values):
         run(v)
-    v, empty = max(values), 0
+    # Program numbers are sparse: no scan past the highest one.
+    v, empty = max(values), (_SPLIT_EMPTY_RUN if split_key == 'program' else 0)
     while empty < _SPLIT_EMPTY_RUN and v < 999:
         v += 1
         if run(v):

@@ -12,6 +12,8 @@
 #                   (float32 stamp, psf_ny x psf_nx, psf_oversampling, pixel-
 #                   integrated, replaces epsf) and sources_file (CSV y,x,flux,
 #                   1-based: starting catalog; max_step = 0 holds positions)
+#                   epsf_seed (bool): also build a seed ePSF from the image's own
+#                   stars (epsf_seed.jl; seed_* keys = its keywords)
 # JOBDIR/data.f32   science array, DN/s, C order (ny, nx), float32
 # JOBDIR/err.f32    total error, same units/layout
 # JOBDIR/bad.u8     1 = leave the pixel out (DQ-flagged), uint8
@@ -29,6 +31,8 @@ using Printf: @sprintf
 using Statistics: median
 import TOML
 
+include(joinpath(@__DIR__, "epsf_seed.jl"))
+
 BLAS.set_num_threads(1)
 
 # Keywords passed straight to the fitter (CrowdPhot's names and types).
@@ -37,7 +41,9 @@ const FIT_KEYS = Dict(
     "blend_threshold" => Float64, "blend_threshold_initial" => Float64,
     "blend_passes" => Int, "max_iter" => Int, "min_iter" => Int,
     "few_sources" => Int, "λ_init" => Float64, "max_step" => Float64,
-    "prune" => Bool, "prune_snr_min" => Float64, "min_separation" => Float64)
+    "prune" => Bool, "prune_snr_min" => Float64, "min_separation" => Float64,
+    "linear_iterations" => Int, "linear_tol" => Float64,
+    "freeze_positions_final" => Bool)
 
 # Python writes C order (row = y), Julia reads column major: read (nx, ny) and
 # transpose to CrowdPhot's (y, x).
@@ -130,6 +136,28 @@ function run_job(jobdir)
     if get(job, "write_residual", false)
         open(io -> write(io, Float32.(permutedims(res))), joinpath(jobdir, "residual.f32"), "w")
     end
+    seed_info = Dict{String, Any}()
+    if get(job, "epsf_seed", false)
+        try
+            t3 = time()
+            kw = Dict{Symbol, Any}()
+            for (k, T) in (("fwhm", Float64), ("n_psf", Int), ("psf_rad", Int), ("iso_ratio", Float64))
+                haskey(job, "seed_" * k) && (kw[Symbol(k)] = T(job["seed_" * k]))
+            end
+            # the fit's image has the pixel area map multiplied in: the shape is what counts
+            s = build_seed_epsf(Float64.(data), bad, coverage_mask; kw...)
+            d = s.data
+            open(io -> write(io, Float32.(permutedims(d))), joinpath(jobdir, "epsf_seed.f32"), "w")
+            merge!(seed_info, Dict("epsf_seed_ny" => size(d, 1), "epsf_seed_nx" => size(d, 2),
+                "epsf_seed_origin_y" => s.origin_y, "epsf_seed_origin_x" => s.origin_x,
+                "epsf_seed_oversampling" => s.oversampling, "epsf_seed_n_stars" => s.n_stars,
+                "epsf_seed_n_used" => s.n_used, "epsf_seed_iterations" => s.iterations,
+                "epsf_seed_t" => time() - t3))
+        catch exc
+            seed_info["epsf_seed_error"] = first(sprint(showerror, exc), 300)
+            println(stderr, "[crowdphot] seed ePSF failed: ", seed_info["epsf_seed_error"])
+        end
+    end
     run = Dict(
         "n_sources" => n, "n_failed" => mp.phot.n_failed,
         "n_passes" => isempty(mp.pass_number) ? 0 : Int(maximum(mp.pass_number)),
@@ -138,6 +166,7 @@ function run_job(jobdir)
         "t_load" => t_load, "t_refs" => t_refs, "t_fit" => t_fit,
         "t_total" => time() - t0, "julia" => string(VERSION),
         "crowdphot" => string(pkgversion(CrowdPhot)))
+    merge!(run, seed_info)
     open(io -> TOML.print(io, run), joinpath(jobdir, "run.toml"), "w")
     return nothing
 end
