@@ -1089,6 +1089,20 @@ def _split_values(table, key):
     return sorted(out)
 
 
+_VISIT_KEY_ORDER = ('program', 'execution_plan', 'pass', 'segment', 'observation', 'visit')
+
+
+def _ordered_search(search):
+    """MAST's search is order-sensitive (2026-11-10, program 1006): the same
+    filters give 'invalid input' or the right rows depending on the order of
+    the conditions (e.g. pass, segment, detector fails; detector, pass,
+    segment works). Every tested combination worked with the other fields
+    first, then program and the visit_id fields coarse to fine."""
+    rest = {k: v for k, v in search.items() if k not in _VISIT_KEY_ORDER}
+    rest.update((k, search[k]) for k in _VISIT_KEY_ORDER if k in search)
+    return rest
+
+
 _QUERY_RETRIES = 4          # attempts per query_criteria call
 _QUERY_RETRY_WAIT = 20.0    # seconds, doubled after each failure
 
@@ -1176,7 +1190,26 @@ def _query_criteria_paginated(missions, search, *, select_cols, _depth=0):
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
-        results = _query_criteria_retry(missions, **search, select_cols=select_cols)
+        try:
+            results = _query_criteria_retry(missions, **_ordered_search(search),
+                                            select_cols=select_cols)
+        except Exception as e:      # astroquery errors vary
+            if 'detector' in search:
+                raise
+            _log(f"query failed ({type(e).__name__}); search {search}; "
+                 f"splitting it on detector (depth {_depth})")
+            pieces = [
+                _query_criteria_paginated(
+                    missions, dict(search, detector=f'WFI{n:02d}'),
+                    select_cols=select_cols, _depth=_depth + 1)
+                for n in range(1, 19)
+            ]
+            pieces = [t for t in pieces if len(t) > 0]
+            if not pieces:
+                return _query_criteria_retry(
+                    missions, **_ordered_search(dict(search, detector='WFI01')),
+                    select_cols=select_cols)[:0]
+            return vstack(pieces, join_type='outer', metadata_conflicts='silent')
         capped = (
             len(results) >= _MAST_ROW_CAP
             or any('MaxResultsWarning' in type(w.category).__name__
@@ -1203,7 +1236,9 @@ def _query_criteria_paginated(missions, search, *, select_cols, _depth=0):
     values = set(_split_values(results, split_key))
     if 'detector' not in search:
         try:
-            probe = _query_criteria_retry(missions, **search, detector='WFI01', select_cols=[split_key])
+            probe = _query_criteria_retry(
+                missions, **_ordered_search(dict(search, detector='WFI01')),
+                select_cols=[split_key])
             values |= set(_split_values(probe, split_key))
         except Exception as e:      # astroquery errors vary
             _log(f"split probe on {split_key!r} failed ({e!r}); using the capped rows only")
