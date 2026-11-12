@@ -435,3 +435,7 @@ roman-mast-tools/
 - **If a second consumer sees `Cannot access data from closed ASDF file`** -> an earlier consumer's `rdm.open(af)` datamodel went out of scope and closed the underlying AsdfFile. Wrap into `{sca: DataModel}` once, up front, and pass the dm_dict -- see the streaming-traps section.
 - **If streaming is slow (>10 s per SCA)** -> check `--workers`. Default is 8; if someone downgraded to 1 or the machine is bandwidth-shared, single-stream is ~9 s/SCA and 8-stream is ~1 s/SCA amortized.
 - **If `roman_view_sca.py --display mpl` hover shows no RA/Dec** -> WCSAxes is not being used; check that `wcs_hdr` is not None (i.e. `to_fits_sip` succeeded) and `astropy.wcs.WCS(wcs_hdr)` is valid.
+
+## M13 light curves (program 1055)
+
+For the F146 time series of M13 (aperture + difference imaging, candidates, scripts in `m13/`), start at `docs/workflows/m13-light-curves.md` and `m13/README.md`.

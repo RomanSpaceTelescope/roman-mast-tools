@@ -21,6 +21,7 @@ tool on master.
 | [mosaics.md](workflows/mosaics.md) | put dithered exposures on one sky grid and pan around it in a browser (1084) |
 | [ramps-to-l2.md](workflows/ramps-to-l2.md) | make L2 from L1 ramps on SLURM, use local L2, fit non-linearity (1024) |
 | [telemetry.md](workflows/telemetry.md) | trend engineering telemetry, mark CARs, run the RCS ice monitor |
+| [m13-light-curves.md](workflows/m13-light-curves.md) | use or reuse the M13 (1055) F146 light curves: what exists, how they were made, how good they are, where the code is |
 
 ## Reference: every option and output
 

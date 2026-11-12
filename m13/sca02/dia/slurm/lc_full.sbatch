@@ -1,0 +1,11 @@
+#!/bin/bash
+#SBATCH --job-name=dia-lc
+#SBATCH --partition=cpun-2xlg
+#SBATCH --cpus-per-task=2
+#SBATCH --mem=120G
+#SBATCH --time=06:00:00
+#SBATCH --output=/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/01055/analysis/m13_work/sca02/dia/slurm/dia-lc-%A_%a.out
+set -euo pipefail
+source ~/env.sh
+export OMP_NUM_THREADS=2 M13_LCDIR=/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/01055/analysis/m13_work/sca02/dia/lc M13_DITHER=0 M13_ISO=0
+cd /mnt/smdc-rom-com-ops/rrn-ops/mrizzo/01055/analysis/m13_work/sca02 && M13_DIA=dia /home/mrizzo/.conda/envs/roman-mast-tools/bin/python dia_lc.py
