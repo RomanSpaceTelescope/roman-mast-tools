@@ -149,6 +149,8 @@ The SCA 02 L2 files are local (`$ROMAN_PHOT_OUTPUT_ROOT/01055/l2_mast/F146_wfi02
 
 For other SCAs the chain is `stack.sbatch` → `master.py` → `pointing.sbatch` (1224 tasks, ~5 min, streams ~2.6 TB) → `lc.sbatch` → `submit_step5.sh`.
 
+**Master star list (SCA 02):** `/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/01055/analysis/m13_work/sca02/master_sca02.csv` (884 606 sources, 143 MB, not in the repo).
+
 ## 5. Known limits and open items
 
 - **Only SCA 02 is trustworthy.** On the other SCAs the master lists contain PSF-residual "sources" (85–97 % of the "isolated" stars have a neighbour within 3 px) and the 17 candidates were all artefacts. The work was stopped on 2026-10-19. The proposed replacement is detection in difference images first, then measurement (`notebooks/m13_dia_detect_plan.md`, not implemented).
