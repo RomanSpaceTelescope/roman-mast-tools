@@ -1941,7 +1941,8 @@ roman-phot-batch report --output-root $ROMAN_PHOT_OUTPUT_ROOT/01062 --out-dir ru
 | `--uri-list FILE`, `--s3-prefix S3URI` | | A list of S3/local paths, or every `*_cal.asdf` under an anonymous S3 prefix |
 | `--reprocess [BEFORE]` | | Redo exposures already done, in place. Bare: all selected; with a UTC time: only those finished before it (re-use the time to resume) |
 | `--partial-after HOURS` | 24 | MAST mode: wait until every needed SCA has a file on MAST, but run with what there is once the exposure ended this long ago; `never` waits for ever |
-| `--no-enumerate-products` | | MAST mode: don't ask MAST which files it can serve (~1 s per new exposure) |
+| `--enumerate-products` | off | MAST mode: ask MAST which files it can serve, one SCA per new exposure (cached in `<runs-root>/verified_exposures.json`; ~1.4 s per exposure and it drops rows at random, so off by default) |
+| `--verify-all-scas` | off | with `--enumerate-products`: check all 18 SCA files (~1 h for 350 exposures) |
 | `--runs-root`, `--stale-hours` | manifest's parent, 24 | Where to look for unfinished runs' claims, and when a claim expires |
 | `--limit N` | | Plan at most N exposures (oldest first) |
 | `--gaia`, `--snr-threshold` | | Meant to forward these to `roman-phot`; see the problems below |

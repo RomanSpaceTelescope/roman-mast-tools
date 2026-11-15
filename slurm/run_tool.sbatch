@@ -63,7 +63,7 @@ TOOL="$1"
 shift
 
 case "$TOOL" in
-    roman-phot|roman-mosaic|roman-color|roman-fits|roman-flat|roman-hips|roman-lolo|roman-catalog|roman-catalog-force|roman-psf-grating|roman-stars|roman-nea|roman-trend|roman-cog|roman-lflat) ;;
+    roman-phot|roman-mosaic|roman-color|roman-fits|roman-flat|roman-hips|roman-lolo|roman-catalog|roman-catalog-force|roman-psf-grating|roman-stars|roman-nea|roman-trend|roman-cog|roman-lflat|roman-background) ;;
     *) echo "unsupported tool: $TOOL" >&2; exit 2 ;;
 esac
 

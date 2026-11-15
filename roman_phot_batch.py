@@ -244,8 +244,30 @@ def _hours_since_end(exp, now):
         return None
 
 
+_VERIFIED_CACHE = 'verified_exposures.json'
+
+
+def _load_verified(path):
+    """Exposure keys already confirmed on MAST (json list of [visit_id, exposure])."""
+    try:
+        with open(path) as f:
+            return {(str(v), int(e)) for v, e in json.load(f)}
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def _save_verified(path, keys):
+    tmp = f'{path}.{os.getpid()}.tmp'
+    try:
+        with open(tmp, 'w') as f:
+            json.dump(sorted([list(k) for k in keys]), f)
+        os.replace(tmp, path)
+    except OSError as exc:
+        print(f'[batch] WARNING: could not write {path}: {exc}', file=sys.stderr)
+
+
 def _gate_complete(res, candidates, needed, *, verify=True, partial_after=None,
-                   limit=None, now=None):
+                   limit=None, now=None, sentinel=True, cache_path=None):
     """Split MAST candidates into (ready, waiting).
 
     Ready: every SCA in `needed` has a file, per MAST's product list when
@@ -253,6 +275,10 @@ def _gate_complete(res, candidates, needed, *, verify=True, partial_after=None,
     rows wait without a MAST call. With `partial_after` (hours), an exposure
     that ended longer ago than that runs with the SCAs it has. Ready jobs carry
     the verified Exposure, so the worker only streams files that exist.
+
+    sentinel: verify one SCA per exposure, not all 18 (58 min -> ~2 min for
+    350 exposures). cache_path: exposures verified once (sentinel mode) are
+    not sent to MAST again on later cycles.
     """
     from roman_mast import verify_exposures
     now = time.time() if now is None else now
@@ -270,6 +296,7 @@ def _gate_complete(res, candidates, needed, *, verify=True, partial_after=None,
         else:
             waiting.append((label, job.exp))
 
+    known = _load_verified(cache_path) if (cache_path and sentinel) else set()
     ready = []
     # With --limit, verify a limit-sized batch at a time and stop when full.
     step = limit or max(1, len(todo))
@@ -277,7 +304,18 @@ def _gate_complete(res, candidates, needed, *, verify=True, partial_after=None,
         batch = todo[i:i + step]
         exps = [job.exp for _, job in batch]
         if verify:
-            exps = verify_exposures(res, exps)
+            if sentinel:
+                todo_v = [e for e in exps if e.key not in known]
+                if len(todo_v) < len(exps):
+                    print(f'[batch] {len(exps) - len(todo_v)} exposure(s) already verified '
+                          f'on an earlier cycle', file=sys.stderr)
+                got = {e.key: e for e in verify_exposures(res, todo_v, sentinel=True)}
+                exps = [got.get(e.key, e) for e in exps]
+                known.update(e.key for e in got.values() if e.scas)
+                if cache_path:
+                    _save_verified(cache_path, known)
+            else:
+                exps = verify_exposures(res, exps)
         for (label, _), exp in zip(batch, exps):
             have = needed & set(exp.scas)
             if have == needed:
@@ -350,9 +388,14 @@ def cmd_plan(argv):
                     help='Plan at most this many exposures (oldest first).')
     ap.add_argument('--no-enumerate-products', dest='enumerate_products',
                     action='store_false',
-                    help='MAST mode: trust the metadata rows instead of asking MAST '
-                         'which files it can serve. Default is to ask, but only for '
-                         'exposures not already done or claimed (~1 s each).')
+                    help='The default: trust the metadata rows; the worker skips a file '
+                         'it cannot stream yet. --enumerate-products asks MAST for one '
+                         'SCA per candidate exposure (cached in <runs-root>/' + _VERIFIED_CACHE +
+                         '); on 2026-11-12 that cost ~1.4 s per row and dropped ~7%% of '
+                         'rows at random.')
+    ap.add_argument('--verify-all-scas', action='store_true',
+                    help='With --enumerate-products: check every SCA file, not one per '
+                         'exposure (~1 h for 350 exposures).')
     ap.add_argument('--partial-after', type=_hours_or_never, default=24.0,
                     metavar='HOURS',
                     help='MAST mode: an exposure waits until every SCA it needs '
@@ -360,7 +403,7 @@ def cmd_plan(argv):
                          'runs once it ended more than HOURS ago with the SCAs it '
                          'has (default 24; a few exposures never get all 18). '
                          '"never" waits for ever.')
-    ap.set_defaults(enumerate_products=True)
+    ap.set_defaults(enumerate_products=False)
     ap.add_argument('--gaia', action='store_true',
                     help='Forward --gaia to roman-phot (overlay Gaia DR3 sources on '
                          'per-SCA PNGs and cache the query). Equivalent to passing '
@@ -438,7 +481,9 @@ def cmd_plan(argv):
                   file=sys.stderr)
         candidates, waiting = _gate_complete(
             res, candidates, _needed_scas(args, phot_ns), verify=verify,
-            partial_after=args.partial_after, limit=args.limit)
+            partial_after=args.partial_after, limit=args.limit,
+            sentinel=not args.verify_all_scas,
+            cache_path=os.path.join(runs_root, _VERIFIED_CACHE))
 
     items = []
     for exp_label, job in candidates:

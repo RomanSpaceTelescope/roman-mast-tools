@@ -106,8 +106,11 @@ there. The plan log names each one it is waiting for. A few exposures never
 get all 18 (4 of 976 in the two weeks to 1 October 2026), so once an
 exposure ended more than `--partial-after` hours ago (default 24) it runs
 with the SCAs it has. Keep that shorter than `--days`. `--partial-after never`
-waits for ever; `--no-enumerate-products` skips the MAST check and trusts the
-metadata rows. With `-- --scas 1-6` (or `--detector`), only those SCAs need
+waits for ever. The SCA count comes from the metadata rows; MAST's product
+list is not asked by default (slow and drops rows at random, 2026-11-12);
+`--enumerate-products` turns on a one-SCA-per-exposure check, cached in
+`<runs-root>/verified_exposures.json`. Searches over a time window find the
+programs first (two one-SCA probes), then search each program, 6 at a time. With `-- --scas 1-6` (or `--detector`), only those SCAs need
 to be there.
 
 roman-phot options go after `--` and apply to every cycle. Changing them

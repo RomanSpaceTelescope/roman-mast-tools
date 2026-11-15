@@ -11,7 +11,7 @@
 #SBATCH --job-name=roman-phot-watch
 #SBATCH --cpus-per-task=1
 #SBATCH --mem=2G
-#SBATCH --time=01:00:00
+#SBATCH --time=04:00:00
 #SBATCH --output=roman-phot-watch-%j.out
 set -o pipefail
 : "${ROMAN_PHOT_ENV:?set ROMAN_PHOT_ENV to your env.sh (see env.sh.example)}"
