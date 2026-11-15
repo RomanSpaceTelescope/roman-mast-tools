@@ -87,6 +87,9 @@ def _log(msg):
 # Legendre basis on the SCA
 # ---------------------------------------------------------------------------
 
+PAM_TOL = 0.15     # max |pixel area / nominal - 1| of a detection
+
+
 def terms(degree):
     """(i, j) exponent pairs of P_i(u) P_j(v), total degree <= `degree`;
     (0, 0) first."""
@@ -195,7 +198,7 @@ def _fnum(a):
 def summary_info(path):
     """{sca: {zp_ab, pixel_area_sr, flat, ...}} from an exposure summary."""
     cols = _read_columns(path, ['sca', 'zp_ab', 'pixel_area_sr', 'flat', 'photom',
-                                'crds_context'])
+                                'crds_context', 'zp_correction_dmag', 'psf_flux_scale'])
     out = {}
     for k in range(len(cols.get('sca', []))):
         try:
@@ -203,15 +206,24 @@ def summary_info(path):
         except ValueError:
             continue
         d = {c: cols[c][k] for c in cols if c != 'sca'}
-        for c in ('zp_ab', 'pixel_area_sr'):
+        for c in ('zp_ab', 'pixel_area_sr', 'psf_flux_scale'):
             try:
                 d[c] = float(d.get(c, 'nan'))
             except ValueError:
                 d[c] = float('nan')
-        # roman-phot: zp_ab = -2.5 log10(1e6 omega) + 8.90 (MJy/sr data)
+        # roman-phot: zp_ab = -2.5 log10(1e6 omega) + 8.90 (MJy/sr data) + the WFI
+        # zero-point correction (zp_correction_dmag, absent = 0). The nominal area must
+        # be derived without it: with it the area is off by -20..+6 % per SCA
+        # (1006 F106; without it, equal to L4's pixel_area_sr to 0.006 %).
         if not np.isfinite(d.get('pixel_area_sr', np.nan)) and np.isfinite(d['zp_ab']) \
                 and abs(d['zp_ab'] - 31.4) > 1e-6 and d['zp_ab'] > 20:
-            d['pixel_area_sr'] = 10 ** ((8.90 - d['zp_ab']) / 2.5) / 1e6
+            try:
+                dz = float(d.get('zp_correction_dmag', 0.0))
+            except ValueError:
+                dz = 0.0
+            if not np.isfinite(dz):
+                dz = 0.0
+            d['pixel_area_sr'] = 10 ** ((8.90 - (d['zp_ab'] - dz)) / 2.5) / 1e6
         out[sca] = d
     return out
 
@@ -224,12 +236,20 @@ def metadata_info(path):
 
 
 _WANT = ['sca', 'x', 'y', 'ra', 'dec', 'flux_corrected', 'flux_corrected_err', 'class',
-         'psf_masked_frac', 'psf_flag', 'ext_flag', 'bs_flag', 'flux_method', 'psf_fit_flag']
+         'psf_masked_frac', 'psf_flag', 'ext_flag', 'bs_flag', 'flux_method', 'psf_fit_flag',
+         'flux_psf_dumo', 'flux_psf_dumo_err', 'flux_aper_dumo', 'flux_aper_dumo_err',
+         'flux_aper', 'flux_aper_err']
+FLUXES = ('corrected', 'psf_dumo', 'aper_dumo', 'aper')
 
 
-def read_exposure(label, folder):
+def read_exposure(label, folder, flux='corrected'):
     """Point-source detections of one exposure (dict of arrays) + per-SCA
-    summary info + metadata."""
+    summary info + metadata. `flux`: 'corrected' = the catalog's flux_corrected;
+    'psf_dumo' = flux_psf_dumo x the SCA's psf_flux_scale (what flux_corrected does
+    to flux_psf); 'aper_dumo' = flux_aper_dumo (aperture correction already in); 'aper' = flux_aper,
+    the same aperture flux without dumo (the control for aper_dumo).
+    The dumo columns come from roman-phot's data+dumo re-measurement (roman_dumo.py);
+    exposures without them raise ValueError (load() skips them)."""
     cols = _read_columns(os.path.join(folder, f'{label}_point_sources.csv'), _WANT)
     n = len(cols['sca'])
     d = {'sca': _fnum(cols['sca']).astype(int)}
@@ -249,7 +269,17 @@ def read_exposure(label, folder):
         bad |= np.isin(cols['psf_fit_flag'], ['failed', 'extrapolated'])
     d['flagged'] = bad
     m = _LABEL_RE.match(label)
-    return d, summary_info(os.path.join(folder, f'{label}_summary.csv')), \
+    summ = summary_info(os.path.join(folder, f'{label}_summary.csv'))
+    if flux != 'corrected':
+        key = {'psf_dumo': 'flux_psf_dumo', 'aper_dumo': 'flux_aper_dumo', 'aper': 'flux_aper'}[flux]
+        if key not in cols:
+            raise ValueError(f'no {key} column (exposure measured without dumo)')
+        f, fe = _fnum(cols[key]), _fnum(cols[key + '_err'])
+        if flux == 'psf_dumo':
+            sc = np.array([summ.get(int(k), {}).get('psf_flux_scale', np.nan) for k in d['sca']])
+            f, fe = f * sc, fe * sc
+        d['flux_corrected'], d['flux_corrected_err'] = f, fe
+    return d, summ, \
         metadata_info(os.path.join(folder, f'{label}_metadata.csv')), m.group('filter').upper()
 
 
@@ -328,7 +358,7 @@ def _xyz(ra, dec):
 
 
 def load(dirs, *, filters=None, snr_min=50.0, snr_max=None, edge=30.0, isolation=12.0,
-         iso_frac=0.05, astrom_degree=3, pam=True):
+         iso_frac=0.05, astrom_degree=3, pam=True, flux='corrected'):
     """Detections of every exposure, grouped by filter: {filter: dict of
     arrays} with exposure index, SCA, x, y, mag, err, log10 PAM, and the
     exposure table."""
@@ -336,7 +366,7 @@ def load(dirs, *, filters=None, snr_min=50.0, snr_max=None, edge=30.0, isolation
     per_filter = {}
     for label, folder in sorted(dirs.items()):
         try:
-            d, summ, meta, filt = read_exposure(label, folder)
+            d, summ, meta, filt = read_exposure(label, folder, flux)
         except Exception as e:                       # noqa: BLE001
             _log(f'{label}: unreadable ({type(e).__name__}: {e}); skipped')
             continue
@@ -386,6 +416,17 @@ def load(dirs, *, filters=None, snr_min=50.0, snr_max=None, edge=30.0, isolation
                 continue
             omega = pixel_area(ast[0], ast[1], astrom_degree, x[i], y[i]) * ARCSEC ** 2
             nom = summ.get(int(sca), {}).get('pixel_area_sr', np.nan)
+            if pam and np.isfinite(nom):
+                # a failed sky->pixel fit gives a pixel area of 0 (log10 -> -inf,
+                # the whole solve turns NaN; 1006 F062: 7 of 1674 exposure x SCAs)
+                # or wild values. Real pixel areas stay within a few % of nominal.
+                good = np.isfinite(omega) & (omega > 0) & (np.abs(omega / nom - 1) < PAM_TOL)
+                if good.mean() < 0.95:
+                    _log(f'{label} SCA {int(sca):02d}: pixel-area fit failed '
+                         f'({100 * (1 - good.mean()):.0f}% of {len(i)} stars outside '
+                         f'+-{100 * PAM_TOL:.0f}% of nominal); SCA left out')
+                    continue
+                i, omega = i[good], omega[good]
             acc['rows'].append(dict(exp=np.full(len(i), e), sca=np.full(len(i), int(sca)),
                                     x=x[i], y=y[i], ra=ra[i], dec=dec[i],
                                     mag=zp - 2.5 * np.log10(f[i]),
@@ -1039,7 +1080,7 @@ def _fit_cmd(args):
     _log(f'{len(dirs)} exposure folder(s)')
     t0 = time.time()
     data = load(dirs, filters=filters, snr_min=args.snr_min, snr_max=args.snr_max,
-                edge=args.edge, isolation=args.isolation, pam=args.pam)
+                edge=args.edge, isolation=args.isolation, pam=args.pam, flux=args.flux)
     _log(f'read in {time.time() - t0:.0f} s')
     out_dir = args.out_dir or os.path.join(
         os.path.dirname(os.path.dirname(next(iter(dirs.values())))), 'analysis', 'lflat')
@@ -1101,6 +1142,11 @@ def main(argv=None):
                    help='Fit a random subset of this many stars (memory; default 150000, 0 = all)')
     f.add_argument('--no-pam', dest='pam', action='store_false',
                    help='Fit the point-source response (no pixel-area correction)')
+    f.add_argument('--flux', choices=FLUXES, default='corrected',
+                   help="Star flux: corrected (the catalog's flux_corrected, default), psf_dumo "
+                        '(roman-phot flux_psf_dumo x psf_flux_scale) or aper_dumo '
+                        '(flux_aper_dumo), aper (flux_aper: the no-dumo control); exposures without the '
+                        'columns are skipped')
     f.add_argument('--bin', type=int, default=32, help='Binning of the FITS maps (default 32)')
     f.add_argument('--no-holdout', action='store_true', help='Skip the split-half check')
     f.add_argument('--no-plots', action='store_true')
