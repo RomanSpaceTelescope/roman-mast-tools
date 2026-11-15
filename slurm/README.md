@@ -300,6 +300,40 @@ slurm/submit_groups.sh roman-fits --stack --group-by observation --program 1031 
 - `slurm/run_tool.sbatch` is still there for a single run of any tool as
   one job.
 
+### Very large mosaics (1054 Galactic Centre, ~12 Gpx per filter)
+
+What worked for 1054 (Oct 2026, `hpc-big-mem-st`, hpc6id.32xlarge nodes):
+
+```bash
+# 1. One grid for all filters, planned from every plan you will mosaic
+#    (~2 min, WCS only). A shared grid is used as is, never extended:
+#    inputs outside it are cut, so re-plan when plans are added
+#    (1054 p3 grid 111589 px wide, p3+p4+p5 112072 px).
+roman-mosaic --program 1054 --execution-plan 3,4,5 --group-by filter \
+    --write-grid roman-grids/1054_p3_p4_p5.json
+# 2. One task per filter.
+PARTITION=hpc-big-mem-st MEM=300G TIME=12:00:00 ROMAN_SCRATCH=/scratch/$USER \
+ROMAN_PHOT_ENV=~/env.sh slurm/submit_groups.sh roman-mosaic --program 1054 \
+    --execution-plan 3,4,5 --group-by filter --grid-from roman-grids/1054_p3_p4_p5.json \
+    --max-mpix 13000 --sky overlap-gain --feather 100 \
+    --out-dir /mnt/roman-science-east-2/mrizzo/01054/mosaics/gapfilled
+```
+
+- **`--max-mpix`:** the default 1500 refuses these grids; inputs reach
+  10200–11900 Mpx per filter, so 13000.
+- **Memory:** 300G ran fine (84 exposures per filter, 3–4 tasks per
+  node). sacct MaxRSS sits at the limit because the memmaps' page cache is
+  charged to the job; the process itself needs a few GB. Smaller limits
+  were not tried.
+- **Scratch:** 18 bytes per covered pixel (~214 GB per filter) plus
+  `--sky overlap*`'s saved inputs (8 bytes/px, ~95 GB): ~310 GB per task,
+  on node-local NVMe (`ROMAN_SCRATCH=/scratch/$USER`; not set in env.sh,
+  so the variable on the command line is what the tasks see).
+- **Time:** ~3.5–4.2 h for 84 exposures per filter; scales with exposures
+  (p3+p4+p5: 112 exposures for F062/F184/F213, 84 for F106/F129/F158 → ~4–6 h).
+- **HiPS:** written by default (`<label>/<label>_hips/`, from the
+  accumulators); a failure is logged, and `roman-hips <label>` redoes it.
+
 ### Splitting one big mosaic: `--split N`
 
 One task per group doesn't help when the program is one big group (1084

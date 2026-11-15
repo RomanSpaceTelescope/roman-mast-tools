@@ -208,11 +208,18 @@ class _Input:
     stripes: Optional[dict] = None  # roman_destripe info when destriped
 
 
-def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None):
+def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None,
+               pattern=None, flat=None, dumo=None):
     """Pull data / mask / variance / gwcs / header out of a streamed SCA.
     `destripe`: None, or keyword arguments for `roman_destripe.row_offsets`
     (row stripes are measured and subtracted on the detector grid, before
-    any resampling)."""
+    any resampling). `pattern`: None, or a detector-grid array (DN/s, NaN =
+    unknown) subtracted first (roman-mosaic --selfcal). `flat`: None, or a
+    detector-grid array the data and err are multiplied by after that
+    (roman-mosaic --flat-correction: `roman_lflat`). `dumo`: None, or
+    keyword arguments for `roman_dumo.uniform_delta` (jumps, nsigma, frac):
+    the input becomes data + dumo, the uniform-weight ramp fit, before
+    anything else (--stack-dumo); an SCA without a dumo array stays data."""
     from roman_fits import _sca_header_from_sip, get_sip_wcs, stack_dq_classes
 
     data = np.asarray(dm.data[...], dtype=np.float32)
@@ -230,6 +237,34 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None):
     # spikes in a 5-exposure stack. JUMP_DET pixels stay in the data and
     # down-weight the output pixels they touch (`_resample`).
     bad, jump = stack_dq_classes(dq, data)
+    dumo_used = None
+    if dumo is not None:
+        raw = getattr(dm, 'dumo', None)
+        if raw is None:
+            _log(f"  {exp.visit_id}/{exp.exposure} SCA {sca:02d}: no dumo array; "
+                 f"stacking data")
+            dumo_used = False
+        else:
+            import roman_dumo
+            delta, _, _ = roman_dumo.uniform_delta(data, np.asarray(raw[...]), dq, err, **dumo)
+            data = data + delta
+            del delta
+            dumo_used = True
+    if pattern is not None:
+        if pattern.shape == data.shape:
+            data -= np.where(np.isfinite(pattern), pattern, 0.0).astype(np.float32)
+        else:
+            _log(f"  {exp.visit_id}/{exp.exposure} SCA {sca:02d}: pattern "
+                 f"{pattern.shape} vs data {data.shape}; not subtracted")
+    if flat is not None:
+        if flat.shape == data.shape:
+            f = np.where(np.isfinite(flat) & (flat > 0), flat, 1.0).astype(np.float32)
+            data *= f
+            if err is not None:
+                err = err * f
+        else:
+            _log(f"  {exp.visit_id}/{exp.exposure} SCA {sca:02d}: flat correction "
+                 f"{flat.shape} vs data {data.shape}; not applied")
     stripes = None
     if destripe is not None:
         from roman_destripe import log_stripes, row_offsets
@@ -255,20 +290,27 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None):
     # The SIP fitted at stream time is degree 4; refit for any other degree.
     sip = get_sip_wcs(dm) if sip_degree == 4 else None
     header = _sca_header_from_sip(dm, exp, sca, sip, sip_degree)
+    if dumo_used is not None and header is not None:
+        header['STKDUMO'] = (bool(dumo_used), 'Input = data + dumo (uniform ramp fit)')
     return _Input(exp=exp, sca=sca, data=data, mask=mask,
                   jump=jump.astype(np.uint8), var=var, weight=weight, gwcs=gw, header=header, center=_dm_center(dm),
                   stripes=stripes)
 
 
 def _iter_inputs(exp, missions, *, scas, weight_mode, sip_degree,
-                 max_workers, want=None, keep=None, destripe=None):
+                 max_workers, want=None, keep=None, destripe=None,
+                 pattern=None, flat=None, dumo=None, clean=None):
     """Stream an exposure's SCAs and yield `_Input`s as they arrive.
 
     At most `max_workers` SCAs are downloading or waiting to be consumed, so
     peak RAM stays at a few SCAs no matter how slow the resampling is.
     `want(sca)` → False skips an SCA before streaming it; `keep(dm)` →
     False drops it after opening, before its arrays are downloaded.
-    `destripe`: see `_reduce_dm`.
+    `destripe`: see `_reduce_dm`. `pattern`: None or {sca: array}, see
+    `_reduce_dm`. `flat`: None or a callable sca -> array or None (called
+    in the worker, so only the SCAs in flight hold one). `dumo`: see
+    `_reduce_dm` (also fetches the dumo array). `clean`: a
+    `roman_clean.Cleaner` run on each SCA as it streams (--clean).
     """
     from roman_fits import _stream_one_sca
 
@@ -276,12 +318,17 @@ def _iter_inputs(exp, missions, *, scas, weight_mode, sip_degree,
              if (scas is None or s in scas) and (want is None or want(s))]
 
     def work(sca, fname):
-        _, dm = _stream_one_sca(sca, fname, missions, keep=keep)
+        _, dm = _stream_one_sca(sca, fname, missions, keep=keep,
+                                extra_attrs=('dumo',) if dumo is not None else (),
+                                clean=clean)
         if dm is None:
             return None
         try:
             return _reduce_dm(dm, exp, sca, weight_mode, sip_degree,
-                              destripe=destripe)
+                              destripe=destripe,
+                              pattern=(pattern or {}).get(sca),
+                              flat=flat(sca) if flat is not None else None,
+                              dumo=dumo)
         except Exception as e:
             _log(f"  SCA {sca:02d} of {exp.visit_id}/{exp.exposure}: "
                  f"could not read ({type(e).__name__}: {e}); skipped")
@@ -709,6 +756,8 @@ def stack_exposures_reproject(
     oversample: int = 1,
     pixfrac: float = 0.7,
     box=None,
+    dumo: Optional[dict] = None,
+    clean=None,
 ) -> dict:
     """Reproject + co-add `exposures` onto the first one's SCA grids.
 
@@ -739,6 +788,9 @@ def stack_exposures_reproject(
     (x0, x1, y0, y1) in reference SCA pixels limits the drizzled grid.
     Registration is then measured to 0.01 px instead of 0.05 px.
 
+    `dumo`: None, or keyword arguments for `roman_dumo.uniform_delta`: every
+    input SCA is stacked as data + dumo (header STKDUMO).
+
     Returns {'written': [paths], 'alignment': [rows], 'members': [rows],
     'drizzled': [paths]}.
     """
@@ -764,7 +816,8 @@ def stack_exposures_reproject(
          f"of {ref_exp.visit_id}/{ref_exp.exposure} (pad={pad}px, "
          f"weight={weight}, register={register}"
          + (f", destripe window={destripe.get('window', 'default')}"
-            if destripe is not None else '') + ")")
+            if destripe is not None else '')
+         + (", data + dumo" if dumo is not None else '') + ")")
 
     scratch = tempfile.mkdtemp(prefix='roman_stack_')
     outputs: dict = {}
@@ -794,7 +847,8 @@ def stack_exposures_reproject(
                                         weight_mode=weight,
                                         sip_degree=sip_degree,
                                         max_workers=max_workers,
-                                        destripe=destripe):
+                                        destripe=destripe, dumo=dumo,
+                                        clean=clean):
                     out = outputs[inp.sca] = _Output(inp, pad, scratch)
                     res = _resample(out, inp, identity=True)
                     _accumulate(out, res, inp.weight)
@@ -827,7 +881,7 @@ def stack_exposures_reproject(
             for inp in _iter_inputs(
                     exp, missions, scas=None, weight_mode=weight,
                     sip_degree=sip_degree, max_workers=max_workers,
-                    destripe=destripe,
+                    destripe=destripe, dumo=dumo, clean=clean,
                     want=want,
                     keep=lambda dm: any(_may_overlap(o, _dm_center(dm))
                                         for o in outputs.values())):

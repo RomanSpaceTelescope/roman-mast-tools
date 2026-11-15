@@ -243,7 +243,7 @@ def _parse_dq_flags_spec(spec: str) -> list:
 _MATERIALIZE_ATTRS = ('data', 'dq', 'err')
 
 
-def _materialize_dm(dm) -> None:
+def _materialize_dm(dm, extra_attrs=()) -> None:
     """Force-load a datamodel's big array attributes into in-memory ndarrays.
 
     Roman AsdfFiles stream lazily via fsspec + a MAST-issued pre-signed S3
@@ -254,9 +254,10 @@ def _materialize_dm(dm) -> None:
     URL is still fresh — makes the dm self-contained; sinks never re-hit S3.
 
     Writes materialized ndarrays back onto the dm in place when the model
-    accepts it, so `dm.data` etc. keep working transparently.
+    accepts it, so `dm.data` etc. keep working transparently. `extra_attrs`
+    (e.g. ('dumo',) for roman-phot) are read too, for callers that need them.
     """
-    for attr in _MATERIALIZE_ATTRS:
+    for attr in tuple(_MATERIALIZE_ATTRS) + tuple(extra_attrs):
         try:
             arr = getattr(dm, attr, None)
         except (AttributeError, KeyError):
@@ -278,7 +279,7 @@ def _materialize_dm(dm) -> None:
 
 
 def _stream_one_sca(sca: int, filename: str, missions, timings=None,
-                    retries: int = 3, keep=None):
+                    retries: int = 3, keep=None, extra_attrs=(), clean=None):
     """Worker: open one SCA, wrap it, materialize its arrays. Thread-safe.
 
     Returns (sca, dm) on success, (sca, None) on failure. Failures are
@@ -292,6 +293,8 @@ def _stream_one_sca(sca: int, filename: str, missions, timings=None,
 
     `keep(dm)`, if given, is called on the opened (not yet downloaded) dm;
     False closes it and returns (sca, None) without fetching the arrays.
+    `extra_attrs` are materialized on top of _MATERIALIZE_ATTRS. `clean`: a
+    `roman_clean.Cleaner`, run on the materialized dm (--clean).
     """
     import time
     t = {} if timings is None else timings
@@ -305,7 +308,7 @@ def _stream_one_sca(sca: int, filename: str, missions, timings=None,
         if keep is not None and not keep(dm):
             close_streams({sca: dm})
             return None
-        _materialize_dm(dm)
+        _materialize_dm(dm, extra_attrs)
         t3 = time.perf_counter()
         t.update(read_product=t1 - t0, open=t2 - t1, materialize=t3 - t2)
         # Compute SIP WCS while the ASDF file is still open — gwcs.to_fits_sip
@@ -319,6 +322,8 @@ def _stream_one_sca(sca: int, filename: str, missions, timings=None,
             _log(f"WARNING: SIP WCS failed for SCA {sca:02d}: {type(e).__name__}: {e}")
             attach_sip_wcs(dm, None)
         t['sip'] = time.perf_counter() - t3
+        if clean is not None:
+            clean(dm, sca, filename, dumo='dumo' in extra_attrs)
         return dm
 
     last_exc = None
@@ -347,7 +352,8 @@ def _stream_one_sca(sca: int, filename: str, missions, timings=None,
 
 def stream_materialized(exposure: Exposure, missions, *, scas=None,
                         show_progress=True, max_workers: int = 8,
-                        timings: Optional[dict] = None) -> dict:
+                        timings: Optional[dict] = None, extra_attrs=(),
+                        clean=None) -> dict:
     """Stream every SCA of `exposure` in parallel and pre-load arrays inline.
 
     Like `roman_mast.stream_exposure`, but (a) interleaves the S3 open with
@@ -370,6 +376,9 @@ def stream_materialized(exposure: Exposure, missions, *, scas=None,
     timings : dict, optional
         If given, filled with {sca: {read_product, open, materialize, sip}}
         wall seconds.
+
+    clean : roman_clean.Cleaner, optional
+        Run on every SCA as it arrives (--clean).
 
     Returns
     -------
@@ -414,13 +423,15 @@ def stream_materialized(exposure: Exposure, missions, *, scas=None,
         # debug when a machine misbehaves under threading.
         iterator = tqdm(pairs, desc="Streaming SCAs", disable=not show_progress)
         for sca, filename in iterator:
-            _, dm = _stream_one_sca(sca, filename, missions, _t(sca))
+            _, dm = _stream_one_sca(sca, filename, missions, _t(sca),
+                                    extra_attrs=extra_attrs, clean=clean)
             dm_dict[sca] = dm
         return dm_dict
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [
-            pool.submit(_stream_one_sca, sca, filename, missions, _t(sca))
+            pool.submit(_stream_one_sca, sca, filename, missions, _t(sca),
+                        extra_attrs=extra_attrs, clean=clean)
             for sca, filename in pairs
         ]
         iterator = tqdm(
@@ -508,6 +519,7 @@ def stack_exposures_same_sca(
     interpolate: bool = True,
     interp_sigma: float = 1.0,
     destripe=None,
+    clean=None,
 ) -> dict:
     """Stack N exposures by same-SCA — streams one exposure at a time.
 
@@ -560,7 +572,7 @@ def stack_exposures_same_sca(
              f"exp={exp.exposure}")
         dm_dict = stream_materialized(
             exp, missions, scas=scas, max_workers=max_workers,
-            show_progress=show_progress,
+            show_progress=show_progress, clean=clean,
         )
         try:
             for sca, dm in dm_dict.items():
@@ -3331,6 +3343,15 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
                    help='--stack-destripe: running-median length along y '
                         '(rows, default 513). Structure slower than this '
                         'is kept as sky.')
+    from roman_clean import add_clean_args
+    add_clean_args(p)
+    p.add_argument('--stack-dumo', action='store_true',
+                   help='Stack (and drizzle) data + dumo, the uniform-weight '
+                        'ramp fit, instead of data: each input SCA gets its '
+                        'L2 dumo added on its own detector grid before '
+                        'resampling, JUMP_DET pixels as roman-phot\'s *_dumo '
+                        'columns (roman_dumo, --dumo-jumps clip). Header '
+                        'STKDUMO. Off by default.')
     p.add_argument('--stack-max-shift', type=float, default=50.0, metavar='PX',
                    help='Largest registration correction (px) accepted; '
                         'inputs needing more are left out. Default 50.')
@@ -3366,6 +3387,8 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
                         'value for no limit.')
 
     args = p.parse_args()
+    if args.clean and not args.stack:
+        p.error('--clean works on stacks here (--stack); roman-clean apply cleans single SCAs')
 
     # Parse --dq-flags into (name, bit, color) tuples up front so any bad
     # flag name errors before we hit the network.
@@ -3542,6 +3565,8 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
         from roman_destripe import destripe_kwargs
         destripe = destripe_kwargs(args.stack_destripe,
                                    args.stack_destripe_window)
+        from roman_clean import cleaner_from_args
+        clean = cleaner_from_args(args)
         if args.to == 'ds9' and any(reproject.values()):
             raise SystemExit(
                 '[roman_fits] ERROR: reprojected stacks are FITS-only; use '
@@ -3559,6 +3584,8 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
             first = exps[0]
             # Dir name: visit prefix + group tag (when grouping) + stackNN.
             stack_label = _stack_label(first, label, len(exps), group_by)
+            if args.stack_dumo:
+                stack_label += '_dumo'   # never overwrite the data stack
             if use_program_layout:
                 program = (f'{first.program:05d}' if first.program is not None
                            else first.visit_id[:5])
@@ -3581,15 +3608,24 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
                     destripe=destripe,
                     oversample=args.stack_oversample,
                     pixfrac=args.stack_pixfrac, box=args.stack_box,
+                    dumo=(dict(jumps='clip') if args.stack_dumo else None),
+                    clean=clean,
                 )
+                if clean is not None:
+                    clean.write_csv(exp_dir)
                 continue
+            if args.stack_dumo:
+                raise SystemExit('[roman_fits] ERROR: --stack-dumo needs a reprojected '
+                                 'stack (--stack-reproject always)')
 
             stacked = stack_exposures_same_sca(
                 exps, res.missions, scas=scas,
                 max_workers=args.workers, weight=args.stack_weight,
                 interpolate=not args.no_stack_interpolate,
-                destripe=destripe,
+                destripe=destripe, clean=clean,
             )
+            if clean is not None:
+                clean.write_csv(exp_dir)
             try:
                 if args.to == 'fits':
                     # Same member cards as a reprojected stack, so

@@ -685,12 +685,27 @@ def cmd_report(argv):
         header, items = read_manifest(args.manifest)
         output_root = header['output_root']
         labels = [it['exp_label'] for it in items]
-        paths = []
-        for label in labels:
-            paths += glob.glob(os.path.join(output_root, '*', label, f'{label}_timing.json'))
+        redo_before = (_parse_utc(header['redo_before']) if header.get('redo_before')
+                       else None)
+        # Where roman-phot actually writes (<root>/<program>/exposures/<label>/);
+        # the old <root>/*/<label> glob found none of them. With --reprocess,
+        # a timing file older than the plan = the exposure was killed this run
+        # and still holds the previous outputs.
+        paths, stale = [], []
+        for it in items:
+            job = _job_from_item(it)
+            out_exp, label = roman_phot.exposure_output_dir(job, output_root)
+            p = _done_marker(out_exp, label, True)
+            if not os.path.exists(p):
+                continue
+            if redo_before is not None and os.path.getmtime(p) < redo_before:
+                stale.append(label)
+            else:
+                paths.append(p)
         out_dir = args.out_dir or os.path.dirname(os.path.abspath(args.manifest))
     else:
         output_root = args.output_root
+        stale, header = [], {}
         paths = sorted(glob.glob(os.path.join(output_root, '*', '*', '*_timing.json')))
         labels = [os.path.basename(p)[:-len('_timing.json')] for p in paths]
         out_dir = args.out_dir or output_root
@@ -712,6 +727,17 @@ def cmd_report(argv):
                  f'{len(failed)} failed; {len(missing)} missing (killed/never ran)')
         if missing:
             text += '\n  missing: ' + ', '.join(missing[:20]) + (' ...' if len(missing) > 20 else '')
+        if stale:
+            text += (f'\n  {len(stale)} of them still hold outputs from before this '
+                     f'reprocess (killed mid-run, e.g. OOM)')
+        redo = sorted(set(missing) | set(failed))
+        with open(os.path.join(out_dir, 'retry.txt'), 'w') as f:
+            f.writelines(l + '\n' for l in redo)
+        if redo:
+            hint = (f' --reprocess {header["redo_before"]}' if header.get('redo_before')
+                    else '')
+            text += (f'\n  {len(redo)} to redo -> retry.txt; resume with the same '
+                     f'submit command{hint}')
         with open(os.path.join(out_dir, 'report.done'), 'w') as f:
             f.write(time.strftime('%Y-%m-%dT%H:%M:%SZ\n', time.gmtime()))
 

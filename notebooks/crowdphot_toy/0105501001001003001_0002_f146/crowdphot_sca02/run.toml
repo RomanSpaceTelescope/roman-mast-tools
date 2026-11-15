@@ -1,0 +1,11 @@
+residual_median = 1.4205703735351562
+t_refs = 3.6841790676116943
+n_passes = 3
+t_load = 0.8151068687438965
+t_fit = 17.226201057434082
+crowdphot = "0.1.0"
+n_sources = 35820
+n_failed = 21
+julia = "1.13.1"
+residual_mad = 4.858798980712891
+t_total = 26.997164011001587

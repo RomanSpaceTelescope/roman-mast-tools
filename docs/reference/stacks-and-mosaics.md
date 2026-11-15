@@ -1,4 +1,4 @@
-# Stacks, mosaics and browser zooms: `roman-fits --stack`, `roman-mosaic`, `roman-zoom`, `roman-group-batch`
+# Stacks, mosaics and browser zooms: `roman-fits --stack`, `roman-mosaic`, `roman-zoom`, `roman-hips`, `roman-group-batch`
 
 These tools combine several exposures into one image. All of them stream the
 L2 `cal` files from MAST one exposure at a time, so memory does not grow with
@@ -13,6 +13,7 @@ the number of exposures. They also read local L2 files with `--l2-dir`
 | The whole field on one sky grid, chip gaps filled | `roman-mosaic` |
 | A different look for a finished mosaic, without MAST | `roman-mosaic --from-tiles` |
 | To pan and zoom a huge mosaic or image in a web browser | `roman-zoom`, or `roman-mosaic --zoom` |
+| A mosaic in Aladin, Pixel Clarity or any other HiPS viewer, filters on one sky grid | `roman-mosaic` (every new mosaic gets one), or `roman-hips` for older mosaic folders and colour |
 | Many groups (a whole program) on a SLURM cluster | `slurm/submit_groups.sh` (`roman-group-batch`) |
 
 ---
@@ -151,6 +152,8 @@ measured pairs were within 0.15 px (PR #42).
 | `--stack-pad PX` | Reprojected: grow each output SCA by PX on every side so gap-filling dithers fill the chip gaps (default 0). Neighbouring padded SCAs overlap, so sources near a gap appear twice |
 | `--no-stack-register`, `--stack-max-shift PX` | Registration off; largest correction accepted (default 50) |
 | `--stack-destripe`, `--stack-destripe-window ROWS` | Remove row stripes from each input first, see [Row destriping](#row-destriping---stack-destripe---destripe) |
+| `--clean`, `--clean-steps`, `--clean-psf`, `--clean-mask` | Mask bad pixels and fill saturated star cores first, for display: [clean.md](clean.md) |
+| `--stack-dumo` | Stack (and drizzle) data + dumo, the uniform-weight ramp fit: each input SCA gets its L2 `dumo` added on its own detector grid before resampling (JUMP_DET pixels as roman-phot's `*_dumo` columns, `roman_dumo` clip). Reprojected stacks only; folder name ends in `_dumo` so it never overwrites the data stack; header `STKDUMO`. Saturated-core pixels read lower than in data (1055 F213: brightest 0.1 % of pixels −8.6 %) |
 | `--stack-oversample N`, `--stack-pixfrac F`, `--stack-box X0 X1 Y0 Y1` | Drizzle onto a finer grid, see [below](#drizzle-onto-a-finer-grid---stack-oversample) |
 | `--scas SPEC` | Reprojected: which **output** SCAs to make; every input SCA that overlaps them is streamed |
 | `--to fits\|ds9`, `--compress`, `--sip-degree`, `--workers N` | As for plain `roman-fits` ([data-access.md](data-access.md)). Reprojected stacks stream at most 3 SCAs at once |
@@ -346,6 +349,9 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
   exact gwcs maps, bilinear resampling, one inverse-variance weight), plus:
   - units: DN/s × the SCA's own PHOTMJSR → **MJy/sr**, because different
     detectors land on the same pixel;
+  - **flux-scale correction** (on by default): × k[filter, SCA] from the
+    newest `calib/wfi_zp_correction_*.ecsv` (k = 10^(−0.4 dmag); see
+    [below](#flux-scale-correction---zp-correction));
   - `--sky match` (default): subtract the SCA's sigma-clipped median and add
     back the median over all inputs, so detector outlines don't show. The
     PNG colorbar says so. `--sky keep` leaves the data as calibrated;
@@ -378,9 +384,13 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
 | `--sky match\|keep\|overlap\|overlap-gain` | Common sky level (default), as calibrated, one offset per SCA fitted on the overlaps, or an offset and a gain per SCA ([below](#sky-levels-on-structured-backgrounds---sky-overlap)) |
 | `--feather PX` | Taper each input SCA's weight from 0 at its (trimmed) edge to full at PX px in (default 0 = off) |
 | `--destripe`, `--destripe-window ROWS` | Row destriping, see [below](#row-destriping---stack-destripe---destripe) |
+| `--clean`, `--clean-steps`, `--clean-psf`, `--clean-mask` | Mask bad pixels and fill saturated star cores first, for display: [clean.md](clean.md) |
+| `--selfcal`, `--selfcal-save DIR`, `--selfcal-from DIR`, `--selfcal-min-pointings N` | Measure and subtract the fixed detector pattern, see [below](#fixed-detector-pattern---selfcal) |
+| `--flat-correction PATH` | Multiply every input SCA by a `roman-lflat` correction (L-flat JSON or `merge` folder), see [lflat.md](lflat.md) |
+| `--zp-correction PATH`, `--no-zp-correction` | WFI flux-scale correction table (default: the newest `calib/wfi_zp_correction_*.ecsv`, on), or none, see [below](#flux-scale-correction---zp-correction) |
 | `--no-register`, `--max-shift PX` | Trust the WCS; largest correction accepted (default 50) |
 | `--tile-size PX` | Full-resolution FITS tiles (default 4096; 0 = no tiles, binned products only) |
-| `--tiles full\|sci\|none` | What the tiles hold: SCI + ERR + NEXP (default), SCI only (enough for roman-zoom, roman-color, `--from-tiles`; ~2–3 bytes/px with `--compress`), or no tiles (`--zoom` still works) |
+| `--tiles full\|sci\|none` | What the tiles hold: SCI + ERR + NEXP (default), SCI only (enough for roman-zoom, roman-color, `--from-tiles`; ~2–3 bytes/px with `--compress`), or no tiles (`--zoom` and the HiPS still work) |
 | `--write-grid PATH` | Plan one grid covering every selected group, write it as JSON and stop (reads one exposure's WCS) |
 | `--grid-from PATH` | Use that grid instead of planning one, so several filters share pixels (needed by `roman-zoom --rgb`); `--near` still crops it |
 | `--bin N\|auto` | Block-average factor for the binned FITS and PNGs (`auto`: under 8192 px) |
@@ -389,7 +399,9 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
 | `--scratch-dir DIR`, `--max-mpix N` | Where the memmaps go (default TMPDIR); refuse when the inputs reach more than N Mpx of the grid (default 1500 = 27 GB of scratch) |
 | `--workers N` | SCAs downloading at once (default 3, ~0.25 GB each) |
 | `--zoom [FMT]` | Also write a browser tile pyramid, see [roman-zoom](#roman-zoom-very-large-images-in-a-web-browser) |
-| `--stretch`, `--lo-sigma`, `--hi-pct`, `--hi-sigma`, `--lo`, `--hi` | PNG display, see [Display flags](#display-flags) |
+| `--no-hips` | Skip the HiPS folder every new mosaic gets by default (see [roman-hips](#roman-hips-mosaics-as-hips-aladin-pixel-clarity)) |
+| `--hips-format FMT[,FMT]`, `--hips-order K` | HiPS tile formats (`fits`, `png`, `jpg`; default `fits,png`) and deepest order (default: pixels no larger than the mosaic's, 12 for 0.11″), as `roman-hips --format` / `--order` |
+| `--stretch`, `--lo-sigma`, `--hi-pct`, `--hi-sigma`, `--lo`, `--hi` | PNG display (and the HiPS preview tiles), see [Display flags](#display-flags) |
 
 ### Outputs
 
@@ -399,15 +411,17 @@ label plus the number of exposures, e.g.
 
 | File | Contents |
 | --- | --- |
-| `tiles/<label>_xNNyNN.fits` | Full resolution, 4096-px tiles: SCI, ERR, NEXP (exposures per pixel), MJy/sr. Header: `MOSNX`/`MOSNY` (whole grid), `MOSSKY`, `SKYLEVEL`, `MOSDSTRP`, `MOSREF`, ... |
+| `tiles/<label>_xNNyNN.fits` | Full resolution, 4096-px tiles: SCI, ERR, NEXP (exposures per pixel), MJy/sr. Header: `MOSNX`/`MOSNY` (whole grid), `MOSSKY`, `SKYLEVEL`, `MOSDSTRP`, `MOSREF`, `MOSFLAT`, `MOSZPCOR` (correction table or `off`), `MOSZPMOD` (`sca`, `level` or `off`), ... |
 | `<label>_binN.fits` | Whole mosaic, block-averaged: SCI + NEXP |
 | `<label>_binN.png` | Grayscale quick look: title, colorbar, N/E compass |
 | `<label>_nexp_binN.png` | Exposures per pixel, to see how well the gaps are filled |
 | `mosaic_members.csv` | Exposures, pointing offsets, `missing_scas` (never streamed) |
-| `mosaic_inputs.csv` | One row per input SCA: PHOTMJSR, sky subtracted, weight, registration shift, `stripe_rms`, used or left out, seconds; with `--sky overlap`: `sky_offset` (MJy/sr, subtracted), `sky_gain`, `n_overlaps` |
+| `mosaic_inputs.csv` | One row per input SCA: PHOTMJSR, `zp_k` / `zp_dmag` (flux-scale correction applied; 1 / 0 = none), sky subtracted, weight, registration shift, `stripe_rms`, used or left out, seconds; with `--sky overlap`: `sky_offset` (MJy/sr, subtracted), `sky_gain`, `n_overlaps` |
 | `mosaic_overlaps.csv` | `--sky overlap` only: one row per overlapping pair of input SCAs: blocks used, measured difference ± error, scatter, used in the solve, residual after it |
+| `mosaic_selfcal.csv` | `--selfcal` only: one row per SCA: files, pointings, pattern rms (DN/s), fraction of pixels measured and masked as sources, minutes |
 | `mosaic_footprint.csv` | The first exposure's SCA outlines on the grid (written first, so it survives a crash); used by `--clip-to-scas`, `roman-color --sca` and the zoom overlay |
 | `<label>_zoom/` | With `--zoom`, built straight from the accumulators (no tiles read back) |
+| `<label>_hips/` | HiPS (unless `--no-hips`): the same folder `roman-hips <label>` makes, also built straight from the accumulators, so it works with `--tiles sci/none`. If it fails (e.g. no `astropy-healpix`), the log says so and the mosaic is kept; `roman-hips <label>` makes it later. Split runs make it in the merge stage |
 
 The exit code is 1 if any group failed, so batch jobs notice.
 `roman-color --mosaic-dir` (grayscale) and `--blue-mosaic/--green-mosaic/--red-mosaic`
@@ -458,6 +472,66 @@ The exit code is 1 if any group failed, so batch jobs notice.
   exposures-per-pixel PNG has been killed for memory, and then the CSVs are
   missing too. `--no-png` avoids it (re-render later with `--from-tiles`).
 - `--destripe-window` does nothing without `--destripe`.
+
+### Flux-scale correction (`--zp-correction`)
+
+L2 images read too faint or too bright, differently per filter and SCA:
+the CRDS flats are not normalised to 1 per SCA (medians 0.88–1.22) while
+photom already carries each SCA's level, and photom is built on the
+end-of-life throughput. Uncorrected, neighbouring SCAs in a mosaic differ
+by up to ~20 % in flux (sky and stars alike), and the filter's level is
+6–15 % off. The table `calib/wfi_zp_correction_YYYY-MM-DD.ecsv` (one row per
+filter × SCA) gives
+`dmag` (add to AB magnitudes) and `k` = 10^(−0.4 dmag) (multiply fluxes and
+images by it). roman-mosaic multiplies every input SCA's MJy/sr data and
+err by k before resampling (its weight follows, 1/err²). It is the same
+`dmag` that roman-phot adds to `zp_ab`, so a star measured on a corrected
+mosaic and on the corrected L2 exposure agree.
+
+The current table (`2026-11-06`) is measured on the CALSPEC DA white dwarfs
+(WD1657+343, WDFS1557+55, WD1057+719, WDFS0458-56; programs 1009 + 1093,
+October 2026): k = CALSPEC / Roman per filter × SCA (roman-phot PSF
+photometry on data + dumo, median per WD, then over WDs; every SCA has at
+least one WD). The two non-WD standards, held out, read Roman/CALSPEC
+0.99–1.01 after k in every filter but F062 (1.027); before, 1.08–1.16.
+It replaces the `2026-11-04` model table (k = CRDS flat median / BOL-over-v8
+throughput, kept as column `k_model`), which left the filters' absolute
+levels −5…+8 % off; the two differ by 0–80 mmag per filter (median) and
+22–45 mmag rms per SCA. Script: `notes/work_absflux/make_std_zp_table.py`.
+
+```bash
+# Default: the newest table in calib/
+roman-mosaic --program 1084 --filter F158 --pass 2
+# A given table, or none (the L2 MJy/sr as they are)
+roman-mosaic --program 1084 --filter F158 --zp-correction my_table.ecsv
+roman-mosaic --program 1084 --filter F158 --no-zp-correction
+```
+
+- **With `--flat-correction`** only the filter's focal-plane level is
+  applied: one k per filter, the geometric mean of its 18 SCAs
+  (`MOSZPMOD = level`). A roman-lflat L-flat's SCA steps are the same
+  per-SCA levels (1059 F158: the L-flat's steps and the table's k agree to
+  2.3 % rms over 18 SCAs, correlation 0.95, against 6–7 % spread), so
+  applying both would correct them twice. The L-flat's own gauge (mean over
+  its star detections = 0) is not exactly the mean over SCAs, so the level
+  can differ by a few tenths of a percent.
+- Filters not in the table (GRISM, PRISM, DARK) and inputs without PHOTMJSR
+  (DN/s mosaics) are not corrected (`zp_k` = 1).
+- The table is valid for the CRDS flat/photom files it lists; the inputs'
+  own reference files are not checked.
+- Split runs (`--split-stage`): every stage needs the same correction; the
+  merge stage refuses parts made with another table or mode.
+- `--sky match` subtracts the sky after the correction, so `SKYLEVEL` is the
+  corrected sky.
+- Mosaics made before this (no `MOSZPCOR` header) are uncorrected; there is
+  no in-place fix: make them again.
+- Check (1084 F158, 2 exposures, SCAs 1 + 2, local L2): with the correction
+  the mosaic pixels are exactly k × the uncorrected ones (0.848 on SCA 1,
+  0.928 on SCA 2 with the 2026-11-04 table), and the sky step between the
+  two SCAs drops from 10.8 % (0.1595 vs 0.1439 MJy/sr) to 1.3 % (0.1353 vs
+  0.1336); with the 2026-11-06 standards table (k 0.785 / 0.874) it is
+  0.4 % (computed from the same sky levels, not re-run). `--no-zp-correction`
+  reproduces the earlier mosaics byte for byte.
 
 ### Sky levels on structured backgrounds (`--sky overlap`)
 
@@ -780,6 +854,108 @@ roman-zoom --rgb <F062 dir> <F184 dir> <F213 dir>
 
 ---
 
+## `roman-hips`: mosaics as HiPS (Aladin, Pixel Clarity)
+
+HiPS (Hierarchical Progressive Survey, IVOA HiPS 1.0) is the tiled sky
+format of Aladin Desktop, Aladin Lite and ESASky, and the format Pixel
+Clarity is to read for big mosaics. `roman-hips` converts a roman-mosaic
+folder (its full-resolution FITS tiles) into one. Unlike `roman-zoom`, which
+cuts the mosaic's own pixel grid, a HiPS resamples onto HEALPix, a grid of
+the whole sky. So every HiPS shares the same pixels: mosaics of different
+filters, programs or epochs line up pixel for pixel without
+`--write-grid`/`--grid-from`.
+
+`roman-mosaic` writes this HiPS for every new mosaic (`<label>/<label>_hips/`,
+`--no-hips` to skip, `--hips-format`/`--hips-order` as `--format`/`--order`
+here). Use `roman-hips` for mosaic folders made before that, for other
+formats or display settings, and for `--rgb` (which reuses the
+`<label>_hips` folders roman-mosaic made, as long as they have FITS tiles).
+The two agree to one float32 rounding step (≤ 3e-6 relative): roman-mosaic
+uses the grid WCS as planned, roman-hips the one stored in the tile headers.
+
+```bash
+# One mosaic: FITS tiles (MJy/sr) + PNG previews → <label>/<label>_hips/
+roman-hips <out-dir>/<label>
+
+# FITS tiles only (Pixel Clarity, your own display), several mosaics
+roman-hips <F062 dir> <F129 dir> <F213 dir> --format fits
+
+# A colour HiPS (blue, green, red); each mosaic's HiPS is made first
+# unless <mosaic>/<label>_hips already exists
+roman-hips --rgb <F062 dir> <F129 dir> <F213 dir>
+
+# Look at it: Aladin Lite in the browser (tiles need http, not file://)
+cd <out-dir>/<label>/<label>_hips && python -m http.server   # → http://localhost:8000/
+```
+
+What is in a HiPS folder:
+
+| File | What it is |
+| --- | --- |
+| `properties` | Metadata Aladin reads: order, tile size and formats, frame, initial position and field of view, `hips_pixel_cut` (the preview limits, used for the FITS tiles too), plus `roman_*` keys (program, filter, mosaic, exposures, units, sky mode) |
+| `Norder{k}/Dir{D}/Npix{N}.fits` | Float32 tile, 512 × 512, in the mosaic's units (MJy/sr), NaN where there is no data. The header has the tile's HPX WCS (DS9 and astropy read it), `BUNIT`, `FILTER`, `PROGRAM` |
+| `Norder{k}/Dir{D}/Npix{N}.png` (or `.jpg`) | The same tile, 8-bit, stretched like roman-mosaic's PNG; transparent (PNG) or black (JPEG) where there is no data |
+| `Moc.fits` | Coverage map (which tiles have data), MOC 1.1 |
+| `index.html` | Aladin Lite page: the HiPS over 2MASS, layers menu to switch survey or format |
+
+| Option | What it means |
+| --- | --- |
+| `PATH ...` | roman-mosaic folder(s) (with `tiles/`) |
+| `--format FMT[,FMT]` | `fits`, `png`, `jpg` (default `fits,png`). Aladin shows the image format first; FITS keeps the numbers |
+| `--order K` | Deepest order (default: the first whose pixels are no larger than the mosaic's: 0.11″ → 12, 0.1006″ pixels). One order less halves the resolution |
+| `--tile-width PX` | Tile size, a power of 2 (default 512, the HiPS standard) |
+| `--out-dir DIR`, `--name NAME` | HiPS folder / product name (one PATH; default `<mosaic>/<label>_hips`) |
+| `--workers N` | Threads (default 4) |
+| display flags | Preview tiles only, as [above](#display-flags); limits from full-resolution pixels of the mosaic |
+| `--rgb` | The three PATHs are blue, green, red: mosaic folders (any grids) or roman-hips folders with FITS tiles of one order |
+| `--red-limits LO HI` (and green, blue) | `--rgb` stretch limits in MJy/sr (`auto` keeps one side), as roman-color |
+| `--rebuild` | `--rgb` with mosaic folders: remake their HiPS even if they exist |
+
+How the pixels are made: each HiPS pixel is one HEALPix cell. Its value is
+a normalized bilinear interpolation of the full-resolution mosaic at the
+cell centre (surface brightness, so no flux rescaling; NaN neighbours are
+left out, NaN when less than half the weight is left). Each coarser order
+is the 2×2 mean of the one below, NaN ignored, down to order 0. `--rgb`
+stretches the three FITS tiles of every order with roman-color's
+per-channel asinh limits (sky − 1 rms to sky + 30/25/20 rms for
+blue/green/red, measured on the deepest tiles); pixels missing in any
+channel are left out (transparent).
+
+### Results (PR #142)
+
+- **1084 pass 2 F158, 12 exposures, 28323 × 18070 px (512 Mpx):** 2104
+  tiles at order 12, 2913 in all, 3.6 GB (FITS + PNG), 82 s, 0.35 GB peak
+  RAM. Every finite mosaic pixel falls in a written tile; area 0.99997 and
+  total flux 1.0004 of the mosaic's.
+- **1043 F062/F129/F213 (8692 × 13980 px each):** 30 s and 0.35 GB per
+  filter, 790 tiles / 0.98 GB each; the colour HiPS 11 s, 417 MB. Stars
+  show no colour fringes, though the three mosaics are on different grids.
+- Same values as astropy reproject's own HiPS writer (its tile headers and
+  `reproject_interp`): median difference 5e-9 MJy/sr.
+- In Aladin Lite 3.8.2, stars land 0.01–0.05″ from where their mosaic RA/Dec
+  says, with the PNG and with the FITS tiles.
+
+### Things to know
+
+- Tiles are plain files: ~1 MB per FITS tile, ~0.2 MB per PNG; a full field
+  is ~3000 tiles per format.
+- Aladin Lite can't read tiles from `file://`: serve the folder over http
+  (`python -m http.server`) or copy it to a web server. Aladin Desktop
+  opens the folder directly.
+- No `Norder3/Allsky` file is written (optional in the standard). Aladin
+  asks for it and for the empty order-0 tiles and gets a harmless 404.
+- Coarser orders are for looking: next to a NaN pixel (saturated star
+  cores) a 2×2 block with one finite pixel carries that value over 4× the
+  area, so the total flux at order 11 is 1.8 % above order 12 on 1084.
+  Measure on the deepest order.
+- `--rgb` does not correct WCS offsets between filters (roman-zoom
+  `--rgb` measures a whole-pixel shift); the mosaics' own WCS decides.
+- The deepest-order pixels (0.1006″) are a little smaller than the mosaic's
+  (0.11″), so their noise is ~20 % lower than per-pixel mosaic noise
+  (bilinear smoothing); the `--rgb` limits are measured on these pixels.
+
+---
+
 ## Row destriping (`--stack-destripe`, `--destripe`)
 
 WFI L2 rate images carry faint horizontal stripes, one offset per detector
@@ -836,6 +1012,74 @@ full-row correction exists.
 
 ---
 
+## Fixed detector pattern (`--selfcal`)
+
+Exposures repeated at the same pointing share a pattern tied to the
+detector, not the sky: flat-field or dark residuals, warm pixels the DQ
+doesn't flag. Stacking averages it only over *distinct* pointings, so a
+mosaic built mostly from repeats stops getting deeper as √N. In 1084 F158
+(91 exposures at ~24 pointings) three exposures at one pointing share a
+component ≈ 0.47 × the single-exposure noise, and the mosaic noise falls as
+N^-0.41 ([roman-stack-depth](#does-stacking-reach-the-expected-depth-roman-stack-depth)).
+`--sky match` can't remove it: it subtracts one number per input SCA.
+
+`roman-mosaic --selfcal` measures the pattern from the group's own inputs
+and subtracts it from every input SCA on its detector grid (DN/s, before
+`--destripe` and before resampling). Per SCA:
+
+1. Each input minus its clipped sky, bad and jump-flagged pixels dropped.
+2. Inputs at the same pointing (within 1") averaged, so 11 repeats count once.
+3. Median over pointings: sources move between pointings, the pattern does not.
+4. Sources found on each pointing average minus that median (so warm
+   pixels are not taken for stars), grown by 2 px and masked; median again.
+5. The pattern is shifted to median 0, so the sky level is untouched.
+   Pixels (or whole SCAs) with fewer than `--selfcal-min-pointings`
+   (default 5) measured pointings are not corrected.
+
+```bash
+# One group, pattern kept for reuse
+roman-mosaic --program 1084 --filter F158 --group-by filter --destripe \
+    --selfcal --selfcal-save patterns_F158
+# Split SLURM runs can't measure it (inputs spread over tasks): reuse a saved one
+slurm/submit_groups.sh --split 10 roman-mosaic --program 1084 --filter F158 \
+    --group-by filter --selfcal-from patterns_F158
+```
+
+| Option | What it means |
+| --- | --- |
+| `--selfcal` | Measure the pattern from this group's inputs, then mosaic |
+| `--selfcal-save DIR` | Also write `DIR/pattern_scaNN.fits` (pattern in DN/s + `NUSE`, pointings per pixel); one group |
+| `--selfcal-from DIR` | Subtract a saved pattern instead; works with `--split-stage` |
+| `--selfcal-min-pointings N` | Distinct pointings needed per SCA and per pixel (default 5) |
+
+`mosaic_selfcal.csv` has one row per SCA; header `MOSSELF` says which
+pattern was used (`off` without).
+
+Synthetic test (512² SCA, 24 pointings of 3 or 7 exposures, a 0.47σ pattern
++ 200 warm pixels, moving stars): pattern recovered to 0.12σ rms (noise
+limit 0.114σ), offset 0.0005σ; the floor that only averages over pointings
+drops from 0.106σ to 0.025σ.
+
+Things to know:
+
+- **Every input is streamed twice** (pattern pass, then the mosaic):
+  1084 F158 is ~1640 extra SCA files.
+- Scratch: pointings × 4088² × 5 bytes per SCA (~2 GB at 24 pointings),
+  freed SCA by SCA, plus the usual accumulators. The 18 patterns stay in
+  memory while the mosaic is built (~1.2 GB).
+- Needs every input in one job: not with `--split-stage` (use
+  `--selfcal-from`). Also not for roman-fits `--stack`.
+- Only subtractive. Within one filter the sky is about the same in every
+  exposure, so a flat-field residual and a dark residual look the same; a
+  multiplicative model would need groups with different sky levels.
+- The pattern carries its own noise (~1.25 σ₁/√N per pixel), the same in
+  every input, so it adds a small fixed term back; with 24 pointings it is
+  well below what it removes.
+- Dither even by a few pixels in future visits: then the pattern averages
+  down without any of this.
+
+---
+
 ## Many groups on SLURM (`roman-group-batch`, `slurm/submit_groups.sh`)
 
 Both tools make their groups one after another in one process. On a SLURM
@@ -887,3 +1131,88 @@ The steps, also usable by hand without SLURM:
   bit-identical to running the tool by hand.
 
 Setup and sizing: [slurm/README.md](../../slurm/README.md#stacks-and-mosaics-one-task-per-group).
+
+## Does stacking reach the expected depth? (`roman-stack-depth`)
+
+Measures the noise in random empty-sky apertures the same way on single
+exposures and on a roman-mosaic, and compares the mosaic's noise at each
+coverage (NEXP) with σ₁/√N.
+
+```bash
+# 1. Single exposures: streams the L2 SCAs of 5 exposures (spread over the list) from MAST
+roman-stack-depth exposures $ROOT/01084/exposures --filter F158 --n-exp 5 --out-dir OUT
+# 2. The mosaic's full-res tiles (+ roman-phot --mosaic-dir output for the ePSF encircled energy)
+roman-stack-depth mosaic $ROOT/01084/mosaics/filter_F158_n91 \
+    --mosaic-phot-dir 01084/mosaic_phot/filter_F158_n91 --out-dir OUT
+# 3. Compare: depth_vs_nexp.csv / .png, depth_exposures.csv
+roman-stack-depth report --out-dir OUT
+```
+
+- Apertures: `--r-ap` arcsec (default 0.25"), `--n-apertures` per SCA or tile
+  (3000), only where a source mask (3x3-smoothed > 3 MAD over a 64-px block
+  sky, grown by r_ap + 3 px) leaves the whole aperture free. Local sky = masked
+  annulus mean at 3–5 r_ap. In the mosaic NEXP must be constant over the aperture.
+- Fluxes in µJy from the pixels themselves (L2: DN/s × `conversion_megajanskys`,
+  solid angle from the SIP WCS at each aperture; mosaic: MJy/sr × the TAN pixel
+  area). roman-phot's `zp_ab` is not used.
+- Noise = 1.4826 × MAD of the aperture fluxes: includes correlated noise from
+  resampling and faint undetected sources. Also reported: the noise the ERR
+  arrays predict for the same apertures, and the white-noise value
+  (pixel MAD × √npix).
+- Exposures of different depth (1084 F158: 67 × 294 s, 24 × 601 s): σ₁/√N is
+  only a rough reference, bracketed by the deepest and the shallowest measured
+  exposure / √N, because each NEXP value has its own mix. The tiles carry only
+  SCI/ERR/NEXP, so `report` rebuilds the mix: with the mosaic folder's
+  `mosaic_inputs.csv`, `mosaic_members.csv`, `mosaic_footprint.csv` and `tiles/`
+  (`--mosaic-dir`, default the parent of `--out-dir`) it places every input
+  SCA's outline on the grid (first exposure's outline, rotated by the member's
+  roll, at the input's position) and predicts each aperture's noise from the
+  inputs that cover it, σ = √(Σ w²σᵢ²) / Σ w, with σᵢ from each input's mosaic
+  weight via a power law fitted to the measured single-exposure SCAs.
+  Apertures where the outlines don't reproduce NEXP are left out.
+
+  | `depth_vs_nexp.csv` column | what it means |
+  |---|---|
+  | `sigma_cov_ujy` | expected noise from the covering exposures (median over apertures) |
+  | `meas_over_cov` | robust scatter of flux / own expected noise (1 = perfect √N) |
+  | `shortfall_cov_mag` | 2.5 log₁₀ of that: depth lost vs expected |
+  | `depth_ps_cov` | expected 5σ point-source depth |
+  | `long_frac` | mean fraction of covering inputs longer than the median exposure time |
+  | `median_z` | median flux / expected noise (< 0: the annulus sky reads high) |
+  | `frac_hi3`, `frac_lo3` | apertures > 3σ above / below (Gaussian: 0.13 % each) |
+
+  `depth_money.png` = measured vs expected point-source depth per NEXP (single
+  panel); `depth_vs_nexp.png` gets the same reference as green diamonds.
+- Point-source depth = aperture depth corrected by the encircled energy of the
+  roman-phot ePSFs in r_ap (measured within the 25-px ePSF box, so a bit high).
+- Per-unit samples in `OUT/parts/`; reruns skip finished units.
+
+1084 F158 (`filter_F158_n91`, 5 exposures × 18 SCAs vs 61 tiles, r_ap 0.25"):
+single exposures σ 0.0153 µJy (observation 002) and 0.0221 µJy (observation
+003), 5σ 26.7 / 26.3 in the aperture. The mosaic's noise falls as N^-0.41, not
+N^-0.5. Compared with all-shallow exposures / √N it is 1.07× too high at
+N ≈ 5–10 and 1.36× at N ≈ 70–90. At N = 91 the 5σ depth is 28.41 in the
+aperture and 27.95 for a point source. The ERR arrays under-predict the mosaic
+noise by 1.4–1.8× (single exposures: 1.24×).
+
+Why: the 91 exposures sit at only ~24 pointings, and each SCA carries a
+fixed pattern (≈ 0.47 σ₁, the same in all exposures at one pointing) that
+averages down only as √(pointings): 0.47/√24 ≈ 0.10 σ₁, the measured floor.
+The aperture-flux distributions are symmetric, so it is not faint sources.
+The fix is [`--selfcal`](#fixed-detector-pattern---selfcal).
+
+With `--selfcal` (`mosaics_selfcal/filter_F158_n91`, 25 exposures × 18 SCAs):
+the single-exposure spread (0.20 mag) is exposure time (601 s 0.38 mag deeper)
+and SCA; the weights predict each SCA's noise to 4 %, and the depth repeats to
+0.02 mag once both are removed. Against the covering exposures, the outlines
+reproduce NEXP for 92 % of apertures and measured/expected is 0.94–1.01 at
+N = 5–10, 1.11 at N = 50 and 1.20 at N = 76–91 (slope −0.43 vs −0.52
+expected): 28.35 AB point-source at N = 91, 0.19 mag short. (σ₁/√N showed
+only 1.12×: its low-N points at 0.8–0.9 were areas built from 601 s
+exposures.) The excess no longer depends on the number of distinct pointings
+at fixed N (1.16 for 10–12, 13–15 and 16–29 pointings at N ≥ 60), so the
+pattern is gone; it now looks like faint sources below the mask threshold:
+the > 3σ tail is one-sided and grows with depth (high 0.5 % → 2.3 %, low
+≈ 0.2–0.7 %), `median_z` drifts to −0.15 (sources in the annulus), and the
+most-masked quarter of the tiles is 1.20× vs 1.09× for the least. Not yet
+confirmed with a half-mosaic difference (sky cancels) or a stricter mask.

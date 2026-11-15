@@ -39,6 +39,8 @@ Usage
 """
 
 import argparse
+import contextlib
+import functools
 import glob
 import os
 import re
@@ -58,7 +60,9 @@ PIVOT_UM = {'f062': 0.620, 'f087': 0.869, 'f106': 1.060, 'f129': 1.293, 'f146': 
 PLOTS = ('cmd', 'ccd', 'counts', 'depth', 'repeat', 'gaia', 'sky')
 
 # Colors: the repo's dark chart surface; stars and galaxies are categorical
-# slots 1 and 2 (validated as a pair for scatter on this surface).
+# slots 1 and 2 (validated as a pair for scatter on this surface). theme('light')
+# swaps in the white-background set (roman-trend, roman-ice): the same slots'
+# light-mode steps, validated as a pair on white, dark ink.
 _SURFACE = '#1a1a19'
 _TEXT = '#c3c2b7'
 _INK = '#ffffff'
@@ -66,6 +70,23 @@ _GRID = '#3a3a37'
 _STAR = '#3987e5'
 _GALAXY = '#d95926'
 _ALL = '#c3c2b7'
+_ACCENT = '#e5a039'         # model curves next to the data (roman-ice)
+_THEME = 'dark'
+
+_THEMES = {
+    'dark': dict(_SURFACE='#1a1a19', _TEXT='#c3c2b7', _INK='#ffffff', _GRID='#3a3a37',
+                 _STAR='#3987e5', _GALAXY='#d95926', _ALL='#c3c2b7', _ACCENT='#e5a039'),
+    'light': dict(_SURFACE='#ffffff', _TEXT='#52514e', _INK='#0b0b0b', _GRID='#e1e0d9',
+                  _STAR='#2a78d6', _GALAXY='#eb6834', _ALL='#52514e', _ACCENT='#b56a00'),
+}
+
+# One line colour per SCA on the light surface: 9 OKLCH hues 40 deg apart at
+# two lightnesses (SCAs 1-9 lighter, 10-18 darker and 20 deg off), neighbouring
+# SCAs 160 deg apart in hue and SCA n vs n + 9 too; every colour >= 3:1 on white
+# (tab20's pale half is not).
+_SCA_COLORS_LIGHT = ('#ca5551', '#009b8c', '#bc5694', '#3a9742', '#9565c7', '#8f8300',
+                     '#537bd9', '#bb6900', '#0090c3', '#006675', '#89334c', '#006944',
+                     '#753a79', '#466000', '#504994', '#734e00', '#005993', '#893a0e')
 
 _MAG_RE = re.compile(r'^(f\d{3})_mag$')
 _CAT_RE = re.compile(r'^(?P<prefix>.+)_catalog\.(?P<ext>csv|parquet|fits)$')
@@ -264,6 +285,55 @@ def _color_range(c, lo=0.5, hi=99.5, pad=0.15, clip=(-3.0, 5.0)):
 # Plot helpers
 # ---------------------------------------------------------------------------
 
+@contextlib.contextmanager
+def theme(name):
+    """Draw with the 'dark' (default) or 'light' (white background) colours
+    inside the block: swaps this module's colour constants, which every helper
+    and caller reads at draw time. Not thread-safe."""
+    global _THEME
+    g = globals()
+    saved = {k: g[k] for k in _THEMES['dark']}
+    saved_theme = _THEME
+    g.update(_THEMES[name])
+    _THEME = name
+    try:
+        yield
+    finally:
+        g.update(saved)
+        _THEME = saved_theme
+
+
+def themed(name):
+    """Decorator: run the plotting function inside theme(name)."""
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            with theme(name):
+                return fn(*args, **kwargs)
+        return wrapper
+    return deco
+
+
+def sca_colors():
+    """{SCA: colour} for one line per SCA: tab20 on the dark surface, a set that
+    stays legible on white in the light theme."""
+    if _THEME == 'light':
+        return {s: _SCA_COLORS_LIGHT[s - 1] for s in range(1, 19)}
+    import matplotlib
+    tab = matplotlib.colormaps['tab20']
+    return {s: tab((s - 1) % 20) for s in range(1, 19)}
+
+
+def group_cmap():
+    """Blue-to-red colormap for stellar colour groups: coolwarm on the dark
+    surface; on white, blue - violet - red (coolwarm's pale grey middle vanishes)."""
+    if _THEME == 'light':
+        from matplotlib.colors import LinearSegmentedColormap
+        return LinearSegmentedColormap.from_list('bvr', ['#1f5fbf', '#7a3e9d', '#c8301e'])
+    import matplotlib
+    return matplotlib.colormaps['coolwarm']
+
+
 def _plt():
     import matplotlib
     matplotlib.use('Agg')
@@ -298,16 +368,24 @@ def _grid(plt, n, panel=(3.6, 3.2), ncols=None):
 
 def _density_cmap(hue):
     from matplotlib.colors import LinearSegmentedColormap
+    if _THEME == 'light':       # pale tint of the hue (few) -> hue -> near black (many)
+        from matplotlib.colors import to_rgb
+        pale = tuple(0.8 + 0.2 * c for c in to_rgb(hue))
+        return LinearSegmentedColormap.from_list('d', [pale, hue, '#141413'])
     return LinearSegmentedColormap.from_list('d', ['#2b2b29', hue, '#f4f3ee'])
 
 
-def _finish(fig, plt, path, title, legend=None):
+def _finish(fig, plt, path, title, legend=None, ncol=None):
+    """ncol: legend entries per row (default all in one row)."""
+    rows = 0
     if legend:
-        fig.legend(handles=legend, loc='lower center', ncol=len(legend), frameon=False,
+        ncol = ncol or len(legend)
+        rows = -(-len(legend) // ncol)
+        fig.legend(handles=legend, loc='lower center', ncol=ncol, frameon=False,
                    labelcolor=_TEXT, fontsize=9)
     if title:
         fig.suptitle(title, color=_INK, fontsize=11)
-    fig.tight_layout(rect=(0, 0.05 if legend else 0, 1, 0.95))
+    fig.tight_layout(rect=(0, 0.05 * rows, 1, 0.95))
     fig.savefig(path, dpi=130, facecolor=_SURFACE)
     plt.close(fig)
     _log(f'wrote {path}')

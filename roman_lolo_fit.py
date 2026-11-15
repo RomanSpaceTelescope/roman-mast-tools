@@ -57,6 +57,13 @@ and width changes between the lamp-off and lamp-on observations are
 reported too (shift_x/_y, width_change): they move flux between pixels,
 which the pixel fit reads as non-linearity.
 
+By default every unit is fitted on the L2 data and again on data + dumo
+(the uniform-weight ramp fit, roman_dumo.uniform_delta): optimal ramp
+weights depend on the rate, so on the pedestal, uniform ones don't. Around
+isolated stars, the residual on - off - pedestal is cut out, stacked by
+flux and decomposed into flux change, shift, size change, offset and a
+CRNL term (star_residuals).
+
 Inputs: local romancal L2 (`*_cal.asdf`, e.g. roman-l1-batch's
 <root>/<program>/l2/; a folder, files, or a cal_files.txt), or MAST L2 with
 --program. Lamp state comes from meta.rcs (active/led/counts) and
@@ -80,7 +87,14 @@ Outputs (--out-dir):
     <set>/sca_NN/delta_minus_pedestal_counts<N>.fits
                                     Δ − k·P (DN/s), per lamp level: residual
                                     structure vs rate is the CRNL signal
-    lolo_summary.csv               (report) one row per set, SCA, level, method
+    <set>/sca_NN/star_cutouts_counts<N>.png  (on − off − P)/σ stamps of stars
+    <set>/sca_NN/star_stacks_counts<N>.png   median R/F, model, R − model
+    <set>/sca_NN/star_decomp.csv/.png        per star: flux change, shift,
+                                    size change, offset, own α − 1
+    <set>/sca_NN/dumo/...          all of the above for data + dumo (--image)
+    lolo_summary.csv               (report) one row per set, SCA, image, level, method
+    lolo_star_residuals.csv        (report) star residual medians per flux bin
+    lolo_dumo_vs_data.png          (report) α(data + dumo) vs α(data)
     lolo_alpha.png                 (report) CRNL per filter and vs pedestal
     lolo_focal_plane.png           (report) 18-SCA at-a-glance focal-plane overview
 
@@ -464,26 +478,50 @@ def write_inventory(out_dir, infos, sets):
 # Arrays
 # ---------------------------------------------------------------------------
 
-def read_arrays(fi, missions=None):
-    """(data, err, dq) of one L2 file as float32/float32/uint32."""
+class NoDumo(RuntimeError):
+    """An input file has no dumo array (not romancal L2, or an old one)."""
+
+
+def read_arrays(fi, missions=None, image='data', jumps='clip'):
+    """(data, err, dq) of one L2 file as float32/float32/uint32.
+
+    image='dumo' returns data + dumo (the uniform-weight ramp fit, via
+    roman_dumo.uniform_delta with `jumps`); err and dq stay those of data."""
+    dumo = None
     if fi.source == 'local':
         import asdf
         with asdf.open(fi.key, lazy_load=True, memmap=False) as af:
             r = af.tree['roman']
-            return (np.array(r['data'], dtype=np.float32),
-                    np.array(r['err'], dtype=np.float32),
-                    np.array(r['dq'], dtype=np.uint32))
-    import roman_fits
-    from roman_mast import close_streams
-    _, dm = roman_fits._stream_one_sca(fi.sca, fi.key, missions)
-    if dm is None:
-        raise RuntimeError(f'could not stream {fi.key} from MAST')
-    try:
-        return (np.array(dm.data, dtype=np.float32),
-                np.array(dm.err, dtype=np.float32),
-                np.array(dm.dq, dtype=np.uint32))
-    finally:
-        close_streams({fi.sca: dm})
+            d = np.array(r['data'], dtype=np.float32)
+            e = np.array(r['err'], dtype=np.float32)
+            q = np.array(r['dq'], dtype=np.uint32)
+            if image == 'dumo':
+                if 'dumo' not in r:
+                    raise NoDumo(f'{os.path.basename(fi.key)} has no dumo array')
+                dumo = np.array(r['dumo'], dtype=np.float32)
+    else:
+        import roman_fits
+        from roman_mast import close_streams
+        _, dm = roman_fits._stream_one_sca(
+            fi.sca, fi.key, missions,
+            extra_attrs=('dumo',) if image == 'dumo' else ())
+        if dm is None:
+            raise RuntimeError(f'could not stream {fi.key} from MAST')
+        try:
+            d = np.array(dm.data, dtype=np.float32)
+            e = np.array(dm.err, dtype=np.float32)
+            q = np.array(dm.dq, dtype=np.uint32)
+            if image == 'dumo':
+                if getattr(dm, 'dumo', None) is None:
+                    raise NoDumo(f'{fi.key} has no dumo array')
+                dumo = np.array(dm.dumo, dtype=np.float32)
+        finally:
+            close_streams({fi.sca: dm})
+    if dumo is not None:
+        from roman_dumo import uniform_delta
+        delta, _, _ = uniform_delta(d, dumo, q, e, jumps=jumps)
+        d = d + delta
+    return d, e, q
 
 
 @dataclass
@@ -501,11 +539,11 @@ class Obs:
     exptime: float = float('nan')
 
 
-def load_obs(files, missions=None, keep_pair=False):
+def load_obs(files, missions=None, keep_pair=False, image='data', jumps='clip'):
     data = var = dq = None
     first = second = None
     for i, fi in enumerate(files):
-        d, e, q = read_arrays(fi, missions)
+        d, e, q = read_arrays(fi, missions, image, jumps)
         if keep_pair and i == 0:
             first = (d.copy(), e.copy())
         if keep_pair and i == 1:
@@ -849,6 +887,12 @@ class Params:
     # With two lamp-off exposures, also fit with each one alone as the
     # reference and report those alphas (fit.json 'off_exposure_fits').
     compare_off_exposures: bool = True
+    # Image fitted: 'data' or 'dumo' (= data + dumo, the uniform-weight ramp fit).
+    image: str = 'data'
+    dumo_jumps: str = 'clip'
+    # Residual stamps around the stars (star_cutouts/_stacks PNGs,
+    # star_decomp.csv/.png, fit.json levels[].star_residuals).
+    star_residuals: bool = True
 
 
 def write_delta_minus_pedestal_fits(path, delta, P, k, alpha, lv_info,
@@ -1046,6 +1090,12 @@ def _fit_summary(fit, j=0):
             if k != 'keep'}
 
 
+def unit_dir(out_dir, label, sca, image='data'):
+    """<out>/<set>/sca_NN for the L2 data, <out>/<set>/sca_NN/dumo for data + dumo."""
+    d = os.path.join(out_dir, label, f'sca_{sca:02d}')
+    return d if image == 'data' else os.path.join(d, image)
+
+
 def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
     """Load one set on one SCA, fit, write the products. Returns the fit dict.
 
@@ -1060,7 +1110,8 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
     t0 = time.time()
     rng = np.random.default_rng(p.seed)
     off_files = lset.exposures(lset.off_visit, sca)
-    off = load_obs(off_files, missions, keep_pair=len(off_files) >= 2)
+    off = load_obs(off_files, missions, keep_pair=len(off_files) >= 2,
+                   image=p.image, jumps=p.dumo_jumps)
 
     # Load every lamp-on observation and compute each level's pedestal map
     # (no star/pixel selection yet). Keeps DQ + counts so we can pick the
@@ -1070,7 +1121,8 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
         files = lset.exposures(v, sca)
         if not files:
             continue
-        on = load_obs(files, missions, keep_pair=len(files) >= 2)
+        on = load_obs(files, missions, keep_pair=len(files) >= 2,
+                      image=p.image, jumps=p.dumo_jumps)
         delta = on.data - off.data
         bad0 = (bad_mask(off.dq, on.dq) | ~np.isfinite(delta)
                 | ~np.isfinite(off.data))
@@ -1140,7 +1192,7 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
              f'{lv["info"]["P_median"]:.3g} DN/s, {len(lv["pixel"]["D"])} px, '
              f'{len(lv["star"]["D"])} stars')
     result = {'set': lset.label, 'filter': lset.filter, 'sca': sca,
-              'off_visit': lset.off_visit, 'n_off_exp': off.n_exp,
+              'image': p.image, 'off_visit': lset.off_visit, 'n_off_exp': off.n_exp,
               'params': asdict(p), 'levels': [], 'joint': {}}
     for lv, fl in zip(levels, fits_per_level):
         result['levels'].append({
@@ -1180,6 +1232,22 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
                      f'{ref} only: star alpha = {js["alpha"]:.5f} '
                      f'± {js["alpha_err"]:.5f}')
             del lv_r
+    # Residual stamps around the stars (on - off - pedestal), with the CRNL
+    # model of the joint star fit (else the level's own) on the same pixels.
+    star_res = []
+    if p.star_residuals:
+        jst = joint.get('star') if joint else None
+        for j, (o, lv, fl) in enumerate(zip(ons, levels, fits_per_level)):
+            f = jst or fl['star']
+            if f is None or 'P_full' not in lv:
+                star_res.append(None)
+                continue
+            kk = f['k'][j] if jst else f['k'][0]
+            sr = star_residuals(off, o['on'], lv['P_full'], lv['info']['sky_off'],
+                                f['alpha'], kk, p, rng, sat_dq=sat_dq)
+            star_res.append(sr)
+            result['levels'][j]['star_residuals'] = residual_summary(sr)
+            result['levels'][j]['star_residuals_n_sharp'] = sr['n_sharp'] if sr else 0
     ef_rows, ef_summ = exposure_fluxes(off, ons, p)
     result['exposure_flux'] = ef_summ
     # Free the per-level lamp-on arrays now that fits are done.
@@ -1188,7 +1256,7 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
     del ons
     result['seconds'] = round(time.time() - t0, 1)
     if out_dir:
-        d = os.path.join(out_dir, lset.label, f'sca_{sca:02d}')
+        d = unit_dir(out_dir, lset.label, sca, p.image)
         os.makedirs(d, exist_ok=True)
         write_bins(os.path.join(d, 'bins.csv'), bins)
         write_rows(os.path.join(d, 'exposure_flux.csv'), ef_rows)
@@ -1208,6 +1276,10 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
             lv.pop('delta_full', None)
             lv.pop('P_full', None)
         write_stars(os.path.join(d, 'stars.csv'), levels, fits_per_level, p)
+        if star_res:
+            write_star_residuals(os.path.join(d, 'star_decomp.csv'), [
+                (lv.get('counts') if lv.get('counts') is not None else lv['visit_id'], sr)
+                for lv, sr in zip(levels, star_res)])
         with open(os.path.join(d, 'fit.json'), 'w') as f:
             json.dump(result, f, indent=1, default=float)
         if plot:
@@ -1224,6 +1296,18 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
             if len(levels) > 1 and joint:
                 plot_joint_money(os.path.join(d, 'joint_money.png'),
                                  result, levels, joint, p)
+            for lv, sr in zip(levels, star_res):
+                if sr is None:
+                    continue
+                cnt = lv.get('counts')
+                tag = f'counts{cnt}' if cnt is not None else f"v{lv['visit_id']}"
+                plot_star_cutouts(os.path.join(d, f'star_cutouts_{tag}.png'),
+                                  result, lv, sr)
+                plot_star_stacks(os.path.join(d, f'star_stacks_{tag}.png'),
+                                 result, lv, sr)
+            if any(sr is not None for sr in star_res):
+                plot_star_decomp(os.path.join(d, 'star_decomp.png'), result,
+                                 levels, star_res)
     return result
 
 
@@ -1374,6 +1458,381 @@ def exposure_fluxes(off, ons, p, n_bins=8):
                      'bright_pct': 100 * med, 'bright_pct_err': 100 * err,
                      'n_bright': int((bright & ok).sum())})
     return rows, summ
+
+
+# ---------------------------------------------------------------------------
+# Star residuals: on - off - pedestal around the stars
+# ---------------------------------------------------------------------------
+
+STAMP_R = 7             # stamps are (2 STAMP_R + 1)^2 px, stars isolated by that
+DECOMP_R = 5            # decomposition fit over the central (2 DECOMP_R + 1)^2 px
+STAR_BINS = 6           # flux bins of the cutout / stack plots
+N_EXAMPLES = 8          # example stamps per flux bin
+MAX_PEAK_FRAC = 0.6     # peak pixel / aperture flux above this: not a star
+_DECOMP_TERMS = ('flux_change', 'shift_x', 'shift_y', 'size_change', 'offset')
+
+
+def _stamps(img, y, x, r):
+    o = np.arange(-r, r + 1)
+    return img[y[:, None, None] + o[None, :, None],
+               x[:, None, None] + o[None, None, :]].astype(np.float64)
+
+
+def _decompose(R, sig, T, B, r_fit):
+    """Per-star weighted least squares of the residual stamps R on
+
+        a T + bx dT/dx + by dT/dy + bw (x dT/dx + y dT/dy) + c [+ e B]
+
+    (T = lamp-off star stamp minus sky, B = d(model)/d(alpha) at alpha = 1)
+    over the central (2 r_fit + 1)^2 px. Reported as flux_change = a + 2 s
+    (fraction), shift = -b (px, lamp-on minus lamp-off), size_change
+    s = -bw (fraction), offset = c (DN/s, local pedestal error), and
+    alpha_m1 = e from the fit with B (alpha - 1 of that star alone).
+    Returns {name: (N,) array} incl. *_err and chi2r."""
+    n0 = R.shape[1] // 2
+    gy, gx = np.gradient(T, axis=(1, 2))
+    cs = np.s_[:, n0 - r_fit:n0 + r_fit + 1, n0 - r_fit:n0 + r_fit + 1]
+    o = np.arange(-r_fit, r_fit + 1, dtype=np.float64)
+    yy, xx = np.meshgrid(o, o, indexing='ij')
+    Tc, gxc, gyc = T[cs], gx[cs], gy[cs]
+    basis = [Tc, gxc, gyc, xx * gxc + yy * gyc, np.ones_like(Tc), B[cs]]
+    N = len(R)
+    A = np.stack([b.reshape(N, -1) for b in basis], -1)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        w = 1.0 / sig[cs].reshape(N, -1) ** 2
+    y = R[cs].reshape(N, -1)
+    good = np.isfinite(y) & np.isfinite(w) & np.isfinite(A).all(-1)
+    w = np.where(good, w, 0.0)
+    y = np.where(good, y, 0.0)
+    A = np.where(good[..., None], A, 0.0)
+    out = {}
+    for tag, nb in (('', 5), ('crnl', 6)):
+        Ab = A[..., :nb]
+        AtA = np.einsum('npi,np,npj->nij', Ab, w, Ab)
+        Aty = np.einsum('npi,np,np->ni', Ab, w, y)
+        ok = np.isfinite(AtA).all((1, 2))
+        ok[ok] = np.linalg.cond(AtA[ok]) < 1e12
+        coef = np.full((N, nb), np.nan)
+        cov = np.full((N, nb, nb), np.nan)
+        if ok.any():
+            cov[ok] = np.linalg.inv(AtA[ok])
+            coef[ok] = np.einsum('nij,nj->ni', cov[ok], Aty[ok])
+        res = y - np.einsum('npi,ni->np', Ab, coef)
+        dof = np.maximum(good.sum(1) - nb, 1)
+        chi2r = (res ** 2 * w).sum(1) / dof
+        err = np.sqrt(np.einsum('nii->ni', cov) * np.maximum(chi2r, 1.0)[:, None])
+        if tag == 'crnl':
+            out['alpha_m1'], out['alpha_m1_err'] = coef[:, 5], err[:, 5]
+            continue
+        s, s_err = -coef[:, 3], err[:, 3]
+        vals = {'flux_change': (coef[:, 0] + 2 * s,
+                                np.hypot(err[:, 0], 2 * s_err)),
+                'shift_x': (-coef[:, 1], err[:, 1]),
+                'shift_y': (-coef[:, 2], err[:, 2]),
+                'size_change': (s, s_err), 'offset': (coef[:, 4], err[:, 4])}
+        for k, (v, e) in vals.items():
+            out[k], out[k + '_err'] = v, e
+        out['chi2r'] = chi2r
+    return out
+
+
+def star_residuals(off, on, P, sky, alpha, k, p, rng, *, sat_dq=None):
+    """Stamps of the residual R = on - off - P around isolated stars, the
+    model residual M = model(alpha, k) - P on the same pixels (what the
+    fitted CRNL predicts there), and a per-star decomposition of R
+    (_decompose). With two lamp-off exposures, as in level_blocks, one
+    selects the stars and gives the template T and the model input, the
+    other is subtracted in R (both ways round), so the noise of T is not
+    in R. Stars: local maxima at >= star_nsig, no other peak and no bad
+    pixel (incl. the brightest lamp level's DQ) within STAMP_R px,
+    aperture SNR >= snr_min, and not sharper than a star (peak pixel
+    < MAX_PEAK_FRAC of the aperture flux: hot pixels and cosmic rays in the
+    selecting exposure; counted as n_sharp). A perfect reciprocal detector
+    with a stable PSF and pointing gives R = 0 (noise) everywhere.
+
+    The stacks (median over the stars of a flux bin, per pixel, of R/F,
+    M/F, T/F, F = lamp-off aperture flux) and the example stamps have each
+    star's local offset taken out (median of R in the STAMP_R - 2 ..
+    STAMP_R px annulus, `local_offset`): the pedestal map is a median over
+    source-free sky, so its level can differ from the mean around a star
+    by a few hundredths of a DN/s, which a sum over an aperture turns into
+    a flux-independent offset (the fit's k absorbs it).
+
+    Returns dict(stars: per-star arrays, bins: per flux bin stacks and
+    example stamps of (R - offset)/sigma), or None without stars."""
+    bad = bad_mask(off.dq, on.dq) | ~np.isfinite(on.data - off.data) | ~np.isfinite(off.data)
+    if sat_dq is not None:
+        bad |= (sat_dq & BAD_DQ) != 0
+    split = off.first is not None and off.second is not None
+    halves = ([(off.first, off.second), (off.second, off.first)] if split
+              else [((off.data, off.err), (off.data, off.err))])
+    if split and p.off_exposure in ('1', '2'):
+        halves = [halves[1] if p.off_exposure == '1' else halves[0]]
+    n0 = STAMP_R
+    oy, ox = np.mgrid[-n0:n0 + 1, -n0:n0 + 1]
+    rr = np.hypot(oy, ox)
+    in_ap = rr <= p.aperture
+    ann = (rr >= n0 - 2) & (rr <= n0)
+    eps = 1e-3
+    cols, stamps = {}, {'R': [], 'M': [], 'T': []}
+    ex = None
+    n_sharp = 0
+    for h, ((x_img, x_err), (r_img, r_err)) in enumerate(halves):
+        sy, sx = find_stars(x_img, x_err, bad, sky, r=STAMP_R, nsig=p.star_nsig)
+        if len(sy) == 0:
+            continue
+        T = _stamps(x_img, sy, sx, n0) - sky
+        F = T[:, in_ap].sum(1)
+        Fe = np.sqrt((_stamps(x_err, sy, sx, n0)[:, in_ap] ** 2).sum(1))
+        with np.errstate(invalid='ignore', divide='ignore'):
+            g = (F > 0) & (F / Fe >= p.snr_min)
+            sharp = g & (T[:, n0, n0] / F >= MAX_PEAK_FRAC)
+        n_sharp += int(sharp.sum())
+        g &= ~sharp
+        sy, sx, T, F = sy[g], sx[g], T[g], F[g]
+        if len(sy) < 5:
+            continue
+        S = T + sky
+        Ps = _stamps(P, sy, sx, n0)
+        R = _stamps(on.data, sy, sx, n0) - _stamps(r_img, sy, sx, n0) - Ps
+        sig = np.sqrt(_stamps(on.err, sy, sx, n0) ** 2 + _stamps(r_err, sy, sx, n0) ** 2)
+        M = delta_model(S, true_pedestal(Ps, sky, alpha, k, p.s_cal), alpha, p.s_cal) - Ps
+        B = (delta_model(S, true_pedestal(Ps, sky, 1 + eps, 1.0, p.s_cal), 1 + eps,
+                         p.s_cal) - Ps) / eps
+        dec = _decompose(R, sig, T, B, DECOMP_R)
+        c = np.nanmedian(R[:, ann], axis=1)
+        cm = np.nanmedian(M[:, ann], axis=1)
+        Rc = R - c[:, None, None]
+        Mc = M - cm[:, None, None]
+        part = {'half': np.full(len(sy), h + 1), 'x': sx, 'y': sy, 'flux_off': F,
+                'resid_sum': R[:, in_ap].sum(1),
+                'resid_sum_err': np.sqrt((sig[:, in_ap] ** 2).sum(1)),
+                'model_sum': M[:, in_ap].sum(1), 'local_offset': c,
+                'resid_sum_local': Rc[:, in_ap].sum(1),
+                'model_sum_local': Mc[:, in_ap].sum(1), **dec}
+        for kk, v in part.items():
+            cols.setdefault(kk, []).append(v)
+        f = F[:, None, None]
+        stamps['R'].append((Rc / f).astype(np.float32))
+        stamps['M'].append((Mc / f).astype(np.float32))
+        stamps['T'].append((T / f).astype(np.float32))
+        if ex is None:
+            ex = {'idx_off': sum(len(v) for v in stamps['R'][:-1]),
+                  'R_sig': (Rc / sig).astype(np.float32)}
+        del T, S, Ps, R, sig, M, B, Rc, Mc
+    if not cols:
+        return None
+    stars = {kk: np.concatenate(v) for kk, v in cols.items()}
+    st = {kk: np.concatenate(v) for kk, v in stamps.items()}
+    F = stars['flux_off']
+    first = stars['half'] == stars['half'][0]
+    lo, hi = np.percentile(F[first], 1), np.percentile(F[first], 99.9)
+    edges = np.geomspace(max(lo, 1e-3), max(hi, lo * 1.01), STAR_BINS + 1)
+    bins = []
+    import warnings
+    for i in range(STAR_BINS):
+        sel = np.nonzero((F >= edges[i]) & (F <= edges[i + 1]))[0]
+        b = {'lo': float(edges[i]), 'hi': float(edges[i + 1]), 'n': int(len(sel)),
+             'R': None, 'M': None, 'T': None, 'examples': []}
+        if len(sel):
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', RuntimeWarning)
+                for kk in ('R', 'M', 'T'):
+                    b[kk] = np.nanmedian(st[kk][sel], axis=0)
+            fs = sel[first[sel]]
+            if len(fs):
+                pick = rng.choice(fs, min(N_EXAMPLES, len(fs)), replace=False)
+                pick = pick[np.argsort(F[pick])]
+                b['examples'] = [{'x': int(stars['x'][j]), 'y': int(stars['y'][j]),
+                                  'flux': float(F[j]),
+                                  'resid_pct': float(100 * stars['resid_sum_local'][j] / F[j]),
+                                  'R_sig': ex['R_sig'][j - ex['idx_off']]}
+                                 for j in pick]
+        bins.append(b)
+    return {'stars': stars, 'bins': bins, 'split': split, 'alpha': float(alpha),
+            'k': float(k), 'sky': float(sky), 'n_sharp': n_sharp}
+
+
+def _radial(img):
+    n0 = img.shape[0] // 2
+    yy, xx = np.mgrid[-n0:n0 + 1, -n0:n0 + 1]
+    rr = np.round(np.hypot(yy, xx)).astype(int)
+    return np.array([img[rr == i].mean() for i in range(n0 + 1)])
+
+
+def residual_summary(sr, n_bins=STAR_BINS):
+    """Per flux bin: stars, median decomposition terms, alpha - 1 and
+    local offset (with robust errors), median aperture residual R/F and
+    model M/F (%), as measured and with the local offset taken out."""
+    if sr is None:
+        return []
+    st = sr['stars']
+    F = st['flux_off']
+    rows = []
+    for b in sr['bins']:
+        sel = (F >= b['lo']) & (F <= b['hi'])
+        row = {'flux_lo': b['lo'], 'flux_hi': b['hi'], 'n': int(sel.sum()),
+               'flux_med': float(np.median(F[sel])) if sel.any() else np.nan}
+        for kk in _DECOMP_TERMS + ('alpha_m1', 'local_offset'):
+            med, err = _robust(st[kk][sel])
+            row[kk], row[kk + '_err'] = med, err
+        for sfx in ('', '_local'):
+            with np.errstate(invalid='ignore', divide='ignore'):
+                q = st['resid_sum' + sfx][sel] / F[sel]
+                qm = st['model_sum' + sfx][sel] / F[sel]
+            med, err = _robust(q)
+            row['resid' + sfx + '_pct'], row['resid' + sfx + '_pct_err'] = 100 * med, 100 * err
+            row['model' + sfx + '_pct'] = 100 * float(np.median(qm)) if len(qm) else np.nan
+        rows.append(row)
+    return rows
+
+
+def write_star_residuals(path, results):
+    """star_decomp.csv: one row per star and lamp level."""
+    rows = []
+    for lv_tag, sr in results:
+        if sr is None:
+            continue
+        st = sr['stars']
+        for i in range(len(st['x'])):
+            rows.append({'level': lv_tag, **{kk: (float(v[i]) if v.dtype.kind == 'f'
+                                                  else int(v[i]))
+                                             for kk, v in st.items()}})
+    write_rows(path, rows)
+
+
+def plot_star_cutouts(path, result, lv, sr):
+    """Example stamps of (on - off - pedestal) / sigma, a row per flux bin."""
+    import matplotlib.pyplot as plt
+    bins = [b for b in sr['bins'] if b['examples']]
+    if not bins:
+        return
+    nr, nc = len(bins), N_EXAMPLES
+    fig, axes = plt.subplots(nr, nc, figsize=(1.6 * nc + 1.2, 1.75 * nr + 0.9),
+                             squeeze=False)
+    im = None
+    for r, b in enumerate(bins):
+        for c in range(nc):
+            ax = axes[r, c]
+            ax.set_xticks([])
+            ax.set_yticks([])
+            if c >= len(b['examples']):
+                ax.axis('off')
+                continue
+            e = b['examples'][c]
+            im = ax.imshow(e['R_sig'], origin='lower', cmap='RdBu_r', vmin=-5, vmax=5)
+            ax.set_title(f"F={e['flux']:.3g}  {e['resid_pct']:+.2f}%", fontsize=6.5)
+            ax.text(0.03, 0.03, f"({e['x']},{e['y']})", transform=ax.transAxes,
+                    fontsize=5.5, color='0.25')
+        axes[r, 0].set_ylabel(f"{b['lo']:.3g}–{b['hi']:.3g}\nDN/s, n={b['n']}",
+                              fontsize=7)
+    fig.suptitle(f"{result['set']} SCA {result['sca']:02d} {result['filter']} "
+                 f"[{result.get('image', 'data')}]  counts {lv.get('counts')}: "
+                 f"(on − off − pedestal − local offset) / σ, isolated stars by "
+                 f"lamp-off flux (F = r={result['params']['aperture']:g} px "
+                 f"aperture; % = aperture residual / F)", fontsize=8)
+    fig.tight_layout(rect=(0, 0, 0.93, 0.96))
+    cax = fig.add_axes((0.945, 0.15, 0.012, 0.7))
+    fig.colorbar(im, cax=cax, label='σ')
+    fig.savefig(path, dpi=100)
+    plt.close(fig)
+
+
+def plot_star_stacks(path, result, lv, sr):
+    """Median over the stars of R/F, M/F and (R - M)/F per flux bin (% of
+    the star's lamp-off flux per pixel, local offset removed) + radial
+    profiles. Patterns: a dipole = the star
+    moved, a ring = the PSF changed width, a core excess/deficit growing
+    with flux = non-linearity (compare with the model column)."""
+    import matplotlib.pyplot as plt
+    bins = [b for b in sr['bins'] if b['n']]
+    if not bins:
+        return
+    nr = len(bins)
+    fig, axes = plt.subplots(nr, 5, figsize=(14, 2.5 * nr + 0.8), squeeze=False)
+    for r, b in enumerate(bins):
+        R, M, T = 100 * b['R'], 100 * b['M'], 100 * b['T']
+        v = max(np.nanpercentile(np.abs(R), 99), np.nanmax(np.abs(M)), 1e-4)
+        panels = [(T, 'lamp-off star (T/F, %)', 'viridis', 0, np.nanmax(T)),
+                  (R, 'on − off − P − local  (R/F, %)', 'RdBu_r', -v, v),
+                  (M, 'CRNL model − P − local  (M/F, %)', 'RdBu_r', -v, v),
+                  (R - M, 'R − M  (/F, %)', 'RdBu_r', -v, v)]
+        for c, (img, title, cmap, lo, hi) in enumerate(panels):
+            ax = axes[r, c]
+            imh = ax.imshow(img, origin='lower', cmap=cmap, vmin=lo, vmax=hi)
+            fig.colorbar(imh, ax=ax, fraction=0.046, pad=0.02)
+            ax.set_xticks([])
+            ax.set_yticks([])
+            if r == 0:
+                ax.set_title(title, fontsize=9)
+        axes[r, 0].set_ylabel(f"{b['lo']:.3g}–{b['hi']:.3g} DN/s\nn={b['n']}", fontsize=8)
+        ax = axes[r, 4]
+        rad = np.arange(R.shape[0] // 2 + 1)
+        ax.plot(rad, _radial(R), 'o-', ms=3, color='C3', label='data R/F')
+        ax.plot(rad, _radial(M), 's--', ms=3, color='k', label='model M/F')
+        ax.axhline(0, color='0.5', lw=0.8, ls=':')
+        ax.axvline(result['params']['aperture'], color='0.7', lw=0.8)
+        ax.grid(alpha=0.3)
+        if r == 0:
+            ax.set_title('radial mean (% / px)', fontsize=9)
+            ax.legend(fontsize=7)
+        if r == nr - 1:
+            ax.set_xlabel('radius (px)')
+    fig.suptitle(f"{result['set']} SCA {result['sca']:02d} {result['filter']} "
+                 f"[{result.get('image', 'data')}]  counts {lv.get('counts')}: "
+                 f"median residual stamps by lamp-off flux (stars centred on their peak "
+                 f"pixel; model α = {sr['alpha']:.5f}, k = {sr['k']:.4f}; "
+                 f"{sr['n_sharp']} single-pixel sources left out)", fontsize=9)
+    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    fig.savefig(path, dpi=100)
+    plt.close(fig)
+
+
+def plot_star_decomp(path, result, levels, srs):
+    """Per-star decomposition terms vs lamp-off flux, binned medians, one
+    line per lamp level."""
+    import matplotlib.pyplot as plt
+    terms = [('resid_local_pct', 1, 'aperture R/F, local offset out (%)'),
+             ('flux_change', 100, 'fit: flux change (%)'),
+             ('alpha_m1', 1, 'fit: α − 1 (this star alone)'),
+             ('local_offset', 1, 'annulus median of R (DN/s)'),
+             ('shift_x', 1, 'fit: shift x (px)'), ('shift_y', 1, 'fit: shift y (px)'),
+             ('size_change', 100, 'fit: size change (%)'),
+             ('offset', 1, 'fit: offset (DN/s)')]
+    fig, axes = plt.subplots(2, 4, figsize=(18, 7.5))
+    for j, (lv, sr) in enumerate(zip(levels, srs)):
+        if sr is None:
+            continue
+        rows = residual_summary(sr)
+        x = np.array([r['flux_med'] for r in rows])
+        for ax, (kk, sc, lab) in zip(axes.flat, terms):
+            y = np.array([r[kk] for r in rows]) * sc
+            e = np.array([r[kk + '_err'] for r in rows]) * sc
+            ax.errorbar(x * (1 + 0.03 * j), y, yerr=e, fmt='o-', ms=4, capsize=2,
+                        color=f'C{j}', label=f"counts {lv.get('counts')} "
+                        f"(P≈{lv['info']['P_median']:.3g})")
+            if kk == 'resid_local_pct':
+                ax.plot(x, [r['model_local_pct'] for r in rows], '--', color=f'C{j}',
+                        lw=1)
+    for ax, (kk, sc, lab) in zip(axes.flat, terms):
+        ax.set_xscale('log')
+        ax.axhline(0, color='k', ls=':', lw=1)
+        ax.set_ylabel(lab)
+        ax.set_xlabel('lamp-off aperture flux (DN/s)')
+        ax.grid(alpha=0.3, which='both')
+    jf = (result.get('joint') or {}).get('star') or {}
+    if jf.get('alpha') is not None:
+        axes.flat[2].axhline(jf['alpha'] - 1, color='k', lw=1, ls='--',
+                             label=f"joint star fit α−1 = {jf['alpha'] - 1:+.4f}")
+        axes.flat[2].legend(fontsize=7)
+    axes.flat[0].legend(fontsize=7, title='dashed: CRNL model', title_fontsize=7)
+    fig.suptitle(f"{result['set']} SCA {result['sca']:02d} {result['filter']} "
+                 f"[{result.get('image', 'data')}]: R = on − off − pedestal around each "
+                 f"star, fitted as flux change × T + shift · ∇T + size change + offset "
+                 f"(+ CRNL term, α − 1); medians per lamp-off flux bin", fontsize=9)
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
+    fig.savefig(path, dpi=100)
+    plt.close(fig)
 
 
 def write_rows(path, rows):
@@ -1836,7 +2295,7 @@ def plot_joint_money(path, result, levels, joint, p):
 # Report
 # ---------------------------------------------------------------------------
 
-_SUMMARY_COLS = ['set', 'filter', 'sca', 'level', 'on_visit', 'led', 'counts',
+_SUMMARY_COLS = ['set', 'filter', 'sca', 'image', 'level', 'on_visit', 'led', 'counts',
                  'exptime', 'pedestal', 'method', 'alpha', 'alpha_err',
                  'crnl_pct_dex', 'crnl_pct_dex_err',
                  'crnl_pct_4p4dex', 'crnl_pct_4p4dex_err',
@@ -1847,7 +2306,8 @@ _SUMMARY_COLS = ['set', 'filter', 'sca', 'level', 'on_visit', 'led', 'counts',
 def summary_rows(results):
     rows = []
     for r in results:
-        base = {'set': r['set'], 'filter': r['filter'], 'sca': r['sca']}
+        base = {'set': r['set'], 'filter': r['filter'], 'sca': r['sca'],
+                'image': r.get('image', 'data')}
         for j, lv in enumerate(r['levels']):
             for m in ('pixel', 'star'):
                 f = lv.get(m)
@@ -1881,22 +2341,47 @@ _FILTER_ORDER = ['F062', 'F087', 'F106', 'F129', 'F158', 'F146', 'F184', 'F213']
 def report(out_dir):
     import matplotlib
     matplotlib.use('Agg')
-    import matplotlib.pyplot as plt
     paths = sorted(glob.glob(os.path.join(out_dir, '*', 'sca_*', 'fit.json')))
+    paths += sorted(glob.glob(os.path.join(out_dir, '*', 'sca_*', 'dumo', 'fit.json')))
     # Fallback for folders written by an older version of the tool.
     paths += sorted(glob.glob(os.path.join(out_dir, '*', 'sca_*_fit.json')))
     results = [json.load(open(p)) for p in paths]
-    rows = summary_rows(results)
+    all_rows = summary_rows(results)
+    # Star residual bins, one row per (set, SCA, image, level, flux bin).
+    res_rows = [{'set': r['set'], 'filter': r['filter'], 'sca': r['sca'],
+                 'image': r.get('image', 'data'), 'level': j,
+                 'counts': lv.get('counts'), 'pedestal': lv.get('P_median'), **b}
+                for r in results for j, lv in enumerate(r['levels'])
+                for b in lv.get('star_residuals') or []]
+    if res_rows:
+        write_rows(os.path.join(out_dir, 'lolo_star_residuals.csv'), res_rows)
+    images = sorted({r['image'] for r in all_rows}, key=lambda v: v != 'data')
+    if len(images) > 1:
+        plot_dumo_vs_data(os.path.join(out_dir, 'lolo_dumo_vs_data.png'), all_rows)
     out = os.path.join(out_dir, 'lolo_summary.csv')
     with open(out, 'w', newline='') as f:
         w = csv.DictWriter(f, fieldnames=_SUMMARY_COLS, extrasaction='ignore')
         w.writeheader()
-        for r in rows:
+        for r in all_rows:
             w.writerow({k: (f'{v:.6g}' if isinstance(v, float) else v)
                         for k, v in r.items()})
     _log(f'{len(results)} fits -> {out}')
+    # lolo_alpha.png / lolo_focal_plane.png: the L2 data when it was fitted;
+    # the other images get their own copies (_dumo).
+    for im in images:
+        sfx = '' if im == images[0] else f'_{im}'
+        plot_alpha(os.path.join(out_dir, f'lolo_alpha{sfx}.png'),
+                   [r for r in all_rows if r['image'] == im])
+        plot_focal_plane(os.path.join(out_dir, f'lolo_focal_plane{sfx}.png'),
+                         [r for r in all_rows if r['image'] == im])
+    return out
+
+
+def plot_alpha(path, rows):
+    """CRNL per filter (joint fits) and per lamp level."""
+    import matplotlib.pyplot as plt
     if not rows:
-        return out
+        return
     fig, (a1, a2) = plt.subplots(1, 2, figsize=(13, 4.8))
     filts = [f for f in _FILTER_ORDER if any(r['filter'] == f for r in rows)]
     filts += sorted({r['filter'] for r in rows} - set(filts))
@@ -1948,11 +2433,62 @@ def report(out_dir):
     a2.grid(alpha=0.3, which='both')
     if a2.lines:
         a2.legend(fontsize=7)
+    fig.suptitle(f"[{rows[0].get('image', 'data')}]", fontsize=9)
     fig.tight_layout()
-    fig.savefig(os.path.join(out_dir, 'lolo_alpha.png'), dpi=110)
+    fig.savefig(path, dpi=110)
     plt.close(fig)
-    plot_focal_plane(os.path.join(out_dir, 'lolo_focal_plane.png'), rows)
-    return out
+
+
+def plot_dumo_vs_data(path, rows):
+    """alpha(data + dumo) - alpha(data) per (set, SCA, level), pixel and
+    star method, against the data's alpha error. Optimal ramp weights depend
+    on the rate (so on the pedestal), uniform weights do not: if the ramps
+    are not straight lines, the two fits read the pedestal differently and
+    the difference shows up here as a CRNL that is not in the detector."""
+    import matplotlib.pyplot as plt
+    key = lambda r: (r['set'], r['sca'], str(r['level']), r['method'])
+    data = {key(r): r for r in rows if r['image'] == 'data'}
+    pairs = [(data[key(r)], r) for r in rows if r['image'] == 'dumo' and key(r) in data
+             and not str(r['level']).startswith('joint_')
+             and r.get('alpha') is not None and data[key(r)].get('alpha') is not None]
+    if not pairs:
+        return
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(13, 4.8))
+    for m, mk, col in (('pixel', 'o', 'C0'), ('star', 's', 'C3')):
+        pp = [(d, u) for d, u in pairs if d['method'] == m]
+        if not pp:
+            continue
+        a1.errorbar([d['alpha'] - 1 for d, _ in pp], [u['alpha'] - 1 for _, u in pp],
+                    xerr=[d['alpha_err'] for d, _ in pp],
+                    yerr=[u['alpha_err'] for _, u in pp], fmt=mk, ms=4, alpha=0.7,
+                    color=col, label=m)
+        lev = [(d, u) for d, u in pp if d['level'] != 'joint']
+        if lev:
+            a2.errorbar([d['pedestal'] for d, _ in lev],
+                        [u['alpha'] - d['alpha'] for d, u in lev],
+                        yerr=[d['alpha_err'] for d, _ in lev], fmt=mk, ms=4,
+                        alpha=0.7, color=col, label=f'{m} (bar = data α error)')
+        jt = [(d, u) for d, u in pp if d['level'] == 'joint']
+        for d, u in jt:
+            a2.axhline(u['alpha'] - d['alpha'], color=col, lw=0.8, ls='--')
+    lim = a1.get_xlim() + a1.get_ylim()
+    lo, hi = min(lim), max(lim)
+    a1.plot([lo, hi], [lo, hi], 'k:', lw=1)
+    a1.set_xlabel('α − 1, L2 data (optimal ramp weights)')
+    a1.set_ylabel('α − 1, data + dumo (uniform weights)')
+    a1.set_title('per level and joint, every SCA', fontsize=10)
+    a1.legend(fontsize=8)
+    a1.grid(alpha=0.3)
+    a2.set_xscale('log')
+    a2.axhline(0, color='k', ls=':', lw=1)
+    a2.set_xlabel('lamp pedestal (median of map, DN/s)')
+    a2.set_ylabel('α(data + dumo) − α(data)')
+    a2.set_title('per lamp level (dashed: joint fits)', fontsize=10)
+    a2.legend(fontsize=8)
+    a2.grid(alpha=0.3, which='both')
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
 
 
 def plot_focal_plane(path, rows):
@@ -2015,7 +2551,7 @@ def plot_focal_plane(path, rows):
                 else:
                     ax.text(cx, cy, f'SCA {sca:02d}\nn/a', ha='center',
                             va='center', fontsize=7, color='0.5')
-            ax.set_xlim(xmin - 40, xmax + 40)
+            ax.set_xlim(xmax + 40, xmin - 40)
             ax.set_ylim(ymin - 40, ymax + 40)
             ax.set_aspect('equal')
             ax.set_title(f'{method}  —  {lset}  ({filt})', fontsize=10)
@@ -2094,20 +2630,32 @@ def _print_sets(sets, todo):
 
 
 def _run_unit(task):
+    """One (set, SCA) unit, once per image in p.image ('both' = data, then
+    data + dumo). Returns [(set, sca, image, error, joint pixel fit)]."""
     lset, sca, p, out_dir, plot, use_mast = task
+    from dataclasses import replace
     missions = None
     if use_mast:
         import roman_mast
         missions = roman_mast.connect()
-    try:
-        r = analyse_unit(lset, sca, p, missions=missions, out_dir=out_dir, plot=plot)
-        j = r.get('joint', {}).get('pixel') or (r['levels'][0]['pixel']
-                                                if r['levels'] else None)
-        return lset.label, sca, None, j
-    except Exception as e:      # keep the other units going
-        import traceback
-        traceback.print_exc()
-        return lset.label, sca, f'{type(e).__name__}: {e}', None
+    out = []
+    for image in (('data', 'dumo') if p.image == 'both' else (p.image,)):
+        try:
+            r = analyse_unit(lset, sca, replace(p, image=image), missions=missions,
+                             out_dir=out_dir, plot=plot)
+            j = r.get('joint', {}).get('pixel') or (r['levels'][0]['pixel']
+                                                    if r['levels'] else None)
+            out.append((lset.label, sca, image, None, j))
+        except NoDumo as e:
+            if p.image == 'dumo':
+                out.append((lset.label, sca, image, f'NoDumo: {e}', None))
+            else:
+                _log(f'{lset.label} SCA {sca:02d}: no data + dumo fit ({e})')
+        except Exception as e:      # keep the other units going
+            import traceback
+            traceback.print_exc()
+            out.append((lset.label, sca, image, f'{type(e).__name__}: {e}', None))
+    return out
 
 
 def cmd_run(argv):
@@ -2168,6 +2716,17 @@ def cmd_run(argv):
                     action='store_false',
                     help='Skip the extra fits with each lamp-off exposure '
                          'alone (fit.json off_exposure_fits; ~2x run time).')
+    ap.add_argument('--image', choices=('both', 'data', 'dumo'), default='both',
+                    help='Image to fit: both (default: the L2 data in sca_NN/, then '
+                         'data + dumo, the uniform-weight ramp fit, in sca_NN/dumo/; '
+                         'skipped with a note when the files have no dumo), '
+                         'data or dumo only.')
+    ap.add_argument('--dumo-jumps', choices=('clip', 'keep', 'data'), default='clip',
+                    help='With --image dumo: what happens on JUMP_DET pixels '
+                         '(see roman_dumo.uniform_delta).')
+    ap.add_argument('--no-star-residuals', dest='star_residuals', action='store_false',
+                    help='Skip the residual stamps around the stars '
+                         '(star_cutouts_*.png, star_stacks_*.png, star_decomp.*).')
     ap.add_argument('--workers', type=int, default=1,
                     help='Units in parallel (processes, ~1.5 GB each).')
     ap.add_argument('--task', type=int, help='Run only unit TASK of NTASKS (round robin).')
@@ -2196,7 +2755,9 @@ def cmd_run(argv):
                sat_check_max_pedestal=args.sat_check_max_pedestal,
                shared_pedestal_shape=args.shared_pedestal_shape,
                off_exposure=args.off_exposure,
-               compare_off_exposures=args.compare_off_exposures)
+               compare_off_exposures=args.compare_off_exposures,
+               image=args.image, dumo_jumps=args.dumo_jumps,
+               star_residuals=args.star_residuals)
     tasks = [(s, sca, p, args.out_dir, not args.no_plots,
               any(f.source == 'mast' for f in s.files)) for s, sca in todo]
     failed = []
@@ -2207,12 +2768,12 @@ def cmd_run(argv):
             results = list(ex.map(_run_unit, tasks))
     else:
         results = [_run_unit(t) for t in tasks]
-    for label, sca, err, j in results:
+    for label, sca, image, err, j in (r for rs in results for r in rs):
         if err:
             failed.append((label, sca, err))
-            _log(f'FAILED {label} SCA {sca:02d}: {err}')
+            _log(f'FAILED {label} SCA {sca:02d} [{image}]: {err}')
         elif j:
-            _log(f'{label} SCA {sca:02d}: pixel alpha = {j["alpha"]:.5f} '
+            _log(f'{label} SCA {sca:02d} [{image}]: pixel alpha = {j["alpha"]:.5f} '
                  f'± {j["alpha_err"]:.5f} ({j["crnl_pct_dex"]:+.3f} %/dex, '
                  f'{j["crnl_pct_4p4dex"]:+.3f} %/4.4dex)')
     if args.task is None:

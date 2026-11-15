@@ -131,7 +131,7 @@ def _compute_sip_wcs(dm, sip_degree=4):
 
 
 def stream_sca(uri, filename=None, *, sip_degree=4, asdf_file=None,
-               return_photcal=False, return_meta=False):
+               return_photcal=False, return_meta=False, dumo=False):
     """Open an ASDF file and return (data_f32, detector, wcs_hdr, dq, err).
 
     Three input modes:
@@ -148,7 +148,8 @@ def stream_sca(uri, filename=None, *, sip_degree=4, asdf_file=None,
 
     When ``return_meta=True``, returns a 7-tuple with an additional ``meta``
     dict containing ``filter_name`` and ``start_time`` (strings).
-    Implies ``return_photcal=True``.
+    Implies ``return_photcal=True``. With ``dumo=True`` the meta dict also
+    carries ``dumo`` (float32 uniform-minus-optimal ramp fit, or None).
     """
     import roman_datamodels as rdm
 
@@ -197,6 +198,11 @@ def stream_sca(uri, filename=None, *, sip_degree=4, asdf_file=None,
                 'start_time': start_time,
                 'pixel_area': pixel_area,
             }
+            if dumo:
+                try:
+                    extra['dumo'] = np.asarray(dm.dumo[...], dtype=np.float32)
+                except (AttributeError, KeyError, TypeError):
+                    extra['dumo'] = None
             return data, detector, wcs_hdr, dq, err, photcal, extra
         if return_photcal:
             return data, detector, wcs_hdr, dq, err, photcal

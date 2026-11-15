@@ -1,12 +1,14 @@
-# Calibration and operations: `roman-l1-batch`, `roman-lolo`, `roman-cmdlog`, `roman-s3-check`
+# Calibration and operations: `roman-l1-batch`, `roman-lolo`, `roman-flat`, `roman-cmdlog`, `roman-phot-digest`, `roman-s3-check`
 
-Four tools that sit around the main data tools rather than on top of them:
+Six tools that sit around the main data tools rather than on top of them:
 
 | You want to... | Tool |
 | --- | --- |
 | make L2 files yourself for a program MAST has only as L1 ramps (e.g. 1024) | [`roman-l1-batch`](#roman-l1-batch-l1--l2-with-romancal-on-slurm) |
 | measure count-rate non-linearity from lamp-on / lamp-off pairs (1024 pass 27) | [`roman-lolo`](#roman-lolo-count-rate-non-linearity-from-lamp-on--lamp-off) |
+| measure RCS flat and dark levels per SCA in DN/s and e/s (1051 RCS tuning) | [`roman-flat`](#roman-flat-rcs-flat-and-dark-levels-per-sca) |
 | find out which command made a file, and re-run it | [`roman-cmdlog`](#roman-cmdlog-what-was-run-and-what-it-wrote) |
+| see which programs roman-phot processed since you last looked, or load that into PostgreSQL | [`roman-phot-digest`](#roman-phot-digest-what-roman-phot-processed) |
 | understand what S3 traffic costs on AWS, and why | [`roman-s3-check`](#roman-s3-check-s3-traffic-costs) |
 
 Batch runs on SLURM in general: [slurm/README.md](../../slurm/README.md).
@@ -205,6 +207,30 @@ How it works:
      α. A small p means one power law does not describe the levels (a
      warning is logged when p < 0.01).
    - The star centroid shift and width change from lamp-off to lamp-on.
+6. **Data and data + dumo.** Every unit is fitted twice: on the L2 `data`
+   (optimally weighted ramp fit) in `sca_NN/`, and on data + `dumo` (the
+   uniform-weight ramp fit, cosmic rays on JUMP_DET pixels clipped as in
+   roman-phot) in `sca_NN/dumo/`, same file names. Optimal weights depend
+   on each pixel's rate, so on the pedestal; uniform weights don't. If the
+   ramps are not straight lines, the two fits read the pedestal differently
+   and α differs between them (`lolo_dumo_vs_data.png`). Files without
+   `dumo` get the data fit only, with a note.
+7. **Residuals around the stars.** Per lamp level, the residual
+   R = on − off − P around isolated stars (no other peak or bad pixel within
+   7 px; single-pixel sources, peak > 60 % of the aperture flux, left out:
+   hot pixels and cosmic rays in the selecting exposure), with the same
+   lamp-off split as the fit, so the star template is not in R's noise.
+   Each star's local offset (median of R in a 5–7 px annulus) is taken out.
+   - `star_cutouts_counts<N>.png`: example stamps of R/σ, a row per flux bin.
+   - `star_stacks_counts<N>.png`: median over the stars of R/F (F = lamp-off
+     aperture flux), of the CRNL model M/F on the same pixels, and of
+     R − M, with radial profiles. A dipole means the star moved, a ring
+     means the PSF changed width, a core excess or deficit that grows with
+     flux and matches the model column is non-linearity.
+   - `star_decomp.csv/.png`: each star's R fitted (central 11×11 px) as
+     flux change × T + shift · ∇T + size change + offset, T = the lamp-off
+     star; and again with the CRNL term, which gives that star's own α − 1.
+     Plotted as medians per flux bin, one line per lamp level.
 
 Inputs: local romancal L2 (a folder searched for `*_cal.asdf`, files, or a
 `cal_files.txt`, e.g. what `roman-l1-batch` wrote), or MAST L2 with
@@ -256,6 +282,9 @@ sbatch slurm/run_tool.sbatch roman-lolo report lolo
 | `--max-pixels` | 4e5 | Random subsample of fitted pixels per level |
 | `--off-exposure both\|1\|2` | both | With two lamp-off exposures: Δ against each in turn, or only against exposure 1 or 2 (the other one selects pixels and stars) |
 | `--no-compare-off-exposures` | | Skip the extra fits against each lamp-off exposure alone (they add ~50 % run time) |
+| `--image both\|data\|dumo` | both | Fit the L2 data (`sca_NN/`), data + dumo (`sca_NN/dumo/`), or both |
+| `--dumo-jumps clip\|keep\|data` | clip | data + dumo on JUMP_DET pixels: keep the uniform value unless it is a cosmic ray (clip), always (keep), or never (data); see `roman_dumo.uniform_delta` |
+| `--no-star-residuals` | | Skip the residual stamps around the stars (`star_cutouts_*`, `star_stacks_*`, `star_decomp.*`) |
 | `--workers N` | 1 | (set, SCA) units in parallel, one process each |
 | `--task I --ntasks N`, `--slurm-array` | | Run one unit of N (round robin); `--slurm-array` takes them from SLURM |
 | `--no-plots` | | Skip the PNGs |
@@ -274,8 +303,14 @@ sbatch slurm/run_tool.sbatch roman-lolo report lolo
 | `<set>/sca_NN/exposure_flux.csv`, `.png` | Star flux in every exposure relative to lamp-off exposure 1, binned by flux |
 | `<set>/sca_NN/lolo.png` | Response vs rate (pixel, star) with model and both null tests, and the pedestal map |
 | `<set>/sca_NN/joint_money.png` | Joint fit: the joint model drawn per level, residuals about it, both χ² and the one-α p-value |
-| `lolo_summary.csv` | (`report`) one row per set, SCA, level and estimator |
-| `lolo_alpha.png` | (`report`) CRNL per filter and vs pedestal |
+| `<set>/sca_NN/star_cutouts_counts<N>.png` | Example stamps of (on − off − pedestal − local offset)/σ per flux bin |
+| `<set>/sca_NN/star_stacks_counts<N>.png` | Median residual stamps R/F, model M/F and R − M per flux bin, radial profiles |
+| `<set>/sca_NN/star_decomp.csv`, `.png` | Per star and level: flux change, shift, size change, offset, own α − 1, aperture residual |
+| `<set>/sca_NN/dumo/...` | The same products for data + dumo |
+| `lolo_summary.csv` | (`report`) one row per set, SCA, image (data / dumo), level and estimator |
+| `lolo_star_residuals.csv` | (`report`) star residual medians per set, SCA, image, level and flux bin |
+| `lolo_alpha.png`, `lolo_focal_plane.png` | (`report`) CRNL per filter and vs pedestal, and across the focal plane, for the data (`_dumo` copies for data + dumo) |
+| `lolo_dumo_vs_data.png` | (`report`) α(data + dumo) against α(data), and their difference per lamp level |
 
 [`notebooks/lolo_exploration.ipynb`](../../notebooks/lolo_exploration.ipynb)
 walks through one set on one SCA with the same functions: images of
@@ -314,8 +349,27 @@ detection. **These numbers test the tool, not the detector.**
   the binned χ²/dof is 11.8. The per-level αs disagree (p ≈ 1e-48) with
   either reference, so one power law still doesn't fit.
 
+- Issue #156 (2026-10-18), same stand-in calibration, now with an
+  optimally weighted slope as `data` and romancal's uniform-weight slope as
+  `dumo` (no jump detection), F106 SCA 1. Again, **this tests the tool, not
+  the detector.**
+  - Half of the faintest "stars" (3–9 DN/s) were single pixels (peak
+    pixel 90 % of the aperture flux); they showed a −4.5 % core deficit
+    in the stacks, in data and data + dumo alike. The residual stamps now
+    leave them out (2130 of ~8000 per level). The star estimator still
+    uses them.
+  - The brightest stars' residual is a dipole: from lamp-off, the stars
+    moved by +0.003 / +0.004 px in x at lamp levels 300 / 600 and by
+    −0.003 px at level 1200 (the 98 s exposures). The per-level pixel αs
+    follow the sign (1.0014, 1.0021 vs 0.9958); level 60 (+0.0015 px, the
+    smallest pedestal) gives 0.9966.
+  - data + dumo moves the joint pixel α from 0.99954 to 0.99994 (±0.00004)
+    and the star α by −0.00002; per level, by −0.001 to +0.0009.
+
 ### Things to know
 
+- Both images (the default) double the run time: two fits per unit, the
+  files are read twice. The residual stamps add ~2 s per lamp level.
 - About 35–40 s and 1.8 GB peak per (set, SCA) for the 5-level F106 set
   from local files. Pass 27 is 126 units, about 80 min one at a time. Budget
   ~1.8 GB per `--workers` process.
@@ -336,6 +390,105 @@ detection. **These numbers test the tool, not the detector.**
   DO_NOT_USE, SATURATED, GW_AFFECTED_DATA, OUTLIER, DEAD, HOT, NONLINEAR,
   NO_FLAT_FIELD, NO_GAIN_VALUE, NO_LIN_CORR, NO_SAT_CHECK and
   REFERENCE_PIXEL.
+
+---
+
+## `roman-flat`: RCS flat and dark levels per SCA
+
+RCS (relative calibration system) flats are exposures with the DARK optical
+element and exposure type `WFI_FLAT`: an LED (band 1–6, bank 1 or 2) lights
+the detectors. Program 1051 (RCS tuning test, 2026-10-06) steps each LED and
+bank through four levels plus one short bright `IM_DIAGNOSTIC` exposure, after
+three darks. `roman-flat` measures how much signal each exposure put on each
+SCA:
+
+| Number | What it means |
+| --- | --- |
+| `median_dn_s` | median count rate of the SCA's good pixels, DN/s (as in L2) |
+| `median_e_s` | median of DN/s × gain, pixel by pixel, with the CRDS gain map (e/px/s) |
+| `mean_median_e_s` | per exposure: the mean of the SCA medians, e/px/s |
+| `dark_e_s` | the SCA's dark level (mean of the darks' medians), listed for reference: nothing is dark-subtracted |
+| `rms_pct` | pixel-to-pixel spread (1.4826 × MAD) over the median: flat non-uniformity (empty for darks) |
+| `n_masked` | pixels left out: not finite, gain not finite or ≤ 0, or a bad DQ bit |
+
+Flats come from MAST L2. Darks (`WFI_IM_DARK`) have no L2 on MAST (only
+L1 ramps), so they are calibrated to L2 with `roman-l1-batch` (romancal,
+the same pipeline as the archive) and read from that folder:
+`$ROMAN_PHOT_OUTPUT_ROOT/<program>/l2` is picked up automatically, and
+`--calibrate-darks` runs `roman-l1-batch` first, without romancal's `dark_current`
+step. No dark is subtracted from the flats either: every level is as measured.
+
+```bash
+# Darks to L2 with romancal (one SCA file at a time, files already done are
+# skipped), then measure flats + darks
+roman-flat --program 1051 --calibrate-darks --output-root /data/roman --out-dir flat_1051
+
+# Darks already calibrated (roman-l1-batch on SLURM): they are found under
+# $ROMAN_PHOT_OUTPUT_ROOT/01051/l2
+roman-flat --program 1051 --out-dir flat_1051
+
+# What would be measured
+roman-flat --program 1051 --list
+
+# A quick look: one LED / bank, three SCAs
+roman-flat --program 1051 --observation 2 --scas 1-3 --out-dir flat_test
+```
+
+### Options
+
+| Option | What it does |
+| --- | --- |
+| `INPUT ...` | local L2: folders (searched for `*_cal.asdf`), files or `.txt` lists. Local files win over MAST rows of the same SCA file |
+| `--program`, `--pass`, `--observation`, `--scas` | what to measure; `--program` reads the flats from MAST |
+| `--no-darks` | flats only |
+| `--no-mast` | local files only |
+| `--calibrate-darks` | run `roman-l1-batch plan` + `run` on the program's dark ramps into `--output-root` first (needs romancal); romancal's `dark_current` step is always skipped (the darks are measured as they come off the ramp fit); `--l1-skip refpix` etc. skips more steps, `--scratch` where the ramps go |
+| `--workers N` | download threads (default 4) |
+| `--list` | print the files and stop |
+| `--no-plot` | no PNG |
+
+### Outputs (in `--out-dir`, default `flat_stats`)
+
+- `flat_sca_stats.csv`: one row per exposure and SCA. Medians, robust σ,
+  3σ-clipped means in DN/s and e/s, 1/5/95/99 % points in e/s, the dark
+  level and `lamp_*`, median gain, counts of masked, non-finite, bad-gain
+  pixels and of the DQ flags DO_NOT_USE, SATURATED, JUMP_DET, DEAD, HOT,
+  WARM, NO_GAIN_VALUE, MAST's own `image_median`, the RCS settings from the
+  file (`led`, `bank`, `rcs_counts`, `rcs_electronics`), MA table, number
+  of resultants, gain reference used, and which romancal steps ran
+  (`step_refpix`, `step_dark`, ...).
+- `flat_exposures.csv`: one row per exposure (flats and darks). Mean,
+  standard deviation, lowest and highest of the SCA medians (with the SCA
+  numbers), mean in DN/s, mean `lamp_e_s`, total masked / saturated /
+  jump-flagged pixels, and one `median_e_s_wfiNN` column per SCA.
+- `flat_levels.png`: top, the mean of the SCA medians per exposure in time
+  order (colour = LED, circle/square = bank 1/2, bar = lowest to highest
+  SCA, hollow gray = darks); bottom, each SCA's median over the exposure
+  mean for every flat.
+
+### Things to know
+
+- Masked = DQ bits of the stack's bad class (DO_NOT_USE, DROPOUT,
+  NON_SCIENCE, DEAD, HOT, WARM, NONLINEAR, BAD_REF_PIXEL, NO_FLAT_FIELD,
+  NO_GAIN_VALUE, NO_LIN_CORR, UNRELIABLE_SLOPE, UNRELIABLE_FLAT,
+  REFERENCE_PIXEL), plus non-finite rates and bad gain. SATURATED and
+  JUMP_DET pixels are counted and kept: the ramp fit uses their good
+  resultants, and pixels saturated from the first resultant are DO_NOT_USE.
+- Gain: the best CRDS `gain` reference for each SCA in the operational
+  context (`$CRDS_CONTEXT` overrides), fetched over CRDS's web API into
+  `$CRDS_PATH` (64 MB per SCA, no `crds` package needed). The gain the L2
+  pipeline used is in `l2_gain_ref`.
+- MAST flats were dark-subtracted by the archive pipeline (romancal
+  `dark_current`) and are not flat-fielded; roman-flat can't undo that. The
+  darks it calibrates skip `dark_current`, so they measure the full dark
+  current. Darks already in the L2 folder from an earlier run with the dark
+  step still have it subtracted (`step_dark` column): recalibrate them into
+  a fresh `--output-root`.
+- One SCA file takes ~18 s from MAST (data + DQ only). All of 1051 (1080
+  flat + 54 dark files) took 93 min with 4 threads, 0.7 GB resident.
+- romancal on a 1051 dark (11 resultants) needs more than ~5 GB; it was
+  killed for memory on a 7.6 GB machine, also with `refpix` skipped. Run
+  `roman-l1-batch` on SLURM (or a bigger machine) for the darks.
 
 ---
 
@@ -412,6 +565,127 @@ roman-cmdlog --full                            # every output, code version, hos
 - After pulling a version that adds a module, re-run `pip install -e .` in
   every environment, or every tool fails with
   `No module named 'roman_cmdlog'` (or the new module).
+
+---
+
+## `roman-phot-digest`: what roman-phot processed
+
+`roman-phot` (and `roman-phot-batch`, which runs it) adds one record per
+exposure when the exposure is finished, or when it fails. No flags needed.
+Each record is one flat row with fixed fields, so the same data reads as a
+short summary or loads into a database:
+
+- **Central digest** `~/.roman-mast-tools/roman_phot_digest.jsonl` (next to
+  [`commands.jsonl`](#roman-cmdlog-what-was-run-and-what-it-wrote); another
+  file with `ROMAN_PHOT_DIGEST=FILE`), one JSON line per exposure.
+- **`{exp_label}_digest.json` in the exposure folder**: the same record, so
+  a shared output root (S3 included) carries its own history. `--scan ROOT`
+  reads these, and rebuilds a record from the summary, metadata, errors and
+  timing files for folders written before the digest existed.
+
+```bash
+roman-phot-digest                          # programs processed since you last looked
+roman-phot-digest --by exposure            # one line per exposure
+roman-phot-digest --since 7d --status partial,failed   # what went wrong this week
+roman-phot-digest --scan $ROMAN_PHOT_OUTPUT_ROOT --since all   # + everything in an output root
+roman-phot-digest --format csv > digest.csv            # flat table, header first
+roman-phot-digest --format sql | psql -d roman         # create the table if needed, insert new rows
+```
+
+The text view looks like this (one line per program; exposures re-run into
+the same folder count once, with the newest result). Real output, from test
+folders on the development machine (the 01062 runs measured the sky only,
+hence no sources):
+
+```
+roman-phot so far: 17 exposure(s) in 2 program(s), 5 with problems (1 earlier run(s) of the same exposures not counted)
+
+program  exposures  ok  partial  failed  filters                                  SCAs ok/failed  point  extended  first (UTC)       last (UTC)
+01043    12         11  1        0       F062 F087 F106 F129 F146 F158 F184 F213  148/1           8,369  1,466     2026-10-02 16:00  2026-10-18 22:42
+01062    5          1   3        1       F062 F087 F158 F184                      60/30           0      0         2026-10-02 17:07  2026-10-02 17:47
+
+Problems:
+  partial  01062  0106201001001005001_0001_f158  2026-10-02 17:07  SCA(s) 3 failed
+  failed   01062  0106201002001005001_0001_f158  2026-10-02 17:07  no SCAs completed successfully (first error: BrokenProcessPool: ...)
+  partial  01062  0106201001001007001_0001_f087  2026-10-02 17:34  SCA(s) 13,14,15,16,17,18 failed
+  partial  01062  0106201001001006001_0001_f184  2026-10-02 17:47  SCA(s) 14,15,16,17,18 failed
+  partial  01043  0104303001001004001_0001_f158  2026-10-05 07:20  SCA(s) 11 failed
+```
+
+"Since you last looked" is the time of your previous text view: each text
+view moves that mark to now (`--no-mark` doesn't). The first time, it shows
+everything. The CSV, JSON and SQL outputs never move it and default to the
+whole history.
+
+| Option | What it means |
+| --- | --- |
+| `--since WHEN` | `last` (text default), `all` (default for csv/jsonl/sql), `24h`, `7d`, `90m`, or a date/time (`2026-10-15`, `2026-10-15T08:00`; local time unless it ends in `Z`) |
+| `--program LIST` | Only these programs (`1043,1062`) |
+| `--status LIST` | Only `ok`, `partial` (some SCAs failed) and/or `failed` (no catalog) |
+| `--by program\|exposure` | Text view: one line per program (default) or per exposure |
+| `--format text\|jsonl\|csv\|sql` | Summary, or every record as JSON lines, CSV, or PostgreSQL statements |
+| `--latest` | csv/jsonl/sql: only the newest record per exposure folder (default: every run) |
+| `--scan DIR ...` | Also read output folders (a root, a program folder or one exposure folder) |
+| `--no-log` | With `--scan`: leave out the central digest |
+| `--log FILE` | Read another digest file |
+| `--schema` | Print only the PostgreSQL `CREATE TABLE` |
+| `--table NAME` | Table name for `--format sql` / `--schema` (default `roman_phot_digest`) |
+| `--no-mark` | Text view: keep your "last looked" mark where it is |
+
+### The record (one row per exposure per run)
+
+| Field | What it means |
+| --- | --- |
+| `record_id` | Unique key: the `roman-cmdlog` run id + the exposure label |
+| `recorded_utc` | When the exposure finished or failed |
+| `status` | `ok`, `partial` (some SCAs failed), `failed` (no catalog) |
+| `program`, `visit_id`, `exposure`, `exp_label`, `filter` | Which exposure |
+| `exposure_start`, `ra_deg`, `dec_deg`, `pa_v3_deg` | When and where it was taken (V1 pointing) |
+| `input_mode` | `mast`, `l2` (`--l2-dir`), `uri`, `stack`, `mosaic` |
+| `n_scas`, `n_scas_failed`, `failed_scas`, `n_stage_errors` | SCAs with a catalog, SCAs that failed (and which), non-fatal per-SCA errors |
+| `n_sources`, `n_point`, `n_extended`, `n_bright_stars`, `n_artifact` | Catalog sizes, summed over SCAs |
+| `bkg_level_median`, `epsf_fwhm_median`, `depth_psf_median` | Median over SCAs: sky (MJy/sr), ePSF FWHM (pixels), 5σ ePSF depth (AB) |
+| `wall_s` | Photometry + catalog time for the exposure (seconds) |
+| `out_dir` | The exposure's output folder |
+| `user_name`, `host`, `slurm_job`, `run_id`, `tool`, `command` | Who ran what, where (`run_id` finds the run in `roman-cmdlog --json`) |
+| `code_version`, `code_commit`, `code_branch`, `code_modified_files` | Which code (and how many files had uncommitted changes) |
+| `error` | Why it failed |
+| `source` | `live` (written by the run) or `scan` (rebuilt from an older folder) |
+| `schema_version` | Record layout version (1) |
+
+### Into PostgreSQL
+
+`--format sql` writes `CREATE TABLE IF NOT EXISTS roman_phot_digest (...)`
+(with column types and comments) and one
+`INSERT ... ON CONFLICT (record_id) DO NOTHING` per record, so loading the
+whole digest again only adds the new rows. Pipe it into `psql`, or make the
+table once (`--schema`) and copy the CSV:
+
+```bash
+roman-phot-digest --schema | psql -d roman
+roman-phot-digest --format csv > digest.csv
+psql -d roman -c "\copy roman_phot_digest FROM 'digest.csv' CSV HEADER"   # fails on rows already loaded: use --format sql to top up
+```
+
+A scanned record (`source = scan`) has no run id, so its `record_id` is
+`scan:<folder>:<time>`; the same folder scanned again gets the same id.
+
+### Things to know
+
+- The digest is written only by `roman-phot` / `roman-phot-batch`. Other
+  tools are in the [command log](#roman-cmdlog-what-was-run-and-what-it-wrote).
+- `roman-phot --remake-mosaics` and `--image-mosaic`-only runs make no
+  catalog and add no record.
+- Many SLURM tasks append to one digest file, each record in one locked
+  write (as the command log). If the home folder is not shared between
+  nodes, each node has its own digest: use the folder records
+  (`--scan ROOT`) for the full picture.
+- A record is about 1.1 KB. Writing it takes under 10 ms; it never
+  stops the photometry (a problem prints one warning).
+- `partial` counts SCAs listed in `errors.json` that have no row in the
+  summary. Scanning an old folder, an `errors.json` older than that run is
+  ignored.
+- `roman-phot-digest` itself is not in the command log (like `roman-cmdlog`).
 
 ---
 

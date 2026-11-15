@@ -113,6 +113,7 @@ exposures; --clip-to-scas keeps only the first exposure's SCA outlines:
 from __future__ import annotations
 
 import argparse
+import atexit
 import datetime
 import io
 import os
@@ -134,6 +135,7 @@ from roman_fits import (
     _write_hdulist,
 )
 import roman_cmdlog
+from roman_clean import add_clean_args, cleaner_from_args
 
 # pyds9 is optional (not a declared dependency) — --no-ds9 / --save-png /
 # --save-fits must work on machines without DS9. Same guard as roman_fits.
@@ -340,6 +342,15 @@ def _log_filenames(exp, scas, tag: str):
             print(f'[rgb]   SCA{sca:02d}: {fname}', file=sys.stderr)
 
 
+def _cleaned(arr):
+    """With --clean, `arr` with its holes filled: one image has no other
+    exposure to fill what the clean-up masked."""
+    if CLEANER is None:
+        return arr
+    from roman_clean import fill_holes
+    return fill_holes(arr)
+
+
 def fetch_sca(spec: dict, sca: int):
     """Return (data, wcs_header, filter_name, obs, expn, visit_id, exps).
 
@@ -355,15 +366,15 @@ def fetch_sca(spec: dict, sca: int):
                        f'filter={first.optical_element}')
     if len(exps) == 1:
         dm_dict = stream_materialized(first, missions, scas=[sca],
-                                      max_workers=1)
+                                      max_workers=1, clean=CLEANER)
     else:
         dm_dict = stack_exposures_same_sca(exps, missions, scas=[sca],
-                                           max_workers=1)
+                                           max_workers=1, clean=CLEANER)
     dm = dm_dict.get(sca)
     if dm is None:
         raise RuntimeError(f'SCA {sca} missing for exp={int(first.exposure)}')
     try:
-        data = np.asarray(dm.data[...], dtype=np.float32)
+        data = _cleaned(np.asarray(dm.data[...], dtype=np.float32))
         try:
             photcal = float(dm.meta.photometry.conversion_megajanskys)
             data = data * photcal
@@ -396,10 +407,10 @@ def fetch_exposure(spec: dict, scas, max_workers: int = 8):
                        f'filter={exp.optical_element}')
     if len(exps) == 1:
         dm_dict = stream_materialized(exp, missions, scas=scas,
-                                      max_workers=max_workers)
+                                      max_workers=max_workers, clean=CLEANER)
     else:
         dm_dict = stack_exposures_same_sca(
-            exps, missions, scas=scas, max_workers=max_workers,
+            exps, missions, scas=scas, max_workers=max_workers, clean=CLEANER,
         )
     per_sca = {}
     try:
@@ -408,7 +419,7 @@ def fetch_exposure(spec: dict, scas, max_workers: int = 8):
                 print(f'[rgb] WARNING: SCA {sca} stream returned None',
                       file=sys.stderr)
                 continue
-            data = np.asarray(dm.data[...], dtype=np.float32)
+            data = _cleaned(np.asarray(dm.data[...], dtype=np.float32))
             try:
                 photcal = float(dm.meta.photometry.conversion_megajanskys)
                 data = data * photcal
@@ -547,6 +558,8 @@ LOW_SIGMA = 1.0
 # the image units (MJy/sr), None on a side keeps the automatic value. Set
 # by main(); RGB channels only (--gray has its own flags).
 CHANNEL_LIMITS: dict = {}
+# roman_clean.Cleaner for --clean, set in main().
+CLEANER = None
 
 
 def _channel_limits(channel: str, med, std, *,
@@ -1706,7 +1719,7 @@ def _stream_sca_data(exps, missions, scas, workers, *, skip_phot=False):
 
     if len(exps) > 1:
         dm_dict = stack_exposures_same_sca(
-            exps, missions, scas=scas, max_workers=workers,
+            exps, missions, scas=scas, max_workers=workers, clean=CLEANER,
         )
         try:
             data, units = {}, set()
@@ -1716,7 +1729,7 @@ def _stream_sca_data(exps, missions, scas, workers, *, skip_phot=False):
                     print(f'[rgb] WARNING: SCA {sca} stream returned None',
                           file=sys.stderr)
                     continue
-                arr = np.asarray(dm.data[...], dtype=np.float32)
+                arr = _cleaned(np.asarray(dm.data[...], dtype=np.float32))
                 arr, unit = _apply_photcal(dm, arr)
                 data[sca] = arr
                 units.add(unit)
@@ -1728,12 +1741,12 @@ def _stream_sca_data(exps, missions, scas, workers, *, skip_phot=False):
 
     def _one(sca):
         dm_dict = stream_materialized(exp, missions, scas=[sca],
-                                      max_workers=1)
+                                      max_workers=1, clean=CLEANER)
         try:
             dm = dm_dict.get(sca)
             if dm is None:
                 return sca, None, None
-            data = np.asarray(dm.data[...], dtype=np.float32)
+            data = _cleaned(np.asarray(dm.data[...], dtype=np.float32))
             data, unit = _apply_photcal(dm, data)
             return sca, data, unit
         finally:
@@ -2768,6 +2781,7 @@ def main():
                     help='Path to config.ini (default: ~/config.ini then '
                          './config.ini). Sets output_root used when '
                          '--out-dir is not given.')
+    add_clean_args(ap)
     ap.add_argument('--from-cache', action='store_true',
                     help='Skip MAST streaming + alignment; load the aligned '
                          'FITS files from --out-dir, then save/push as '
@@ -2900,6 +2914,20 @@ def main():
 
     mosaic_dirs = {'blue': args.blue_mosaic, 'green': args.green_mosaic,
                    'red': args.red_mosaic}
+    global CLEANER
+    CLEANER = cleaner_from_args(args, ap.error)
+    if CLEANER is not None:
+        # Every run path ends differently; the record of what was filled
+        # must land whichever one this is.
+        atexit.register(CLEANER.write_csv, args.out_dir or os.getcwd())
+    if CLEANER is not None and (args.from_cache or args.mosaic_dir
+                                or getattr(args, 'stack_dir', None)
+                                or any(mosaic_dirs.values())
+                                or args.blue_stack or args.green_stack
+                                or args.red_stack):
+        ap.error('--clean works on L2 files as they stream; give it to '
+                 'roman-mosaic / roman-fits --stack, or rerun without '
+                 '--from-cache')
     if args.mosaic_dir or any(mosaic_dirs.values()):
         _main_mosaic_dirs(ap, args, mosaic_dirs)
         return

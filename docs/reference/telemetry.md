@@ -1,4 +1,4 @@
-# Telemetry: `roman-telem`, `roman_telem_plot`, CAR overlays, the ice monitor
+# Telemetry: `roman-telem`, `roman_telem_plot`, CAR overlays, the ice monitor, guiding NEA
 
 `roman-telem` pulls Roman telemetry mnemonics from the MAST Engineering
 Database (EDB), saves them, and plots trends. Groups of mnemonics are named
@@ -7,6 +7,9 @@ in a YAML file (`tlm_groups.yaml`). Two extras sit on top:
 - shaded **CAR activity bands** on the plots;
 - `--ice-monitor`, the RCS photodiode trend over the ice-monitor programs
   (1039 and 1063).
+
+The guiding noise-equivalent angle (FAC telemetry, in `roman-phot` and
+`roman-nea`) is [at the end](#guiding-noise-equivalent-angle-nea-roman-phot-and-roman-nea).
 
 Walk-through on real data: [workflows/telemetry.md](../workflows/telemetry.md).
 The EDB needs the same `MAST_API_TOKEN` as the science data
@@ -360,3 +363,167 @@ all of them).
   (368 on 2026-10-07). Use `--ice-cache-dir` so later runs only fetch new
   passes. A cached pass is keyed by pass ID and mnemonic only; delete the
   cache after changing `--ice-pad-seconds`.
+
+---
+
+## Guiding noise-equivalent angle (NEA): `roman-phot` and `roman-nea`
+
+The NEA of an exposure is the standard deviation of the WFI fine attitude
+control errors over the exposure, from start to end time:
+
+| Mnemonic | Axis | What it means |
+| --- | --- | --- |
+| `WFIF_FAC_EPSILON` | ε (epsilon) | tilt: image motion across the focal plane |
+| `WFIF_FAC_DELTA` | δ (delta) | tilt: image motion along the other axis |
+| `WFIF_FAC_ZETA` | ζ (zeta) | roll about the boresight (about 10× larger than ε and δ) |
+
+The EDB stores them in radians; the tools give milliarcseconds. The query
+goes through `roman_telem.MASTEngDBQuery` with the same `MAST_API_TOKEN`.
+
+### In `roman-phot`
+
+On by default for MAST and `--l2-dir` exposures (not for stacks, mosaic
+tiles or URI files); `--no-nea` turns it off. Without a token or pandas it
+prints a warning and carries on. It costs three EDB queries per exposure
+(about 1 s).
+
+- `{exp}_summary.csv`: `nea_epsilon_mas`, `nea_delta_mas`, `nea_zeta_mas`,
+  `nea_n_samples`, the same value on every SCA row.
+- `{exp}_metadata.csv`: the same four columns, plus `exp_end`.
+- The pitch/roll line of the focal-plane mosaic titles (image, stamp,
+  source, background and sky-model mosaics) ends with
+  `NEA ε/δ/ζ: 20.7 / 40.7 / 412 mas`.
+- `{exp}_nea.csv`: the samples (`time` UTC, `t_s` since the exposure
+  start, `epsilon_mas`, `delta_mas`, `zeta_mas`).
+- `{exp}_nea.png`: ε and δ against time in one panel, ζ in another, each
+  labelled with its NEA and mean.
+
+### Older outputs: `roman-nea fill`
+
+```bash
+# Every exposure under an output root that has no NEA yet
+roman-nea fill $ROMAN_PHOT_OUTPUT_ROOT
+# One program, more threads; --overwrite recomputes the ones that have it
+roman-nea fill $ROMAN_PHOT_OUTPUT_ROOT/01043 --workers 8
+```
+
+It adds the columns to `summary.csv` and `metadata.csv` (the other cells
+stay byte-identical) and writes `{exp}_nea.csv` and `{exp}_nea.png`. Older
+metadata has no end time, so the start and end times come from one MAST
+query per program (WFI01 rows, one per exposure). That query also fills a
+missing `pa_v3_deg`. `--no-mast` uses only the metadata (`exp_start` +
+`exp_end`). The mosaic titles are not redrawn.
+
+### NEA vs pitch and roll: `roman-nea map`
+
+```bash
+roman-nea map $ROMAN_PHOT_OUTPUT_ROOT                # -> ROOT/analysis/nea/
+roman-nea map $ROMAN_PHOT_OUTPUT_ROOT --bin-deg 4 --stat max
+```
+
+It draws three heat maps (ε, δ, ζ) of the median NEA in each pitch × roll
+cell (2° by default), with the number of exposures in each cell. The
+colour scale is logarithmic over the 2nd–98th percentile of the exposures.
+The field of regard (|pitch| ≤ 36°, |roll| ≤ 15°) is dashed. Pitch and roll
+come from `pitch_deg` / `roll_deg` in the metadata. Where those are empty
+they are computed with `roman_opup_tools` (as in `roman-sky`), from the
+metadata's V1 + `pa_v3_deg`. Without opup those exposures are left out.
+Outputs: `nea_pitch_roll_{stat}.png`, `nea_pitch_roll_{stat}.csv` (one row
+per axis and cell) and `nea_exposures.csv` (with each exposure's `element`
+and `period`, see below).
+
+#### Maps per category: `--split`
+
+Next to the total map, `map` also draws one map per category of exposure
+(issue #190):
+
+```bash
+# Default: by element, by date, and both crossed
+roman-nea map $ROMAN_PHOT_OUTPUT_ROOT
+# Also one map per filter and per program
+roman-nea map $ROMAN_PHOT_OUTPUT_ROOT --split element,date,element+date,filter,program
+# Three date periods instead of two
+roman-nea map $ROMAN_PHOT_OUTPUT_ROOT --split date --split-date 2026-09-20,2026-10-01
+# Total map only
+roman-nea map $ROMAN_PHOT_OUTPUT_ROOT --split none
+```
+
+| split | what it means |
+|---|---|
+| `element` | imaging (F062 … F213), grism, prism (from the filter in the exposure label) |
+| `date` | before / from each `--split-date` (UTC; default 2026-10-01, when filter guiding became available). An exposure starting exactly on a date goes to the later period. No start time → `no_date` |
+| `filter` | one map per filter, grism and prism included |
+| `program` | one map per program |
+| `A+B` | the two crossed, e.g. `element+date` = imaging before 2026-10-01, imaging from 2026-10-01, grism before, … |
+
+Default: `element,date,element+date`. Each category map uses the total
+map's pitch × roll grid and colour scale, so the maps compare cell by cell
+(the subtitle says "colour scale of all exposures"). A category with no
+exposure that has both the NEA and pitch/roll gets no map (logged).
+
+Extra outputs:
+
+- `by_<split>/nea_pitch_roll_{stat}_<category>.png`, e.g.
+  `by_element_date/nea_pitch_roll_median_prism_from_2026-10-01.png`.
+- `by_<split>/nea_pitch_roll_{stat}.csv`: the cells of all that split's
+  maps, with a leading `category` column.
+- `nea_categories.csv`: one row per split and category (+ `all`):
+  exposures, how many have the NEA, how many also have pitch/roll, and the
+  median, 10th and 90th percentile and maximum NEA per axis. The gap
+  between `n_exposures` and `n_nea` is the exposures without fine-guidance
+  telemetry.
+- `nea_categories.png`: cumulative distributions of the NEA per category
+  (one row per split, one column per axis, log scale; dashed grey = all
+  exposures). It uses every exposure with an NEA, with or without
+  pitch/roll.
+
+On 928 exposures over 17 programs (2026-10-26; the 656 of the previous
+section plus every grism/prism WFI01 exposure on MAST since 2026-09-20),
+565 with the NEA:
+
+| category | exposures (with NEA) | median NEA ε / δ / ζ (mas) | 90th percentile ε / δ / ζ (mas) |
+|---|---|---|---|
+| imaging, before 2026-10-01 | 285 (170) | 11.5 / 13.6 / 246 | 27 / 39 / 1490 |
+| imaging, from 2026-10-01 | 347 (304) | 10.8 / 10.4 / 134 | 16 / 17 / 354 |
+| grism, from 2026-10-01 | 100 (9) | 34.9 / 49.8 / 3870 | 43 / 117 / 8530 |
+| prism, from 2026-10-01 | 137 (82) | 22.4 / 36.6 / 775 | 31 / 58 / 1450 |
+
+- Imaging from 2026-10-01 is ~25 % better in δ and ~45 % in ζ at the
+  median, and the bad tail is gone (no exposure above 51 mas in ε).
+- Grism and prism guide 2–5× worse than imaging (from 2026-10-01) in ε and δ, and
+  6–30× in ζ.
+- No grism or prism exposure before 2026-10-01 has FAC telemetry, and only
+  9 of 100 grism exposures after it do (1022 on 10-04/05 and 1088 on 10-17
+  have none; imaging on 10-04 has none either). So the grism numbers come
+  from 1022 and 1033 on 10-22/23 alone.
+
+### On real data (2026-10-26)
+
+- 1043 EP3 pass 2, visit 1, exposure 1 (F062, 70 s): 352 samples at 5 Hz.
+  NEA ε/δ/ζ = 20.7 / 40.7 / 412 mas, the same as the issue's pandas recipe.
+  The exposure starts 12 s after guide-star acquisition ends, and δ is
+  still settling (−125 mas swing) for the first 20 s. The next three
+  exposures of that visit read 9–15 mas in ε and δ.
+- 656 exposures over 11 programs (up to 60 random exposures each, darks
+  excluded): `fill` took about 2.5 min with 8 threads (2 min of EDB
+  queries). 477 have an NEA, with median ε 11.1, δ 11.7 and ζ 162 mas
+  (90th percentile 20 / 26 / 530 mas). The worst are 1031 on 2026-09-23
+  and 2026-09-27, with ε up to 3600 mas and ζ up to 6×10⁵ mas.
+- 179 have no FAC samples in the exposure window, so their NEA is NaN:
+  everything before about 2026-09-20 (1020, 1022, 1028, 1047, 1054 early,
+  1043 EP1–EP2) and part of 1031. In one 1031 case the guiding samples stop
+  13 s before the exposure starts.
+
+### Things to know
+
+- The EDB returns the last sample before the window and the first sample
+  after it. Both are trimmed off.
+- An NEA of exactly 0 means every FAC sample in the window was 0 (one 1028
+  exposure on 2026-09-20, 230 samples). NaN means there were no samples:
+  no fine guiding.
+- MAST exposure times and EDB `ObsTime` are both UTC: the acquisition
+  transients end just before each visit's first exposure.
+- The NEA is a plain standard deviation, as in the recipe. Settling at the
+  start of an exposure, steps between exposures and ζ's single-sample
+  spikes (up to +1300 mas at 2000 mas mean) all count. The samples are in
+  `{exp}_nea.csv` if a robust or detrended figure is wanted.

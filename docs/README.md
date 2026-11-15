@@ -14,25 +14,34 @@ tool on master.
 | [look-at-an-exposure.md](workflows/look-at-an-exposure.md) | find what was observed, get FITS, see it in DS9 or as a PNG, read the headers |
 | [photometry.md](workflows/photometry.md) | run `roman-phot` on an exposure and judge the result |
 | [program-catalog.md](workflows/program-catalog.md) | merge many exposures into one source catalog with Gaia names |
-| [zoo-artifacts.md](workflows/zoo-artifacts.md) | decide which extended sources are real (ext-vet → zoo-force → zoo-align) |
+| [zoo-artifacts.md](workflows/zoo-artifacts.md) | decide which extended sources are real (ext-vet → zoo-force → zoo-align), and label them for roman-phot (zoo-label) |
+| [epsf-1059.md](workflows/epsf-1059.md) | choose ePSF-library build options on 1059 (stars per zone, oversampling, `--zone-smooth`), compare with earlier ePSFs on held-out stars, look at every star |
 | [trending.md](workflows/trending.md) | measure repeatability and throughput trends in a revisited field (1043) |
+| [ice.md](workflows/ice.md) | from L2 to an ice growth rate per SCA and cell: data + dumo photometry, trend, thin-film ice model (1043) |
 | [mosaics.md](workflows/mosaics.md) | put dithered exposures on one sky grid and pan around it in a browser (1084) |
 | [ramps-to-l2.md](workflows/ramps-to-l2.md) | make L2 from L1 ramps on SLURM, use local L2, fit non-linearity (1024) |
 | [telemetry.md](workflows/telemetry.md) | trend engineering telemetry, mark CARs, run the RCS ice monitor |
+| [m13-light-curves.md](workflows/m13-light-curves.md) | use or reuse the M13 (1055) F146 light curves: what exists, how they were made, how good they are, where the code is |
 
 ## Reference: every option and output
 
 | Page | Tools |
 | --- | --- |
-| [data-access.md](reference/data-access.md) | `roman-mast`, `roman-fits` (incl. L3 `--coadd`), `roman-metadata`, `roman-view-sca`, `--l2-dir`; selecting data; Python API; MAST quirks |
-| [stacks-and-mosaics.md](reference/stacks-and-mosaics.md) | `roman-fits --stack` (repeats, reprojected dithers, drizzle, destripe), `roman-mosaic`, `roman-zoom`, `roman-group-batch` |
+| [data-access.md](reference/data-access.md) | `roman-mast`, `roman-fits` (incl. L3 `--coadd`), `roman-asdf`, `roman-diff`/`roman-ratio`, `roman-metadata`, `roman-view-sca`, `--l2-dir`; selecting data; Python API; MAST quirks |
+| [stacks-and-mosaics.md](reference/stacks-and-mosaics.md) | `roman-fits --stack` (repeats, reprojected dithers, drizzle, destripe), `roman-mosaic` (+ `--selfcal` detector pattern), `roman-stack-depth`, `roman-zoom`, `roman-hips`, `roman-group-batch` |
 | [roman-color.md](reference/roman-color.md) | `roman-color` (RGB and grayscale; single SCA, focal plane, stacks, mosaic folders) |
-| [roman-phot.md](reference/roman-phot.md) | `roman-phot`, `roman-zodi`, `roman-rbt`, grism/prism sky |
+| [roman-phot.md](reference/roman-phot.md) | `roman-phot`, `roman-phot-rezp` (fix older zeropoints), `roman-zp-correct` (WFI zp correction on finished outputs), `roman-zodi`, `roman-rbt`, grism/prism sky |
 | [epsf-library.md](reference/epsf-library.md) | `roman-epsf-lib`, `roman-epsf-lib-batch`, `roman-phot --epsf-lib` |
-| [program-tools.md](reference/program-tools.md) | `roman-catalog`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-phot-batch` |
-| [calibration-and-ops.md](reference/calibration-and-ops.md) | `roman-l1-batch`, `roman-lolo`, `roman-cmdlog`, `roman-s3-check` |
-| [telemetry.md](reference/telemetry.md) | `roman-telem`, `roman_telem_plot`, CAR bands, `--ice-monitor` |
+| [psf-grating.md](reference/psf-grating.md) | `roman-psf-grating` (grating spectra in saturated-star wings) |
+| [halo.md](reference/halo.md) | `roman-halo` (remove saturated-star halos down to the background) |
+| [clean.md](reference/clean.md) | `--clean` / `roman-clean` (mask bad pixels and fill saturated star cores for display) |
+| [program-tools.md](reference/program-tools.md) | `roman-catalog`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-phot-batch` |
+| [grating-spec.md](reference/grating-spec.md) | `roman-grating-spec` (clean grating spectrum of one bright star vs a stellar template) |
+| [program-tools.md](reference/program-tools.md) | `roman-catalog`, `roman-l4`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-stars`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-phot-batch` |
+| [calibration-and-ops.md](reference/calibration-and-ops.md) | `roman-l1-batch`, `roman-lolo`, `roman-flat`, `roman-cmdlog`, `roman-phot-digest`, `roman-s3-check` |
+| [telemetry.md](reference/telemetry.md) | `roman-telem`, `roman_telem_plot`, CAR bands, `--ice-monitor`, `roman-nea` (guiding NEA) |
 | [internals.md](reference/internals.md) | modules, streaming, settings and environment variables, dependencies, other scripts, notebooks, tips, FAQ |
+| [module-notes.md](reference/module-notes.md) | per-module developer notes: design decisions, defaults, test results, traps (the detail behind `CLAUDE.md`'s file map) |
 
 Also: [INSTALL.md](../INSTALL.md), [DEVELOPMENT.md](../DEVELOPMENT.md),
 [slurm/README.md](../slurm/README.md) (batch runs),

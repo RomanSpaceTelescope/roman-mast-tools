@@ -35,8 +35,8 @@ production MAST on 2026-10-01 and win where the two disagree. In particular:
   only. Elsewhere use `pip install -e .`; see `INSTALL.md`.
 - **Not covered here.** `roman_telem*.py`, `roman_color.py`,
   `roman_catalog.py`, `roman_ext_vet.py`, `roman_zoo_*.py`, `roman_zodi.py`,
-  `roman_epsf.py`, `roman_phot_batch.py`. See `docs/reference/` and the
-  `CLAUDE.md` file map.
+  `roman_epsf.py`, `roman_phot_batch.py`. See `docs/reference/`, the
+  `CLAUDE.md` file map and `docs/reference/module-notes.md`.
 
 ## Big picture
 
@@ -414,7 +414,7 @@ roman-mast-tools/
 |-- roman_phot.py           <- exposure-wide photometry. phot_one_sca, phot_exposure,
 |                              background_map_one_sca, make_bkg_mosaic_png, build_summary.
 |-- photometry.py           <- fit_background, run_aperture_photometry (roman-view-sca --phot, --legacy-phot)
-|-- (many more: see the CLAUDE.md file map and docs/reference/internals.md)
+|-- (many more: see the CLAUDE.md file map and docs/reference/module-notes.md)
 |-- docs/                   <- user documentation (workflows + reference)
 |-- .claude/skills/roman-mast-tools.md   <- this file (also mirrored to ~/.claude/skills/)
 |
@@ -435,3 +435,7 @@ roman-mast-tools/
 - **If a second consumer sees `Cannot access data from closed ASDF file`** -> an earlier consumer's `rdm.open(af)` datamodel went out of scope and closed the underlying AsdfFile. Wrap into `{sca: DataModel}` once, up front, and pass the dm_dict -- see the streaming-traps section.
 - **If streaming is slow (>10 s per SCA)** -> check `--workers`. Default is 8; if someone downgraded to 1 or the machine is bandwidth-shared, single-stream is ~9 s/SCA and 8-stream is ~1 s/SCA amortized.
 - **If `roman_view_sca.py --display mpl` hover shows no RA/Dec** -> WCSAxes is not being used; check that `wcs_hdr` is not None (i.e. `to_fits_sip` succeeded) and `astropy.wcs.WCS(wcs_hdr)` is valid.
+
+## M13 light curves (program 1055)
+
+For the F146 time series of M13 (aperture + difference imaging, candidates, scripts in `m13/`), start at `docs/workflows/m13-light-curves.md` and `m13/README.md`.

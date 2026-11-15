@@ -11,9 +11,10 @@ export MAST_API_TOKEN=$(cat ~/.mast_token)
 
 ```
 roman-mosaic --list          which exposures form which group (nothing streamed)
-roman-mosaic                 one mosaic per group: tiles, binned FITS, PNG
+roman-mosaic                 one mosaic per group: tiles, binned FITS, PNG, HiPS
 roman-mosaic --from-tiles    a new look at a finished mosaic, no MAST
 roman-zoom                   a tile pyramid you open in the browser
+roman-hips                   HiPS tiles for Aladin / Pixel Clarity, filters on one sky grid
 ```
 
 ## 1. Which exposures go together?
@@ -294,6 +295,39 @@ That was a 4′ crop (4365 × 4366 px), 24 s. The stretch is roman-color's
 per-channel asinh (`--blue-limits`/`--green-limits`/`--red-limits LO HI` in
 MJy/sr to set it by hand), and green and red are shifted by a whole-pixel
 offset measured against blue (`--no-shift` to skip it).
+
+### 5.6 HiPS for Aladin and Pixel Clarity
+
+The three 1043 mosaics (F062, F129, F213, pass 1, 2 exposures each) are on
+different grids. As HiPS they are on the same HEALPix pixels, so one command
+makes the colour version too. (roman-mosaic now writes each filter's
+`<label>_hips/` itself, unless `--no-hips`; `roman-hips --rgb` then reuses
+them and only makes the colour tiles. The log below is from before that,
+when it made the three first.)
+
+```bash
+roman-hips --rgb prog01043_filter_F062_dither01_n02 prog01043_filter_F129_dither01_n02 \
+    prog01043_filter_F213_dither01_n02
+cd prog01043_dither01_n02_f062-f129-f213_rgb_hips && python -m http.server
+# then open http://localhost:8000/ (Aladin Lite)
+```
+
+```
+prog01043_filter_F062_dither01_n02: 8692x13980 px at 0.1100"/px → HiPS order 12 (512-px tiles, 0.1006"/px), fits → .../prog01043_filter_F062_dither01_n02/prog01043_filter_F062_dither01_n02_hips
+prog01043_filter_F062_dither01_n02: 676 candidate order-12 tiles from finite pixels of the bin-2 FITS
+prog01043_filter_F062_dither01_n02: order 12: 550 tiles, 580 MB
+prog01043_filter_F062_dither01_n02: orders 11-0: 155, 46, 17, 7, 3, 2, 2, 2, 2, 2, 1, 1 tiles
+prog01043_filter_F062_dither01_n02: 790 tiles, 833 MB, 0.4 min → ...
+... (F129, F213 the same)
+[rgb] hips blue: bkg=0.1294  rms=0.01923  limits=[0.1102, 0.7065]  asinh
+[rgb] hips green: bkg=0.1647  rms=0.02622  limits=[0.1384, 0.8201]  asinh
+[rgb] hips red: bkg=1.309  rms=0.0554  limits=[1.254, 2.417]  asinh
+rgb: 790 tiles, 417 MB, 0.2 min → .../prog01043_dither01_n02_f062-f129-f213_rgb_hips
+```
+
+73 s in all (~20 s per filter, 11 s for the colour tiles), 0.33 GB of RAM. Each filter's own HiPS
+(`<mosaic>/<label>_hips/`, FITS tiles in MJy/sr) is what Pixel Clarity
+reads; open the folder in Aladin Desktop, or serve it as above.
 
 ## 6. Other ways to combine exposures
 

@@ -74,11 +74,13 @@ warnings.filterwarnings(
 )
 
 import matplotlib
-matplotlib.use('Agg')
+if 'ipykernel' not in sys.modules:   # keep a notebook's inline backend
+    matplotlib.use('Agg')
 
 import numpy as np
 
 import roman_cmdlog
+import roman_phot_digest
 
 # ---------------------------------------------------------------------------
 # WFI focal-plane constants
@@ -426,7 +428,25 @@ DEFAULT_PHOT_PARAMS = dict(
     # as a function of SNR when there are more PSF stars than the sample cap.
     # Inert on sparse fields.
     crowded=True,
+    # 5-sigma point-source depth per SCA from random empty-sky apertures and
+    # fixed-position ePSF fits (roman_depth; depth_* summary columns).
+    depth=True,
+    depth_n=3000,                  # empty-sky positions per SCA
+    # Aperture and ePSF photometry repeated on data + dumo, the uniform-weight
+    # ramp fit in every L2 file (roman_dumo): *_dumo columns. dumo_jumps says
+    # what happens on JUMP_DET pixels, where data + dumo keeps the cosmic ray.
+    dumo=True,
+    dumo_jumps='clip',
+    dumo_cr_nsigma=5.0,
+    dumo_cr_frac=0.2,
 )
+
+
+def _want_dumo(phot_kwargs):
+    """Fetch the L2 dumo array for this run (the *_dumo columns)?"""
+    pk = phot_kwargs or {}
+    return (bool(pk.get('dumo', DEFAULT_PHOT_PARAMS['dumo'])) and not pk.get('bkg_only')
+            and not pk.get('use_legacy') and pk.get('zp_ab_fixed') is None)
 
 
 def _apply_pointext_params(phot_kwargs, point_kernel=None):
@@ -470,13 +490,16 @@ def _apply_pointext_params(phot_kwargs, point_kernel=None):
 
 
 def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
-                              pixel_area, phot_kwargs, timer=None):
+                              pixel_area, phot_kwargs, timer=None, dumo=None, wcs_hdr=None):
     """Run the two-pass point+extended photometry pipeline on one SCA.
 
     Returns (point_table, ext_table, diag_dict) where tables are astropy Tables
     (may be empty) and diag contains background/detection diagnostics.
     diag['bkg_model'] carries the fitted background (same units as `data`)
     for --share-bkg; callers must pop it before sending diag across processes.
+    `dumo` (the L2 uniform-minus-optimal array, in `data`'s units): point
+    sources and bright stars are measured again on data + dumo (*_dumo
+    columns; detection, background and ePSF all stay on `data`).
     """
     import warnings
     from roman_photometry import apply_pam_and_get_zeropoint
@@ -517,17 +540,36 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     # the fallback zp so a broken zeropoint doesn't discard the whole SCA.
     # Only zp_ab is used below, so skip the PAM read and the array copies.
     with _stage(timer, 'zeropoint'):
-        try:
-            _, _, zp_ab, zp_info = apply_pam_and_get_zeropoint(
-                data, err, detector, filter_name, start_time,
-                pixel_area=pixel_area, apply_pam=apply_pam, need_arrays=False,
-            )
-        except Exception as _zp_exc:
-            warnings.warn(f"Zeropoint retrieval failed for {detector}/{filter_name}: {_zp_exc}")
-            zp_ab = float('nan')
-            zp_info = {'error': str(_zp_exc)}
+        if phot_kwargs.get('zp_ab_fixed') is not None:
+            # --mosaic-dir: MJy/sr on a known pixel area, nothing to look up.
+            zp_ab = float(phot_kwargs['zp_ab_fixed'])
+            zp_info = {'zp_ab': zp_ab, 'pixel_area_sr': pixel_area, 'source': 'mosaic'}
+        elif phot_kwargs.get('zp_ab_mjysr') is not None:
+            # L2 converted to MJy/sr (_phot_core): nominal pixel area, as before.
+            zp_ab = float(phot_kwargs['zp_ab_mjysr'])
+            zp_info = {'zp_ab': zp_ab, 'pixel_area_sr': pixel_area, 'source': 'mjysr'}
+        else:
+            try:
+                _, _, zp_ab, zp_info = apply_pam_and_get_zeropoint(
+                    data, err, detector, filter_name, start_time,
+                    pixel_area=pixel_area, apply_pam=apply_pam, need_arrays=False,
+                )
+            except Exception as _zp_exc:
+                warnings.warn(f"Zeropoint retrieval failed for {detector}/{filter_name}: {_zp_exc}")
+                zp_ab = float('nan')
+                zp_info = {'error': str(_zp_exc)}
     if not _np.isfinite(zp_ab):
         zp_ab = 27.5
+    # WFI flux-scale correction per filter x SCA (issue #213, roman_zp_correct):
+    # on the CRDS-based zeropoint (MJy/sr or --DN), not on mosaic tiles (they
+    # mix SCAs) or the 27.5 fallback. Every magnitude below uses this zp_ab.
+    if phot_kwargs.get('zp_ab_fixed') is None:
+        import roman_zp_correct
+        dmag, table = roman_zp_correct.lookup(phot_kwargs.get('zp_correction'),
+                                              filter_name, detector, zp_ab)
+        zp_ab = float(zp_ab) + dmag
+        diag['zp_correction_dmag'] = dmag
+        diag['zp_correction_table'] = table
     diag['zeropoint'] = zp_info
     diag['zp_ab_used'] = float(zp_ab)
 
@@ -586,6 +628,20 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
             diag[k] = res[k]
         for k, v in res['ext_screen'].items():
             diag[f'n_ext_screen_{k}'] = int(v)
+        # Feedback from the zoo pages (roman_zoo_label): labelled objects and
+        # the trained model re-class rows before the tables are split, so a
+        # row moved to 'extended' gets Kron photometry and one moved to
+        # 'point' the aperture/ePSF fluxes.
+        if phot_kwargs.get('zoo_labels') or phot_kwargs.get('class_model'):
+            import roman_zoo_label
+            with _stage(timer, 'zoo_feedback'):
+                fb = roman_zoo_label.apply_feedback(
+                    merged, wcs_hdr, label_paths=tuple(phot_kwargs.get('zoo_labels') or ()),
+                    model_path=phot_kwargs.get('class_model'),
+                    model_action=phot_kwargs.get('class_model_action', 'flag'),
+                    filter_name=filter_name)
+            for k, v in fb.items():
+                diag[f'n_feedback_{k}'] = int(v)
         # Notebooks (notebooks/nb_common.run_sca) look at the classified table
         # and the maps behind it. Large: _phot_sca_core drops it.
         if phot_kwargs.get('keep_intermediates'):
@@ -619,9 +675,22 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
         if phot_kwargs.get('epsf_lib_add') and fixes['stellar_locus']:
             with _stage(timer, 'epsf_lib_stars'):
                 try:
-                    import roman_epsf_lib
-                    diag['epsf_lib_stars'] = roman_epsf_lib.collect_stars(
+                    import roman_epsf, roman_epsf_lib
+                    lib_stars = roman_epsf_lib.collect_stars(
                         merged, bkgd['data_sub'], err, bkgd['full_bad'])
+                    # Bright-star stamps for the ePSF wings: masked like the
+                    # ePSF fit (DQ bad, hot, saturated + 1 px), not the 8 px zone.
+                    _bad = (bkgd['bad_mask'] if bkgd.get('hot_mask') is None
+                            else (bkgd['bad_mask'] | bkgd['hot_mask']))
+                    _mask, _sat = roman_epsf.psf_fit_mask(dq, _bad)
+                    wing = roman_epsf_lib.collect_wing_stars(
+                        merged, res['stars'] if fixes['bright_stars'] else None,
+                        bkgd['data_sub'], err, _mask, _sat)
+                    if wing is not None:
+                        if lib_stars is None:
+                            lib_stars = roman_epsf_lib.empty_stars(*bkgd['data_sub'].shape[::-1])
+                        lib_stars['wing'] = wing
+                    diag['epsf_lib_stars'] = lib_stars
                 except Exception as exc:
                     print(f'[roman_phot] WARNING: {detector}: ePSF-library stars failed: '
                           f'{type(exc).__name__}: {exc}', file=sys.stderr)
@@ -655,10 +724,22 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
         # Patch the name photometer_points actually resolves: roman_pointext_demo
         # imported make_aperture_correction by value, so patching roman_photometry
         # alone left --no-stpsf silently computing the full STPSF grid.
-        if not apply_stpsf:
+        _patch_ap_corr = not apply_stpsf or phot_kwargs.get('zp_ab_fixed') is not None
+        if _patch_ap_corr:
             _orig_ap_corr = _rpd.make_aperture_correction
+        if not apply_stpsf:
             _rpd.make_aperture_correction = lambda *a, **kw: (lambda x, y: _np.ones_like(
                 _np.atleast_1d(x), dtype=float))
+        elif _patch_ap_corr:
+            # --mosaic-dir: tile pixels aren't detector pixels (STPSF refuses
+            # > 4095), and the mosaic mixes every SCA position anyway. Use
+            # one correction, the stand-in detector's centre value.
+            def _mosaic_ap_corr(filter_name, detector_name, r_ap, **kw):
+                kw['image_shape'] = (4088, 4088)
+                f = _orig_ap_corr(filter_name, detector_name, r_ap, **kw)
+                c = float(f(2043.5, 2043.5)[0])
+                return lambda x, y: _np.full(_np.shape(_np.atleast_1d(x)), c)
+            _rpd.make_aperture_correction = _mosaic_ap_corr
         try:
             with _stage(timer, 'phot_points'):
                 pts_phot = photometer_points(
@@ -670,8 +751,35 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
                     bs_tbl, bkgd['data_sub'], err, bkgd,
                     segm_p, detector, filter_name, zp_ab,
                 )
+            # Depth (roman_depth) uses the same aperture, annulus and
+            # aperture correction: read them while the overrides and the
+            # ap_corr patch are in place (the correction is cached).
+            depth_cfg = None
+            if phot_kwargs.get('depth', d['depth']):
+                r_ap = _rpd.AP_RADIUS_FWHM * _rpd.FWHM_POINT_PIX
+                depth_cfg = dict(r_ap=r_ap, r_in=_rpd.ANN_INNER_FWHM * _rpd.FWHM_POINT_PIX,
+                                 r_out=_rpd.ANN_OUTER_FWHM * _rpd.FWHM_POINT_PIX)
+                try:
+                    depth_cfg['ap_corr'] = _rpd.make_aperture_correction(
+                        filter_name, detector, r_ap, grid_size=3,
+                        image_shape=bkgd['data_sub'].shape)
+                except Exception as exc:
+                    print(f'[roman_phot] WARNING: {detector}: no aperture correction for the '
+                          f'depth: {type(exc).__name__}: {exc}', file=sys.stderr)
+                    depth_cfg = None
+                    diag['depth_flag'] = 'failed'
+            # data + dumo: the same apertures and sky annuli, on the same
+            # background model (the two fits agree on sky pixels). Done here,
+            # while --aper/--annulus-* are in force and before the SNR cut.
+            u_sub = None
+            if dumo is not None:
+                with _stage(timer, 'phot_dumo_aper'):
+                    u_sub = _dumo_image_and_aperture(
+                        data, dumo, dq, err, bkgd, segm_p, zp_ab, (pts_phot, bs_phot),
+                        phot_kwargs, diag)
+                del dumo
         finally:
-            if not apply_stpsf:
+            if _patch_ap_corr:
                 _rpd.make_aperture_correction = _orig_ap_corr
     finally:
         undo_params()
@@ -693,7 +801,18 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
         with _stage(timer, 'phot_psf'):
             _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p,
                                   epsf_arr, epsf_info.get('oversampling'), zp_ab, diag,
-                                  grid=epsf_grid)
+                                  grid=epsf_grid, u_sub=u_sub)
+    if u_sub is not None:
+        _dumo_ratios(pts_phot, diag)
+    del u_sub
+
+    # 5-sigma depth on empty sky, aperture and ePSF (roman_depth).
+    if depth_cfg is not None:
+        with _stage(timer, 'depth'):
+            diag.update(_sca_depth(bkgd, err, dq, segm_p, segm_e, zp_ab, depth_cfg, diag,
+                                   epsf_arr if phot_kwargs.get('psf_phot', d['psf_phot']) else None,
+                                   epsf_info.get('oversampling'), epsf_grid, detector,
+                                   int(phot_kwargs.get('depth_n', d['depth_n']))))
 
     # Kron photometry on extended sources
     with _stage(timer, 'phot_extended'):
@@ -718,8 +837,104 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     return pts_phot, ext_phot, diag
 
 
+def _sca_depth(bkgd, err, dq, segm_p, segm_e, zp_ab, cfg, diag, epsf_arr, oversampling,
+               grid, detector, n):
+    """roman_depth.sca_depth with this SCA's masks, aperture setup and ePSF
+    fit (the same mask and model as _apply_psf_photometry). Never fatal: a
+    failure gives NaN depths with depth_flag 'failed'."""
+    import roman_depth
+    import roman_epsf
+    try:
+        psf = None
+        if epsf_arr is not None or grid is not None:
+            bad = bkgd['bad_mask'] if bkgd.get('hot_mask') is None else (
+                bkgd['bad_mask'] | bkgd['hot_mask'])
+            mask, _ = roman_epsf.psf_fit_mask(dq, bad)
+            psf = dict(mask=mask, epsf=epsf_arr, oversampling=oversampling,
+                       psf_for=grid.at if grid is not None else None,
+                       scale=diag.get('psf_flux_scale', float('nan')))
+        digits = ''.join(c for c in str(detector) if c.isdigit())
+        return roman_depth.sca_depth(
+            bkgd['data_sub'], err, bkgd['full_bad'], (segm_p, segm_e), zp_ab=zp_ab,
+            r_ap=cfg['r_ap'], r_in=cfg['r_in'], r_out=cfg['r_out'], ap_corr=cfg['ap_corr'],
+            psf=psf, crowd_frac=diag.get('crowd_frac', float('nan')), n=n,
+            seed=int(digits or 0))
+    except Exception as exc:
+        print(f'[roman_phot] WARNING: {detector}: depth failed: {type(exc).__name__}: {exc}',
+              file=sys.stderr)
+        return roman_depth.empty_result('failed')
+
+
+def _dumo_image_and_aperture(data, dumo, dq, err, bkgd, segm, zp_ab, tables, phot_kwargs,
+                             diag):
+    """Background-subtracted data + dumo, and its aperture photometry, in place.
+
+    Each table (photometer_points output) gets flux_aper_dumo(_err) and
+    mag_aper_dumo(_err), on the scale of the aperture flux_corrected (same
+    ap_corr), plus dumo_n_jump / dumo_n_replaced: JUMP_DET pixels in the
+    aperture, and those set back to the optimal value (roman_dumo). Returns
+    the image for the ePSF fit.
+    """
+    import roman_dumo
+    import roman_pointext_demo as _rpd
+    from roman_photometry import aperture_photometry_robust
+    d = DEFAULT_PHOT_PARAMS
+    delta, jump, replaced = roman_dumo.uniform_delta(
+        data, dumo, dq, err, jumps=phot_kwargs.get('dumo_jumps', d['dumo_jumps']),
+        nsigma=float(phot_kwargs.get('dumo_cr_nsigma', d['dumo_cr_nsigma'])),
+        frac=float(phot_kwargs.get('dumo_cr_frac', d['dumo_cr_frac'])), signal=bkgd['data_sub'])
+    diag.update(roman_dumo.summary(data, delta, jump, replaced, good=~bkgd['full_bad']))
+    u_sub = bkgd['data_sub'] + delta
+    del delta
+    r_ap = _rpd.AP_RADIUS_FWHM * _rpd.FWHM_POINT_PIX
+    global_src = None
+    for t in tables:
+        if t is None or len(t) == 0 or 'x' not in t.colnames:
+            continue
+        if global_src is None:
+            global_src = _rpd.build_global_source_mask(segm, dilate=3)
+        x, y = np.asarray(t['x'], float), np.asarray(t['y'], float)
+        ph = aperture_photometry_robust(
+            u_sub, err, np.column_stack([x, y]), np.asarray(t['source_id'], int),
+            r_aperture=r_ap, r_annulus_in=_rpd.ANN_INNER_FWHM * _rpd.FWHM_POINT_PIX,
+            r_annulus_out=_rpd.ANN_OUTER_FWHM * _rpd.FWHM_POINT_PIX,
+            bad_mask=bkgd['full_bad'], global_source_mask=global_src, segm=segm)
+        apc = np.asarray(t['ap_corr'], float)
+        flux = np.asarray(ph['flux_bkgsub'], float) * apc
+        flux_err = np.asarray(ph['flux_err'], float) * apc
+        with np.errstate(invalid='ignore', divide='ignore'):
+            safe = np.where(flux > 0, flux, np.nan)
+            t['flux_aper_dumo'] = flux
+            t['flux_aper_dumo_err'] = flux_err
+            t['mag_aper_dumo'] = -2.5 * np.log10(safe) + zp_ab
+            t['mag_aper_dumo_err'] = 1.0857 * flux_err / safe
+        t['dumo_n_jump'] = roman_dumo.count_in_apertures(jump, x, y, r_ap)
+        t['dumo_n_replaced'] = roman_dumo.count_in_apertures(replaced, x, y, r_ap)
+    return u_sub
+
+
+def _dumo_ratios(pts, diag, snr_min=50.0):
+    """Median data+dumo / data flux of the clean SNR >= snr_min point sources."""
+    for name, a, b in (('aper', 'flux_aper_dumo', 'flux_aper'),
+                       ('psf', 'flux_psf_dumo', 'flux_psf')):
+        diag[f'dumo_{name}_ratio'] = float('nan')
+        diag[f'n_dumo_{name}_ratio'] = 0
+        if pts is None or len(pts) == 0 or a not in pts.colnames:
+            continue
+        ref = pts[b] if b in pts.colnames else pts['flux_corrected']
+        snr = pts['snr_apcorr'] if 'snr_apcorr' in pts.colnames else pts['snr']
+        with np.errstate(invalid='ignore', divide='ignore'):
+            q = np.asarray(pts[a], float) / np.asarray(ref, float)
+            ok = np.isfinite(q) & (np.asarray(snr, float) >= snr_min) & (np.asarray(ref, float) > 0)
+        if name == 'psf' and 'flux_method' in pts.colnames:
+            ok &= np.asarray(pts['flux_method']) == 'psf'
+        if ok.any():
+            diag[f'dumo_{name}_ratio'] = float(np.median(q[ok]))
+            diag[f'n_dumo_{name}_ratio'] = int(ok.sum())
+
+
 def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
-                          oversampling, zp_ab, diag, grid=None):
+                          oversampling, zp_ab, diag, grid=None, u_sub=None):
     """Replace the aperture fluxes of both point tables with ePSF fluxes, in place.
 
     flux_corrected / mag_ab / mag_err become the ePSF flux scaled to the
@@ -732,11 +947,19 @@ def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
     library ePSF interpolated to its position instead of epsf_arr. Either
     way, diag['psf_fit_rows'] gets the fit quality per SCA zone
     (roman_epsf_lib.fit_quality_rows; {exp}_psf_fit.csv).
+
+    mag_psf / mag_psf_err are the ePSF-only magnitudes (NaN where the fit
+    failed). With `u_sub` (background-subtracted data + dumo) the same fit
+    runs there: flux_psf_dumo(_err) like flux_psf, mag_psf_dumo(_err) like
+    mag_psf (NaN unless both fits worked).
     """
     import roman_epsf
     import roman_epsf_lib
     bad = bkgd['bad_mask'] if bkgd.get('hot_mask') is None else (bkgd['bad_mask'] | bkgd['hot_mask'])
     mask, saturated = roman_epsf.psf_fit_mask(dq, bad)
+    # A library ePSF with bright-star wings (roman_epsf_lib, issue #191):
+    # saturated stars are fitted in a box that grows with the saturated core.
+    sat_half_max = grid.half - 2 if grid is not None and grid.wings else None
     if grid is not None:
         psf_for = grid.at
     else:
@@ -749,7 +972,8 @@ def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
         fits_[name] = roman_epsf.psf_photometry(
             t['x'], t['y'], bkgd['data_sub'], err, mask, epsf_arr, oversampling,
             labels=t['source_id'] if 'source_id' in t.colnames else None, segm=segm_p,
-            saturated=saturated, recenter=(name == 'bright_star'), psf_for=psf_for)
+            saturated=saturated, recenter=(name == 'bright_star'), psf_for=psf_for,
+            sat_half_max=sat_half_max)
     if 'point' in fits_:
         r = fits_['point']
         scale, n_cal = roman_epsf.psf_flux_scale(pts_phot['flux_corrected'], pts_phot['snr'],
@@ -802,6 +1026,28 @@ def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
             t['mag_err'] = 1.0857 * flux_err / safe
             t['snr_psf'] = np.where(ok, r['flux'] / r['flux_err'], np.nan)
         t['flux_method'] = np.where(ok, 'psf', 'aper')
+        with np.errstate(invalid='ignore', divide='ignore'):
+            safe = np.where(ok, scale * r['flux'], np.nan)
+            t['mag_psf'] = -2.5 * np.log10(safe) + zp_ab
+            t['mag_psf_err'] = 1.0857 * scale * r['flux_err'] / safe
+        if u_sub is not None:
+            # Exactly the fit above, on data + dumo (same start, box and
+            # recentring), so dumo = 0 gives the data fluxes bit for bit. A
+            # flux-only fit at the fitted position does not: the fit box is
+            # centred on the rounded start position.
+            ru = roman_epsf.psf_photometry(
+                t['x'], t['y'], u_sub, err, mask, epsf_arr, oversampling,
+                labels=t['source_id'] if 'source_id' in t.colnames else None, segm=segm_p,
+                saturated=saturated, recenter=(name == 'bright_star'), psf_for=psf_for,
+                sat_half_max=sat_half_max)
+            uok = ok & ru['ok'] & (ru['flux'] > 0)
+            t['flux_psf_dumo'] = np.where(uok, ru['flux'], np.nan)
+            t['flux_psf_dumo_err'] = np.where(uok, ru['flux_err'], np.nan)
+            t['psf_chi2r_dumo'] = np.where(uok, ru['chi2r'], np.nan)
+            with np.errstate(invalid='ignore', divide='ignore'):
+                safe = np.where(uok, scale * ru['flux'], np.nan)
+                t['mag_psf_dumo'] = -2.5 * np.log10(safe) + zp_ab
+                t['mag_psf_dumo_err'] = 1.0857 * scale * ru['flux_err'] / safe
         extrap = ok & (r['masked'] > roman_epsf.PSF_EXTRAP_MASKED)
         t['psf_fit_flag'] = np.where(~ok, 'failed', np.where(extrap, 'extrapolated', ''))
         diag['n_psf_extrapolated'] += int(extrap.sum())
@@ -813,6 +1059,9 @@ def _apply_psf_photometry(pts_phot, bs_phot, bkgd, err, dq, segm_p, epsf_arr,
 _EXT_SCREEN_REASONS = ('size_locus', 'pair', 'star_fan', 'streak', 'masked_border', 'no_core',
                        'edge', 'multi', 'star_blend', 'masked',
                        'spike_ray', 'on_spike', 'fragment')
+
+_DUMO_COUNT_KEYS = ('dumo_n_jump', 'dumo_n_replaced', 'n_dumo_aper_ratio', 'n_dumo_psf_ratio')
+_DUMO_FLOAT_KEYS = ('dumo_median_clean', 'dumo_aper_ratio', 'dumo_psf_ratio')
 
 # Columns written to the artifact table (not photometered).
 def _add_watermark(fig, dark=True):
@@ -840,7 +1089,7 @@ def _fp_logo_spot(side='right'):
     return 0.5 * (x_out + x_in), 0.5 * (y_top + y_bot), 0.7 * (y_top - y_bot)
 
 
-def _add_mosaic_logo(fig, ax):
+def _add_mosaic_logo(fig, ax, color='white'):
     """Roman logo in the bottom-right corner of a focal-plane mosaic whose
     axes `ax` are in focal-plane mm. Call after tight_layout."""
     import roman_logo
@@ -848,18 +1097,220 @@ def _add_mosaic_logo(fig, ax):
     ax.apply_aspect()
     to_fig = ax.transData + fig.transFigure.inverted()
     (fx, fy), (_, fy_top) = to_fig.transform([(x, y), (x, y + h)])
-    roman_logo.add_logo(fig, fx, fy, fy_top - fy, ha='center', va='center')
+    roman_logo.add_logo(fig, fx, fy, fy_top - fy, ha='center', va='center', color=color)
 
 
 _ARTIFACT_COLS = ('label', 'x_centroid', 'y_centroid', 'detected_in', 'class',
                   'bs_flag', 'bright_star_id', 'psf_flag', 'fwhm_fit', 'fwhm_fit_err',
                   'fwhm_win_pix', 'flux', 'snr_est', 'ellipticity', 'compactness',
-                  'concentration', 'ext_score', 'win_big', 'win_big_excess')
+                  'concentration', 'ext_score', 'win_big', 'win_big_excess',
+                  # zoo labelling (roman_zoo_label): the rest of the classifier's
+                  # numbers, and what --zoo-labels / --class-model did
+                  'ext_sig_size', 'ext_sig_conc', 'top2_frac', 'class_source', 'p_galaxy')
+
+
+def _maybe_crowdphot(data_dn, err_dn, dq, detector, sca_num, filter_name, start_time,
+                     photmjsr, pixel_area, wcs_hdr, phot_kwargs, quiet, timer, record,
+                     dumo_dn=None):
+    """--crowdphot: crowding check, then CrowdPhot.jl on a crowded SCA.
+
+    --crowdphot-image dumo: CrowdPhot fits data + dumo (the uniform-weight ramp
+    fit, JUMP_DET pixels handled as for the *_dumo columns: roman_dumo); the
+    crowding check stays on data. No dumo array -> data, recorded as an error.
+
+    Returns ((point_table, ext_table, diag) or None, crowd_info). None = run
+    roman-phot's own pipeline (not crowded, or CrowdPhot failed: recorded as
+    a 'crowdphot' stage error). crowd_info goes into the summary either way.
+    """
+    import roman_crowdphot as rcp
+    mode = phot_kwargs.get('crowdphot', 'off')
+    opts = phot_kwargs.get('crowdphot_opts') or {}
+    info = {'phot_method': 'roman-phot'}
+    with _stage(timer, 'crowd_check'):
+        try:
+            m = rcp.crowding_metrics(data_dn, dq, wcs_hdr)
+            crowded, why = rcp.is_crowded(m, opts)
+        except Exception as exc:
+            record('crowd_check', exc, 'crowding check')
+            m, crowded, why = {}, False, f'check failed: {exc}'
+    info.update(crowd_density_median=m.get('density_median', float('nan')),
+                crowd_density_p90=m.get('density_p90', float('nan')),
+                crowd_density_max=m.get('density_max', float('nan')),
+                crowd_box_frac=m.get('crowd_box_frac', float('nan')),
+                glat=m.get('glat', float('nan')))
+    use = mode == 'on' or crowded
+    if not quiet:
+        print(f'[roman_phot] SCA {sca_num:02d}: crowding: {why} -> '
+              f'{"CrowdPhot" if use else "roman-phot pipeline"}'
+              f'{" (--crowdphot on)" if mode == "on" and not crowded else ""}',
+              file=sys.stderr)
+    if not use:
+        return None, info
+    image, method = data_dn, 'crowdphot'
+    if phot_kwargs.get('crowdphot_image', 'data') == 'dumo':
+        if dumo_dn is None:
+            record('crowdphot_dumo', RuntimeError('no dumo array in the L2 file'),
+                   'CrowdPhot on data + dumo (fitting data instead)')
+        else:
+            import roman_dumo
+            d = DEFAULT_PHOT_PARAMS
+            delta, _, _ = roman_dumo.uniform_delta(
+                data_dn, dumo_dn, dq, err_dn,
+                jumps=phot_kwargs.get('dumo_jumps', d['dumo_jumps']),
+                nsigma=float(phot_kwargs.get('dumo_cr_nsigma', d['dumo_cr_nsigma'])),
+                frac=float(phot_kwargs.get('dumo_cr_frac', d['dumo_cr_frac'])))
+            image, method = data_dn + delta, 'crowdphot (data+dumo)'
+            del delta
+    slot = rcp.heavy_slot(quiet=quiet, tag=f'sca{sca_num:02d}')
+    info['crowdphot_slot_wait_s'] = round(slot.__enter__(), 1)
+    try:
+        return _crowdphot_in_slot(rcp, image, method, err_dn, dq, detector, sca_num,
+                                  filter_name, start_time, photmjsr, pixel_area, opts,
+                                  quiet, timer, record, info)
+    finally:
+        slot.__exit__(None, None, None)
+
+
+def _crowdphot_in_slot(rcp, image, method, err_dn, dq, detector, sca_num, filter_name,
+                       start_time, photmjsr, pixel_area, opts, quiet, timer, record, info):
+    """CrowdPhot + its ePSF rebuild on one SCA, inside a heavy_slot."""
+    with _stage(timer, 'crowdphot'):
+        try:
+            pts, run = rcp.run_sca(
+                image, err_dn, dq, detector=detector, filter_name=filter_name,
+                start_time=start_time, photmjsr=photmjsr, pixel_area=pixel_area,
+                opts=opts, quiet=quiet, sca_tag=f'sca{sca_num:02d}')
+        except Exception as exc:
+            record('crowdphot', exc, 'CrowdPhot (falling back to the roman-phot pipeline)')
+            info['phot_method'] = 'roman-phot (crowdphot failed)'
+            return None, info
+    from astropy.table import Table
+    conv = photmjsr if photmjsr else float('nan')
+    diag = {
+        'detector': detector, 'filter': filter_name,
+        # CrowdPhot fits stars on its own background map (per-star bkg = 0);
+        # the background-map median replaces this when --bkg-mosaic runs.
+        'bkg_level': float('nan'),
+        # Residual (data - all fitted stars - background) spread, MJy/sr.
+        'bkg_rms_median': 1.4826 * float(run.get('residual_mad', float('nan'))) * conv,
+        'n_sources': len(pts), 'n_point_final': len(pts), 'n_extended_final': 0,
+        'zp_ab_used': float(pts.meta.get('zp_ab', float('nan'))),
+        'crowdphot_passes': run.get('n_passes', 0),
+        'crowdphot_failed_fits': run.get('n_failed', 0),
+        'crowdphot_epsf': run.get('epsf_ref', ''),
+        'crowdphot_t_fit': run.get('t_fit', float('nan')),
+    }
+    # Quality flags (roman_crowdphot.quality_flags): rows per cp_flag.
+    fc = run.get('flag_counts') or {}
+    info['crowdphot_n_good'] = fc.get('good', len(pts))
+    for k in rcp.FLAG_REASONS:
+        info[f'crowdphot_n_{k}'] = fc.get(k, 0)
+    info['phot_method'] = method
+    info['crowdphot_julia_rss_mb'] = run.get('julia_peak_rss_mb', float('nan'))
+    if timer is not None:
+        timer.add('crowdphot_julia', run.get('t_wall', float('nan')),
+                  peak_rss_mb=run.get('julia_peak_rss_mb', float('nan')))
+    if opts.get('epsf', True):
+        diag['epsf'] = _crowdphot_epsf(pts, run, image, err_dn, dq, photmjsr, opts, quiet,
+                                       timer, record)
+        if opts.get('refit_epsf'):
+            pts = _crowdphot_refit(rcp, pts, diag, info, image, err_dn, dq, detector, sca_num,
+                                   filter_name, start_time, photmjsr, pixel_area, opts, quiet,
+                                   timer, record, method)
+    return (pts, Table(), diag), info
+
+
+def _crowdphot_refit(rcp, pts, diag, info, image, err_dn, dq, detector, sca_num, filter_name,
+                     start_time, photmjsr, pixel_area, opts, quiet, timer, record, method):
+    """--crowdphot-refit-epsf: CrowdPhot again with the SCA's rebuilt ePSF (only when the
+    rebuild succeeded, epsf_source 'crowdphot'); the first fit's rows otherwise."""
+    arr, einfo = diag.get('epsf') or (None, {})
+    if opts.get('refit_psf_file'):
+        # a given ePSF (roman_epsf FITS layout) instead of this SCA's rebuild
+        from astropy.io import fits as _fits
+        with _fits.open(opts['refit_psf_file']) as h:
+            arr = np.asarray(h[0].data, float)
+            einfo = {'source': 'crowdphot', 'oversampling': int(h[0].header['OVERSAMP'])}
+        info['crowdphot_refit_psf'] = os.path.basename(opts['refit_psf_file'])
+        import roman_crowd_epsf as _rce
+        # report the ePSF that was fitted (epsf_* columns, _epsf.fits), source 'file'
+        file_epsf = (arr, {**_rce._metrics(arr, einfo['oversampling']),
+                           'oversampling': einfo['oversampling'], 'n_stars': 0, 'source': 'file'})
+    else:
+        file_epsf = None
+    if arr is None or (einfo or {}).get('source') != 'crowdphot':
+        record('crowdphot_refit', RuntimeError(f"no rebuilt ePSF ({(einfo or {}).get('source')})"),
+               'CrowdPhot refit with the own ePSF (keeping the CRDS-ePSF fit)')
+        return pts
+    with _stage(timer, 'crowdphot_refit'):
+        try:
+            new, run = rcp.refit_sca(image, err_dn, dq, arr, int(einfo['oversampling']),
+                                     detector=detector, filter_name=filter_name,
+                                     start_time=start_time, photmjsr=photmjsr,
+                                     pixel_area=pixel_area, opts=opts, quiet=quiet,
+                                     sca_tag=f'sca{sca_num:02d}')
+        except Exception as exc:
+            record('crowdphot_refit', exc, 'CrowdPhot refit with the own ePSF (keeping the CRDS-ePSF fit)')
+            return pts
+    if file_epsf is not None:
+        diag['epsf'] = file_epsf   # report the ePSF that was fitted (epsf_* columns, _epsf.fits)
+    conv = photmjsr if photmjsr else float('nan')
+    info['crowdphot_n_first_fit'] = len(pts)
+    diag.update(n_sources=len(new), n_point_final=len(new),
+                zp_ab_used=float(new.meta.get('zp_ab', diag.get('zp_ab_used', float('nan')))),
+                bkg_rms_median=1.4826 * float(run.get('residual_mad', float('nan'))) * conv,
+                crowdphot_passes=run.get('n_passes', 0), crowdphot_failed_fits=run.get('n_failed', 0),
+                crowdphot_epsf='own ePSF (refit)', crowdphot_t_fit=run.get('t_fit', float('nan')))
+    fc = run.get('flag_counts') or {}
+    info['crowdphot_n_good'] = fc.get('good', len(new))
+    for k in rcp.FLAG_REASONS:
+        info[f'crowdphot_n_{k}'] = fc.get(k, 0)
+    info['phot_method'] = method.replace('crowdphot', 'crowdphot own-ePSF', 1)
+    return new
+
+
+def _crowdphot_epsf(pts, run, image, err_dn, dq, photmjsr, opts, quiet, timer, record):
+    """(array, info) for a CrowdPhot SCA, in the layout of the standard path's
+    diag['epsf'] (roman_crowd_epsf): CrowdPhot's own seed ePSF, rebuilt from
+    neighbour-subtracted stars. (None, {'error': ...}) when that fails."""
+    seed = run.get('epsf_seed')
+    if seed is None:
+        return None, {'error': run.get('epsf_seed_error') or 'no seed ePSF from CrowdPhot',
+                      'source': 'crowdphot'}
+    import roman_crowd_epsf as rce
+    with _stage(timer, 'crowd_epsf'):
+        try:
+            conv = float(photmjsr) if photmjsr and np.isfinite(photmjsr) else 1.0
+            good = np.ones(len(pts), bool)
+            if 'cp_flag' in pts.colnames:
+                good = np.asarray(pts['cp_flag']).astype(str) == ''
+            flux = np.where(good, np.asarray(pts['flux_psf'], float), np.nan)
+            mask, _ = roman_epsf_mask(dq, image)
+            return rce.estimate(
+                np.asarray(image, float) * conv, np.asarray(err_dn, float) * conv, mask,
+                np.asarray(pts['x'], float), np.asarray(pts['y'], float), flux,
+                np.asarray(pts['snr'], float), seed,
+                cycles=int(opts.get('epsf_cycles', 2)),
+                max_stars=int(opts.get('epsf_stars', 300)), quiet=quiet)
+        except Exception as exc:
+            record('crowd_epsf', exc, 'CrowdPhot ePSF rebuild (reporting the seed ePSF)')
+            return seed[0], rce.seed_info(seed[0], seed[1], run)
+
+
+def roman_epsf_mask(dq, image):
+    """(mask, saturated) of the pixels left out of the ePSF fits: DQ bad bits,
+    saturation grown, non-finite pixels."""
+    import roman_epsf
+    import roman_crowdphot as rcp
+    bad = ~np.isfinite(image)
+    if dq is not None:
+        bad |= (np.asarray(dq).astype(np.int64) & rcp.BAD_DQ_BITS) != 0
+    return roman_epsf.psf_fit_mask(dq, bad)
 
 
 def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                    image_mosaic, quiet, conversion_megajanskys, use_mjy,
-                   filter_name, start_time, pixel_area, wcs_hdr, timer):
+                   filter_name, start_time, pixel_area, wcs_hdr, timer, dumo=None):
     """Photometry + background maps on one SCA's arrays (any input path).
 
     Shared by the S3/local, pre-fetched-array and in-worker MAST paths so they
@@ -870,8 +1321,12 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
     the result's 'stage_errors' list (written to errors.json by the caller).
     """
     data_dn = data  # keep DN/s copy for background maps
+    err_dn = err    # and of err, for --crowdphot
+    dumo_dn = dumo  # and of dumo, for --crowdphot-image dumo
     if use_mjy and conversion_megajanskys is not None:
         data = data * conversion_megajanskys
+        if dumo is not None:
+            dumo = dumo * conversion_megajanskys
     if phot_kwargs.get('synth_err'):
         err = None
     elif err is not None and use_mjy and conversion_megajanskys is not None:
@@ -914,7 +1369,39 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
     art_phot = None
     bs_phot = None
     phot_failed = False
-    if _is_spectroscopic or _bkg_only:
+    # --crowdphot auto|on: crowded SCAs go to CrowdPhot.jl instead of the
+    # pipeline below (roman_crowdphot). If it fails the pipeline runs.
+    crowd_res, crowd_info = None, {}
+    if (phot_kwargs.get('crowdphot', 'off') != 'off' and not _is_spectroscopic
+            and not _bkg_only and not phot_kwargs.get('use_legacy')):
+        crowd_res, crowd_info = _maybe_crowdphot(data_dn, err_dn, dq, detector, sca_num, filter_name,
+                                     start_time, conversion_megajanskys, pixel_area,
+                                     wcs_hdr, phot_kwargs, quiet, timer, _record,
+                                     dumo_dn=dumo_dn)
+    if crowd_res is not None:
+        pts_phot, ext_phot, diag = crowd_res
+        # The ePSF estimated from the SCA's own stars stands in for the standard
+        # path's (same files, mosaic and epsf_* columns; epsf_source 'crowdphot').
+        epsf = diag.pop('epsf', None)
+        if epsf is not None:
+            for k in ('fwhm_pix', 'ee50_pix', 'ee80_pix', 'ellipticity', 'n_stars',
+                      'oversampling'):
+                diag[f'epsf_{k}'] = epsf[1].get(k, float('nan'))
+            diag['epsf_reason'] = epsf[1].get('reason') or epsf[1].get('error') or ''
+            diag['epsf_source'] = epsf[1].get('source', 'crowdphot') if epsf[0] is not None else ''
+        # CrowdPhot's own zeropoint gets the same WFI correction (issue #213).
+        import roman_zp_correct
+        dmag, table = roman_zp_correct.lookup(phot_kwargs.get('zp_correction'),
+                                              filter_name, detector, diag.get('zp_ab_used'))
+        if dmag:
+            for c in pts_phot.colnames:
+                if c.startswith('mag_') and not c.endswith('_err'):
+                    pts_phot[c] = np.asarray(pts_phot[c], float) + dmag
+            pts_phot.meta['zp_ab'] = float(pts_phot.meta.get('zp_ab', float('nan'))) + dmag
+            diag['zp_ab_used'] = float(diag['zp_ab_used']) + dmag
+        diag['zp_correction_dmag'] = dmag
+        diag['zp_correction_table'] = table
+    elif _is_spectroscopic or _bkg_only:
         pts_phot, ext_phot, diag = _no_phot()
     else:
         try:
@@ -922,9 +1409,22 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                 with _stage(timer, 'legacy_phot'):
                     pts_phot, ext_phot, diag = _run_legacy_photometry(data, dq, phot_kwargs)
             else:
+                kw = phot_kwargs
+                if (use_mjy and conversion_megajanskys is not None
+                        and kw.get('zp_ab_fixed') is None):
+                    # data is MJy/sr now: CRDS photmjsr gives the DN/s zeropoint,
+                    # which would count the conversion twice.
+                    from roman_photometry import ROMAN_PIXEL_SCALE_ARCSEC
+                    area = (pixel_area if pixel_area and np.isfinite(pixel_area)
+                            else (ROMAN_PIXEL_SCALE_ARCSEC / 206265.0) ** 2)
+                    kw = dict(kw, zp_ab_mjysr=mosaic_zp_ab(area))
+                if crowd_info.get('phot_method') == 'roman-phot (crowdphot failed)':
+                    # Crowded SCA back on the pipeline: its stars are blends,
+                    # keep them out of the ePSF library.
+                    kw = dict(kw, epsf_lib_add=False)
                 pts_phot, ext_phot, diag = _run_pointext_photometry(
                     data, err, dq, detector, filter_name, start_time, pixel_area,
-                    phot_kwargs, timer=timer,
+                    kw, timer=timer, dumo=dumo, wcs_hdr=wcs_hdr,
                 )
                 bkg_model = diag.pop('bkg_model', None)
                 diag.pop('intermediates', None)
@@ -939,6 +1439,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
             _record('photometry', exc, 'photometry')
             phot_failed = True
             pts_phot, ext_phot, diag = _no_phot()
+    diag.update(crowd_info)
 
     for tbl in (pts_phot, ext_phot, art_phot, bs_phot):
         if tbl is not None and len(tbl) > 0:
@@ -956,7 +1457,9 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
             f'[roman_phot] SCA {sca_num:02d} ({detector}): '
             f'bkg={diag["bkg_level"]:.3g}  rms={diag["bkg_rms_median"]:.3g}  '
             f'point={diag["n_point_final"]}  extended={diag["n_extended_final"]}  '
-            f'bright_star={_nbs}',
+            f'bright_star={_nbs}'
+            + (f'  depth5={diag["depth_ap"]:.2f}(ap)/{diag.get("depth_psf", float("nan")):.2f}(psf)'
+               if 'depth_ap' in diag else ''),
             file=sys.stderr,
         )
 
@@ -1007,12 +1510,34 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                     )
                 except Exception as exc:
                     _record('bkg_map_fine', exc, 'full background map')
+        if crowd_res is not None and bkg_map_fit is not None:
+            # The map is fitted on the DN/s image: convert like the data.
+            finite = bkg_map_fit[np.isfinite(bkg_map_fit)]
+            scale = (conversion_megajanskys
+                     if use_mjy and conversion_megajanskys is not None else 1.0)
+            diag['bkg_level'] = float(np.median(finite)) * scale if len(finite) else float('nan')
         if (_bkg_only or phot_failed) and bkg_map_fit is not None:
             finite = bkg_map_fit[np.isfinite(bkg_map_fit)]
             diag['bkg_level'] = float(np.median(finite)) if len(finite) > 0 else float('nan')
             if bkg_map_residual is not None:
                 res_finite = bkg_map_residual[np.isfinite(bkg_map_residual)]
                 diag['bkg_rms_median'] = float(np.median(np.abs(res_finite))) if len(res_finite) > 0 else float('nan')
+
+    # WFI flux-scale correction (issue #213) on the image and background
+    # products too, so the focal-plane PNGs and the sky levels (summary,
+    # zodi/rbt ratios, mosaic_data.npz) agree with the corrected zp_ab. The
+    # photometry itself is not scaled: its zp_ab already carries dmag.
+    zp_k = _zp_image_scale(diag, phot_kwargs, filter_name, detector)
+    if zp_k != 1.0:
+        data = data * np.float32(zp_k) if data.dtype == np.float32 else data * zp_k
+        bkg_map_fit, bkg_map_residual, bkg_map_full_fit, bkg_map_full_residual = (
+            None if m is None else m * zp_k
+            for m in (bkg_map_fit, bkg_map_residual, bkg_map_full_fit,
+                      bkg_map_full_residual))
+        for key in ('bkg_level', 'bkg_rms_median'):
+            if key in diag:
+                diag[key] = float(diag[key]) * zp_k
+    diag['zp_correction_images_k'] = float(zp_k)
 
     thumb = data[::2, ::2].astype(np.float32) if image_mosaic else None
     stamp = data[::4, ::4].astype(np.float32) if image_mosaic else None
@@ -1044,6 +1569,21 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
         'filter': filter_name,
         'stage_errors': stage_errors,
     }
+
+
+def _zp_image_scale(diag, phot_kwargs, filter_name, detector):
+    """Flux factor 10^(-0.4 dmag) of the WFI correction for this SCA's images
+    and background maps (1.0 when off, GRISM/PRISM, 27.5 fallback or a fixed
+    zeropoint). Uses the dmag the photometry recorded, else looks it up."""
+    dmag = diag.get('zp_correction_dmag')
+    if dmag is None:
+        if phot_kwargs.get('zp_ab_fixed') is not None:
+            return 1.0
+        import roman_zp_correct
+        dmag, _ = roman_zp_correct.lookup(phot_kwargs.get('zp_correction'),
+                                          filter_name, detector,
+                                          diag.get('zp_ab_used'))
+    return float(10.0 ** (-0.4 * float(dmag)))
 
 
 def _finish_timing(res, timer, sca_num):
@@ -1089,14 +1629,14 @@ def phot_one_sca(uri, filename, *, phot_kwargs, bkg_kwargs=None, png_path=None,
         try:
             with timer.stage('stream'):
                 data, detector, _wcs_hdr, dq, err, conversion_megajanskys, meta = stream_sca(
-                    uri, filename, return_meta=True)
+                    uri, filename, return_meta=True, dumo=_want_dumo(phot_kwargs))
         except Exception as exc:
             print(f'[roman_phot] WARNING: failed to stream {filename}: {exc}', file=sys.stderr)
             return None
 
         parsed = parse_filename(filename)
         res = _phot_sca_core(
-            data, dq, err, detector, sca_num,
+            data, dq, err, detector, sca_num, dumo=meta.get('dumo'),
             phot_kwargs=phot_kwargs, bkg_kwargs=bkg_kwargs,
             image_mosaic=image_mosaic, quiet=quiet,
             conversion_megajanskys=conversion_megajanskys, use_mjy=use_mjy,
@@ -1113,7 +1653,7 @@ def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
                               png_path=None, image_mosaic=False, quiet=False,
                               conversion_megajanskys=None, use_mjy=True,
                               filter_name='UNKNOWN', start_time='2027-01-01T00:00:00',
-                              pixel_area=None, wcs_hdr=None, err=None,
+                              pixel_area=None, wcs_hdr=None, err=None, dumo=None,
                               profile_path=None):
     """Subprocess worker: run photometry on pre-loaded arrays (MAST --prefetch path).
 
@@ -1123,7 +1663,7 @@ def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
     with _quiet_fds(quiet), _maybe_cprofile(profile_path):
         timer = StageTimer(f'sca{sca_num:02d}', echo=_sca_logger(quiet, f'SCA{sca_num:02d}'))
         res = _phot_sca_core(
-            data, dq, err, detector, sca_num,
+            data, dq, err, detector, sca_num, dumo=dumo,
             phot_kwargs=phot_kwargs, bkg_kwargs=bkg_kwargs,
             image_mosaic=image_mosaic, quiet=quiet,
             conversion_megajanskys=conversion_megajanskys, use_mjy=use_mjy,
@@ -1133,9 +1673,14 @@ def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
         return _finish_timing(res, timer, sca_num)
 
 
-def _arrays_from_dm(dm, sca_num):
-    """Pull the arrays + metadata photometry needs off a materialized DataModel."""
+def _arrays_from_dm(dm, sca_num, dumo=False):
+    """Pull the arrays + metadata photometry needs off a materialized DataModel.
+
+    `dumo`: also the uniform-minus-optimal ramp-fit array (float32; None when
+    the file has none). Stream it with extra_attrs=('dumo',) so it is
+    already in memory."""
     out = {'data': np.asarray(dm.data[...]).astype(np.float32), 'dq': None, 'err': None,
+           'dumo': None,
            'detector': f'WFI{sca_num:02d}', 'photcal': None, 'filter_name': 'UNKNOWN',
            'start_time': '2027-01-01T00:00:00', 'pixel_area': None, 'wcs_hdr': None}
     try:
@@ -1146,6 +1691,11 @@ def _arrays_from_dm(dm, sca_num):
         out['err'] = np.asarray(dm.err[...]).astype(np.float32)
     except (AttributeError, KeyError, TypeError):
         pass
+    if dumo:
+        try:
+            out['dumo'] = np.asarray(dm.dumo[...]).astype(np.float32)
+        except (AttributeError, KeyError, TypeError):
+            pass
     try:
         out['detector'] = str(dm.meta.instrument.detector)
     except AttributeError:
@@ -1222,7 +1772,9 @@ def phot_one_sca_mast(sca_num, filename, *, phot_kwargs, bkg_kwargs=None,
                         missions = None
                 if missions is not None:
                     sub = {}
-                    _, dm = roman_fits._stream_one_sca(sca_num, filename, missions, sub)
+                    _, dm = roman_fits._stream_one_sca(
+                        sca_num, filename, missions, sub,
+                        extra_attrs=('dumo',) if _want_dumo(phot_kwargs) else ())
                     for k, v in sub.items():
                         timer.add(f'stream.{k}', v)
                     if dm is not None:
@@ -1234,12 +1786,12 @@ def phot_one_sca_mast(sca_num, filename, *, phot_kwargs, bkg_kwargs=None,
                   f'after {retries + 1} attempt(s)', file=sys.stderr)
             return None
         try:
-            a = _arrays_from_dm(dm, sca_num)
+            a = _arrays_from_dm(dm, sca_num, dumo=_want_dumo(phot_kwargs))
         finally:
             close_streams({sca_num: dm})
             del dm
         res = _phot_sca_core(
-            a['data'], a['dq'], a['err'], a['detector'], sca_num,
+            a['data'], a['dq'], a['err'], a['detector'], sca_num, dumo=a['dumo'],
             phot_kwargs=phot_kwargs, bkg_kwargs=bkg_kwargs,
             image_mosaic=image_mosaic, quiet=quiet,
             conversion_megajanskys=a['photcal'], use_mjy=use_mjy,
@@ -1602,26 +2154,35 @@ def _rbt_summary(results, info):
 
 
 def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
-                                 pitch=None, roll=None, exp_label=None, zodi=None,
-                                 rbt=None, quiet=False):
+                                 pitch=None, roll=None, pa_v3=None, exp_label=None,
+                                 zodi=None, rbt=None, footprint=None, exp_end=None,
+                                 nea=None, quiet=False):
     """Write a small per-exposure metadata CSV: RA/DEC, ecliptic, galactic, time,
-    pitch, roll and the focal-plane zodi and rbt predictions (`zodi`, `rbt`,
-    see _zodi_summary / _rbt_summary)."""
+    pitch, roll, PA_V3, the guiding NEA (`nea`, roman_nea.nea_stats), the
+    focal-plane zodi and rbt predictions (`zodi`, `rbt`,
+    see _zodi_summary / _rbt_summary) and the sources' sky footprint
+    (`footprint`, roman_sky.footprint_metadata: roman-sky reads it instead of
+    the source tables)."""
     import csv
     row = {'exp_label': exp_label,
            'exp_start': str(exp_start).split('.')[0] if exp_start is not None else '',
            'ra_deg': ra, 'dec_deg': dec,
            'ecl_lon_deg': None, 'ecl_lat_deg': None,
            'gal_l_deg': None, 'gal_b_deg': None,
-           'pitch_deg': pitch, 'roll_deg': roll,
+           'pitch_deg': pitch, 'roll_deg': roll, 'pa_v3_deg': pa_v3,
+           'exp_end': str(exp_end).split('.')[0] if exp_end is not None else '',
+           'nea_epsilon_mas': None, 'nea_delta_mas': None, 'nea_zeta_mas': None,
+           'nea_n_samples': None,
            # Always present so the batch run index keeps one schema.
            'zodi_exp_mjysr': None, 'bkg_over_zodi_exp': None, 'zodi_filter': None,
            'zodi_model': None, 'zodi_extrap_frac': None,
            'rbt_exp_mjysr': None, 'rbt_zodi_exp_mjysr': None, 'rbt_ism_exp_mjysr': None,
            'rbt_thermal_exp_mjysr': None, 'bkg_over_rbt_exp': None, 'rbt_model': None,
            'rbt_day': None}
+    row.update(nea or {})
     row.update(zodi or {})
     row.update(rbt or {})
+    row.update(footprint or {})
     if ra is not None and dec is not None:
         try:
             from astropy.coordinates import SkyCoord
@@ -1644,7 +2205,7 @@ def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
 
 
 def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None,
-                          exp_start=None, pitch=None, roll=None, quiet=False,
+                          exp_start=None, pitch=None, roll=None, nea=None, quiet=False,
                           unit='MJy/sr', fig_w=14.0, dpi=None):
     """Render a WFI focal-plane image mosaic from decimated SCA thumbnails.
 
@@ -1666,6 +2227,9 @@ def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None
         Sun-relative pitch angle in degrees.
     roll : float or None
         Off-normal roll angle in degrees.
+    nea : dict or None
+        Guiding noise-equivalent angles (roman_nea.nea_stats), shown on the
+        pitch/roll line.
     quiet : bool
         Suppress output messages.
     """
@@ -1765,7 +2329,7 @@ def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None
 
     title_text = title or 'Roman WFI'
     lines = _mosaic_title_lines(ra=ra, dec=dec, exp_start=exp_start,
-                                pitch=pitch, roll=roll)
+                                pitch=pitch, roll=roll, nea=nea)
     if lines:
         title_text += '\n' + '\n'.join(lines)
 
@@ -1785,11 +2349,12 @@ def make_image_mosaic_png(sca_thumbs, out_path, *, title=None, ra=None, dec=None
 
 
 def _mosaic_title_lines(*, ra=None, dec=None, exp_start=None, pitch=None,
-                        roll=None):
+                        roll=None, nea=None):
     """Metadata lines under the image-mosaic title (also used by roman-color).
 
-    RA/DEC/start, then ecliptic + galactic l/b, then pitch/roll; a line is
-    left out when none of its values are known.
+    RA/DEC/start, then ecliptic + galactic l/b, then pitch/roll and the
+    guiding NEA (roman_nea); a line is left out when none of its values are
+    known.
     """
     lines = []
 
@@ -1822,16 +2387,27 @@ def _mosaic_title_lines(*, ra=None, dec=None, exp_start=None, pitch=None,
         except Exception:
             pass
 
-    # Second line: pitch, roll
-    if pitch is not None or roll is not None:
-        line2_info = []
-        if pitch is not None:
-            line2_info.append(f'Pitch: {pitch:.3f}°')
-        if roll is not None:
-            line2_info.append(f'Roll: {roll:.3f}°')
-        if line2_info:
-            lines.append('  |  '.join(line2_info))
+    # Second line: pitch, roll, guiding NEA
+    line2 = _pitch_roll_line(pitch, roll, nea)
+    if line2:
+        lines.append(line2)
     return lines
+
+
+def _pitch_roll_line(pitch=None, roll=None, nea=None):
+    """'Pitch: …°  |  Roll: …°  |  NEA ε/δ/ζ: … mas' for the mosaic titles
+    (nea = roman_nea.nea_stats dict); None when nothing is known."""
+    info = []
+    if pitch is not None:
+        info.append(f'Pitch: {pitch:.3f}°')
+    if roll is not None:
+        info.append(f'Roll: {roll:.3f}°')
+    if nea:
+        import roman_nea
+        txt = roman_nea.nea_text(nea)
+        if txt:
+            info.append(txt)
+    return '  |  '.join(info) if info else None
 
 
 _GAIA_COLS = [
@@ -2073,6 +2649,39 @@ def _draw_extended_ellipses(ax, tbl, color, label, *, decimation, ny_full,
 _ZOO_TILE = 64      # px per zoo tile after resampling
 
 
+def zoo_cut(img, x, y, a_pix, *, tile=_ZOO_TILE):
+    """One zoo stamp: half-size 3 x the 1-sigma semimajor axis `a_pix` (8-48
+    px; 3 px when unknown), resampled to `tile` px. Returns (tile image,
+    scale tile/native, stretch peak measured on the native stamp), or None
+    when the stamp misses the image."""
+    from scipy.ndimage import zoom
+    from roman_zoo_stamps import stretch_peak
+    ny, nx = img.shape
+    half = int(np.clip(np.ceil(3 * (a_pix if np.isfinite(a_pix) else 3)), 8, 48))
+    xi, yi = int(round(x)), int(round(y))
+    st = np.full((2 * half + 1, 2 * half + 1), np.nan, np.float32)
+    y0, y1, x0, x1 = max(yi - half, 0), min(yi + half + 1, ny), max(xi - half, 0), min(xi + half + 1, nx)
+    if y1 <= y0 or x1 <= x0:
+        return None
+    st[y0 - (yi - half):y1 - (yi - half), x0 - (xi - half):x1 - (xi - half)] = img[y0:y1, x0:x1]
+    s = tile / st.shape[0]
+    return (zoom(np.nan_to_num(st, nan=np.nanmedian(st)), s, order=1)[:tile, :tile],
+            s, stretch_peak(st))
+
+
+def zoo_stretch(im, peak=np.nan):
+    """A zoo tile's display values in 0-1: asinh, sky and noise from the
+    3-px border, top at the native stamp's `peak` (else the 99.7th
+    percentile)."""
+    im = im.astype(np.float32)
+    border = np.concatenate([im[:3].ravel(), im[-3:].ravel(), im[:, :3].ravel(), im[:, -3:].ravel()])
+    sky = np.nanmedian(border)
+    noise = 1.4826 * np.nanmedian(np.abs(border - sky)) or 1e-6
+    hi = peak - sky if np.isfinite(peak) else np.nanpercentile(im - sky, 99.7)
+    v = (im - sky) / max(hi, 5 * noise)
+    return np.arcsinh(10 * np.clip(v, -0.05, 1.0)) / np.arcsinh(10)
+
+
 def extended_zoo_stamps(results, *, max_objects=None, tile=_ZOO_TILE, include_flagged=False):
     """Cut one stamp per extended source from each SCA's full-res image.
 
@@ -2083,15 +2692,12 @@ def extended_zoo_stamps(results, *, max_objects=None, tile=_ZOO_TILE, include_fl
     px/deg (for the ellipse), ext_score, peak (top of the tile's stretch,
     measured on the native stamp: roman_zoo_stamps.stretch_peak).
     """
-    from scipy.ndimage import zoom
-    from roman_zoo_stamps import stretch_peak
     rows = []
     for r in results:
         img = r.get('full_image')
         ext = r.get('ext_table')
         if img is None or ext is None or len(ext) == 0:
             continue
-        ny, nx = img.shape
         morph = _extract_morph(ext)
         a, b, th = morph if morph is not None else (np.full(len(ext), 2.0),) * 2 + (np.zeros(len(ext)),)
         mag = (np.asarray(ext['mag_ab'], float) if 'mag_ab' in ext.colnames
@@ -2111,18 +2717,13 @@ def extended_zoo_stamps(results, *, max_objects=None, tile=_ZOO_TILE, include_fl
                                        np.asarray(ext['y_centroid'], float))):
             if not (np.isfinite(x) and np.isfinite(y)) or flagged[i]:
                 continue
-            half = int(np.clip(np.ceil(3 * (a[i] if np.isfinite(a[i]) else 3)), 8, 48))
-            xi, yi = int(round(x)), int(round(y))
-            st = np.full((2 * half + 1, 2 * half + 1), np.nan, np.float32)
-            y0, y1, x0, x1 = max(yi - half, 0), min(yi + half + 1, ny), max(xi - half, 0), min(xi + half + 1, nx)
-            if y1 <= y0 or x1 <= x0:
+            cut = zoo_cut(img, x, y, a[i], tile=tile)
+            if cut is None:
                 continue
-            st[y0 - (yi - half):y1 - (yi - half), x0 - (xi - half):x1 - (xi - half)] = img[y0:y1, x0:x1]
-            s = tile / st.shape[0]
-            rows.append(dict(img=zoom(np.nan_to_num(st, nan=np.nanmedian(st)), s, order=1)[:tile, :tile],
-                             sca=r['sca'], x=x, y=y, mag=mag[i], flux=flux[i],
+            im, s, peak = cut
+            rows.append(dict(img=im, sca=r['sca'], x=x, y=y, mag=mag[i], flux=flux[i],
                              a=a[i] * s, b=b[i] * s, theta=th[i], score=score[i],
-                             peak=stretch_peak(st)))
+                             peak=peak))
     key = lambda d: (d['mag'] if np.isfinite(d['mag']) else np.inf,
                      -d['flux'] if np.isfinite(d['flux']) else np.inf)
     rows.sort(key=key)
@@ -2145,13 +2746,7 @@ def make_extended_zoo_png(stamps, out_path, *, title=None, ncols=20, page=None,
     t = stamps[0]['img'].shape[0]
     canvas = np.full((nrows * t, ncols * t), np.nan, np.float32)
     for k, s in enumerate(stamps):
-        im = s['img'].astype(np.float32)
-        border = np.concatenate([im[:3].ravel(), im[-3:].ravel(), im[:, :3].ravel(), im[:, -3:].ravel()])
-        sky = np.nanmedian(border)
-        noise = 1.4826 * np.nanmedian(np.abs(border - sky)) or 1e-6
-        hi = s['peak'] - sky if np.isfinite(s.get('peak', np.nan)) else np.nanpercentile(im - sky, 99.7)
-        v = (im - sky) / max(hi, 5 * noise)
-        v = np.arcsinh(10 * np.clip(v, -0.05, 1.0)) / np.arcsinh(10)
+        v = zoo_stretch(s['img'], s.get('peak', np.nan))
         r, c = divmod(k, ncols)
         canvas[(nrows - 1 - r) * t:(nrows - r) * t, c * t:(c + 1) * t] = v
     fig_w = ncols * 0.8
@@ -2164,7 +2759,8 @@ def make_extended_zoo_png(stamps, out_path, *, title=None, ncols=20, page=None,
             ax.add_patch(Ellipse((cx, cy), width=min(6 * s['a'], t), height=min(6 * s['b'], t),
                                  angle=s['theta'], facecolor='none', edgecolor='#33ddff',
                                  lw=0.4, alpha=0.7))
-        lab = f"{s['sca']:02d}" + (f"  {s['mag']:.1f}" if np.isfinite(s['mag']) else '')
+        lab = s.get('label') or (f"{s['sca']:02d}"
+                                 + (f"  {s['mag']:.1f}" if np.isfinite(s['mag']) else ''))
         ax.text(c * t + 2, (nrows - 1 - r) * t + 2, lab, color='white', fontsize=4.5,
                 va='bottom', ha='left', family='monospace')
     for k in range(1, ncols):
@@ -2190,13 +2786,30 @@ def make_extended_zoo_png(stamps, out_path, *, title=None, ncols=20, page=None,
         print(f'[roman_phot] extended zoo -> {out_path}', file=sys.stderr)
 
 
+def _scatter_dots(ax, tbl, color, label, *, decimation, ny_full, px=2.5, fig_dpi=150):
+    """One filled dot per row, about `px` output pixels across (overlay PNGs
+    are saved at `fig_dpi`): crowded catalogs, where circles cover the image."""
+    if tbl is None or len(tbl) == 0:
+        return
+    x = np.asarray(tbl['x'], dtype=float) / decimation
+    y = (ny_full - decimation) / decimation - np.asarray(tbl['y'], dtype=float) / decimation
+    size = (px * 72.0 / fig_dpi) ** 2          # marker area in points^2
+    ax.scatter(x, y, s=size, marker='o', c=color, linewidths=0, alpha=0.9,
+               label=label, rasterized=True)
+
+
 def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
                          art_table=None, bs_table=None,
                          sca_num=None, detector=None, title=None, unit='MJy/sr',
                          decimation=2, quiet=False, gaia_xy=None,
                          max_point=None, max_extended=None,
-                         bkg_level=None, bkg_rms=None):
+                         bkg_level=None, bkg_rms=None, crowdphot_mode='good'):
     """Render a single-SCA image with detected sources overlaid and save to PNG.
+
+    CrowdPhot rows (flux_method 'crowdphot', --crowdphot) are drawn as one
+    small dot each instead of a circle (an M13 SCA has ~350k of them):
+    `crowdphot_mode` 'good' = only rows without a cp_flag
+    (roman_crowdphot.quality_flags), 'all' = flagged rows too, in grey.
 
     Parameters
     ----------
@@ -2322,9 +2935,32 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
                 if max_extended is not None and n_ext_total > n_ext_plot
                 else f'Extended ({n_ext_total})')
 
-    _scatter(pt_plot,  '#ff00ff', 'o', _pt_label(),  30)
-    _draw_extended_ellipses(ax, ext_plot, '#ff4dd2', _ext_label(),
-                            decimation=decimation, ny_full=_ny_full)
+    # CrowdPhot rows: dots, not circles; flagged rows hidden unless 'all'.
+    cp_mask = None
+    if (pt_regular is not None and len(pt_regular) and 'flux_method' in pt_regular.colnames):
+        cp_mask = np.asarray(pt_regular['flux_method']).astype(str) == 'crowdphot'
+        if not cp_mask.any():
+            cp_mask = None
+    if cp_mask is not None:
+        import roman_crowdphot as _rcp
+        cp_tbl = pt_regular[cp_mask]
+        good = _rcp.good_rows(cp_tbl)
+        n_cp, n_good = len(cp_tbl), int(good.sum())
+        if crowdphot_mode == 'all' and n_good < n_cp:
+            _scatter_dots(ax, cp_tbl[~good], '#9a9a9a', f'CrowdPhot flagged ({n_cp - n_good})',
+                          decimation=decimation, ny_full=_ny_full)
+        _scatter_dots(ax, cp_tbl[good], '#ff00ff',
+                      (f'CrowdPhot ({n_cp})' if n_good == n_cp
+                       else f'CrowdPhot, no cp_flag ({n_good} of {n_cp})'),
+                      decimation=decimation, ny_full=_ny_full)
+        pt_plot = _brightest(pt_regular[~cp_mask], max_point)
+        n_pt_total = int((~cp_mask).sum())
+        n_pt_plot = len(pt_plot) if pt_plot is not None else 0
+    if n_pt_total or cp_mask is None:
+        _scatter(pt_plot,  '#ff00ff', 'o', _pt_label(),  30)
+    if n_ext_total or cp_mask is None:   # CrowdPhot SCAs have no extended table
+        _draw_extended_ellipses(ax, ext_plot, '#ff4dd2', _ext_label(),
+                                decimation=decimation, ny_full=_ny_full)
     # _scatter(art_table, '#ff00ff', 'x',
     #          f'Artifact ({0 if art_table is None else len(art_table)})', 30)
     # Bright stars last (on top) and large enough to see over a saturated core.
@@ -2397,12 +3033,15 @@ def make_sca_overlay_png(thumb, point_table, ext_table, out_path, *,
 
 def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
                         pct_lo=2, pct_hi=98, stretch_mode='symmetric',
-                        ra=None, dec=None, exp_start=None, pitch=None, roll=None, quiet=False,
-                        unit='MJy/sr', dpi=None, cbar_label=None, note=None):
+                        ra=None, dec=None, exp_start=None, pitch=None, roll=None, nea=None,
+                        quiet=False, unit='MJy/sr', dpi=None, cbar_label=None, note=None,
+                        cmap=None, vlim=None, light=False):
     """Render a WFI focal-plane background mosaic and save to a PNG.
 
     cbar_label overrides the colour-bar label; note is a line of text in the
-    lower-left corner (e.g. the predicted zodi level).
+    lower-left corner (e.g. the predicted zodi level). cmap overrides viridis;
+    vlim fixes the symmetric stretch at ±vlim. light=True draws it on white
+    with dark text, outlines and logo (roman-trend, roman-ice).
 
     Parameters
     ----------
@@ -2429,6 +3068,9 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
         Sun-relative pitch angle in degrees.
     roll : float or None
         Off-normal roll angle in degrees.
+    nea : dict or None
+        Guiding noise-equivalent angles (roman_nea.nea_stats), shown on the
+        pitch/roll line.
     """
     import matplotlib.pyplot as plt
     import matplotlib.cm as cm
@@ -2477,20 +3119,22 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
         vmin = np.percentile(all_vals, pct_lo)
         vmax = np.percentile(all_vals, pct_hi)
         norm = mcolors.Normalize(vmin=vmin, vmax=vmax)
-        cmap = 'viridis'
+        cmap = cmap or 'viridis'
         cbar_label = cbar_label or f'Background level ({unit})'
     else:
         # Symmetric around zero (viridis)
-        abs_lim = max(abs(np.percentile(all_vals, pct_lo)), abs(np.percentile(all_vals, pct_hi)))
+        abs_lim = vlim or max(abs(np.percentile(all_vals, pct_lo)), abs(np.percentile(all_vals, pct_hi)))
         norm = mcolors.Normalize(vmin=-abs_lim, vmax=abs_lim)
-        cmap = 'viridis'
+        cmap = cmap or 'viridis'
         cbar_label = cbar_label or f'Background residual ({unit})'
 
     aspect = (x_hi - x_lo) / (y_hi - y_lo)
     fig_w = 12.0
     fig_h = fig_w / aspect
-    fig, ax = plt.subplots(figsize=(fig_w, fig_h), facecolor='#1a1a1a')
-    ax.set_facecolor('#1a1a1a')
+    bg, ink, no_data, no_label = (('#ffffff', '#0b0b0b', '#999999', '#888888') if light else
+                                  ('#1a1a1a', 'white', '#555555', '#777777'))
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h), facecolor=bg)
+    ax.set_facecolor(bg)
     # Flip horizontal axis: positive RA goes left (East on sky)
     ax.set_xlim(x_hi, x_lo)
     ax.set_ylim(y_lo, y_hi)
@@ -2522,7 +3166,7 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
         rect = Rectangle(
             (x0, y0), x1 - x0, y1 - y0,
             linewidth=0.6,
-            edgecolor='white' if has_data else '#555555',
+            edgecolor=ink if has_data else no_data,
             facecolor='none',
             alpha=0.8 if has_data else 0.4,
         )
@@ -2537,15 +3181,15 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
             label_offset -= 5 * pixel_to_data
         ax.text(cx_mm, y1 + label_offset, f'WFI{sca_num:02d}',
                 ha='center', va='bottom', fontsize=7,
-                color='white' if has_data else '#777777',
+                color=ink if has_data else no_label,
                 alpha=0.8 if has_data else 0.4,
                 fontweight='bold')
 
     sm = cm.ScalarMappable(norm=norm, cmap=cmap)
     cbar = fig.colorbar(sm, ax=ax, fraction=0.02, pad=0.02, location='right')
-    cbar.set_label(cbar_label, color='white', fontsize=10, family='serif')
-    cbar.ax.yaxis.set_tick_params(color='white')
-    plt.setp(cbar.ax.yaxis.get_ticklabels(), color='white', family='serif')
+    cbar.set_label(cbar_label, color=ink, fontsize=10, family='serif')
+    cbar.ax.yaxis.set_tick_params(color=ink)
+    plt.setp(cbar.ax.yaxis.get_ticklabels(), color=ink, family='serif')
 
     # Build title with RA, DEC, exp_start on first line, pitch/roll on second
     # Same layout as image mosaic
@@ -2581,15 +3225,10 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
         except Exception:
             pass
 
-    # Second line: pitch, roll
-    if pitch is not None or roll is not None:
-        line2_info = []
-        if pitch is not None:
-            line2_info.append(f'Pitch: {pitch:.3f}°')
-        if roll is not None:
-            line2_info.append(f'Roll: {roll:.3f}°')
-        if line2_info:
-            lines.append('  |  '.join(line2_info))
+    # Second line: pitch, roll, guiding NEA
+    line2 = _pitch_roll_line(pitch, roll, nea)
+    if line2:
+        lines.append(line2)
 
     if lines:
         title_text += '\n' + '\n'.join(lines)
@@ -2602,19 +3241,19 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
     offset_data = 100 / 300 * y_range / fig_height_inches
     ax.text(0.5 * (x_hi + x_lo), y_hi - offset_data,
             title_text,
-            color='white', fontsize=12, ha='center', va='top',
+            color=ink, fontsize=12, ha='center', va='top',
             transform=ax.transData, family='serif')
 
     # Note goes in the empty lower-left corner: the title block already
     # reaches the top SCA labels once pitch/roll are known.
     if note:
-        ax.text(0.01, 0.01, note, color='white', fontsize=9, ha='left', va='bottom',
+        ax.text(0.01, 0.01, note, color=ink, fontsize=9, ha='left', va='bottom',
                 transform=ax.transAxes, family='serif')
 
     ax.axis('off')
     fig.tight_layout()
-    _add_mosaic_logo(fig, ax)
-    _add_watermark(fig)
+    _add_mosaic_logo(fig, ax, color=ink)
+    _add_watermark(fig, dark=not light)
     fig.savefig(out_path, dpi=fig_dpi, facecolor=fig.get_facecolor())
     plt.close(fig)
     if not quiet:
@@ -2622,8 +3261,8 @@ def make_bkg_mosaic_png(sca_maps, out_path, *, superpixel=512, title=None,
 
 
 def make_source_dot_mosaic_png(sources_csv_path, out_path, *, title=None,
-                                ra=None, dec=None, exp_start=None, pitch=None, roll=None, quiet=False,
-                                table=None):
+                                ra=None, dec=None, exp_start=None, pitch=None, roll=None,
+                                nea=None, quiet=False, table=None):
     """Render all detected sources as dots in the WFI focal-plane layout.
 
     Parameters
@@ -2647,6 +3286,9 @@ def make_source_dot_mosaic_png(sources_csv_path, out_path, *, title=None,
         Sun-relative pitch angle in degrees.
     roll : float or None
         Off-normal roll angle in degrees.
+    nea : dict or None
+        Guiding noise-equivalent angles (roman_nea.nea_stats), shown on the
+        pitch/roll line.
     """
     import matplotlib.pyplot as plt
     from matplotlib.patches import Rectangle
@@ -2754,15 +3396,10 @@ def make_source_dot_mosaic_png(sources_csv_path, out_path, *, title=None,
         if line1_info:
             lines.append('  |  '.join(line1_info))
 
-    # Second line: pitch, roll
-    if pitch is not None or roll is not None:
-        line2_info = []
-        if pitch is not None:
-            line2_info.append(f'Pitch: {pitch:.3f}°')
-        if roll is not None:
-            line2_info.append(f'Roll: {roll:.3f}°')
-        if line2_info:
-            lines.append('  |  '.join(line2_info))
+    # Second line: pitch, roll, guiding NEA
+    line2 = _pitch_roll_line(pitch, roll, nea)
+    if line2:
+        lines.append(line2)
 
     if lines:
         title_text += '\n' + '\n'.join(lines)
@@ -2816,6 +3453,38 @@ def _allocated_mem_gb():
     if per_cpu:
         return int(per_cpu) * default_workers() / 1024.0
     return None
+
+
+def crowd_slots(n_workers, mem_gb, mem_per_worker_gb, crowd_mem_gb):
+    """Crowded SCAs that fit at once next to n_workers - k ordinary ones in 90 %
+    of mem_gb: k·C + (n - k)·w <= 0.9 M. 0 = no limit (outside SLURM / unknown)."""
+    if not mem_gb or not crowd_mem_gb:
+        return 0
+    w = float(mem_per_worker_gb or 0)
+    extra = max(crowd_mem_gb - w, 0.1)
+    k = int((0.9 * mem_gb - n_workers * w) // extra)
+    return max(1, min(k, n_workers)) if k < n_workers else 0
+
+
+def _setup_crowd_slots(args, n_workers):
+    """Set ROMAN_CROWD_SLOT_DIR / _SLOTS before the spawn pool starts (workers
+    inherit them; roman_crowdphot.heavy_slot reads them)."""
+    if getattr(args, 'crowdphot', 'off') == 'off':
+        return
+    n = args.crowdphot_slots
+    if n is None:
+        n = crowd_slots(n_workers, _allocated_mem_gb(), args.mem_per_worker,
+                        args.crowdphot_mem)
+    if n <= 0:
+        os.environ.pop('ROMAN_CROWD_SLOTS', None)
+        return
+    import tempfile
+    d = tempfile.mkdtemp(prefix='roman_crowd_slots_')
+    os.environ['ROMAN_CROWD_SLOT_DIR'], os.environ['ROMAN_CROWD_SLOTS'] = d, str(n)
+    if not args.quiet:
+        print(f'[roman_phot] CrowdPhot: at most {n} crowded SCA(s) at once '
+              f'(--crowdphot-mem {args.crowdphot_mem:g} GB, {_allocated_mem_gb() or 0:.0f} GB '
+              f'allocated)', file=sys.stderr)
 
 
 def resolve_workers(requested=None, mem_per_worker_gb=None):
@@ -3101,7 +3770,7 @@ def phot_exposure_mast(dm_dict, *, phot_kwargs=None, bkg_kwargs=None,
                   file=sys.stderr)
             continue
         try:
-            a = _arrays_from_dm(dm, sca_num)
+            a = _arrays_from_dm(dm, sca_num, dumo=_want_dumo(phot_kwargs))
         except Exception as exc:
             pre_fail.append({'sca': sca_num, 'stage': 'stream_read',
                              'error': f'{type(exc).__name__}: {exc}'})
@@ -3115,6 +3784,7 @@ def phot_exposure_mast(dm_dict, *, phot_kwargs=None, bkg_kwargs=None,
             conversion_megajanskys=a['photcal'], use_mjy=use_mjy,
             filter_name=a['filter_name'], start_time=a['start_time'],
             pixel_area=a['pixel_area'], wcs_hdr=a['wcs_hdr'], err=a['err'],
+            dumo=a.get('dumo'),
             profile_path=_profile_path(profile_dir, exp_label, sca_num))))
 
     if not tasks:
@@ -3242,6 +3912,182 @@ def load_stack_dir(stack_dir):
     return out
 
 
+# --mosaic-dir: a roman-mosaic folder. Each full-res tile is measured like an
+# SCA, padded with its neighbours' pixels so sources on a tile edge are seen
+# whole; a source is kept only by the tile its centre falls in.
+_MOSAIC_TILE_RE = re.compile(r'_x(\d+)y(\d+)\.fits$')
+# The mosaic has no detector. The aperture-correction model and the ePSF
+# library are looked up per detector, so a central SCA stands in.
+MOSAIC_DETECTOR = 'WFI10'
+
+
+def mosaic_tiles(mosaic_dir):
+    """[(tile_name, path, header)] for a roman-mosaic folder or its tiles/."""
+    import glob
+    from astropy.io import fits as _fits
+    tdir = os.path.join(mosaic_dir, 'tiles')
+    if not os.path.isdir(tdir):
+        tdir = mosaic_dir
+    out = []
+    for path in sorted(glob.glob(os.path.join(tdir, '*.fits'))):
+        m = _MOSAIC_TILE_RE.search(os.path.basename(path))
+        if not m:
+            continue
+        hdr = _fits.getheader(path, 0)
+        if 'MOSX0' not in hdr:
+            continue
+        out.append((f'x{m.group(1)}y{m.group(2)}', path, hdr))
+    return out
+
+
+def _mosaic_dir_header(mosaic_dir):
+    tiles = mosaic_tiles(mosaic_dir)
+    if not tiles:
+        return {'n_tiles': 0}
+    hdr = tiles[0][2]
+    return {'label': hdr.get('MOSLABEL'), 'filter': hdr.get('FILTER'),
+            'program': hdr.get('PROGRAM'), 'n_exp': hdr.get('NCOMBINE'),
+            'n_tiles': len(tiles)}
+
+
+def _mosaic_pixel_area(hdr):
+    from astropy.wcs import WCS
+    from astropy.wcs.utils import proj_plane_pixel_area
+    return float(proj_plane_pixel_area(WCS(hdr))) * (np.pi / 180.0) ** 2
+
+
+def mosaic_zp_ab(pixel_area_sr):
+    """AB zeropoint of a sum of MJy/sr pixels: 1 MJy/sr x Ω = 1e6 Ω Jy."""
+    return -2.5 * np.log10(1e6 * pixel_area_sr) + 8.90
+
+
+def load_mosaic_tile(tiles, index, pad):
+    """One tile + `pad` px of its neighbours: (data, err, dq, nexp, header).
+
+    Pixels no exposure covers (NEXP = 0, or outside the mosaic) get
+    DO_NOT_USE in dq, data 0 and the tile's median err.
+    """
+    from astropy.io import fits as _fits
+    name, path, hdr = tiles[index]
+    x0, y0 = int(hdr['MOSX0']), int(hdr['MOSY0'])
+    ny, nx = int(hdr['NAXIS2']), int(hdr['NAXIS1'])
+    bx0, by0 = x0 - pad, y0 - pad
+    shape = (ny + 2 * pad, nx + 2 * pad)
+    data = np.full(shape, np.nan, np.float32)
+    err = np.full(shape, np.nan, np.float32)
+    nexp = np.zeros(shape, np.int16)
+    for _, p, h in tiles:
+        tx0, ty0 = int(h['MOSX0']), int(h['MOSY0'])
+        tnx, tny = int(h['NAXIS1']), int(h['NAXIS2'])
+        # Overlap of this tile with the padded box, in mosaic pixels.
+        ox0, ox1 = max(bx0, tx0), min(bx0 + shape[1], tx0 + tnx)
+        oy0, oy1 = max(by0, ty0), min(by0 + shape[0], ty0 + tny)
+        if ox0 >= ox1 or oy0 >= oy1:
+            continue
+        src = (slice(oy0 - ty0, oy1 - ty0), slice(ox0 - tx0, ox1 - tx0))
+        dst = (slice(oy0 - by0, oy1 - by0), slice(ox0 - bx0, ox1 - bx0))
+        with _fits.open(p, memmap=True) as hdul:
+            data[dst] = hdul[0].section[src]
+            if 'ERR' in hdul:
+                err[dst] = hdul['ERR'].section[src]
+            if 'NEXP' in hdul:
+                nexp[dst] = hdul['NEXP'].section[src]
+    bad = (nexp <= 0) | ~np.isfinite(data) | ~np.isfinite(err)
+    dq = np.where(bad, 1, 0).astype(np.uint32)   # 1 = DO_NOT_USE
+    good_err = err[~bad]
+    data[bad] = 0.0
+    err[bad] = np.median(good_err) if good_err.size else 1.0
+    wcs_hdr = _fits.Header()
+    for key in ('WCSAXES', 'CRPIX1', 'CRPIX2', 'PC1_1', 'PC1_2', 'PC2_1', 'PC2_2',
+                'CDELT1', 'CDELT2', 'CUNIT1', 'CUNIT2', 'CTYPE1', 'CTYPE2',
+                'CRVAL1', 'CRVAL2', 'LONPOLE', 'LATPOLE', 'RADESYS'):
+        if key in hdr:
+            wcs_hdr[key] = hdr[key]
+    wcs_hdr['CRPIX1'] = hdr['CRPIX1'] + pad
+    wcs_hdr['CRPIX2'] = hdr['CRPIX2'] + pad
+    wcs_hdr['NAXIS1'], wcs_hdr['NAXIS2'] = shape[1], shape[0]
+    return data, err, dq, nexp, wcs_hdr
+
+
+def _crop_to_tile(tbl, pad, nx, ny, x0, y0, tile, nexp):
+    """Keep the rows centred inside the unpadded tile; add mosaic x/y + NEXP."""
+    if tbl is None or len(tbl) == 0:
+        return tbl
+    xcol = next((c for c in ('x', 'x_centroid', 'x_center') if c in tbl.colnames), None)
+    ycol = next((c for c in ('y', 'y_centroid', 'y_center') if c in tbl.colnames), None)
+    if xcol is None or ycol is None:
+        return tbl
+    x = np.asarray(tbl[xcol], float)
+    y = np.asarray(tbl[ycol], float)
+    # Pixel centres at integers: the tile owns [pad - 0.5, pad + n - 0.5).
+    keep = ((x >= pad - 0.5) & (x < pad + nx - 0.5)
+            & (y >= pad - 0.5) & (y < pad + ny - 0.5))
+    tbl = tbl[keep]
+    x, y = x[keep], y[keep]
+    tbl['tile'] = tile
+    tbl['x_mosaic'] = x - pad + x0
+    tbl['y_mosaic'] = y - pad + y0
+    ix = np.clip(np.round(x).astype(int), 0, nexp.shape[1] - 1)
+    iy = np.clip(np.round(y).astype(int), 0, nexp.shape[0] - 1)
+    tbl['nexp'] = nexp[iy, ix]
+    return tbl
+
+
+def phot_one_mosaic_tile(tiles, index, sca_num, *, pad, phot_kwargs, quiet=False,
+                         profile_path=None):
+    """Worker: load one padded mosaic tile, photometer it, crop to the tile."""
+    name, _, hdr = tiles[index]
+    with _quiet_fds(quiet), _maybe_cprofile(profile_path):
+        timer = StageTimer(f'tile_{name}', echo=_sca_logger(quiet, f'tile {name}'))
+        with timer.stage('load'):
+            data, err, dq, nexp, wcs_hdr = load_mosaic_tile(tiles, index, pad)
+        pixel_area = _mosaic_pixel_area(wcs_hdr)
+        kw = dict(phot_kwargs, zp_ab_fixed=mosaic_zp_ab(pixel_area))
+        res = _phot_sca_core(
+            data, dq, err, MOSAIC_DETECTOR, sca_num,
+            phot_kwargs=kw, bkg_kwargs=None, image_mosaic=False, quiet=quiet,
+            # Already MJy/sr: no conversion.
+            conversion_megajanskys=None, use_mjy=True,
+            filter_name=str(hdr.get('FILTER') or 'UNKNOWN').strip().upper(),
+            start_time=str(hdr.get('DATE-BEG') or '2027-01-01T00:00:00'),
+            pixel_area=pixel_area, wcs_hdr=wcs_hdr, timer=timer,
+        )
+        nx, ny = int(hdr['NAXIS1']), int(hdr['NAXIS2'])
+        x0, y0 = int(hdr['MOSX0']), int(hdr['MOSY0'])
+        for key in ('point_table', 'ext_table', 'artifact_table', 'bright_star_table'):
+            res[key] = _crop_to_tile(res[key], pad, nx, ny, x0, y0, name, nexp)
+        res['tile'] = name
+        res['diag']['tile'] = name
+        res['diag']['n_point_final'] = len(res['point_table'] or [])
+        res['diag']['n_extended_final'] = len(res['ext_table'] or [])
+        return _finish_timing(res, timer, sca_num)
+
+
+def phot_mosaic_dir(mosaic_dir, *, phot_kwargs=None, pad=128, tiles_wanted=None,
+                    out_dir=None, max_workers=8, quiet=False, exp_label=None,
+                    pool=None, profile_dir=None, **_ignored):
+    """Run photometry on every tile of a roman-mosaic folder (one task per tile).
+
+    Tiles are numbered 1..N in name order; that number fills the `sca` column
+    and the sca{NN} file names, the `tile` column holds the tile name.
+    """
+    tiles = mosaic_tiles(mosaic_dir)
+    tasks = []
+    for i, (name, path, _) in enumerate(tiles):
+        if tiles_wanted and name not in tiles_wanted and str(i + 1) not in tiles_wanted:
+            continue
+        tasks.append((i + 1, os.path.basename(path), phot_one_mosaic_tile,
+                      (tiles, i, i + 1), dict(
+            pad=pad, phot_kwargs=phot_kwargs or {}, quiet=quiet,
+            profile_path=_profile_path(profile_dir, exp_label, i + 1))))
+    if not tasks:
+        _write_failures_json([], out_dir, exp_label=exp_label, quiet=quiet)
+        return []
+    with _TemporaryPool(pool, len(tasks), max_workers) as _pool:
+        return _run_sca_tasks(_pool, tasks, out_dir=out_dir, exp_label=exp_label,
+                              quiet=quiet, pre_fail=[], stage_name='phot_one_mosaic_tile')
+
+
 def phot_exposure_stack(stack_arrays, *, phot_kwargs=None, bkg_kwargs=None,
                         out_dir=None, max_workers=8, image_mosaic=False, quiet=False,
                         exp_label=None, use_mjy=True, pool=None, profile_dir=None):
@@ -3261,6 +4107,7 @@ def phot_exposure_stack(stack_arrays, *, phot_kwargs=None, bkg_kwargs=None,
             conversion_megajanskys=a['photcal'], use_mjy=use_mjy,
             filter_name=a['filter_name'], start_time=a['start_time'],
             pixel_area=a['pixel_area'], wcs_hdr=a['wcs_hdr'], err=a['err'],
+            dumo=a.get('dumo'),
             profile_path=_profile_path(profile_dir, exp_label, sca_num))))
     if not tasks:
         _write_failures_json([], out_dir, exp_label=exp_label, quiet=quiet)
@@ -3293,11 +4140,28 @@ def load_uri_file(path):
 # Summary table builder
 # ---------------------------------------------------------------------------
 
+_CROWD_KEYS = ('crowd_density_median', 'crowd_density_p90', 'crowd_density_max',
+               'crowd_box_frac', 'glat', 'crowdphot_t_fit',
+               # rows per roman_crowdphot cp_flag (NaN on pipeline SCAs)
+               'crowdphot_n_good', 'crowdphot_n_no_flux', 'crowdphot_n_low_snr',
+               'crowdphot_n_bad_fit', 'crowdphot_n_near_bright', 'crowdphot_n_too_sharp',
+               # memory sizing (--crowdphot-mem): Julia child peak, slot wait
+               'crowdphot_julia_rss_mb', 'crowdphot_slot_wait_s')
+
+
+def _depth_defaults():
+    import roman_depth
+    return roman_depth.empty_result()
+
+
 def build_summary(results, sca_maps_full_fit=None):
     """Build an astropy Table with one row per SCA."""
     from astropy.table import Table
 
     rows = []
+    with_crowd = any('phot_method' in (r.get('diag') or {}) for r in results)
+    with_dumo = any('dumo_n_jump' in (r.get('diag') or {}) for r in results)
+    with_feedback = any('n_feedback_model' in (r.get('diag') or {}) for r in results)
     for r in results:
         sca = r['sca']
         det = r['detector']
@@ -3357,6 +4221,10 @@ def build_summary(results, sca_maps_full_fit=None):
                 'snr_median':  snr_median,
                 'snr_max':     snr_max,
                 'zp_ab':       float(diag.get('zp_ab_used', float('nan'))),
+                # WFI flux-scale correction already in zp_ab (issue #213;
+                # roman-zp-correct reads these to move outputs to a new table).
+                'zp_correction_dmag': float(diag.get('zp_correction_dmag', 0.0)),
+                'zp_correction_table': str(diag.get('zp_correction_table', '')),
                 # Measured PSF FWHM (Fix D; NaN if off or too few stars): a free
                 # per-SCA image-quality monitor.
                 'fwhm_psf':    float(diag.get('fwhm_psf', float('nan'))),
@@ -3389,8 +4257,27 @@ def build_summary(results, sca_maps_full_fit=None):
                 # SNR bins of the PSF-width trend (0 = one width).
                 'crowd_frac': float(diag.get('crowd_frac', float('nan'))),
                 'n_psf_trend_bins': int(diag.get('n_psf_trend_bins', 0)),
+                # 5-sigma point-source depth on empty sky (roman_depth): AB
+                # mag in aperture and ePSF photometry, measured and from the
+                # catalogue's own errors.
+                **{k: diag.get(k, v) for k, v in _depth_defaults().items()},
                 **{f'n_ext_screen_{k}': int(diag.get(f'n_ext_screen_{k}', 0))
                    for k in _EXT_SCREEN_REASONS},
+                # --zoo-labels / --class-model: rows each changed.
+                **({f'n_feedback_{k}': int(diag.get(f'n_feedback_{k}', 0))
+                    for k in ('galaxy', 'star', 'artifact', 'model')}
+                   if with_feedback else {}),
+                # --crowdphot: which photometry ran and the crowding check
+                # behind it (stars/arcmin^2 per 256 px box, |b|).
+                **({'phot_method': str(diag.get('phot_method', '')),
+                    **{k: float(diag.get(k, float('nan'))) for k in _CROWD_KEYS}}
+                   if with_crowd else {}),
+                # data + dumo (roman_dumo): JUMP_DET pixels, those set back to
+                # the optimal value, and the median data+dumo / data flux of
+                # the SNR >= 50 point sources.
+                **({k: int(diag.get(k, 0)) for k in _DUMO_COUNT_KEYS}
+                   | {k: float(diag.get(k, float('nan'))) for k in _DUMO_FLOAT_KEYS}
+                   if with_dumo else {}),
             })
         else:
             # Legacy structure (old photometry.run_aperture_photometry path)
@@ -3669,13 +4556,14 @@ def _render_sca_overlay(thumb, pt, ext, out_path, *, art=None, bs=None, gaia=Non
 
 def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                       ra=None, dec=None, exp_start=None, pitch=None, roll=None,
-                      program_dir=None, unit='MJy/sr', pool=None, timer=None):
+                      pa_v3=None, exp_end=None, nea=None, program_dir=None, unit='MJy/sr',
+                      pool=None, timer=None):
     """Write CSV/PNG outputs from a completed photometry results list.
 
     Shared by both the MAST and URI-file code paths so the output logic
     lives in one place. `results` is the list returned by `phot_exposure` or
     `phot_exposure_mast`; everything else mirrors the local variables that
-    both callers already have.
+    both callers already have. `nea` = exposure_nea's result (or None).
 
     CSVs are written here. PNG renders (overlays, mosaics, histograms) are
     submitted to `pool` and their futures returned, so they overlap with the
@@ -3719,6 +4607,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                             print(f'[roman_phot] wrote {path}', file=sys.stderr)
 
         pt_combined = None
+        ext_combined = None
         combined = None
         if _new_style:
             pt_tables  = [r['point_table'] for r in results
@@ -3831,17 +4720,43 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                   file=sys.stderr)
 
         summary = build_summary(results)
+        nea_stats = (nea or {}).get('stats')
+        if nea is not None and len(summary) > 0:
+            # One value per exposure, repeated on every SCA row.
+            for k, v in nea_stats.items():
+                summary[k] = [v] * len(summary)
         if len(summary) > 0:
             summary.write(p(f'{exp_label}_summary.csv'), format='ascii.csv', overwrite=True)
             if not args.quiet:
                 print(f'[roman_phot] summary ({len(summary)} SCAs) -> {p(f"{exp_label}_summary.csv")}',
                       file=sys.stderr)
+                _d = {k: np.asarray(summary[k], float) for k in ('depth_ap', 'depth_psf')
+                      if k in summary.colnames}
+                if any(np.isfinite(v).any() for v in _d.values()):
+                    print('[roman_phot] 5-sigma point-source depth (AB, median over SCAs): '
+                          + ', '.join(f'{k[6:]} {np.nanmedian(v):.2f} '
+                                      f'({np.nanmin(v):.2f}-{np.nanmax(v):.2f})'
+                                      for k, v in _d.items() if np.isfinite(v).any()),
+                          file=sys.stderr)
 
+        # Footprint of the sources, from the catalogs just written (point,
+        # combined, extended: the order roman-sky reads them in).
+        from roman_sky import footprint_metadata
+        footprint = footprint_metadata([('point_sources', pt_combined), ('sources', combined),
+                                        ('extended_sources', ext_combined)])
         _write_exposure_metadata_csv(
             p(f'{exp_label}_metadata.csv'),
-            ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll,
-            exp_label=exp_label, zodi=zodi_meta, rbt=rbt_meta, quiet=args.quiet,
+            ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll, pa_v3=pa_v3,
+            exp_label=exp_label, zodi=zodi_meta, rbt=rbt_meta, footprint=footprint,
+            exp_end=exp_end, nea=nea_stats, quiet=args.quiet,
         )
+        if nea is not None:
+            import roman_nea
+            roman_nea.write_samples_csv(nea['arrays'], p(f'{exp_label}_nea.csv'))
+            render_tasks.append(('nea', roman_nea.plot_nea,
+                                 (nea['arrays'], p(f'{exp_label}_nea.png')),
+                                 dict(title=exp_title, stats=nea_stats,
+                                      duration_s=nea['duration_s'], quiet=args.quiet)))
 
     # Per-SCA source overlay PNGs (always written when image_mosaic is enabled)
     if args.image_mosaic:
@@ -3881,7 +4796,9 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                                       quiet=args.quiet, bkg_level=_bkg_level,
                                       bkg_rms=_bkg_rms,
                                       max_point=None if plot_all else 2000,
-                                      max_extended=None if plot_all else 1000)))
+                                      max_extended=None if plot_all else 1000,
+                                      crowdphot_mode=getattr(args, 'crowdphot_overlay',
+                                                             'good'))))
 
     # Effective PSFs: one FITS per SCA and a mosaic PNG.
     epsfs = {r['sca']: r.get('epsf') for r in results if r.get('epsf') and r['epsf'][0] is not None}
@@ -3937,6 +4854,20 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                                   _p_sub('zoo', f'{exp_label}_extended_zoo_p{k + 1:02d}.png')),
                                  dict(title=exp_title, page=k + 1, n_pages=n_pages,
                                       n_total=len(zoo), quiet=args.quiet)))
+        # The same zoo as one clickable page, plus what the screens took out
+        # and the borderline points, for labelling (roman_zoo_label). The
+        # page has every extended source (--zoo-max only limits the PNGs).
+        if not getattr(args, 'no_zoo_html', False):
+            try:
+                import roman_zoo_label
+                with _stage(timer, 'zoo_html'):
+                    roman_zoo_label.write_zoo_html(
+                        roman_zoo_label.zoo_tiles(results),
+                        _p_sub('zoo', f'{exp_label}_zoo.html'), exp_label=exp_label,
+                        title=exp_title, version=_PHOT_VERSION, quiet=args.quiet)
+            except Exception as exc:
+                print(f'[roman_phot] WARNING: zoo page not written: '
+                      f'{type(exc).__name__}: {exc}', file=sys.stderr)
         # Persist per-source stamps + a DS9-ready GRID image. Reused later by
         # roman-zoo-align to build aligned zoos across exposures without
         # re-streaming from MAST. Off by default (~300 MB/exposure);
@@ -3963,7 +4894,8 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                       f'{type(exc).__name__}: {exc}', file=sys.stderr)
 
     # Metadata to pass to mosaic functions (unit excluded — not all functions accept it)
-    meta_kwargs = dict(ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll, quiet=args.quiet)
+    meta_kwargs = dict(ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll,
+                       nea=nea_stats, quiet=args.quiet)
 
     if args.bkg_mosaic:
         sca_maps_fit      = {r['sca']: r['bkg_map_fit']          for r in results}
@@ -4234,6 +5166,23 @@ def build_parser():
              'query flags.',
     )
     ap.add_argument(
+        '--mosaic-dir', metavar='PATH',
+        help='A roman-mosaic output folder (or its tiles/ folder). Each '
+             'full-res tile is measured like an SCA, padded with '
+             '--mosaic-pad px of its neighbours; a source belongs to the tile '
+             'its centre is in. NEXP = 0 pixels are masked, the zeropoint '
+             'comes from the MJy/sr pixel area. Writes to '
+             '<root>/<program>/mosaic_phot/<label>/; image/background '
+             'mosaics and sky models are off. Mutually exclusive with the '
+             'other inputs. The WFI zp correction (--zp-correction) is not '
+             'applied: a tile mixes SCAs, so it belongs in the images.',
+    )
+    ap.add_argument('--mosaic-pad', type=int, default=128, metavar='PX',
+                    help='--mosaic-dir: neighbour pixels around each tile (default 128)')
+    ap.add_argument('--mosaic-tiles', metavar='LIST',
+                    help='--mosaic-dir: comma-separated tile names (x03y04) or '
+                         '1-based tile numbers to run (default: all)')
+    ap.add_argument(
         '--per-sca', action='store_true',
         help='Also write sca{NN}.csv for each SCA inside the output directory',
     )
@@ -4307,11 +5256,118 @@ def build_parser():
                          'width for all SNRs, even when the PSF stars are only the brightest '
                          '(then ordinary stars come out too_sharp artifacts). Sparse fields '
                          'are the same either way.')
+    cp = ap.add_argument_group(
+        'CrowdPhot.jl (crowded fields; needs Julia, see docs/reference/crowdphot.md)')
+    cp.add_argument('--crowdphot', choices=('off', 'auto', 'on'), default='off',
+                    help='auto: check each SCA for crowding (star-peak density, '
+                         '--crowd-max-glat) and photometer crowded ones with CrowdPhot.jl '
+                         '(simultaneous ePSF fit of every star, CRDS ePSF) instead of the '
+                         'roman-phot pipeline; on: every SCA. Point sources only (no '
+                         'extended/bright-star/artifact tables on those SCAs). '
+                         '(default: %(default)s)')
+    cp.add_argument('--crowd-density', type=float, default=1500.0, metavar='N',
+                    help='auto: a 256 px box is crowded above N stars per arcmin^2 '
+                         '(5-sigma peaks; default: %(default)s)')
+    cp.add_argument('--crowd-min-frac', type=float, default=0.2, metavar='F',
+                    help='auto: the SCA is crowded when crowded boxes cover this share '
+                         'of it (default: %(default)s)')
+    cp.add_argument('--crowd-max-glat', type=float, default=0.0, metavar='DEG',
+                    help='auto: also crowded when the SCA centre is within DEG of the '
+                         'galactic plane (default: %(default)s = off)')
+    cp.add_argument('--crowdphot-fit', choices=('simultaneous', 'sequential'),
+                    default='simultaneous',
+                    help='CrowdPhot fitter (default: %(default)s)')
+    cp.add_argument('--crowdphot-fit-rad', type=float, default=5.0, metavar='PX',
+                    help='CrowdPhot fitting box half-width (default: %(default)s)')
+    cp.add_argument('--crowdphot-sigma', type=float, default=5.0, metavar='N',
+                    help='CrowdPhot detection threshold (default: %(default)s)')
+    cp.add_argument('--crowdphot-max-iter', type=int, default=3, metavar='N',
+                    help='CrowdPhot detect/fit passes at most (default: %(default)s)')
+    cp.add_argument('--crowdphot-image', choices=('data', 'dumo'), default='data',
+                    help='image CrowdPhot fits: the L2 data (optimal ramp fit) or data + '
+                         'dumo (uniform-weight fit; JUMP_DET pixels as --dumo-jumps). The '
+                         'crowding check always uses data (default: %(default)s)')
+    cp.add_argument('--no-crowdphot-epsf', action='store_true',
+                    help='CrowdPhot SCAs: skip estimating their ePSF from the SCA\'s own '
+                         'stars (CrowdPhot seed + neighbour-subtracted rebuild, '
+                         'roman_crowd_epsf; it replaces the standard path\'s ePSF in '
+                         '{exp}_sca{NN}_epsf.fits, the ePSF mosaic and the epsf_* columns)')
+    cp.add_argument('--crowdphot-refit-epsf', action='store_true',
+                    help='CrowdPhot SCAs: fit again with the ePSF rebuilt from the SCA\'s own '
+                         'stars instead of the CRDS model (+1.5-3 min per SCA). For defocused '
+                         'or otherwise off-model PSFs: 1055 EP2 F213 EP1-EP2 scatter 0.07 -> 0.02 '
+                         'mag. phot_method becomes "crowdphot own-ePSF ..."')
+    cp.add_argument('--crowdphot-refit-psf', default=None, metavar='FITS',
+                    help='with --crowdphot-refit-epsf: refit with this ePSF (roman_epsf FITS: '
+                         'OVERSAMP header, sum / OVERSAMP**2 = 1) instead of the SCA\'s rebuild, e.g. '
+                         'the median of good exposures when a rebuild fails (one SCA per run: use --scas)')
+    cp.add_argument('--crowdphot-epsf-cycles', type=int, default=2, metavar='N',
+                    help='neighbour-subtracted rebuild cycles of that ePSF (default: '
+                         '%(default)s)')
+    cp.add_argument('--crowdphot-epsf-stars', type=int, default=300, metavar='N',
+                    help='stars per rebuild cycle (default: %(default)s)')
+    cp.add_argument('--crowdphot-mem', type=float, default=16.0, metavar='GB',
+                    help='memory of one CrowdPhot SCA (Julia fit + ePSF rebuild + the '
+                         'worker): under SLURM, at most (allocated - workers x '
+                         '--mem-per-worker) / (this - --mem-per-worker) crowded SCAs run '
+                         'at once on the node, the other workers keep going on ordinary '
+                         'SCAs (default: %(default)s; measured peaks: '
+                         'crowdphot_julia_rss_mb in the summary, timing.json)')
+    cp.add_argument('--crowdphot-slots', type=int, default=None, metavar='N',
+                    help='crowded SCAs at once, overriding the --crowdphot-mem estimate '
+                         '(0 = no limit)')
+    cp.add_argument('--crowdphot-keep', default=None, metavar='DIR',
+                    help='keep each SCA\'s CrowdPhot job folder (inputs, catalog.csv, '
+                         'residual.f32) under DIR, for debugging')
+    cp.add_argument('--crowdphot-min-snr', type=float, default=10.0, metavar='N',
+                    help='quality flags: cp_flag low_snr below this PSF SNR '
+                         '(default: %(default)s)')
+    cp.add_argument('--crowdphot-max-chisq-rel', type=float, default=3.0, metavar='R',
+                    help='quality flags: cp_flag bad_fit when cp_chisq is more than R '
+                         'times the SCA\'s median cp_chisq at that magnitude '
+                         '(cp_chisq_rel; default: %(default)s)')
+    cp.add_argument('--crowdphot-max-bright-q', type=float, default=1.0, metavar='Q',
+                    help='quality flags: cp_flag near_bright when a brighter neighbour\'s '
+                         'flux ratio x r_px^-3 (its PSF wing at the source vs the source; '
+                         'cp_bright_q) exceeds Q: peaks on spikes and halos, close blends '
+                         '(default: %(default)s)')
+    cp.add_argument('--crowdphot-min-spread', type=float, default=-0.005, metavar='S',
+                    help='quality flags: cp_flag too_sharp when cp_spread_model < S '
+                         '(sharper than the PSF: cosmic rays, hot pixels; default: '
+                         '%(default)s)')
+    cp.add_argument('--crowdphot-overlay', choices=('good', 'all'), default='good',
+                    help='CrowdPhot SCAs in the overlay PNGs: one small dot per source, '
+                         'only rows without a cp_flag (good) or every row (all; flagged '
+                         'ones in grey) (default: %(default)s)')
     ap.add_argument('--no-psf-phot', action='store_true',
                     help='Measure point sources and bright stars with aperture photometry '
                          '(the pre-2026-09-29 fluxes) instead of the ePSF fit. Bright-star '
                          'aperture fluxes are unreliable: their cores sit under the saturation '
                          'mask.')
+    import roman_zp_correct
+    roman_zp_correct.add_cli_options(ap, what='magnitudes and depths')
+    ap.add_argument('--no-depth', action='store_true',
+                    help='Skip the 5-sigma depth per SCA (random empty-sky apertures and '
+                         'ePSF fits; depth_* columns in the summary stay NaN).')
+    ap.add_argument('--depth-apertures', type=int, default=DEFAULT_PHOT_PARAMS['depth_n'],
+                    metavar='N', help='Empty-sky positions per SCA for the depth '
+                                      '(default: %(default)s)')
+    ap.add_argument('--no-dumo', action='store_true',
+                    help='Skip the second aperture + ePSF measurement on data + dumo (the '
+                         'uniform-weight ramp fit in every L2 file; *_dumo columns). Saves '
+                         'downloading the dumo array (~33 MB per SCA) and ~1 s per SCA.')
+    ap.add_argument('--dumo-jumps', choices=['clip', 'keep', 'data'],
+                    default=DEFAULT_PHOT_PARAMS['dumo_jumps'],
+                    help='JUMP_DET pixels in data + dumo, which still carry the cosmic ray: '
+                         "'clip' takes the optimal (data) value where |dumo| is large "
+                         "(--dumo-cr-nsigma, --dumo-cr-frac), 'keep' keeps every one, "
+                         "'data' replaces every one (default: %(default)s)")
+    ap.add_argument('--dumo-cr-nsigma', type=float, default=DEFAULT_PHOT_PARAMS['dumo_cr_nsigma'],
+                    metavar='N', help="--dumo-jumps clip: use data where |dumo| > N x "
+                                      "sqrt(err^2 + (FRAC x signal)^2) (default: %(default)s)")
+    ap.add_argument('--dumo-cr-frac', type=float, default=DEFAULT_PHOT_PARAMS['dumo_cr_frac'],
+                    metavar='FRAC', help="--dumo-jumps clip: FRAC above; star cores differ by "
+                                         "a few %% between the two fits (default: %(default)s)")
     ap.add_argument('--zoo-all', action='store_true',
                     help="Extended-source zoo: also show rows with ext_flag 'edge', "
                          "'multi', 'fragment' or 'on_spike' (hidden by default).")
@@ -4347,7 +5403,27 @@ def build_parser():
     ap.add_argument('--zoo-max', type=int, default=1000, metavar='N',
                     help='Zoo PNG pages for the N brightest extended sources (default: 1000; '
                          '0 = all). Does not affect the catalog — every extended source is '
-                         'still in {exp}_extended_sources.csv.')
+                         'still in {exp}_extended_sources.csv — nor the zoo page '
+                         '({exp}_zoo.html), which shows them all.')
+    ap.add_argument('--no-zoo-html', action='store_true',
+                    help='Skip zoo/{exp}_zoo.html, the page where every extended source, the '
+                         'screened rows and borderline points can be clicked as galaxy / star / '
+                         'artifact (roman-zoo-label; right-click asks SIMBAD). Written whenever '
+                         'the zoo PNGs are.')
+    ap.add_argument('--zoo-labels', action='append', default=None, metavar='PATH',
+                    help='Labels saved from zoo pages (a *_zoo_labels.csv, a merged '
+                         'roman-zoo-label collect file, or a folder searched for them; '
+                         'repeatable). Every detection within 0.3" of a labelled object '
+                         'takes its class: galaxy -> extended, star -> point, artifact -> '
+                         "artifact (psf_flag 'user_label'). Column class_source = 'label'.")
+    ap.add_argument('--class-model', default=None, metavar='JSON',
+                    help='Model from roman-zoo-label train: extended rows it scores below its '
+                         "threshold get ext_flag 'model_doubt' (see --class-model-action); "
+                         'every row gets p_galaxy. Labels (--zoo-labels) win over the model.')
+    ap.add_argument('--class-model-action', choices=('flag', 'remove'), default='flag',
+                    help="flag: doubted rows stay in the extended catalog with ext_flag "
+                         "'model_doubt' (shown on the zoo page's Screened tab); remove: they go "
+                         "to the artifact table (psf_flag 'class_model'). (default: %(default)s)")
     ap.add_argument('--zoo-stamps-fits', action='store_true',
                     help='Also write {exp}_zoo_stamps.fits (per-source stamps, ~300 MB per '
                          'exposure). Off by default; needed only to re-run roman-zoo-align '
@@ -4398,6 +5474,11 @@ def build_parser():
     ap.add_argument('--no-zodi', action='store_true',
                     help='Skip the zodipy zodiacal-light prediction (zodi_mosaic.png, '
                          'bkg_over_zodi_mosaic.png, zodi_* CSV columns)')
+    ap.add_argument('--no-nea', action='store_true',
+                    help='Skip the guiding noise-equivalent angle (std of the WFIF_FAC_EPSILON/'
+                         'DELTA/ZETA telemetry from the MAST Engineering DB over the exposure: '
+                         'nea_*_mas CSV columns, NEA in the mosaic titles, {exp}_nea.csv/.png). '
+                         'Needs MAST_API_TOKEN and pandas; skipped with a warning without them')
     ap.add_argument('--no-rbt', action='store_true',
                     help='Skip the STScI Roman Background Tool prediction (rbt_mosaic.png, '
                          'bkg_over_rbt_mosaic.png, rbt_* CSV columns). It downloads ~0.6 MB '
@@ -4464,6 +5545,7 @@ class ExposureJob:
     exp: Any = None
     pairs: Optional[list] = None
     stack_dir: Optional[str] = None
+    mosaic_dir: Optional[str] = None
 
 
 def _resolve_output_root(args):
@@ -4507,6 +5589,17 @@ def _exposure_names(job):
                      f'{meta.get("filter") or "?"}')
         program = (visit_id[:5] if visit_id and visit_id != 'stack' else 'stack')
         return exp_label, exp_title, program
+    if job.mosaic_dir is not None:
+        meta = _mosaic_dir_header(job.mosaic_dir)
+        d = os.path.normpath(job.mosaic_dir)
+        if os.path.basename(d) == 'tiles':
+            d = os.path.dirname(d)
+        exp_label = meta.get('label') or os.path.basename(d)
+        exp_title = (f'Mosaic {exp_label}  {meta.get("filter") or "?"}  '
+                     f'({meta.get("n_exp") or "?"} exp, {meta.get("n_tiles", 0)} tiles)')
+        prog = str(meta.get('program') or '').strip()
+        program = f'{int(prog):05d}' if prog.isdigit() else 'mosaic'
+        return exp_label, exp_title, program
     first = parse_filename(job.pairs[0][1])
     # Filenames start with 'r'; MAST's visit_id (and the MAST-mode layout)
     # doesn't.
@@ -4519,9 +5612,21 @@ def _exposure_names(job):
     return exp_label, exp_title, visit_id[:5]
 
 
+def _job_subdir(job):
+    # Mosaic catalogs stay out of exposures/, which the program-level tools
+    # (roman-catalog, roman-trend, ...) read as single exposures.
+    return 'mosaic_phot' if job.mosaic_dir is not None else 'exposures'
+
+
 def exposure_output_dir(job, output_root):
     exp_label, _, program = _exposure_names(job)
-    return os.path.join(output_root, program, 'exposures', exp_label), exp_label
+    return os.path.join(output_root, program, _job_subdir(job), exp_label), exp_label
+
+
+def _zp_correction_from_args(args):
+    import roman_zp_correct
+    return roman_zp_correct.from_cli(getattr(args, 'zp_correction', None),
+                                     getattr(args, 'no_zp_correction', False))
 
 
 def phot_kwargs_from_args(args):
@@ -4552,12 +5657,40 @@ def phot_kwargs_from_args(args):
                          or args.legacy_classify),
         epsf=not args.no_epsf,
         psf_phot=not (args.no_psf_phot or args.no_epsf),
+        depth=not args.no_depth,
+        depth_n=args.depth_apertures,
+        dumo=not args.no_dumo,
+        dumo_jumps=args.dumo_jumps,
+        dumo_cr_nsigma=args.dumo_cr_nsigma,
+        dumo_cr_frac=args.dumo_cr_frac,
         epsf_lib=args.epsf_lib,
         epsf_lib_detect=not args.no_epsf_lib_detect,
         epsf_lib_add=bool(args.epsf_lib_add),
+        zoo_labels=tuple(os.path.abspath(x) for x in (getattr(args, 'zoo_labels', None) or ())),
+        class_model=(os.path.abspath(args.class_model)
+                     if getattr(args, 'class_model', None) else None),
+        class_model_action=getattr(args, 'class_model_action', 'flag'),
         conc_ext_nsigma=args.conc_ext_nsigma,
         psf_ext_nsigma=args.psf_ext_nsigma,
+        # Loaded once here: workers get a plain {(filter, sca): dmag} dict.
+        zp_correction=_zp_correction_from_args(args),
         crowded=not (args.no_crowded or args.legacy_classify),
+        crowdphot=getattr(args, 'crowdphot', 'off'),
+        crowdphot_image=getattr(args, 'crowdphot_image', 'data'),
+        crowdphot_opts=dict(
+            crowd_density=args.crowd_density, crowd_min_frac=args.crowd_min_frac,
+            crowd_max_glat=args.crowd_max_glat, fit_type=args.crowdphot_fit,
+            fit_rad=args.crowdphot_fit_rad, detect_sigma=args.crowdphot_sigma,
+            max_iter=args.crowdphot_max_iter,
+            epsf=not args.no_crowdphot_epsf, epsf_cycles=args.crowdphot_epsf_cycles,
+            refit_epsf=getattr(args, 'crowdphot_refit_epsf', False),
+            refit_psf_file=(os.path.abspath(args.crowdphot_refit_psf) if getattr(args, 'crowdphot_refit_psf', None) else None),
+            epsf_stars=args.crowdphot_epsf_stars,
+            keep=(os.path.abspath(args.crowdphot_keep) if args.crowdphot_keep else None),
+            flags=dict(min_snr=args.crowdphot_min_snr,
+                       max_chisq_rel=args.crowdphot_max_chisq_rel,
+                       max_bright_q=args.crowdphot_max_bright_q,
+                       min_spread=args.crowdphot_min_spread)),
     )
 
 
@@ -4639,9 +5772,10 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
     Returns a _PendingExposure whose finish() waits for the PNG renders and
     writes {exp_label}_timing.json. Raises NoResultsError if every SCA failed.
     """
+    t_started = time.time()
     exp_label, exp_title, program = _exposure_names(job)
     program_dir = os.path.join(output_root, program)
-    out_dir = os.path.join(program_dir, 'exposures', exp_label)
+    out_dir = os.path.join(program_dir, _job_subdir(job), exp_label)
     os.makedirs(out_dir, exist_ok=True)
     if not args.quiet:
         print(f'[roman_phot] output directory: {out_dir}/', file=sys.stderr)
@@ -4657,7 +5791,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                   max_workers=n_workers, image_mosaic=args.image_mosaic,
                   quiet=args.quiet, exp_label=exp_label, use_mjy=use_mjy,
                   pool=pool, profile_dir=profile_dir)
-    ra = dec = exp_start = pitch_deg = roll_deg = None
+    ra = dec = exp_start = pitch_deg = roll_deg = pa_v3 = exp_end = nea = None
     stream_timings = None
 
     with _maybe_cprofile(main_prof):
@@ -4675,6 +5809,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                     dm_dict = stream_materialized(
                         exp, missions, scas=scas, max_workers=args.stream_threads,
                         timings=stream_timings,
+                        extra_attrs=('dumo',) if _want_dumo(phot_kwargs) else (),
                     )
                 try:
                     with timer.stage('photometry'):
@@ -4697,8 +5832,14 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                     if not args.quiet:
                         print(f'[roman_phot] WARNING: could not compute pitch/roll: {e}',
                               file=sys.stderr)
-            ra, dec = exp.ra_v1, exp.dec_v1
+            ra, dec, pa_v3 = exp.ra_v1, exp.dec_v1, exp.pa_v3
             exp_start = str(exp.exposure_start_time) if exp.exposure_start_time else None
+            exp_end = str(exp.exposure_end_time) if exp.exposure_end_time else None
+            # Guiding noise-equivalent angle from the EDB's FAC telemetry.
+            if not getattr(args, 'no_nea', False):
+                with timer.stage('nea'):
+                    nea = exposure_nea(exp_start, exp_end, server=getattr(args, 'server', None),
+                                       quiet=args.quiet)
         elif job.stack_dir is not None:
             # Stacked-FITS path: load arrays from sca_NN.fits, dispatch
             # through the pool. No MAST exposure metadata available —
@@ -4720,6 +5861,13 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                 if a.get('start_time'):
                     exp_start = str(a['start_time'])
                     break
+        elif job.mosaic_dir is not None:
+            # Tiles load in the workers (each with its neighbours' edges).
+            wanted = getattr(args, 'mosaic_tiles', None)
+            with timer.stage('photometry'):
+                results = phot_mosaic_dir(
+                    job.mosaic_dir, pad=args.mosaic_pad,
+                    tiles_wanted=set(wanted.split(',')) if wanted else None, **common)
         else:
             # URI-file path doesn't have exposure metadata, so all values are None
             with timer.stage('photometry'):
@@ -4730,7 +5878,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
             exp_label=exp_label, exp_title=exp_title,
             out_dir=out_dir, p=p,
             ra=ra, dec=dec, exp_start=exp_start, pitch=pitch_deg, roll=roll_deg,
-            program_dir=program_dir,
+            pa_v3=pa_v3, exp_end=exp_end, nea=nea, program_dir=program_dir,
             unit='DN/s' if args.DN else 'MJy/sr',
             pool=pool, timer=timer,
         )
@@ -4738,6 +5886,10 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
     timer.freeze()
 
     def finalize(renders, errors, render_wait_s):
+        # One line per exposure in the roman-phot digest (roman-phot-digest).
+        roman_phot_digest.record_exposure(
+            out_dir, exp_label, program=program, input_mode=_input_mode(job, missions),
+            wall_s=timer.as_dict()['total_wall_s'], started=t_started, quiet=args.quiet)
         if args.no_timing:
             return
         extra = {'render_wait_s': render_wait_s}
@@ -4750,6 +5902,45 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
             print(f'[roman_phot] timing -> {p(f"{exp_label}_timing.json")}', file=sys.stderr)
 
     return _PendingExposure(futures, finalize)
+
+
+def exposure_nea(exp_start, exp_end, *, server=None, quiet=False):
+    """The exposure's guiding NEA (roman_nea) as {'stats', 'arrays',
+    'duration_s'} for _run_phot_results, or None when it can't be had (no
+    token, no pandas, EDB down: a warning, the run goes on). `server` =
+    roman-phot's MAST server URL (mastint → the EDB's 'int')."""
+    try:
+        import roman_nea
+    except Exception as exc:                   # noqa: BLE001 - optional product
+        print(f'[roman_phot] WARNING: NEA not computed: {exc}', file=sys.stderr)
+        return None
+    stats, samples = roman_nea.exposure_nea(
+        exp_start, exp_end, server='int' if 'mastint' in str(server or '') else 'mast',
+        quiet=quiet)
+    if stats is None:
+        return None
+    return dict(stats=stats, arrays=roman_nea.sample_arrays(samples, exp_start),
+                duration_s=(roman_nea._utc(exp_end) - roman_nea._utc(exp_start)).total_seconds())
+
+
+def _input_mode(job, missions=None):
+    if job.exp is not None:
+        return 'l2' if getattr(missions, 'is_local', False) else 'mast'
+    return ('stack' if job.stack_dir is not None else
+            'mosaic' if job.mosaic_dir is not None else 'uri')
+
+
+def _record_failed(job, label, error, output_root, missions=None, started=None):
+    """A failed exposure's line in the roman-phot digest."""
+    try:
+        out_dir, _ = exposure_output_dir(job, output_root)
+        program = _exposure_names(job)[2]
+    except Exception:
+        out_dir = program = None
+    roman_phot_digest.record_failure(
+        label, error, program=program, out_dir=out_dir,
+        input_mode=_input_mode(job, missions), started=started,
+        wall_s=time.time() - started if started else None)
 
 
 def run_exposures(args, jobs, *, output_root=None, missions=None):
@@ -4766,6 +5957,7 @@ def run_exposures(args, jobs, *, output_root=None, missions=None):
     if not args.quiet:
         print(f'[roman_phot] {len(jobs)} exposure(s), {n_workers} worker process(es)',
               file=sys.stderr)
+    _setup_crowd_slots(args, n_workers)
 
     failed = []
     pending = None
@@ -4774,6 +5966,8 @@ def run_exposures(args, jobs, *, output_root=None, missions=None):
         pool = start_worker_pool(n_workers, quiet=args.quiet)
     except RuntimeError as exc:
         print(f'[roman_phot] ERROR: {exc}', file=sys.stderr)
+        for job, label in zip(jobs, labels):
+            _record_failed(job, label, f'no worker pool ({exc})', output_root, missions)
         return labels
 
     # A dead worker (OOM kill, /dev/shm wiped) breaks the whole pool; without
@@ -4796,6 +5990,7 @@ def run_exposures(args, jobs, *, output_root=None, missions=None):
     try:
         for i, (job, label) in enumerate(zip(jobs, labels)):
             current = None
+            t_job = time.time()
             for attempt in (1, 2):
                 try:
                     current = process_exposure(
@@ -4812,6 +6007,7 @@ def run_exposures(args, jobs, *, output_root=None, missions=None):
                 if not _pool_is_broken(pool):
                     print(f'[roman_phot] ERROR: {label}: {err}', file=sys.stderr)
                     failed.append(label)
+                    _record_failed(job, label, err, output_root, missions, t_job)
                     break
                 print(f'[roman_phot] WARNING: {label}: worker pool broke ({err}); '
                       f'rebuilding', file=sys.stderr)
@@ -4821,11 +6017,15 @@ def run_exposures(args, jobs, *, output_root=None, missions=None):
                 if attempt == 2:
                     print(f'[roman_phot] ERROR: {label}: {err}', file=sys.stderr)
                     failed.append(label)
+                    _record_failed(job, label, err, output_root, missions, t_job)
             if pool is None:
                 rest = labels[i:]
                 print(f'[roman_phot] ERROR: worker pool unusable; giving up on '
                       f'{len(rest)} remaining exposure(s)', file=sys.stderr)
                 failed.extend(rest)
+                for j, lab in zip(jobs[i:], rest):
+                    _record_failed(j, lab, f'worker pool unusable ({err})', output_root,
+                                   missions, t_job if j is job else None)
                 break
             if pending is not None:
                 pending.finish()
@@ -4954,19 +6154,50 @@ def main(argv=None):
         _remake_mosaics(args)
         return
 
+    if args.crowdphot != 'off' and not (args.list or getattr(args, 'list_kinds', False)):
+        import roman_crowdphot
+        try:
+            roman_crowdphot.check_install(quiet=args.quiet)
+        except RuntimeError as exc:
+            sys.exit(f'[roman_phot] ERROR: {exc}')
+
     # ---------------------------------------------------------------------------
     # Determine input mode: MAST query, local URI file, or stacked FITS dir
     # ---------------------------------------------------------------------------
     stack_dir = getattr(args, 'stack_dir', None)
-    use_mast = has_mast_filter(args) and not args.uri_file and not stack_dir
+    mosaic_dir = getattr(args, 'mosaic_dir', None)
+    use_mast = (has_mast_filter(args) and not args.uri_file and not stack_dir
+                and not mosaic_dir)
 
     if stack_dir and (args.uri_file or has_mast_filter(args)):
         sys.exit('[roman_phot] ERROR: --stack-dir is mutually exclusive with '
                  '--uri-file and the MAST query flags')
+    if mosaic_dir and (stack_dir or args.uri_file or has_mast_filter(args)):
+        sys.exit('[roman_phot] ERROR: --mosaic-dir is mutually exclusive with '
+                 '--stack-dir, --uri-file and the MAST query flags')
+
+    if mosaic_dir:
+        if not mosaic_tiles(mosaic_dir):
+            sys.exit(f'[roman_phot] ERROR: no roman-mosaic tiles (*_xNNyNN.fits '
+                     f'with MOSX0) in {mosaic_dir}')
+        # The focal-plane mosaics and sky models assume 18 SCAs of one exposure.
+        args.image_mosaic = False
+        args.bkg_mosaic = False
+        args.no_zodi = args.no_rbt = True
+        if args.crowdphot != 'off' or args.epsf_lib_add:
+            sys.exit('[roman_phot] ERROR: --crowdphot / --epsf-lib-add need a real '
+                     'detector; not with --mosaic-dir')
+        if not args.quiet:
+            print(f'[roman_phot] mosaic dir {mosaic_dir}: '
+                  f'{len(mosaic_tiles(mosaic_dir))} tile(s)', file=sys.stderr)
+        failed = run_exposures(args, [ExposureJob(mosaic_dir=mosaic_dir)])
+        if failed:
+            sys.exit(f'[roman_phot] ERROR: {", ".join(failed)} failed')
+        return
 
     if not use_mast and not args.uri_file and not stack_dir:
         sys.exit(
-            '[roman_phot] ERROR: supply --stack-dir, --uri-file, --l2-dir OR MAST '
+            '[roman_phot] ERROR: supply --stack-dir, --mosaic-dir, --uri-file, --l2-dir OR MAST '
             'query flags (--program / --visit-id / --pass / etc.) unless '
             '--remake-mosaics is used'
         )

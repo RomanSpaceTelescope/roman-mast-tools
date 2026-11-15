@@ -27,6 +27,7 @@ roman_drizzle.py      roman-fits --stack --stack-oversample: sub-pixel drizzle
 roman_destripe.py     row destriping for --stack-destripe / roman-mosaic --destripe
 roman_mosaic.py       roman-mosaic: gap-filled sky mosaics; --from-tiles re-render
 roman_zoom.py         roman-zoom: browser tile pyramid, MBTiles, pyramidal BigTIFF
+roman_hips.py         roman-hips: roman-mosaic folders → HiPS (HEALPix tiles for Aladin, Pixel Clarity)
 roman_color.py        roman-color: RGB / grayscale of one SCA or the focal plane
 roman_metadata.py     roman-metadata: meta tree → CSV
 roman_view_sca.py     roman-view-sca: one SCA in DS9 / matplotlib, from MAST, S3 or a file
@@ -70,6 +71,7 @@ roman_group_batch.py   roman-group-batch: roman-fits --stack / roman-mosaic per 
 roman_l1_batch.py      roman-l1-batch: romancal L1 → L2 on SLURM
 roman_lolo_fit.py      roman-lolo: lamp-on/lamp-off count-rate non-linearity
 roman_cmdlog.py        roman-cmdlog and the command log every tool writes
+roman_phot_digest.py   roman-phot-digest: one record per exposure roman-phot processed
 roman_s3.py            roman-s3-check: S3 network path and cost
 ```
 
@@ -87,7 +89,8 @@ Where each tool is documented: [data-access.md](data-access.md),
 [stacks-and-mosaics.md](stacks-and-mosaics.md), [roman-color.md](roman-color.md),
 [roman-phot.md](roman-phot.md), [epsf-library.md](epsf-library.md),
 [program-tools.md](program-tools.md), [telemetry.md](telemetry.md),
-[calibration-and-ops.md](calibration-and-ops.md).
+[calibration-and-ops.md](calibration-and-ops.md). Design decisions, test
+results and traps per module: [module-notes.md](module-notes.md).
 
 ### Streaming
 
@@ -177,6 +180,7 @@ pass it on as `--out-dir`/`--output-root` themselves.
 | `ROMAN_CMDLOG_MAX_FILES` | List files one by one up to this many (20) |
 | `ROMAN_CMDLOG_IGNORE` | Extra folders that never count as outputs (`:`-separated) |
 | `ROMAN_CMDLOG_SINK`, `ROMAN_CMDLOG_PARENT` | Set by the log itself for workers and child commands; don't set them |
+| `ROMAN_PHOT_DIGEST` | [roman-phot digest](calibration-and-ops.md#roman-phot-digest-what-roman-phot-processed) file (default `$ROMAN_CMDLOG_DIR/roman_phot_digest.jsonl`); `0` = don't record |
 
 **Performance and debugging**
 
@@ -237,7 +241,7 @@ editable installs don't pick up new modules by themselves.
 | --- | --- |
 | `aggregate_summaries.py` | Combine many roman-phot `*_summary.csv` into one table, optionally for one execution plan |
 | `plot_filter_summary.py` | QA dashboard per filter from that table (incl. the rbt sky) |
-| `plot_wfi_background.py` | Measured background vs pitch/roll across programs, with zodi / rbt predictions |
+| `plot_wfi_background.py` | Old name of `roman-background` ([program-tools.md](program-tools.md#roman-background-wfi-sky-background-vs-pitch-and-roll)); still runs it |
 | `plot_bkg_vs_zodi.py` | Measured background vs predicted sky (`--model rbt` for the rbt total), by pitch and roll, per filter |
 | `plot_prism_bkg_vs_pitch.py` | Prism background vs pitch for 1020 and 1022, with the other filters overlaid (folder paths in the script) |
 | `plot_sources_vs_gaia.py` | Sky plot of `roman-phot` sources vs Gaia DR3 and the MAST L4 catalog |

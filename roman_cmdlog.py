@@ -286,8 +286,13 @@ def _slurm_info():
 
 def _write_record(rec):
     os.makedirs(log_dir(), exist_ok=True)
+    append_json_line(log_path(), rec)
+
+
+def append_json_line(path, rec):
+    """Append `rec` as one JSON line, in one locked write (shared NFS homes)."""
     line = json.dumps(rec, default=str) + '\n'
-    fd = os.open(log_path(), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
     try:
         try:                # shared home over NFS: don't interleave lines
             import fcntl
@@ -342,6 +347,11 @@ def _start(tool, argv):
     os.environ[ENV_SINK] = run['sink']
     os.environ[ENV_PARENT] = run_id
     return run
+
+
+def current_run():
+    """Start record of the innermost logged run in this process, or None."""
+    return _stack[-1].get('start_rec') if _stack else None
 
 
 def _restore_env(run):

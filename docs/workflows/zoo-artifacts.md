@@ -120,6 +120,34 @@ in both for five targets, and the same offset blob in both for the sixth.
 The catalogs simply split the halo differently. This is the usual result:
 most "transients" are deblending differences, so look before believing one.
 
+### A zoo of one `roman-phot` label (pairs, size_locus, ...)
+
+`roman-phot` moves some extended detections out of the extended list and
+says why in `psf_flag`: `pair` (a close double), `size_locus`, `star_fan`,
+`too_sharp`, ... To look at all of one kind for a program or one execution
+plan, pick the targets by that label instead of by ext-vet verdict (no
+ext-vet run needed):
+
+```bash
+roman-zoo-force /data/phot/01062 --classification pair --execution-plan 1 --plan   # count + files
+roman-zoo-force /data/phot/01062 --classification pair --execution-plan 1 --n-objects 0
+```
+
+```
+[roman_zoo_force] point:pair: 81 detection(s) in 12 of 12 exposure(s) plan 1
+[roman_zoo_force] 31 targets (mag 20.6-25.0) -> 186 cutouts from 108 SCA files in 12 exposures
+...
+[roman_zoo_force] wrote .../analysis/forced_pair_plan01/01062_pair_plan01_zoo_p01.png
+```
+
+`01062_pair_plan01_zoo_p01.png` has one tile per target, from the exposure
+that called it a pair; the `fieldNN/` strip pages show the same targets in
+every exposure, with `c` where that exposure also called it a pair. In
+`01062_forced.csv`, `phot_class` says what each exposure called it. Here no
+target was a `pair` in all six exposures that cover it: the pair test is
+not stable from one exposure to the next. The labels are listed in
+[program-tools.md](../reference/program-tools.md#zoo-of-one-classification---classification).
+
 ## 3. `roman-zoo-align`: the same objects in the same tiles, and differences
 
 ```bash
@@ -168,6 +196,39 @@ doesn't cover 4 of the targets) and wrote to
 `analysis/zoos_forced/field01/`. `roman-zoo-force` now also writes its
 own difference zoos in `analysis/forced/fieldNN/diff/`, so for a quick
 look you may not need this step.
+
+## 4. `roman-zoo-label`: say which are galaxies, and make roman-phot use it
+
+Every `roman-phot` run with the zoo on also writes
+`zoo/{exp_label}_zoo.html`. Open it (straight from disk, or under the
+server below so clicks are saved as you go), and mark stamps:
+
+```bash
+roman-zoo-label serve /data/phot          # prints http://127.0.0.1:8144/01062/exposures/.../zoo/..._zoo.html
+```
+
+- **Extended** tab (every extended source, brightest first): click what is
+  not a galaxy (key 2 for a star). Right-click a stamp to ask SIMBAD what
+  is there.
+- **Screened out** tab: what the screens removed or hid; click real galaxies.
+- **Borderline points** tab: point sources near the extended cut; click
+  galaxies. On 1062 WFI01/WFI10 this tab showed many elongated galaxies at
+  mag 24–26 catalogued as points with `psf_flag` `unmeasured`.
+
+Then:
+
+```bash
+roman-phot --visit-id 0106201001001005001 --zoo-labels /data/phot/01062   # the labelled objects, any exposure
+roman-zoo-label train /data/phot/01062 -o 01062_f158.json --threshold 0.3 # learn from them
+roman-phot --visit-id 0106201002001005001 --class-model 01062_f158.json   # flag what the model doubts
+```
+
+On 1062 (2026-10-16, 145 test labels on WFI01 + WFI10) every labelled
+object came out in its labelled class. The model is only as good as the
+labels: with doubtful "artifact" labels on diffuse patches it flagged 605
+faint extended rows, most of them diffuse galaxies by eye. Look at the
+flagged rows (Screened tab of the next page) before removing anything.
+Reference: [program-tools.md](../reference/program-tools.md#roman-zoo-label-mark-galaxies-in-the-zoo-and-feed-it-back).
 
 ## Things to know
 
