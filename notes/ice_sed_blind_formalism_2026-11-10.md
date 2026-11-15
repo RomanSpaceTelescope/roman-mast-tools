@@ -207,3 +207,155 @@ Worst pass, CAR-201 stars, mmag (|median| / robust std / 1-99 %):
   star-to-star scatter only drops 11.3 → 7.8 mmag, tails ±30 mmag. Still comparable to v3's own 10 mmag error.
 - Caveat: colours are noise-free synthetic colours from the SED fits; with measured colours (σ_c), add |p1| σ_c.
   Truth is v3 with our SEDs (model-to-model; no photometry).
+
+## 6. Plots
+
+All in `s3-nexus/01043/analysis/ice_public/sed_blind_v3_tcal20261027/` (the `s3-nexus` link points to the S3 mount). Files shown below are the current ones; `dm_vs_time.png`
+and `dm_vs_colour_worst_day.png` are leftovers of the cancelled job and are not used.
+
+**Money plot, CAR-201 stars, before and after the tabulated colour correction** (`money_car201_colourterm.png`):
+flat-F_ν error (red dotted) vs. linear and quadratic colour corrections; grey band = v3's own error with the full SED.
+
+![CAR-201 money plot](../s3-nexus/01043/analysis/ice_public/sed_blind_v3_tcal20261027/money_car201_colourterm.png)
+
+**Money plot, all stars, flat F_ν, by colour third** (`money_dm_vs_time.png`): the same error split into blue / middle / red
+thirds of F062 − F158.
+
+![All-star money plot](../s3-nexus/01043/analysis/ice_public/sed_blind_v3_tcal20261027/money_dm_vs_time.png)
+
+**Error vs change in ice thickness since t_cal** (`dm_vs_dd.png`): the first-order formula predicts a line through zero per
+colour group; F062 and F087 depart from it.
+
+![Error vs ice change](../s3-nexus/01043/analysis/ice_public/sed_blind_v3_tcal20261027/dm_vs_dd.png)
+
+**Colour term vs ice change, one point per SCA and pass** (`colour_term_vs_dd.png`): the coefficient a pipeline would
+publish; its SCA-to-SCA spread is the uncertainty.
+
+![Colour term vs ice change](../s3-nexus/01043/analysis/ice_public/sed_blind_v3_tcal20261027/colour_term_vs_dd.png)
+
+### Plot fix (job 43928, `sbatch -J sb-sum -p mem-lg -c 2 --mem=100G -t 01:00:00 _runs/sedblind.sh summary`)
+
+`dm_vs_dd.png` redone: the summary step now drops non-`reportable` detections (10 of 13.7 M, which stretched the F106 x axis
+to 9000 nm), the dots are drawn in random order so red no longer hides blue, the y range is the 0.5-99.5 % range per filter,
+and the lines are the median per colour third in 10 nm bins. The tables and other plots were regenerated with the same mask
+(the change in the numbers above is negligible). Last bin (140-150 nm) has few stars: ignore its upticks.
+
+### One wide colour for every filter (job 43932)
+
+The money plot now also has `+ F062 − F158 colour, quadratic` (orange): the same table, fitted per filter x pass x SCA on the non-CAR-201
+stars, but with the single colour F062 − F158 (synthetic, from the SED fits) in every filter. `sbatch -J sb-col -p mem-lg -c 2 --mem=100G -t 01:30:00 _runs/sedblind.sh colourterm`.
+Worst pass, CAR-201 stars (|median| / robust std, mmag), quadratic: neighbour colour → F062 − F158:
+F062 1.2 / 7.8 → 0.75 / 7.6; F087 0.27 / 1.04 → 0.22 / 0.94; F106 0.01 / 0.18 → 0.06 / 0.24; F129 0.04 / 0.10 → 0.01 / 0.33;
+F146 0.08 / 0.23 → 0.05 / 0.31; F158 0.10 / 0.16 → 0.01 / 0.32; F184 0.01 / 0.16 → 0.04 / 0.13; F213 0.00 / 0.05 → 0.01 / 0.06.
+Table: `car201_colourterm_worst.csv`.
+
+## 7. The other way around: table fitted on the CAR-201 stars, scored on all the other stars, S/N ≥ 10 (job 43942)
+
+`sbatch -J sb-all -p mem-lg -c 2 --mem=100G -t 02:00:00 _runs/sedblind.sh colourterm --reverse --min-snr 10`
+(`--reverse`: fit on the CAR-201 star x SCA pairs, score on every other star; `--min-snr 10`: keep detections with
+`flux_aper_dumo / flux_aper_dumo_err ≥ 10`, from `01043_detections.csv`, for the fit and the scored sample).
+The S/N cut keeps 13,149,880 of 13,413,092 reportable detections (98 %); 1,079,333 train the table, ~12.07 M are scored.
+Outputs `*_allstars_snr10.*` in `sed_blind_v3_tcal20261027/`; money plot `money_car201_colourterm_allstars_snr10.png`.
+
+![All other stars money plot](../s3-nexus/01043/analysis/ice_public/sed_blind_v3_tcal20261027/money_car201_colourterm_allstars_snr10.png)
+
+Worst pass, all other stars (|median| / robust std, mmag), quadratic unless stated; flat F_ν for comparison:
+
+| filter | flat F_ν | neighbour colour | F062 − F158 | v3 own error |
+|---|---|---|---|---|
+| F062 | 12.0 / 16.5 | 0.7 / 10.5 | 0.7 / 10.4 (Gaia G − RP: 1.2 / 7.4) | 10.4 |
+| F087 | 3.7 / 4.4 | 0.1 / 2.1 | 0.1 / 2.0 | 1.7 |
+| F106 | 1.1 / 0.9 | 0.01 / 0.45 | 0.07 / 0.48 | 2.3 |
+| F129 | 0.95 / 0.35 | 0.05 / 0.12 | 0.01 / 0.30 | 1.6 |
+| F146 | 1.4 / 0.5 | 0.08 / 0.26 | 0.09 / 0.30 | 2.1 |
+| F158 | 0.6 / 0.35 | 0.08 / 0.24 | 0.01 / 0.22 | 2.0 |
+| F184 | 1.0 / 0.3 | 0.06 / 0.22 | 0.01 / 0.15 | 1.8 |
+| F213 | 0.04 / 0.10 | 0.01 / 0.03 | 0.02 / 0.04 | 3.7 |
+
+- A table fitted on only the 3.8k CAR-201 stars carries over to the other stars: medians ≤ 0.1 mmag in every band except F062 (0.7).
+- The star-to-star scatter is larger than for the CAR-201 stars (flat F_ν F062 16.5 vs 11.3, F087 4.4 vs 1.9): the full sample has more
+  diverse SEDs. After the colour table, F087 (2.1) is still above v3's own error (1.7), F062 (10.5) at it.
+- Trap: the F062 − F158 quadratic leaves 3-4.5 mmag tails at F129, F146, F158 (1-99 %: −3.6 … +2.6 at F158, up to +4.5 at F129)
+  that the neighbour-colour table does not. The quadratic is fitted on the CAR-201 colour range and extrapolates for stars outside
+  it. Use the neighbour colour (or the linear term), and clip the colour to the training range.
+- Gaia G − RP (F062 only) gives the smallest scatter (7.4 vs 10.5 mmag), but it exists only for the stars with a Gaia match (brighter,
+  a different subset), so it is not a like-for-like comparison. Not yet checked on a common subset.
+
+### Stars per panel (jobs sb-col and sb-all rerun with counts in the panel titles)
+
+Panel titles of `money_car201_colourterm.png` and `money_car201_colourterm_allstars_snr10.png` now read "FILTER  N stars (per pass a-b)":
+N = distinct scored stars with a reportable detection in that filter, a-b = fewest and most stars in a single pass. Tables:
+`car201_colourterm_nstars.csv`, `car201_colourterm_nstars_allstars_snr10.csv`.
+
+| filter | CAR-201 stars (per pass) | all other stars, S/N ≥ 10 (per pass) |
+|---|---|---|
+| F062 | 3,829 (2,815-3,815) | 31,619 (21,653-29,502) |
+| F087 | 3,826 (2,809-3,803) | 44,481 (31,865-43,505) |
+| F106 | 3,819 (2,779-3,784) | 44,898 (32,447-44,054) |
+| F129 | 3,821 (2,730-3,758) | 44,885 (32,224-43,864) |
+| F146 | 3,192 (2,143-2,976) | 42,555 (30,139-41,119) |
+| F158 | 3,813 (2,667-3,681) | 44,870 (32,127-43,769) |
+| F184 | 3,818 (2,775-3,784) | 44,762 (32,310-43,917) |
+| F213 | 3,821 (2,805-3,807) | 40,986 (28,532-38,961) |
+
+At F062 the S/N ≥ 10 cut removes ~30 % of the stars (31.6k vs ~44.5k in F087-F184): the faint, red stars are not detected at S/N 10
+in the bluest filter. The F062 numbers of section 7 are therefore for a brighter, bluer subset.
+
+## 8. Colour term computed from the v3 model alone (no star fits, no fitted offset)
+
+Why: in sections 5 and 7 the table had a free constant per filter x pass x SCA fitted on stars, which forces the training median to zero.
+Here nothing comes from stars (`sed_blind_pipeline.py lib | model | modelapply`, wrapper `_runs/sedblind.sh`):
+
+```mermaid
+flowchart LR
+  L[MIST+BOSZ grid: 80 SEDs, Teff 3500-8000 x dwarf/giant x A_V 0-2<br>model_colour_lib.npz] --> M[per SCA, per exposure: v3 error dm of the flat-F_nu map<br>at 16x16 positions x 80 SEDs]
+  M --> F[fit dm = b1 c + b2 c² through the origin<br>per SCA, and per 1024 px cell]
+  F --> T[model_colour_table.csv: 127,296 rows]
+  T --> A[modelapply: each star's colour c, clipped to the library range]
+  S[v3 dm per detection] --> A --> P[residual dm - b1 c - b2 c²]
+```
+
+Flat F_ν has colour 0 and error 0, so the fit goes through the origin: the offset is fixed by the model.
+Colours are the synthetic AB colours at pivot wavelengths (library: F062 − F158 from −0.84 to 3.53).
+Jobs: library 43950 (`-J sb-lib -p cpu-lg -c 1 --mem=20G -t 00:20:00`); SCA 1 test 43951; SCAs 2-18 43952
+(`-J sb-mod --array=2-18 -p cpu-lg -c 1 --mem=20G -t 01:00:00`); scoring (`-J sb-mapp -p mem-lg -c 2 --mem=100G -t 02:00:00`).
+The first scoring runs (43953, 43970, 43971) were wrong: the per-SCA table was joined on `exp_label` only, giving each detection 18 rows
+(other SCAs' coefficients); fixed by joining on (`exp_label`, `sca`) with an assert that the row count is unchanged.
+
+Outputs in `sed_blind_v3_tcal20261027/`: `money_modelcolour_{car201,allsnr10}.png`, `model_colour_summary_*.csv`,
+`model_colour_worst_*.csv`, `model_colour_nstars_*.csv`, `model_colour_table.csv`.
+
+![model colour term, all stars S/N≥10](../s3-nexus/01043/analysis/ice_public/sed_blind_v3_tcal20261027/money_modelcolour_allsnr10.png)
+
+![model colour term, CAR-201 stars](../s3-nexus/01043/analysis/ice_public/sed_blind_v3_tcal20261027/money_modelcolour_car201.png)
+
+All stars with S/N ≥ 10 (35k-49k stars per filter, 1.2-1.8 M detections), worst pass, |median| / star-to-star robust std, mmag:
+
+| filter | flat F_ν | neighbour colour, per SCA | neighbour colour, per 1024 px cell | F062 − F158, per SCA | v3 own error |
+|---|---|---|---|---|---|
+| F062 | 11.9 / 15.7 | 1.0 / 9.9 | 1.0 / **6.4** | 1.1 / 11.2 | 10.4 |
+| F087 | 3.5 / 4.2 | 0.3 / 1.8 | 0.3 / **1.0** | 0.2 / 1.8 | 1.7 |
+| F106 | 1.1 / 0.8 | 0.04 / 0.41 | 0.04 / **0.16** | 0.25 / 0.45 | 2.3 |
+| F129 | 0.94 / 0.37 | 0.05 / 0.12 | 0.04 / **0.07** | 0.5 / 0.5 | 1.6 |
+| F146 | 1.3 / 0.5 | 0.95 / 0.42 | 0.95 / 0.42 | **0.52 / 0.47** | 2.1 |
+| F158 | 0.61 / 0.37 | 0.75 / 0.36 | 0.75 / 0.36 | **0.14 / 0.20** | 2.0 |
+| F184 | 0.94 / 0.33 | 0.28 / 0.32 | 0.29 / 0.33 | **0.22 / 0.20** | 1.8 |
+| F213 | 0.05 / 0.11 | 0.06 / 0.06 | 0.06 / 0.06 | 0.11 / 0.14 | 3.7 |
+
+CAR-201 stars give the same picture with smaller scatter (F062 per-cell 4.8 mmag, F087 0.45, F106 0.10, F129 0.04).
+
+- The model-only table works where a colour tilt exists in the filter (F062-F129, F184): bias → ≤ 1 mmag, scatter down 2-5x.
+- **Spatial dependence matters:** per 1024 px cell vs per SCA cuts the star-to-star scatter at F062 (9.9 → 6.4), F087 (1.8 → 1.0), F106 (0.41 → 0.16), F129 (0.12 → 0.07) and the SCA-to-SCA rms at F062 (2.5 → 0.7); no change from F146 up.
+- **F146 and F158: the neighbour colour does nothing** (bias stays 0.95 / 0.75 mmag, the flat value). The wide F062 − F158 colour fixes them (0.5 / 0.14) but
+  hurts F129 (0.5) and F106. A pipeline should choose the colour per filter: neighbour for F062-F129, F184, F213; F062 − F158 for F146, F158.
+- Without the fitted offset the earlier ≤ 0.1 mmag biases are not reproduced at F146/F158: those were set by the fitted constant.
+- F062 stays hard: ~6.4 mmag star-to-star after the spatial term (v3 own error 10.4, but the two statistics differ), tails ±40 mmag.
+- Caveat: the library is a regular grid, not the field's population, and the colours are noise-free SED colours.
+
+### Plot labels (job 43978)
+
+`money_modelcolour_{car201,allsnr10}.png` were redrawn without rescoring: `_runs/sedblind.sh modelplot`
+(`-J sb-plot -p cpu-lg -c 1 --mem=8G -t 00:15:00`, reads `model_colour_summary_*.csv` and `model_colour_nstars_*.csv`).
+Plain-language legend names (`VARIANT_LABEL`), a two-line title with sample / zeropoint date / program, labelled reference lines
+(zeropoint date, decontamination, grey reference band), axis labels with units and the sign convention, and a "How to read this" footer.
+The embedded images above show the new versions. The per-detector curved (blue) line lies under the per-region (purple) one in most panels.

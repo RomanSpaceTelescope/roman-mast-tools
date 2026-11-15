@@ -326,3 +326,107 @@ not fix the field bias and stays 2-4x worse than their model. v3's F062 error is
 below ~750 nm: the ice film description in the blue (ice n, κ at short λ, or d(t) where the film phase is
 most sensitive), not a static detector reflectance. Recommendation: hybrid (their model at F062) for
 production; report the finding to the car-190 team; optional test of a thickness-dependent blue term.
+
+## Key plots
+
+Images embed from the repo's `s3-nexus` folder (paths relative to this file).
+
+### Money plots: their model + recipe on all 49k stars (job 43839)
+
+![Per-SCA change, raw vs corrected](../s3-nexus/01043/analysis/ice_public/money/paterson_car201recipe_p7_aper_dumo_cog10/money_corrected.png)
+
+![Model comparison: v3, our recipe, their recipe](../s3-nexus/01043/analysis/ice_public/money/paterson_car201recipe_p7_aper_dumo_cog10/money_versions.png)
+
+![Tests A/B/C](../s3-nexus/01043/analysis/ice_public/money/paterson_car201recipe_p7_aper_dumo_cog10/money_tests.png)
+
+### Recipe comparison, SCA 1 (job 43655)
+
+![Predicted ice signal per star, three models](../s3-nexus/01043/analysis/ice_public/money/paterson_car201recipe_p7_aper_dumo_cog10/recipe_compare/recipe_compare_sca01_changes.png)
+
+![Difference between the models' predicted change](../s3-nexus/01043/analysis/ice_public/money/paterson_car201recipe_p7_aper_dumo_cog10/recipe_compare/recipe_compare_sca01_diff.png)
+
+![Star by star at EP3 P6](../s3-nexus/01043/analysis/ice_public/money/paterson_car201recipe_p7_aper_dumo_cog10/recipe_compare/recipe_compare_sca01_scatter.png)
+
+### Direct residual scoring (job 43664)
+
+![Bias per filter and pass](../s3-nexus/01043/analysis/ice_public/money/paterson_car201recipe_p7_aper_dumo_cog10/score_recipes/score_bias.png)
+
+![SCA rms per filter and pass](../s3-nexus/01043/analysis/ice_public/money/paterson_car201recipe_p7_aper_dumo_cog10/score_recipes/score_sca_rms.png)
+
+![Star scatter per filter and pass](../s3-nexus/01043/analysis/ice_public/money/paterson_car201recipe_p7_aper_dumo_cog10/score_recipes/score_star_rstd.png)
+
+## v3 + star-calibrated blue term, full chain (job 43896)
+
+`notebooks/ice_public/merge_bluefit_factors.py` (v3 everywhere, F062 from `factor_fitall` of
+`bluefit_b624_750_all`), then apply → roman-trend (aper_dumo, cog10, segments auto, the 49k stars) →
+`roman-ice-public score` (`score_v3blue/`) → money plots (`money/v3blue_p7_aper_dumo_cog10/`).
+`_runs/v3blue_chain.sh`, `-p mem-lg -c 8 --mem=100G -t 05:00:00`.
+
+| F062, full chain | v3 | v3 + blue term | their model + recipe |
+|---|---|---|---|
+| field bias max | 0.55 | 1.05 | 0.47 |
+| scatter between detectors | 0.96 | 0.73 | 0.30 |
+
+F087-F213 identical to v3. The held-out residual scores above do not predict the full chain: they used no
+aperture correction and per-star references. The F062 money plot does not meet the ±0.5 % target.
+
+![v3 + blue term, money plot](../s3-nexus/01043/analysis/ice_public/money/v3blue_p7_aper_dumo_cog10/money_corrected.png)
+
+## Why the two recipes give different results with the same bundle (summary, added 2026-11-11)
+
+**What is established (ablation above).** The recipes differ in many choices, but only one of them changes
+the score: the **normalisation**.
+
+| | factor applied to a star in tile t at time t (`paterson_factors.py`) |
+|---|---|
+| our recipe | Σ W · P_mod(d) / P_mod(0) / Σ W — the ice change only; equals 1 with no ice |
+| their recipe | Σ W · P_mod(d) / P_unmod(0) / Σ W = Σ W · (C_mod/C_unmod) · e^{R_mod(d)} / Σ W |
+
+W = star SED × throughput. C_mod/C_unmod = P_mod(0)/P_unmod(0) is how much the star-fitted modulation changes the
+**clean** (no-ice) detector response, per tile and per wavelength. Adding only this ratio to our recipe takes F062 from
+1.09 / 0.29 to 0.19 / 0.15 % (bias / SCA rms, segment 1, no COG). Removing it from theirs takes it back to 1.05 / 0.32.
+QE, throughput curve, 5 nm grid and grey change less than 0.15 points. In the full chain (job 43634-43637) this
+is the F062 gap (1.52 / 0.69 vs 0.47 / 0.30). F087-F213 hardly change, because the large modulation is the
+400-624 nm bump.
+
+**What their factor contains.** Their factor ≈ `factor_modclean` × `factor_ice_only` (both are saved by
+`group_factors_car201`):
+
+```mermaid
+flowchart LR
+  A[their factor] --> B["factor_modclean = Σ W C_mod/C_unmod / Σ W<br/>constant in time, per tile x star colour<br/>= a star-fitted colour-dependent flat"]
+  A --> C["factor_ice_only = ice change since d = 0,<br/>with the band weight tilted by C_mod/C_unmod"]
+```
+
+**Does it make physical sense?** Each part has a different answer.
+
+1. *The static part (`factor_modclean`) is not ice.* It says the real clean detector differs from the clean
+   TMM model, tile by tile and depending on colour. That is a flat-field and colour-term statement. It belongs in the
+   flat or the L-flat, not in an ice correction. In their framework it is required. Their signal model is
+   SED × reference effective area × P/P_unmod: the reference area already contains the unmodulated detector, so
+   the ratio replaces it with the fitted one. Our photometry is already flat-fielded and zeropointed. Applying it
+   is right only if our flat misses exactly this pattern. At F062 it apparently does (blue of 624 nm, the
+   bluest LED, where neither the ground flat nor v3's clean reflection is constrained). It only acts on stars that
+   change tiles between epochs (dithers). This is the same subset that constrains it in their fit (289 of 574 stars on WFI01).
+2. *The tilted weight (inside `factor_ice_only`) is physical.* The ice change in a band should be weighted by the
+   detector's true clean throughput. If the modulation is real, the true throughput is the reference × C_mod/C_unmod.
+   So the tilt is the more correct weighting, *provided* our band weight W does not already describe the true
+   detector. Ours includes per-SCA stpsf × flight QE, so this risks counting the same thing twice.
+3. *Why we did not copy it.* Our recipe is a pure time correction: factor = 1 at zero ice, so it cannot change
+   the static calibration. That is the right separation of ice from flat. The cost is that we lose a
+   star-calibrated F062 flat term that the modulation was tuned against (their a_j, φ_j were fitted with that
+   term in place).
+
+**What argues against a simple story.** v3 × C_mod/C_unmod is worse (1.8 / 0.8), and so is v3 with S0 (2.78 / 0.69).
+So the term works only with their per-tile optics and their fitted modulation: a ratio fitted for one optical model
+does not carry over to another. The full C_mod (0.74 / 0.18) also differs from the ratio, and we have not explained why.
+
+**Status.** The ingredient is identified by ablation. The mechanism (static star-fitted flat plus weight tilt) is
+plausible but not tested.
+Decisive, cheap test (not done): score `factor_ice_only` and `factor_modclean` separately through the same chain.
+If `factor_ice_only` alone behaves like our recipe and `factor_modclean` carries the F062 gain, the gain is a
+flat correction. It should then live in `roman-lflat` / the zp table, not in the ice model.
+
+**Caveat.** All "their recipe" numbers here used the **old Gaussian bundle**. The bundle was replaced on 2026-11-10 21:03 UTC
+by the Amber Student-t fit, whose coefficients sometimes have the opposite sign
+([paterson_code_vs_recipe_2026-11-11.md](paterson_code_vs_recipe_2026-11-11.md)). The runs need repeating on the current bundle.

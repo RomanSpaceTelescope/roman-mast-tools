@@ -45,6 +45,7 @@ def main():
     ap.add_argument('--label', default='car201 modulation-fit stars')
     ap.add_argument('--min-stars', type=int, default=10)
     ap.add_argument('--model', default='v3')
+    ap.add_argument('--seds', help='SED description for the figure note')
     ap.add_argument('--old-factors', help='factors.parquet behind --changes (with --new-factors)')
     ap.add_argument('--new-factors', help='factors.parquet to use instead: corrected = raw / new factor')
     ap.add_argument('--out-dir', required=True)
@@ -66,7 +67,7 @@ def main():
     mjd = pd.read_csv(a.segments).set_index('epoch').mjd
     note = (f'{a.label}: {len(pairs)} star x detector pairs matched by Gaia DR3 id, each on its listed '
             'detector. Points: SCA medians; bars: 16th-84th percentiles across stars. Green: +-0.5%.\n'
-            f'Model: {a.model}, SEDs: {"CAR-201 Teff + A_V (BOSZ)" if a.new_factors else "our BOSZ fits"}, aper_dumo, COG 10 px; changes since EP3 P1 (segment 2 stitched '
+            f'Model: {a.model}, SEDs: {a.seds or ("CAR-201 Teff + A_V (BOSZ)" if a.new_factors else "our BOSZ fits")}, aper_dumo, COG 10 px; changes since EP3 P1 (segment 2 stitched '
             f'at EP4 P1 per SCA). SCA x epoch with < {a.min_stars} stars omitted.')
     rows = []
     for col, kind, title, yl in (
