@@ -542,15 +542,17 @@ def pick_rebuild_stars(x, y, flux, snr, ok, bad, shape, *, max_stars=REBUILD_MAX
     cand = cand[clean]
     cand = cand[np.argsort(-snr[cand])]
     chosen = []
-    tree_pts = []
+    grid = {}                      # cell (min_sep px) -> chosen positions in it
+    cap = int(max_stars) if max_stars and max_stars > 0 else None   # 0/None: no cap
     for i in cand:
-        if tree_pts:
-            d, _ = cKDTree(np.array(tree_pts)).query([x[i], y[i]])
-            if d < min_sep:
-                continue
+        cx, cy = int(x[i] // min_sep), int(y[i] // min_sep)
+        if any((x[i] - px) ** 2 + (y[i] - py) ** 2 < min_sep ** 2
+               for gx in (cx - 1, cx, cx + 1) for gy in (cy - 1, cy, cy + 1)
+               for px, py in grid.get((gx, gy), ())):
+            continue
         chosen.append(i)
-        tree_pts.append((x[i], y[i]))
-        if len(chosen) >= max_stars:
+        grid.setdefault((cx, cy), []).append((x[i], y[i]))
+        if cap is not None and len(chosen) >= cap:
             break
     return np.array(chosen, int)
 

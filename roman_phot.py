@@ -1291,7 +1291,8 @@ def _crowdphot_epsf(pts, run, image, err_dn, dq, photmjsr, opts, quiet, timer, r
                 np.asarray(pts['x'], float), np.asarray(pts['y'], float), flux,
                 np.asarray(pts['snr'], float), seed,
                 cycles=int(opts.get('epsf_cycles', 2)),
-                max_stars=int(opts.get('epsf_stars', 300)), quiet=quiet)
+                max_stars=int(opts.get('epsf_stars', 300)),
+                snr_min=opts.get('epsf_min_snr'), quiet=quiet)
         except Exception as exc:
             record('crowd_epsf', exc, 'CrowdPhot ePSF rebuild (reporting the seed ePSF)')
             return seed[0], rce.seed_info(seed[0], seed[1], run)
@@ -5305,7 +5306,10 @@ def build_parser():
                     help='neighbour-subtracted rebuild cycles of that ePSF (default: '
                          '%(default)s)')
     cp.add_argument('--crowdphot-epsf-stars', type=int, default=300, metavar='N',
-                    help='stars per rebuild cycle (default: %(default)s)')
+                    help='stars per rebuild cycle; 0 = no cap, use every clean star above '
+                         '--crowdphot-epsf-min-snr (default: %(default)s)')
+    cp.add_argument('--crowdphot-epsf-min-snr', type=float, default=None, metavar='SNR',
+                    help='rebuild stars need at least this PSF SNR (default: 50)')
     cp.add_argument('--crowdphot-mem', type=float, default=16.0, metavar='GB',
                     help='memory of one CrowdPhot SCA (Julia fit + ePSF rebuild + the '
                          'worker): under SLURM, at most (allocated - workers x '
@@ -5686,6 +5690,7 @@ def phot_kwargs_from_args(args):
             refit_epsf=getattr(args, 'crowdphot_refit_epsf', False),
             refit_psf_file=(os.path.abspath(args.crowdphot_refit_psf) if getattr(args, 'crowdphot_refit_psf', None) else None),
             epsf_stars=args.crowdphot_epsf_stars,
+            epsf_min_snr=args.crowdphot_epsf_min_snr,
             keep=(os.path.abspath(args.crowdphot_keep) if args.crowdphot_keep else None),
             flags=dict(min_snr=args.crowdphot_min_snr,
                        max_chisq_rel=args.crowdphot_max_chisq_rel,

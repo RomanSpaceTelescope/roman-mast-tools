@@ -48,7 +48,7 @@ def seed_info(arr, os_, run=None):
 
 
 def estimate(data, err, mask, x, y, flux, snr, seed, *, cycles=2, passes=2,
-             max_stars=300, quiet=True):
+             max_stars=300, snr_min=None, quiet=True):
     """(epsf_array, info) for one SCA.
 
     data, err : image (float, any finite-or-NaN), same units as `flux`
@@ -89,7 +89,8 @@ def estimate(data, err, mask, x, y, flux, snr, seed, *, cycles=2, passes=2,
     tree = cKDTree(np.c_[x[idx_all], y[idx_all]])
     cur_arr, cur_os, cur_info = arr, os_, None
     for cyc in range(max(int(cycles), 1)):
-        sel = cc.pick_rebuild_stars(x, y, f, snr, drawn, mask, shape, max_stars=max_stars)
+        sel = cc.pick_rebuild_stars(x, y, f, snr, drawn, mask, shape, max_stars=max_stars,
+                                    **({} if snr_min is None else {'snr_min': float(snr_min)}))
         if len(sel) < roman_epsf.EPSF_MIN_STARS:
             if not quiet:
                 print(f'[crowd_epsf] only {len(sel)} rebuild stars', file=sys.stderr)
