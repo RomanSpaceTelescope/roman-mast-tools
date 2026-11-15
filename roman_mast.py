@@ -1114,6 +1114,10 @@ def _client_time_cut(table, cond):
     is time order.
     """
     import numpy as np
+    if len(table) == 0:
+        # An empty column comes back as float64 and would crash the string
+        # comparison below (watch cycles 43908-44103, 2026-11-10/11).
+        return table
     cond = str(cond).strip()
     for op in ('>=', '<=', '>', '<', '='):
         if cond.startswith(op):
@@ -1143,6 +1147,74 @@ def _client_time_cut(table, cond):
     return table[keep]
 
 
+_PRODUCT_LIST_TIMEOUT = 300.0   # seconds of silence on a socket before giving up
+
+
+def _product_list_retry(missions, results, chunk=200):
+    """missions.get_unique_product_list with a read timeout, in chunks, each retried alone.
+
+    astroquery sends this POST without a timeout, so a stalled MAST connection
+    hangs forever: watch cycles 44104, 44239, 44724 and 44884 (2026-11-11/12) sat
+    on an open connection using no CPU until SLURM killed them. requests ignores
+    socket.setdefaulttimeout when given timeout=None (tested), so the session gets
+    an adapter that fills in a timeout. A stalled chunk is retried on its own
+    (waits 20/40/80 s, then half the rows), so earlier chunks are kept.
+    """
+    import time
+    import numpy as _np
+    from astropy.table import vstack
+    if getattr(getattr(missions, '_service_api_connection', None), '_session', None) is None:
+        return missions.get_unique_product_list(results)    # LocalMissions etc.: no network
+    _session_default_timeout(missions, _PRODUCT_LIST_TIMEOUT)
+
+    def fetch(rows, depth=0):
+        wait = _QUERY_RETRY_WAIT
+        for attempt in range(1, _QUERY_RETRIES + 1):
+            try:
+                return missions.get_unique_product_list(rows, batch_size=len(rows))
+            except Exception as e:      # read timeouts, connection resets, 5xx
+                if attempt == _QUERY_RETRIES:
+                    if len(rows) > 20:      # last resort: smaller pieces
+                        h = len(rows) // 2
+                        return vstack([fetch(rows[:h], depth + 1), fetch(rows[h:], depth + 1)])
+                    raise
+                _log(f"get_unique_product_list failed on {len(rows)} rows "
+                     f"({type(e).__name__}), attempt {attempt}/{_QUERY_RETRIES}; "
+                     f"retrying in {wait:.0f}s")
+                time.sleep(wait)
+                wait *= 2
+
+    n = len(results)
+    if n <= chunk:
+        return fetch(results)
+    parts = []
+    for i in range(0, n, chunk):
+        parts.append(fetch(results[i:i + chunk]))
+        if (i // chunk) % 5 == 4:
+            _log(f"get_unique_product_list: {min(i + chunk, n)}/{n} rows")
+    out = vstack(parts, metadata_conflicts='silent')
+    _, first = _np.unique(_np.asarray(out['filename']), return_index=True)
+    return out[_np.sort(first)]
+
+
+def _session_default_timeout(missions, seconds):
+    """Mount adapters on the MAST requests session that use `seconds` when no timeout is given."""
+    import requests
+    session = getattr(getattr(missions, '_service_api_connection', None), '_session', None)
+    if session is None:
+        return
+
+    class _TimeoutAdapter(requests.adapters.HTTPAdapter):
+        def send(self, request, **kw):
+            if kw.get('timeout') is None:
+                kw['timeout'] = seconds
+            return super().send(request, **kw)
+
+    for prefix in ('https://', 'http://'):
+        if type(session.adapters.get(prefix)).__name__ != '_TimeoutAdapter':
+            session.mount(prefix, _TimeoutAdapter())
+
+
 def _query_criteria_retry(missions, **kwargs):
     """missions.query_criteria, robust to MAST's InvalidQueryError on valid searches.
 
@@ -1154,6 +1226,7 @@ def _query_criteria_retry(missions, **kwargs):
     the rows here. Other failures are retried with a growing wait.
     """
     import time
+    _session_default_timeout(missions, _PRODUCT_LIST_TIMEOUT)   # astroquery sends no timeout
     wait = _QUERY_RETRY_WAIT
     for attempt in range(1, _QUERY_RETRIES + 1):
         try:
@@ -1281,6 +1354,80 @@ def _query_criteria_paginated(missions, search, *, select_cols, _depth=0):
     _log(f"merged {len(pieces)} sub-queries on {split_key!r} → "
          f"{len(merged)} rows (depth {_depth})")
     return merged
+
+
+_PROBE_DETECTORS = ('WFI01', 'WFI10')
+
+
+def _program_excluded(program, patterns):
+    """True if `patterns` (--exclude-visit-id) drops every visit of `program` (e.g. '01006*')."""
+    pre = f'{int(program):05d}'
+    return any(p.strip().lstrip('r') in (pre + '*', pre + '?' * 14)
+               for p in str(patterns or '').split(',') if p.strip())
+
+
+def _query_program_first(missions, search, select_cols, exclude_visit_id=None):
+    """Time-window search as: which programs have data? then one search per program.
+
+    A wide window search hits the 5000-row cap, and the capped first query is
+    the slow part (watch 45125: 186 s; one program, all columns: 10 s). A probe
+    on two SCAs with one column finds the programs (~20 s each), and each
+    program on its own stays under the cap. A program whose new files are on
+    neither probe SCA is found on a later cycle, once they arrive.
+    """
+    from astropy.table import vstack
+    import collections
+    per_sca = collections.Counter()      # rows per program on the busiest probe SCA
+    for det in _PROBE_DETECTORS:
+        probe = _query_criteria_retry(missions, **search, detector=det, select_cols=['program'])
+        c = collections.Counter(int(v) for v in probe['program']
+                                if str(v) not in ('', '--')) if 'program' in probe.colnames \
+            else collections.Counter()
+        for k, v in c.items():
+            per_sca[k] = max(per_sca[k], v)
+    programs = sorted(per_sca)
+    skip = [p for p in programs if _program_excluded(p, exclude_visit_id)]
+    _log(f"program-first search: programs {programs} in the window"
+         + (f"; skipping {skip} (--exclude-visit-id)" if skip else ''))
+    # MAST's cost is ~15-35 s per search almost whatever its size, and
+    # searches overlap well: run them 6 at a time (4 programs: 54 s vs ~100 s).
+    from concurrent.futures import ThreadPoolExecutor
+    tasks = []      # (program, detector or None)
+    for p in programs:
+        if p in skip:
+            continue
+        if per_sca[p] * 18 > 0.8 * _MAST_ROW_CAP:
+            # too big for one search: one per SCA (a capped search costs
+            # minutes and then splits into many narrow ones)
+            tasks += [(p, f'WFI{d:02d}') for d in range(1, 19)]
+        else:
+            tasks.append((p, None))
+
+    def run(task):
+        p, det = task
+        sub_search = {**search, 'program': p}
+        if det:
+            sub_search['detector'] = det
+        return _query_criteria_paginated(missions, sub_search, select_cols=select_cols)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        subs = list(pool.map(run, tasks))
+    pieces, sub = [], None
+    for p in programs:
+        got = [t for (q, _), t in zip(tasks, subs) if q == p]
+        if not got:
+            continue
+        n_det = sum(1 for (q, d) in tasks if q == p and d)
+        rows = sum(len(t) for t in got)
+        _log(f"program {p}: {rows} rows" + (f" ({n_det} per-SCA searches)" if n_det else ''))
+        sub = got[-1]
+        pieces += [t for t in got if len(t)]
+    if pieces:
+        return vstack(pieces, join_type='outer', metadata_conflicts='silent')
+    if sub is not None:
+        return sub
+    return _query_criteria_retry(missions, **search, detector=_PROBE_DETECTORS[0],
+                                 select_cols=select_cols)[:0]
 
 
 def list_data(
@@ -1474,8 +1621,15 @@ def list_data(
     if kinds is not None:
         data_level = None
 
+    program_first = (plans is None and est_filter is not None and 'program' not in search
+                     and 'visit_id' not in search and 'detector' not in search
+                     and getattr(getattr(missions, '_service_api_connection', None),
+                                 '_session', None) is not None)
     with _timed("query_criteria (metadata search)"):
-        if plans is None:
+        if program_first:
+            results = _query_program_first(missions, search, columns or DEFAULT_COLUMNS,
+                                           exclude_visit_id)
+        elif plans is None:
             results = _query_criteria_paginated(
                 missions, search, select_cols=columns or DEFAULT_COLUMNS,
             )
@@ -1531,7 +1685,7 @@ def list_data(
         # own product list (e.g. checking for products we don't know about).
         with _timed(f"get_unique_product_list on {len(results)} rows "
                     "(second MAST round-trip; slow on wide searches)"):
-            products = missions.get_unique_product_list(results)
+            products = _product_list_retry(missions, results)
         _log(f"get_unique_product_list returned {len(products)} unique products")
         filtered = _filter_products_by_kinds(missions, products, kind_names)
 
@@ -1828,7 +1982,7 @@ def list_local(paths, *, program=None, execution_plan=None, pass_=None,
     )
 
 
-def verify_exposures(res, exposures):
+def verify_exposures(res, exposures, sentinel=False):
     """Re-check `exposures` (from a fast-path `res`) against MAST's product list.
 
     Same answer as `enumerate_products=True`, but MAST only enumerates the
@@ -1836,6 +1990,10 @@ def verify_exposures(res, exposures):
     matched (~2 min for one day of data). Returns new Exposure objects, in
     input order, keeping only the SCAs whose file MAST can actually serve;
     an exposure with none comes back with empty `scas`.
+
+    sentinel=True checks one SCA per exposure: if MAST serves it, the exposure
+    is ingested and keeps the SCAs its metadata rows list (a file still missing
+    is skipped by the worker's stream with a warning).
     """
     import dataclasses
     import numpy as _np
@@ -1845,16 +2003,35 @@ def verify_exposures(res, exposures):
     keys = {e.key for e in exposures}
     rows = res.results
     keep = _np.zeros(len(rows), dtype=bool)
+    seen = set()
     for i, fsn in enumerate(rows['fileSetName']):
         m = _FILESET_RE.match(str(fsn))
-        keep[i] = bool(m) and (m.group('visit_id'), int(m.group('exposure'))) in keys
+        key = (m.group('visit_id'), int(m.group('exposure'))) if m else None
+        # sentinel: one SCA row per exposure (MAST's product list costs ~0.4 s
+        # per row; 18 rows per exposure took 58 min for 350 exposures, watch 45125)
+        keep[i] = key in keys and (not sentinel or key not in seen)
+        if keep[i]:
+            seen.add(key)
     sub = rows[keep]
+    if sentinel and len(sub):
+        with _timed(f"get_unique_product_list on {len(sub)} sentinel rows "
+                    f"(1 SCA per exposure, {len(exposures)} exposure(s))"):
+            products = _product_list_retry(res.missions, sub, chunk=50)
+        served = set(_np.asarray(_filter_products_by_kinds(
+            res.missions, products, res.kind_names)['filename']).astype(str))
+        ok = set()
+        for fsn in sub['fileSetName']:
+            m = _FILESET_RE.match(str(fsn))
+            if any(f.startswith(str(fsn)) for f in served):
+                ok.add((m.group('visit_id'), int(m.group('exposure'))))
+        return [e if e.key in ok else dataclasses.replace(e, scas=[], filenames=[])
+                for e in exposures]
 
     found = {}
     if len(sub):
         with _timed(f"get_unique_product_list on {len(sub)} rows "
                     f"({len(exposures)} exposure(s))"):
-            products = res.missions.get_unique_product_list(sub)
+            products = _product_list_retry(res.missions, sub)
         filtered = _filter_products_by_kinds(res.missions, products, res.kind_names)
         found = {e.key: e for e in _group_exposures(sub, res.data_level, filtered=filtered)}
     return [found.get(e.key) or dataclasses.replace(e, scas=[], filenames=[])
