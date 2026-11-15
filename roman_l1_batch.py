@@ -160,10 +160,94 @@ def _peak_rss_gb():
                  / 1024 ** 2, 2)
 
 
-def calibrate_file(path, out_dir, *, skip=(), prefetch=True):
+def _fill_missing_keys(path):
+    """Add the metadata keys romancal 1.2.0 / rad 1.2.1 require but current L1 ramps lack.
+
+    The ramps of program 1006 (2026-11) carry the newest datamodel tag but not
+    meta.visit.wfi_acm_z_defocus_size nor meta.ref_file.{darkdecaysignal,
+    integralnonlinearity, inverselinearity, bam}. romancal's own migration
+    (romancal.datamodels.migration) adds them with the same values, but returns
+    early for files whose tag is already current, so the run dies at the first
+    save (after ~2 min, nothing written). Fill them in place with the values
+    that migration uses (None / "?"; the steps overwrite the ref_file ones, only
+    `bam` stays "?"), through a temp file and a rename. True if changed."""
+    import roman_datamodels as rdm
+    with rdm.open(path) as m:
+        changed = []
+        if 'wfi_acm_z_defocus_size' not in m.meta.visit:
+            m.meta.visit.wfi_acm_z_defocus_size = None
+            changed.append('visit.wfi_acm_z_defocus_size')
+        for k in ('darkdecaysignal', 'integralnonlinearity', 'inverselinearity', 'bam'):
+            if k not in m.meta.ref_file:
+                setattr(m.meta.ref_file, k, '?')
+                changed.append('ref_file.' + k)
+        if not changed:
+            return []
+        tmp = path + '.tmp.asdf'
+        m.save(tmp)
+    os.replace(tmp, path)
+    return changed
+
+
+def drop_first_resultants(path, nskip, tmp_dir):
+    """Copy of the ramp `path` in `tmp_dir` with its first `nskip` resultants
+    marked DO_NOT_USE, and the pipeline's dq_init already applied.
+
+    Same recipe as a colleague's script: run DQInitStep by hand, set bit 1
+    (DO_NOT_USE) in groupdq[:nskip], then let ExposurePipeline skip dq_init so
+    the flag survives. OR-ing the bit, not adding 1: groupdq already holds
+    other bits (adding 1 to a pixel with DO_NOT_USE set would turn it into
+    SATURATED). The saved file has the original basename, so the products
+    get the usual names. Returns its path."""
+    import roman_datamodels as rdm
+    from romancal.dq_init import DQInitStep
+    os.makedirs(tmp_dir, exist_ok=True)
+    out = os.path.join(tmp_dir, os.path.basename(path))
+    with rdm.open(path) as dm:
+        res = DQInitStep.call(dm)
+        if res.groupdq.shape[0] <= nskip:
+            raise ValueError(f'cannot drop {nskip} resultants of a '
+                             f'{res.groupdq.shape[0]}-resultant ramp')
+        res.groupdq[:nskip, :, :] |= 1
+        res.save(out)
+    return out
+
+
+def _drop_resultants_from_dumo(nskip):
+    """Make romancal's uniform-weight slope (the L2 `dumo` array = uniform - optimal)
+    ignore the first `nskip` resultants too.
+
+    Flagging them DO_NOT_USE is enough for the optimal ramp fit (`data`), but
+    `slopes_uniform_weights` says "all flags ... will be ignored": it weights every
+    resultant, so data + dumo would still be the full-ramp slope (checked on 1006
+    F106 SCA01: corr(dumo, data_full - data_skip2) = 0.96). This swaps in the same
+    formula over resultants nskip.. only (zero weight for the dropped ones).
+    In-process: only valid for a pipeline run in this interpreter."""
+    import numpy as np
+    from romancal.ramp_fitting import ramp_fit_step as rfs
+
+    def slopes_uniform_weights(input_model, return_weights=False):
+        readtimes = rfs._get_readtimes(input_model)[nskip:]
+        ni = np.array([len(t) for t in readtimes])
+        ti = np.array([np.mean(t) for t in readtimes])
+        N, Nt, Ntt = np.sum(ni), np.sum(ni * ti), np.sum(ni * ti ** 2)
+        w = np.concatenate([np.zeros(nskip), (N * ni * ti - Nt * ni) / (N * Ntt - Nt ** 2)])
+        if return_weights:
+            return w
+        data = input_model.data[0] if input_model.data.ndim == 4 else input_model.data
+        return np.einsum('i,ijk->jk', w, data)
+
+    rfs.slopes_uniform_weights = slopes_uniform_weights
+
+
+def calibrate_file(path, out_dir, *, skip=(), prefetch=True, skip_resultants=0):
     """Run ExposurePipeline on one local `_uncal.asdf`, saving its products
     (`_cal`, `_wcs`, `_cat`, `_segm`) in `out_dir`. Returns a dict of
-    provenance (versions, CRDS context, steps run, timings)."""
+    provenance (versions, CRDS context, steps run, timings).
+
+    `skip_resultants` N > 0: the first N resultants are flagged DO_NOT_USE
+    before the ramp fit (`drop_first_resultants`; dq_init is run there and
+    skipped in the pipeline; `dumo` is recomputed without them too). meta.exposure.read_pattern still lists them."""
     ExposurePipeline = _pipeline()
     import romancal
     os.makedirs(out_dir, exist_ok=True)
@@ -172,15 +256,29 @@ def calibrate_file(path, out_dir, *, skip=(), prefetch=True):
     if prefetch:
         prefetch_references(path, skip)
     info['prefetch_s'] = round(time.perf_counter() - t0, 1)
+    info['keys_added'] = _fill_missing_keys(path)
+    info['skip_resultants'] = int(skip_resultants)
+    steps = {name: {'skip': True} for name in skip}
+    dq_dir = None
+    if skip_resultants > 0:
+        dq_dir = os.path.join(out_dir, '.dqinit')
+        with warnings.catch_warnings():
+            warnings.filterwarnings('ignore', module='asdf')
+            path = drop_first_resultants(path, skip_resultants, dq_dir)
+        steps['dq_init'] = {'skip': True}
+        _drop_resultants_from_dumo(skip_resultants)
     t1 = time.perf_counter()
     # The ramp fitter warns once per chunk on NaN/overflow pixels (hundreds
     # of lines); asdf warns that CRDS files were written by older packages.
     with warnings.catch_warnings():
         warnings.simplefilter('ignore', RuntimeWarning)
         warnings.filterwarnings('ignore', module='asdf')
-        result = ExposurePipeline.call(
-            path, output_dir=out_dir, save_results=True,
-            steps={name: {'skip': True} for name in skip})
+        try:
+            result = ExposurePipeline.call(
+                path, output_dir=out_dir, save_results=True, steps=steps)
+        finally:
+            if dq_dir:
+                shutil.rmtree(dq_dir, ignore_errors=True)
     info['pipeline_s'] = round(time.perf_counter() - t1, 1)
     model = result[0] if isinstance(result, tuple) else result
     meta = model.meta
@@ -210,6 +308,9 @@ def cmd_calibrate(argv):
     ap.add_argument('--skip', default='', metavar='STEP[,STEP]',
                     help='Pipeline steps to skip, e.g. refpix or tweakreg '
                          '(default: none, the full pipeline).')
+    ap.add_argument('--skip-resultants', type=int, default=0, metavar='N',
+                    help='Drop the first N resultants of the ramp (flag them '
+                         'DO_NOT_USE before the ramp fit; default: 0).')
     ap.add_argument('--no-prefetch', action='store_true',
                     help='Let the pipeline fetch CRDS files itself.')
     ap.add_argument('--info-json', default=None,
@@ -217,7 +318,8 @@ def cmd_calibrate(argv):
     args = ap.parse_args(argv)
     info = calibrate_file(args.uncal, args.out_dir,
                           skip=parse_skip(args.skip),
-                          prefetch=not args.no_prefetch)
+                          prefetch=not args.no_prefetch,
+                          skip_resultants=args.skip_resultants)
     if args.info_json:
         _write_json(args.info_json, info)
     _log(f"{os.path.basename(args.uncal)}: {info['exposure_type']}, "
@@ -338,7 +440,7 @@ def query_l1(args):
 
 def write_manifest(path, header, items):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    tmp = path + '.tmp'
+    tmp = path + '.tmp.asdf'
     with open(tmp, 'w') as f:
         f.write(json.dumps({'type': 'header', **header}) + '\n')
         for it in items:
@@ -426,6 +528,10 @@ def cmd_plan(argv):
     ap.add_argument('--skip', default='', metavar='STEP[,STEP]',
                     help='Pipeline steps to skip in every task (default: '
                          'none, the full pipeline), e.g. tweakreg.')
+    ap.add_argument('--skip-resultants', type=int, default=0, metavar='N',
+                    help='Drop the first N resultants of every ramp before the '
+                         'ramp fit. Use a separate --output-root: the files '
+                         'keep the usual names, so an existing L2 is "done".')
     ap.add_argument('--manifest', required=True, help='Output manifest (.jsonl).')
     ap.add_argument('--output-root',
                     default=os.environ.get('ROMAN_PHOT_OUTPUT_ROOT') or None,
@@ -482,6 +588,7 @@ def cmd_plan(argv):
     header = {
         'created_utc': _utc_now(), 'argv': argv, 'output_root': root,
         'chunk': args.chunk, 'skip': list(skip), 'redo_before': redo_before,
+        'skip_resultants': args.skip_resultants,
         'n_items': len(todo), 'n_tasks': n_tasks,
     }
     write_manifest(args.manifest, header, todo)
@@ -563,6 +670,8 @@ def run_item(item, header, *, scratch, keep_uncal=False, missions=None):
                '--out-dir', tmp_out, '--info-json', info_json]
         if header.get('skip'):
             cmd += ['--skip', ','.join(header['skip'])]
+        if header.get('skip_resultants'):
+            cmd += ['--skip-resultants', str(header['skip_resultants'])]
         t1 = time.time()
         rc, st['peak_rss_gb'] = _run_child(cmd)
         st['calibrate_s'] = round(time.time() - t1, 1)

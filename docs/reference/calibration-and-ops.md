@@ -128,6 +128,11 @@ roman-lolo   list $L2                                       # lamp-on/off sets (
   reference file, and then ran out of memory in dq_init (1 GB for the
   16 × 4096 × 4096 float32 copy alone). Whether it gets through refpix,
   linearity and ramp fitting is untested.
+- **romancal 1.2.0 needs keys that current L1 ramps lack** (checked on 1006, 2026-11-12). With rad 1.2.1 the
+  save fails with `'wfi_acm_z_defocus_size' is a required property`, then `'bam' is a required property`. romancal's
+  migration adds them only for old datamodel tags. `calibrate_file` now adds them to the ramp first
+  (`_fill_missing_keys`; the same values romancal's migration uses; `bam` stays `"?"`; `keys_added` in the task info).
+  Notes: `notes/romancal_1.2.0_upgrade_2026-11-12.md`.
 - **Memory and time per task are guesses** (32 GB, 2 h). A 6-resultant ramp
   needed ~3.5 GB without refpix. Run `--limit 1` first and size from
   `peak_rss_gb` in `l1_summary.csv`; then set `MEM=` and `TIME=`.
