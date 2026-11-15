@@ -13,7 +13,10 @@ image), so a viewer only loads the tiles on screen. One pass writes any of:
              disk) or copy the folder to any static web host. Pan and zoom
              down to single pixels, RA/Dec under the cursor, go to a
              position, the first exposure's SCA outlines, colorbar and N/E
-             compass. Leaflet (map viewer, ~40 kB) comes from a CDN.
+             compass. Right-click: "what is this?" (nearest SIMBAD objects,
+             links to Aladin Lite / SIMBAD / NED, an Aladin Lite panel on
+             the same sky at the image's scale and orientation). Leaflet
+             (map viewer, ~40 kB) comes from a CDN, Aladin Lite from CDS.
     mbtiles  <name>.mbtiles: the same tiles in one SQLite file (MBTiles
              1.3, XYZ pyramid with the image in the top-left corner of the
              "world"), for tile servers (tileserver-gl, mbview, ...), QGIS,
@@ -58,6 +61,18 @@ HALF_IN_RAM = 1_500_000_000     # bytes; bigger half levels go to TMPDIR
 BG = 26                         # roman_color._GRAY_BG, '#1a1a1a'
 FORMATS = ('html', 'mbtiles', 'tiff')
 LEAFLET = 'https://unpkg.com/leaflet@1.9.4/dist'
+# "What is this?" in the html viewer: Aladin Lite (CDS, loaded only when
+# the preview is opened) and SIMBAD's TAP service (both answer file:// pages).
+ALADIN_JS = 'https://aladin.cds.unistra.fr/AladinLite/api/v3/3.8.2/aladin.js'
+SIMBAD_TAP = 'https://simbad.cds.unistra.fr/simbad/sim-tap/sync'
+SIMBAD_HIPS = 'https://hipscat.cds.unistra.fr/HiPSCatService/Simbad'
+ALADIN_SURVEYS = (      # HiPS id, menu label; the first is the default
+    ('CDS/P/DSS2/color', 'DSS2 colour'),
+    ('CDS/P/2MASS/color', '2MASS JHK'),
+    ('CDS/P/PanSTARRS/DR1/color-z-zg-g', 'Pan-STARRS DR1 (dec > -30)'),
+    ('CDS/P/DESI-Legacy-Surveys/DR10/color', 'Legacy Surveys DR10'),
+    ('CDS/P/unWISE/color-W2-W1W2-W1', 'unWISE W1/W2'),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -697,6 +712,8 @@ _HTML = r"""<!DOCTYPE html>
 <script src="__LEAFLET__/leaflet.js"></script>
 <style>
 html, body, #map { height: 100%; margin: 0; background: #1a1a1a; }
+body { display: flex; }
+#map { flex: 1 1 auto; min-width: 0; }
 .leaflet-container { background: #1a1a1a; font: 12px/1.35 "DejaVu Sans", Arial, sans-serif; }
 .leaflet-tile { image-rendering: pixelated; }
 .rz { background: rgba(0, 0, 0, 0.7); color: #ddd; padding: 5px 8px; border-radius: 4px; }
@@ -708,8 +725,31 @@ html, body, #map { height: 100%; margin: 0; background: #1a1a1a; }
 .rz-legend img { display: block; margin: 2px auto; }
 .rz-sca { background: none; border: none; box-shadow: none; color: #9cf; font-weight: bold; }
 .rz-sca::before { display: none; }
+.rz-pop .leaflet-popup-content-wrapper, .rz-pop .leaflet-popup-tip { background: rgba(20, 20, 20, 0.92); color: #ddd; }
+.rz-pop a, #al-bar a { color: #9cf; }
+.rz-pop .leaflet-popup-content { margin: 8px 10px; }
+.rz-what .pos { font-family: "DejaVu Sans Mono", Menlo, monospace; white-space: pre; }
+.rz-what table { border-collapse: collapse; margin: 3px 0 5px; }
+.rz-what td { padding: 1px 8px 1px 0; white-space: nowrap; }
+.rz-what td.num { text-align: right; color: #aaa; }
+.rz-what .res { margin-top: 4px; }
+.rz-what .links { margin-top: 4px; }
+.rz-what .links > * { margin-right: 9px; }
+.rz-what button, #al-bar button, #al-bar select { background: #333; color: #eee; border: 1px solid #555; }
+#al-panel { display: none; flex: 0 0 40%; min-width: 320px; flex-direction: column; background: #111; border-left: 1px solid #444; }
+#al-panel.open { display: flex; }
+#al-bar { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; padding: 4px 6px; color: #ddd; font: 12px/1.35 "DejaVu Sans", Arial, sans-serif; }
+#al-bar select { max-width: 13em; }
+#al-bar .x { margin-left: auto; }
+#al { flex: 1 1 auto; position: relative; color: #ddd; font: 12px/1.35 "DejaVu Sans", Arial, sans-serif; }
 </style></head>
 <body><div id="map"></div>
+<div id="al-panel"><div id="al-bar"><b>Aladin Lite</b>
+<select id="al-survey" title="background survey"></select>
+<label title="move with the image view"><input type="checkbox" id="al-follow" checked> follow</label>
+<label title="turn and mirror the sky as in the image (off: north up, east left)"><input type="checkbox" id="al-orient" checked> same orientation</label>
+<a id="al-tab" target="_blank" rel="noopener" href="#">new tab &#8599;</a>
+<button class="x" id="al-close" title="close">&times;</button></div><div id="al"></div></div>
 <script>
 const C = __CONFIG__;
 const BLANK = "data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==";
@@ -791,7 +831,8 @@ if (C.colorbar || C.compass)
   panel("bottomright", "rz-legend", (C.compass ? '<img src="' + C.compass + '">' : "") +
                                     (C.colorbar ? '<img src="' + C.colorbar + '">' : "") +
                                     '<div style="text-align:right;color:#888;font-size:10px">' + esc(C.tool) + "</div>");
-const coords = panel("bottomleft", "rz-coords", C.wcs ? "move the cursor over the image" : "").getContainer();
+const coords = panel("bottomleft", "rz-coords", C.wcs ?
+  "move the cursor over the image\nright-click: what is this? (SIMBAD, Aladin)" : "").getContainer();
 
 function describe(u, v) {
   const z = map.getZoom(), per = Math.pow(2, C.zmax - z);
@@ -842,6 +883,157 @@ if (C.outlines.length) {
   L.control.layers(null, overlays, { position: "topright", collapsed: false }).addTo(map);
 }
 
+// "What is this?" (right-click; long press on touch screens): SIMBAD objects
+// near the point, as Aladin's own right-click query (radius 15 screen
+// pixels, at least 2"), links to Aladin Lite / SIMBAD / NED in a new tab, and
+// an Aladin Lite preview of the same sky in a side panel, at the image's
+// scale and orientation. Aladin Lite is only loaded when the panel opens.
+const AL = C.aladin, enc = encodeURIComponent;
+const uvToRaDec = (u, v) => pix2world(C.x0 + u - 0.5, C.y1 - 0.5 - v);
+const raDecToUV = (ra, dec) => { const xy = world2pix(ra, dec); return xy && [xy[0] - C.x0 + 0.5, C.y1 - 0.5 - xy[1]]; };
+const arcsecPerScreenPx = () => Math.pow(2, C.zmax - map.getZoom()) * C.scale;
+const fmtArcsec = (a) => a >= 60 ? (a / 60).toPrecision(3) + "′" : a.toPrecision(a < 10 ? 2 : 3) + "″";
+const radec = (ra, dec) => ra.toFixed(6) + " " + (dec >= 0 ? "+" : "") + dec.toFixed(6);
+const alSurvey = document.getElementById("al-survey");
+const aladinUrl = (ra, dec, fov) => "https://aladin.cds.unistra.fr/AladinLite/?target=" + enc(radec(ra, dec)) +
+  "&fov=" + fov.toPrecision(3) + "&survey=" + enc(alSurvey.value);
+const simbadUrl = (ra, dec, r) => "https://simbad.cds.unistra.fr/simbad/sim-coo?Coord=" + enc(radec(ra, dec)) +
+  "&CooFrame=ICRS&CooEpoch=2000&CooEqui=2000&Radius=" + r.toFixed(2) + "&Radius.unit=arcsec&submit=submit+query";
+const nedUrl = (ra, dec, r) => "https://ned.ipac.caltech.edu/conesearch?search_type=Near%20Position%20Search" +
+  "&in_csys=Equatorial&in_equinox=J2000&ra=" + ra.toFixed(6) + "d&dec=" + dec.toFixed(6) + "d&radius=" +
+  (r / 60).toPrecision(3) + "&Z_CONSTRAINT=Unconstrained";
+const ext = (url, text) => '<a target="_blank" rel="noopener" href="' + url + '">' + text + " &#8599;</a>";
+
+let simbadAbort = null;
+function simbadNear(ra, dec, r) {   // nearest first, at most 10; r in arcsec
+  if (simbadAbort) simbadAbort.abort();
+  simbadAbort = new AbortController();
+  const pt = "POINT('ICRS', " + ra.toFixed(7) + ", " + dec.toFixed(7) + ")";
+  const q = "SELECT TOP 10 b.main_id, b.otype, d.description, f.G, f.J, f.H, " +
+    "DISTANCE(POINT('ICRS', b.ra, b.dec), " + pt + ") * 3600 AS sep " +
+    "FROM basic AS b LEFT JOIN otypedef AS d ON b.otype = d.otype LEFT JOIN allfluxes AS f ON f.oidref = b.oid " +
+    "WHERE CONTAINS(POINT('ICRS', b.ra, b.dec), CIRCLE('ICRS', " + ra.toFixed(7) + ", " + dec.toFixed(7) + ", " +
+    (r / 3600).toPrecision(6) + ")) = 1 ORDER BY sep";
+  return fetch(AL.simbad_tap + "?request=doQuery&lang=adql&format=json&query=" + enc(q), { signal: simbadAbort.signal })
+    .then((res) => { if (!res.ok) throw new Error("HTTP " + res.status); return res.json(); })
+    .then((j) => { const k = j.metadata.map((m) => m.name);
+                   return j.data.map((row) => Object.fromEntries(k.map((n, i) => [n, row[i]]))); });
+}
+function simbadTable(rows) {
+  return "<table>" + rows.map((o) => {
+    const name = o.main_id.replace(/\s+/g, " ");
+    const mags = ["G", "J", "H"].filter((b) => o[b] !== null).map((b) => b + " " + o[b].toFixed(1)).join(" ");
+    return '<tr><td><a target="_blank" rel="noopener" href="https://simbad.cds.unistra.fr/simbad/sim-id?Ident=' +
+      enc(o.main_id) + '">' + esc(name) + "</a></td><td>" + esc(o.description || o.otype || "") +
+      '</td><td class="num">' + fmtArcsec(o.sep) + '</td><td class="num">' + mags + "</td></tr>";
+  }).join("") + "</table>";
+}
+function whatIsThis(latlng) {
+  const p = toUV(latlng), [ra, dec] = uvToRaDec(p.x, p.y);
+  const r = Math.min(3600, Math.max(2, 15 * arcsecPerScreenPx()));
+  const fov = Math.max(map.getSize().x * arcsecPerScreenPx() / 3600, 0.01);
+  const div = L.DomUtil.create("div", "rz-what");
+  div.innerHTML = '<div class="pos">' + sexa(ra, true) + "  " + sexa(dec, false) + "\n" + radec(ra, dec) + "</div>" +
+    '<div class="res">SIMBAD within ' + fmtArcsec(r) + ": asking…</div>" +
+    '<div class="links"><button class="pv">Aladin preview</button>' + ext(aladinUrl(ra, dec, fov), "Aladin Lite") +
+    ext(simbadUrl(ra, dec, r), "SIMBAD") + ext(nedUrl(ra, dec, Math.max(r, 6)), "NED") + "</div>";
+  div.querySelector(".pv").onclick = () => openAladin(p.x, p.y);
+  const pop = L.popup({ maxWidth: 520, className: "rz-pop" }).setLatLng(latlng).setContent(div).openOn(map);
+  const res = div.querySelector(".res");
+  // Nothing at the spot (e.g. the edge of a galaxy): one wider search, up to 1'.
+  const r2 = Math.max(r, Math.min(5 * r, 60));
+  const show = (rows, rr, none) => {
+    res.innerHTML = rows.length ? none + "SIMBAD within " + fmtArcsec(rr) + (rows.length === 10 ? ", 10 nearest:" : ":") + simbadTable(rows)
+                                : "Nothing in SIMBAD within " + fmtArcsec(rr) + ".";
+    pop.update();
+  };
+  simbadNear(ra, dec, r).then((rows) => {
+    if (rows.length || r2 === r) return show(rows, r, "");
+    res.textContent = "Nothing in SIMBAD within " + fmtArcsec(r) + "; asking within " + fmtArcsec(r2) + "\u2026";
+    return simbadNear(ra, dec, r2).then((rows2) => show(rows2, r2, "Nothing within " + fmtArcsec(r) + ". "));
+  }).catch((e) => { if (e.name !== "AbortError") res.textContent = "SIMBAD did not answer (" + e.message + "); offline?"; });
+  if (aladin && panelOpen()) showInAladin(p.x, p.y);
+  window.RZ.last = { ra, dec, r };
+}
+
+// Aladin Lite side panel
+const alPanel = document.getElementById("al-panel"), alDiv = document.getElementById("al");
+const alFollow = document.getElementById("al-follow"), alOrient = document.getElementById("al-orient");
+for (const [id, label] of AL.surveys) alSurvey.add(new Option(label, id));
+let aladin = null, alLoading = null, alPoint = null, alBox = null, alAt = null;
+const panelOpen = () => alPanel.classList.contains("open");
+function loadAladin() {
+  if (!alLoading) {
+    alLoading = new Promise((ok, fail) => {
+      const sc = document.createElement("script");
+      sc.src = AL.js; sc.onload = ok; sc.onerror = () => fail(new Error("could not load " + AL.js));
+      document.head.appendChild(sc);
+    }).then(() => A.init).then(() => {
+      aladin = A.aladin("#al", { survey: alSurvey.value, projection: "TAN", fov: 0.1, cooFrame: "ICRS",
+                                 showContextMenu: true, showReticle: false, showCooGridControl: true });
+      const foot = A.graphicOverlay({ name: "Roman image", color: "#69c", lineWidth: 2 });
+      aladin.addOverlay(foot);
+      const edge = [];   // picture outline, 16 points per side (TAN + SIP is not straight)
+      for (let k = 0; k < 64; k++) {
+        const t = (k % 16) / 16, side = Math.floor(k / 16);
+        edge.push(uvToRaDec(...[[t * C.width, 0], [C.width, t * C.height], [(1 - t) * C.width, C.height], [0, (1 - t) * C.height]][side]));
+      }
+      foot.add(A.polygon(edge));
+      if (C.outlines.length) {
+        const sca = A.graphicOverlay({ name: "SCA outlines", color: "#9cf", lineWidth: 1 });
+        aladin.addOverlay(sca);
+        for (const o of C.outlines) sca.add(A.polygon(o.u.map((u, k) => uvToRaDec(u, o.v[k]))));
+      }
+      alBox = A.graphicOverlay({ name: "image view", color: "#ccc", lineWidth: 1, lineDash: [4, 4] });
+      aladin.addOverlay(alBox);
+      alPoint = A.catalog({ name: "clicked point", shape: "cross", color: "#ff5", sourceSize: 20 });
+      aladin.addCatalog(alPoint);
+      aladin.addCatalog(A.catalogHiPS(AL.simbad_hips, { name: "SIMBAD", shape: "circle", color: "#f8a",
+                                                        sourceSize: 10, onClick: "showPopup" }));
+    });
+    alLoading.catch((e) => { alDiv.textContent = "Aladin Lite did not load (" + e.message + "); offline?"; alLoading = null; });
+  }
+  return alLoading;
+}
+function frameAt(u, v) {   // north angle (deg, counter-clockwise from up), parity and local "/px of the picture at (u, v)
+  const [ra, dec] = uvToRaDec(u, v), d = 10 * C.scale / 3600;
+  const n = raDecToUV(ra, dec + d), e = raDecToUV(ra + d / Math.cos(dec * D2R), dec);
+  const N = [n[0] - u, n[1] - v], E = [e[0] - u, e[1] - v], area = N[0] * E[1] - N[1] * E[0];
+  return { angle: Math.atan2(-N[0], -N[1]) / D2R, mirrored: area > 0, scale: d * 3600 / Math.sqrt(Math.abs(area)) };
+}
+function aladinView(u, v) {   // centre Aladin on (u, v) at the image's screen scale and orientation
+  const [ra, dec] = uvToRaDec(u, v);
+  alAt = [u, v];
+  aladin.gotoRaDec(ra, dec);
+  const f = frameAt(u, v), turn = alOrient.checked;
+  aladin.setFoV(Math.max(aladin.getSize()[0], 1) * arcsecPerScreenPx() / C.scale * f.scale / 3600);
+  aladin.reverseLongitude(turn && f.mirrored);
+  aladin.setRotation((!turn ? 0 : f.mirrored ? -f.angle : f.angle) || 1e-9);   // Aladin ignores 0
+  const b = map.getBounds(), a = toUV(b.getNorthWest()), c = toUV(b.getSouthEast());
+  alBox.removeAll();
+  alBox.add(A.polygon([[a.x, a.y], [c.x, a.y], [c.x, c.y], [a.x, c.y]].map(([x, y]) => uvToRaDec(x, y))));
+  document.getElementById("al-tab").href = aladinUrl(ra, dec, aladin.getFov()[0]);
+}
+function showInAladin(u, v) {
+  const [ra, dec] = uvToRaDec(u, v);
+  alPoint.removeAll();
+  alPoint.addSources([A.source(ra, dec)]);
+  aladinView(u, v);
+}
+function openAladin(u, v) {
+  if (!panelOpen()) {
+    alPanel.classList.add("open");
+    map.invalidateSize();
+    if (!map.getBounds().contains(un(u, v))) map.panTo(un(u, v));
+  }
+  loadAladin().then(() => showInAladin(u, v), () => {});
+}
+document.getElementById("al-close").onclick = () => { alPanel.classList.remove("open"); map.invalidateSize(); };
+alSurvey.onchange = () => { if (aladin) aladin.setBaseImageLayer(alSurvey.value); };
+alOrient.onchange = () => { if (aladin && alAt) aladinView(...alAt); };
+map.on("moveend", () => { if (aladin && panelOpen() && alFollow.checked) { const c = toUV(map.getCenter()); aladinView(c.x, c.y); } });
+if (C.wcs) map.on("contextmenu", (e) => whatIsThis(e.latlng));
+
 // View in the URL (#zoom/u/v): copy the address to share this view.
 function fromHash() {
   const m = location.hash.match(/^#(-?\d+)\/(-?[\d.]+)\/(-?[\d.]+)$/);
@@ -851,7 +1043,7 @@ function fromHash() {
 if (!fromHash()) map.fitBounds(bounds);
 map.on("moveend", () => { const p = toUV(map.getCenter());
   history.replaceState(null, "", "#" + map.getZoom() + "/" + p.x.toFixed(0) + "/" + p.y.toFixed(0)); });
-window.RZ = { pix2world, world2pix, parseRaDec, map, C };
+window.RZ = { pix2world, world2pix, parseRaDec, map, C, whatIsThis, openAladin, frameAt, get aladin() { return aladin; } };
 </script></body></html>
 """
 
@@ -868,6 +1060,9 @@ def write_html(path, src, *, zmax, ext, tool):
                round(abs(np.linalg.det(w.pixel_scale_matrix)) ** 0.5 * 3600, 5)),
         colorbar=src.colorbar(),
         compass=None if w is None else _compass_png(w.pixel_scale_matrix),
+        aladin=dict(js=ALADIN_JS, simbad_tap=SIMBAD_TAP,
+                    simbad_hips=SIMBAD_HIPS,
+                    surveys=[list(x) for x in ALADIN_SURVEYS]),
         outlines=[dict(sca=int(k), u=[round(x, 1) for x in u],
                        v=[round(y, 1) for y in v])
                   for k, (u, v) in src.outlines().items()])
@@ -1115,6 +1310,8 @@ image file (PNG, JPEG, TIFF, ...). Products go next to the input (--out-dir):
 Open index.html in a web browser (it works straight from disk; Leaflet is
 loaded from unpkg.com), or copy the whole <name>_zoom/ folder to a web
 server. The address bar keeps the view (#zoom/x/y), to share a spot.
+Right-click a spot for "what is this?": nearest SIMBAD objects, links to
+Aladin Lite / SIMBAD / NED, and an Aladin Lite preview of the same sky.
 
 Examples:
   # Whole mosaic, browser viewer
