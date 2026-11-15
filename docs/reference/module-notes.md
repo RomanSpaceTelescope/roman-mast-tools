@@ -295,3 +295,12 @@ telemetry "plot groups" config files (schema: [telemetry.md](telemetry.md)).
 Dated handoffs and investigation logs live in `notes/` and `notebooks/*.md`. For example:
 
 - `notes/m13_ep2_pipeline_2026-11-07.md` — M13 (1055) EP2 handoff: SCA 14 only, super catalog via roman-catalog on per-exposure CrowdPhot (data+dumo rerun in `01055/analysis/m13_ep2/phot_sca14`, because a SCA-only roman-phot rerun overwrites the exposure summary), mosaics, F146 DIA plan.
+
+## roman_ssc_spec (`roman-ssc-spec`)
+
+Reader for the SSC prism `*_spec.asdf` files. Lazy open (`lazy_load=True`), one
+record per Gaia source_id per SCA. Wavelength is Angstrom; `blue_edge` and
+`red_edge` are detector pixels. `status == 0` is absent from the CAR-192.1 file.
+`extract_masked` / `--diversity` (2026-11-14): profile-weighted row extraction from `spec2d` + `mask`, SSC response borrowed with a 31-row running median (counts vs calibrated flux differ by a smooth, star-dependent curve, about +-30 %). See [notes/ssc_spec_ice_visualisation_2026-11-14.md](../../notes/ssc_spec_ice_visualisation_2026-11-14.md).
+
+Details: [ssc-spec.md](ssc-spec.md), [notes/ssc_spec_reader_2026-11-13.md](../../notes/ssc_spec_reader_2026-11-13.md).
