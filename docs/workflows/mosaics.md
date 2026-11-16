@@ -96,9 +96,11 @@ roman-zoom /data/mosaics/prog01084_filter_F158_dither01_n03
 This took 3 s for this 19 Mpx mosaic (444 JPEG tiles, 10 MB). The page
 works from `file://`: scroll to zoom, RA/Dec under the cursor, a go-to box,
 and the SCA outlines. Right-click a galaxy or star for "what is this?":
-the nearest SIMBAD objects, links to Aladin Lite / SIMBAD / NED, and an
-Aladin Lite panel showing the same sky (DSS2, 2MASS, ...) at the same scale
-and orientation. The full 12-exposure pass (28323 × 18070 px, 512 Mpx)
+the nearest SIMBAD, Gaia DR3 and NED objects, links to Aladin Lite /
+SIMBAD / Gaia / NED, and an Aladin Lite panel showing the same sky (DSS2,
+2MASS, ...) at the same scale and orientation, with the Roman picture as a
+layer you can fade or blink against the survey (the mosaic's HiPS at full
+resolution when the folder is served over http). The full 12-exposure pass (28323 × 18070 px, 512 Mpx)
 took 18 s and ~1 GB (PR #105). `--format mbtiles,tiff` writes the same
 pyramid for map viewers or as one BigTIFF.
 

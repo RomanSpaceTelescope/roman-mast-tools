@@ -13,10 +13,13 @@ image), so a viewer only loads the tiles on screen. One pass writes any of:
              disk) or copy the folder to any static web host. Pan and zoom
              down to single pixels, RA/Dec under the cursor, go to a
              position, the first exposure's SCA outlines, colorbar and N/E
-             compass. Right-click: "what is this?" (nearest SIMBAD objects,
-             links to Aladin Lite / SIMBAD / NED, an Aladin Lite panel on
-             the same sky at the image's scale and orientation). Leaflet
-             (map viewer, ~40 kB) comes from a CDN, Aladin Lite from CDS.
+             compass. Right-click: "what is this?" (nearest SIMBAD, Gaia
+             DR3 and NED objects, links to Aladin Lite / SIMBAD / Gaia /
+             NED, an Aladin Lite panel on the same sky at the image's
+             scale and orientation, with the Roman picture as a layer:
+             the mosaic's HiPS over http, else aladin_overlay.js, the
+             picture binned to <= 2048 px). Leaflet (map viewer, ~40 kB)
+             comes from a CDN, Aladin Lite from CDS (or jsDelivr).
     mbtiles  <name>.mbtiles: the same tiles in one SQLite file (MBTiles
              1.3, XYZ pyramid with the image in the top-left corner of the
              "world"), for tile servers (tileserver-gl, mbview, ...), QGIS,
@@ -1352,7 +1355,7 @@ function openAladin(u, v) {
   }
   loadAladin().then(() => showInAladin(u, v), () => {});
 }
-document.getElementById("al-close").onclick = () => { alPanel.classList.remove("open"); map.invalidateSize(); };
+document.getElementById("al-close").onclick = () => { blink(false); alPanel.classList.remove("open"); map.invalidateSize(); };
 alSurvey.onchange = () => { if (aladin) aladin.setBaseImageLayer(alSurvey.value); };
 alOrient.onchange = () => { if (aladin && alAt) aladinView(...alAt); };
 map.on("moveend", () => { if (aladin && panelOpen() && alFollow.checked) { const c = toUV(map.getCenter()); aladinView(c.x, c.y); } });
@@ -1670,8 +1673,9 @@ image file (PNG, JPEG, TIFF, ...). Products go next to the input (--out-dir):
 Open index.html in a web browser (it works straight from disk; Leaflet is
 loaded from unpkg.com), or copy the whole <name>_zoom/ folder to a web
 server. The address bar keeps the view (#zoom/x/y), to share a spot.
-Right-click a spot for "what is this?": nearest SIMBAD objects, links to
-Aladin Lite / SIMBAD / NED, and an Aladin Lite preview of the same sky.
+Right-click a spot for "what is this?": nearest SIMBAD, Gaia DR3 and NED
+objects, links to Aladin Lite / SIMBAD / Gaia / NED, and an Aladin Lite
+preview of the same sky with the Roman picture as a layer (fade, blink).
 
 Examples:
   # Whole mosaic, browser viewer

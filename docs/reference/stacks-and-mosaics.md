@@ -751,6 +751,7 @@ roman-zoom <out-dir>/<label> --work-dir --dest s3://<bucket>/zoom/
 | `--near RA DEC`, `--radius ARCMIN`, `--clip-to-scas` | Mosaics only: a box, or only the first exposure's SCA outlines |
 | `--hdu HDU` | FITS: which HDU (default: the first 2-D image) |
 | `--tile-format jpg\|png`, `--quality Q`, `--zoom-workers N` | JPEG (default, quality 90) or lossless PNG tiles (~2× bigger); encoding threads (default 4) |
+| `--aladin-overlay PX` | html: the picture as a layer in the Aladin panel, binned 2×, 4×, ... to at most PX pixels a side (default 2048: one SCA at 0.22"/px, ~2 MB; a full-field mosaic at 1.8"/px). One extra file, `aladin_overlay.js`, loaded only when the panel opens. `0`: no layer. Also on `roman-mosaic --zoom` |
 | `--work-dir [DIR]` | Build in a scratch folder on local disk (bare flag: `$ROMAN_SCRATCH`, `/scratch`, `$TMPDIR` or `/tmp`), pack the html folder into one `<name>_zoom.tar`, copy the files to `--dest`, then delete the scratch (kept, with its path printed, if something fails) |
 | `--dest S3URI\|DIR` | Where the finished files go: `s3://bucket/prefix` (boto3) or a folder, e.g. a Mountpoint-S3 mount (an existing file of the same name is replaced). Default: the usual output folder. Implies `--work-dir` |
 | `--archive tar\|tgz` | `--work-dir`: `.tar` (default; JPEG tiles barely compress) or `.tar.gz` |
@@ -770,8 +771,11 @@ Right-click a spot (long press on a touch screen) on any image with a WCS:
 | --- | --- |
 | Position | RA/Dec of the spot, sexagesimal and degrees |
 | SIMBAD list | Up to 10 SIMBAD objects nearest the spot: name (links to its SIMBAD page), type, distance, Gaia G / 2MASS J, H where SIMBAD has them. Search radius = 15 screen pixels at the current zoom, at least 2", like Aladin's own right-click |
+| Gaia DR3 list | Up to 5 nearest Gaia DR3 sources (VizieR `I/355/gaiadr3`): source id (links to its VizieR record), G, BP−RP, distance, parallax ϖ, total proper motion µ. Positions and distances are at Gaia's epoch 2016.0 |
+| NED list | Up to 5 nearest NED objects: name (links to its NED page), NED type (G, QSO, GClstr, *, ...), distance, redshift z |
+| | Each list searches the same radius; if it finds nothing, it asks once more 5× wider (up to 1′) |
 | **Aladin preview** | Opens Aladin Lite in a panel on the right, centred on the spot (yellow cross), at the image's screen scale and orientation, so the two sides show the same sky the same way round |
-| Aladin Lite ↗, SIMBAD ↗, NED ↗ | The same position in a new tab: Aladin Lite's website, a SIMBAD cone search, a NED cone search |
+| Aladin Lite ↗, SIMBAD ↗, Gaia ↗, NED ↗ | The same position in a new tab: Aladin Lite's website, a SIMBAD cone search, VizieR's Gaia DR3 cone search, a NED cone search |
 
 The Aladin panel:
 
@@ -780,12 +784,38 @@ The Aladin panel:
 | survey menu | Background: DSS2 colour (default), 2MASS JHK, Pan-STARRS DR1 (dec > −30°), Legacy Surveys DR10, unWISE. Aladin's own layer button (left) lists every HiPS |
 | follow | Aladin moves and zooms with the Roman view (on by default) |
 | same orientation | Aladin turned (and mirrored, if the image is) like the image; off = north up, east left |
+| Roman | Show the Roman picture as a layer over the survey (on; shown once the layer has loaded) |
+| opacity slider | How opaque the Roman layer is (default 0.5: both visible) |
+| blink | Switch the Roman layer on and off every 0.8 s, to compare with the survey underneath; click again to stop |
 | new tab ↗ | The panel's view on Aladin Lite's website |
 
 Aladin draws the image outline (blue), the first exposure's SCA outlines,
 the Roman view (dashed) and SIMBAD objects (pink circles; click one for its
 details). Right-clicking inside Aladin gives Aladin's own menu, with its
 "What is this?".
+
+The Roman layer is, in this order:
+
+1. **The mosaic's HiPS** (`<label>_hips/`, which roman-mosaic writes next
+   to the zoom folder), at full resolution, when the page comes from a web
+   server (`python -m http.server` in the mosaic folder, then
+   `http://localhost:8000/<name>_zoom/`). Aladin cannot read HiPS tiles
+   from `file://`.
+2. Otherwise **the picture itself**, binned to at most `--aladin-overlay`
+   pixels a side, from `aladin_overlay.js` next to `index.html`. This works
+   from disk too. A picture with a TAN-SIP WCS (stacks, FITS SCAs) is
+   resampled onto a plain TAN grid first, because Aladin Lite 3.8.2 draws
+   nothing for SIP images. The roman-zoom log says how far SIP bends from
+   plain TAN ("SIP bends up to X\"").
+
+The tooltip of the Roman controls says which one the page uses.
+
+![Roman layer in the Aladin panel, blinked against DSS2, and the right-click popup](../img/zoom_aladin_roman_layer.jpg)
+
+*Synthetic SCA made from Gaia DR3 stars on COSMOS (TAN-SIP WCS), opened
+from disk. Stars in the Roman layer land within 0.13″ of their Gaia
+positions (15 stars; one layer pixel is 0.22″). Details:
+notes/roman_zoom_gaia_ned_aladin_layer_2026-11-16.md.*
 
 ### Results (1084 pass 2 F158, 12 exposures, 28323 × 18070 px; PR #105)
 
@@ -798,10 +828,32 @@ details). Right-clicking inside Aladin gives Aladin's own menu, with its
 ### Things to know
 
 - The page loads Leaflet (~40 kB) from unpkg.com, so it needs internet
-  access. "What is this?" asks SIMBAD (CDS) and loads Aladin Lite v3.8.2
-  (~1.8 MB, only when the panel is first opened) from aladin.cds.unistra.fr.
-  Offline, the popup says SIMBAD did not answer and the rest of the page
-  works.
+  access. "What is this?" asks SIMBAD, VizieR (Gaia DR3) and NED, and loads
+  Aladin Lite v3.8.2 (~1.8–2.4 MB, only when the panel is first opened).
+  Each has a fallback, tried when the first does not answer within 12 s:
+
+  | Service | First | Then |
+  | --- | --- | --- |
+  | SIMBAD | simbad.cds.unistra.fr | simbad.cfa.harvard.edu |
+  | Gaia DR3 | vizier.cds.unistra.fr | vizier.cfa.harvard.edu |
+  | NED | ned.ipac.caltech.edu | the same through CDS's proxy (alasky, then alaskybis) |
+  | Aladin Lite | aladin.cds.unistra.fr | the npm release on cdn.jsdelivr.net |
+
+  Offline, each list says it did not answer and the rest of the page works.
+- NED's service does not let web pages read its answers (no CORS header),
+  so the NED list goes through CDS's proxy, as Aladin's own NED catalogue
+  does. When CDS is down, the NED list says NED did not answer; the NED ↗
+  link still works.
+- The Gaia list is not corrected for proper motion: a star moving
+  100 mas/yr is 1″ from its Gaia position by 2026.
+- Where the picture has no data (NaN, gaps between SCAs, the corners of a
+  rotated mosaic grid), the Roman layer is black in Aladin, not
+  transparent: Aladin Lite ignores the alpha channel of image layers. The
+  HiPS route does not have this problem.
+- The binned layer of a full-field mosaic (1.8"/px at the default 2048) is
+  coarser than DSS2 or 2MASS. Serve the folder over http to get the HiPS,
+  or raise `--aladin-overlay` (4096: 0.9"/px; noisy sky compresses badly,
+  ~4× the bytes).
 - The SIMBAD list is nearest-first by catalogue position: a big galaxy or
   cluster whose centre is outside the radius is not listed (zoom out, or use
   the Aladin panel's circles). SIMBAD has nothing for most faint Roman
