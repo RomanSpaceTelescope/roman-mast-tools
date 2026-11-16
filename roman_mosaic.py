@@ -3123,6 +3123,7 @@ Examples:
             zoom = dict(formats=parse_formats(args.zoom),
                         tile_format=args.tile_format, quality=args.quality,
                         workers=args.zoom_workers, display=display,
+                        overlay_px=args.aladin_overlay,
                         tool='roman-mosaic', **stage_kwargs(args))
         except ValueError as e:
             p.error(f'--zoom: {e}')
