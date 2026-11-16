@@ -431,6 +431,7 @@ roman-zoom <out-dir>/<label> --near 264.35 73.18 --radius 6 --clip-to-scas
 roman-zoom stack/sca_04.fits                         # FITS: same stretch flags, its WCS for RA/Dec
 roman-zoom rgb_full.png                              # PNG/JPEG/TIFF: used as is
 roman-mosaic --from-tiles <out-dir>/<label> --zoom   # same as the first line, plus the PNG
+roman-zoom --color-json mosaic_color.json <out-dir>  # colours set in Pixel Clarity, any number of filters
 ```
 
 | `--format` | what you get | opens in |
@@ -467,8 +468,13 @@ folders, other formats or stretches, and colour.
 roman-hips <out-dir>/<label>                          # → <label>/<label>_hips/
 roman-hips <F062 dir> <F129 dir> <F213 dir> --format fits
 roman-hips --rgb <F062 dir> <F129 dir> <F213 dir>     # colour HiPS (blue, green, red)
+roman-hips --color-json mosaic_color.json <out-dir>   # colour HiPS with Pixel Clarity's colours
 cd <out-dir>/<label>/<label>_hips && python -m http.server   # Aladin Lite at http://localhost:8000/
 ```
+
+Colours picked by eye in Pixel Clarity (on these HiPS) and exported as JSON
+are read by `roman-zoom --color-json` and `roman-hips --color-json`: see
+[docs/workflows/pixel-clarity-colour.md](docs/workflows/pixel-clarity-colour.md).
 
 A 512 Mpx mosaic takes ~80 s and 0.35 GB of RAM (~3000 tiles, 3.6 GB with FITS
 and PNG). Details: [docs/reference/stacks-and-mosaics.md](docs/reference/stacks-and-mosaics.md#roman-hips-mosaics-as-hips-aladin-pixel-clarity).

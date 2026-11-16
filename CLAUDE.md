@@ -42,6 +42,7 @@ One line per module; details in `docs/reference/module-notes.md` (same groups an
 - `roman_mosaic.py` — `roman-mosaic`: gap-filled sky mosaics per group (memmaps, sky matching, zp correction, split SLURM stages, `--from-tiles`).
 - `roman_stack_depth.py` — `roman-stack-depth`: does stacking reach √N depth?
 - `roman_zoom.py`, `roman_hips.py` — browser tile pyramid / MBTiles / BigTIFF; HiPS for Aladin.
+- `roman_pixclarity.py` — Pixel Clarity colour-settings JSON for `roman-zoom` / `roman-hips --color-json` (any number of filters).
 - `roman_color.py` — `roman-color`: RGB / grayscale of one SCA, the focal plane, stacks or mosaics.
 - `roman_clean.py` — `--clean` / `roman-clean`: display-only bad-pixel masking and saturated-core fill.
 - `roman_logo.py` — the Roman patch on PNGs.

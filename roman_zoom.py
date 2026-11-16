@@ -33,6 +33,9 @@ flags: limits measured on full-resolution pixels), any 2-D FITS image
 (stretched the same way; its TAN WCS gives RA/Dec), or an image already
 rendered (PNG/JPEG/TIFF from roman-color, roman-fits, roman-phot, ...;
 loaded whole). All are shown with FITS row 0 at the bottom, like the PNGs.
+Colour: `--rgb` (three mosaics on one grid, roman-color's limits) or
+`--color-json` (any number of mosaics coloured with a Pixel Clarity
+colour-settings file, `roman_pixclarity`; `ColorMosaicSource`).
 
 Memory: besides the input strip, only the half-resolution level stays in
 RAM (8 bits per pixel: ~130 MB for a full-field mosaic, x3 for RGB).
