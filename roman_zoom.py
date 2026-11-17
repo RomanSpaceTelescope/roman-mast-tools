@@ -13,10 +13,13 @@ image), so a viewer only loads the tiles on screen. One pass writes any of:
              disk) or copy the folder to any static web host. Pan and zoom
              down to single pixels, RA/Dec under the cursor, go to a
              position, the first exposure's SCA outlines, colorbar and N/E
-             compass. Right-click: "what is this?" (nearest SIMBAD objects,
-             links to Aladin Lite / SIMBAD / NED, an Aladin Lite panel on
-             the same sky at the image's scale and orientation). Leaflet
-             (map viewer, ~40 kB) comes from a CDN, Aladin Lite from CDS.
+             compass. Right-click: "what is this?" (nearest SIMBAD, Gaia
+             DR3 and NED objects, links to Aladin Lite / SIMBAD / Gaia /
+             NED, an Aladin Lite panel on the same sky at the image's
+             scale and orientation, with the Roman picture as a layer:
+             the mosaic's HiPS over http, else aladin_overlay.js, the
+             picture binned to <= 2048 px). Leaflet (map viewer, ~40 kB)
+             comes from a CDN, Aladin Lite from CDS (or jsDelivr).
     mbtiles  <name>.mbtiles: the same tiles in one SQLite file (MBTiles
              1.3, XYZ pyramid with the image in the top-left corner of the
              "world"), for tile servers (tileserver-gl, mbview, ...), QGIS,
@@ -66,9 +69,30 @@ FORMATS = ('html', 'mbtiles', 'tiff')
 LEAFLET = 'https://unpkg.com/leaflet@1.9.4/dist'
 # "What is this?" in the html viewer: Aladin Lite (CDS, loaded only when
 # the preview is opened) and SIMBAD's TAP service (both answer file:// pages).
+# Each service has a mirror, tried when the first does not answer (CDS was
+# down for a day in Nov 2026: SIMBAD, VizieR and Aladin Lite all at once).
 ALADIN_JS = 'https://aladin.cds.unistra.fr/AladinLite/api/v3/3.8.2/aladin.js'
-SIMBAD_TAP = 'https://simbad.cds.unistra.fr/simbad/sim-tap/sync'
+# the same release from npm (an ES module: loaded with import())
+ALADIN_JS_NPM = 'https://cdn.jsdelivr.net/npm/aladin-lite@3.8.2/dist/aladin.js'
+SIMBAD_TAP = ('https://simbad.cds.unistra.fr/simbad/sim-tap/sync',
+              'https://simbad.cfa.harvard.edu/simbad/sim-tap/sync')
 SIMBAD_HIPS = 'https://hipscat.cds.unistra.fr/HiPSCatService/Simbad'
+# Gaia DR3 from VizieR's ASU service (I/355/gaiadr3; CORS on both mirrors;
+# the TAP service tapvizier.cds.unistra.fr is often unreachable).
+GAIA_VIZIER = ('https://vizier.cds.unistra.fr/viz-bin/asu-tsv',
+               'https://vizier.cfa.harvard.edu/viz-bin/asu-tsv')
+# NED's TAP service sends no CORS header, so a page cannot read it directly:
+# it goes through CDS's proxy for Aladin Lite (what Aladin's own NED
+# catalogue does) when the direct request fails.
+NED_TAP = 'https://ned.ipac.caltech.edu/tap/sync'
+CORS_PROXY = ('https://alasky.cds.unistra.fr/cgi/JSONProxy',
+              'https://alaskybis.cds.unistra.fr/cgi/JSONProxy')
+# The Roman picture as a layer in the Aladin panel: one level of the
+# pyramid, at most this many pixels on a side. 2048: one SCA at 0.22"/px
+# (DSS2 and 2MASS are ~1"), ~2 MB; a full-field mosaic at 1.8"/px (its HiPS
+# gives full resolution over http). 4088 px of noisy sky is ~10 MB.
+OVERLAY_PX = 2048
+OVERLAY_QUALITY = 75
 ALADIN_SURVEYS = (      # HiPS id, menu label; the first is the default
     ('CDS/P/DSS2/color', 'DSS2 colour'),
     ('CDS/P/2MASS/color', '2MASS JHK'),
@@ -745,11 +769,27 @@ class _Writer:
             s.close()
 
 
-def build_pyramid(src, writer, *, tiff=None, tiff_desc=''):
+def overview_factor(w, h, max_px=OVERLAY_PX) -> int:
+    """Binning (a power of 2) of the largest pyramid level whose picture
+    fits in max_px x max_px."""
+    k = 1
+    while math.ceil(w / k) > max_px or math.ceil(h / k) > max_px:
+        k *= 2
+    return k
+
+
+def build_pyramid(src, writer, *, tiff=None, tiff_desc='', overview=None):
     """Write every level of `src` through `writer` (and to the BigTIFF
     `tiff`). Full resolution is read STRIP_TILES tiles of rows at a time;
-    the half-resolution level is kept in RAM and halved again from there."""
+    the half-resolution level is kept in RAM and halved again from there.
+    `overview` (a dict with 'k' from `overview_factor`) gets a copy of the
+    level binned k x k, cropped to the picture, as 'image'."""
     w, h, zmax = src.width, src.height, n_levels(src.width, src.height)
+    ov_k = overview['k'] if overview is not None else 0
+    ov_full = None
+    if ov_k == 1:
+        ov_full = overview['image'] = np.empty(
+            (h, w) + (() if src.bands == 1 else (src.bands,)), np.uint8)
     ntx, nty = math.ceil(w / TILE), math.ceil(h / TILE)
     nx2, ny2 = math.ceil(ntx / 2), math.ceil(nty / 2)
     shape = () if src.bands == 1 else (src.bands,)
@@ -776,6 +816,8 @@ def build_pyramid(src, writer, *, tiff=None, tiff_desc=''):
             a = np.full((r1 - r0, ntx * TILE) + shape, BG, np.uint8)
             a[:min(r1, h) - r0, :w] = src.read(r0, min(r1, h))
             writer.level(a, zmax, ty0=r0 // TILE)
+            if ov_full is not None and r0 < h:
+                ov_full[r0:min(r1, h)] = a[:min(r1, h) - r0, :w]
             if zmax > 0:
                 half[r0 // 2:r1 // 2, :ntx * TILE // 2] = _down2(a)
             _log(f"{src.name}: full resolution rows {r0}-{min(r1, h)} of {h}"
@@ -797,6 +839,9 @@ def build_pyramid(src, writer, *, tiff=None, tiff_desc=''):
             pass
     a, z = half, zmax - 1
     while z >= 0:
+        if ov_k > 1 and (1 << (zmax - z)) == ov_k:
+            overview['image'] = np.array(a[:math.ceil(h / ov_k),
+                                           :math.ceil(w / ov_k)])
         if isinstance(a, np.memmap):
             _level_in_strips(writer, a, z)
         else:
@@ -866,6 +911,156 @@ def picture_wcs(w, x0, y1):
     return out
 
 
+def overlay_wcs(w, x0, y1, k, nx, ny) -> dict:
+    """FITS WCS keywords (TAN, + SIP when `w` has it) of the picture binned
+    k x k (nx x ny px, as an image file: first row at the top), from the
+    grid WCS `w` and the grid offset (x0, y1) of `to_grid()`. FITS
+    convention, as Aladin Lite reads it: pixel (1, 1) is the centre of the
+    bottom-left pixel.
+
+    Binned pixel I (1-based, left to right) covers picture columns
+    k(I-1)..kI, centre u = k(I - 1/2), i.e. grid FITS X = x0 + u + 1/2;
+    binned row J (1-based, bottom up) is image row ny - J, centre
+    v = k(ny - J + 1/2), grid FITS Y = y1 + 1/2 - v. So X = k I + ox,
+    Y = k J + oy, the CD matrix scales by k and SIP coefficient A_pq by
+    k^(p+q-1)."""
+    ox = x0 + 0.5 - k / 2.0
+    oy = y1 + 0.5 - k * (ny + 0.5)
+    cd = np.asarray(w.pixel_scale_matrix, float) * k
+    sip = getattr(w, 'sip', None)
+    ctype = [c.replace('-SIP', '') for c in w.wcs.ctype]
+    hdr = dict(NAXIS=2, NAXIS1=int(nx), NAXIS2=int(ny),
+               CRPIX1=(float(w.wcs.crpix[0]) - ox) / k,
+               CRPIX2=(float(w.wcs.crpix[1]) - oy) / k,
+               CRVAL1=float(w.wcs.crval[0]), CRVAL2=float(w.wcs.crval[1]),
+               CD1_1=float(cd[0, 0]), CD1_2=float(cd[0, 1]),
+               CD2_1=float(cd[1, 0]), CD2_2=float(cd[1, 1]),
+               CUNIT1='deg', CUNIT2='deg', RADESYS='ICRS')
+    if sip is not None:
+        ctype = [c + '-SIP' for c in ctype]
+        for key, m in (('A', sip.a), ('B', sip.b)):
+            hdr[f'{key}_ORDER'] = int(m.shape[0] - 1)
+            for i, j in zip(*np.nonzero(m)):
+                hdr[f'{key}_{i}_{j}'] = float(m[i, j]) * k ** (int(i) + int(j) - 1)
+    hdr['CTYPE1'], hdr['CTYPE2'] = ctype
+    return hdr
+
+
+def linear_tan(hdr, n=41):
+    """Plain TAN keywords closest to the TAN-SIP `hdr` (from overlay_wcs)
+    over its image, and the largest sky difference (arcsec). Aladin Lite
+    3.8.2 draws nothing for an image whose WCS has SIP keywords (with or
+    without AP/BP), so its layer gets this: CRVAL kept, CRPIX and CD from a
+    least-squares fit of the tangent-plane positions on an n x n grid."""
+    if 'A_ORDER' not in hdr:
+        return dict(hdr), 0.0
+    from astropy.wcs import WCS
+    w = WCS(fits.Header(hdr))
+    nx, ny = hdr['NAXIS1'], hdr['NAXIS2']
+    X, Y = np.meshgrid(np.linspace(0.5, nx + 0.5, n), np.linspace(0.5, ny + 0.5, n))
+    X, Y = X.ravel(), Y.ravel()
+    ra, dec = w.all_pix2world(X, Y, 1)
+    # gnomonic projection about CRVAL (degrees)
+    a0, d0 = np.radians(hdr['CRVAL1']), np.radians(hdr['CRVAL2'])
+    a, d = np.radians(ra), np.radians(dec)
+    cosc = np.sin(d0) * np.sin(d) + np.cos(d0) * np.cos(d) * np.cos(a - a0)
+    xi = np.degrees(np.cos(d) * np.sin(a - a0) / cosc)
+    eta = np.degrees((np.cos(d0) * np.sin(d) - np.sin(d0) * np.cos(d) * np.cos(a - a0)) / cosc)
+    M = np.stack([X, Y, np.ones_like(X)], 1)
+    (p1, p2, c1), *_ = np.linalg.lstsq(M, xi, rcond=None)
+    (q1, q2, c2), *_ = np.linalg.lstsq(M, eta, rcond=None)
+    cd = np.array([[p1, p2], [q1, q2]])
+    crpix = -np.linalg.solve(cd, [c1, c2])
+    out = {k: v for k, v in hdr.items()
+           if not k.startswith(('A_', 'B_', 'AP_', 'BP_'))}
+    out.update(CTYPE1='RA---TAN', CTYPE2='DEC--TAN',
+               CRPIX1=float(crpix[0]), CRPIX2=float(crpix[1]),
+               CD1_1=float(cd[0, 0]), CD1_2=float(cd[0, 1]),
+               CD2_1=float(cd[1, 0]), CD2_2=float(cd[1, 1]))
+    ra2, dec2 = WCS(fits.Header(out)).all_pix2world(X, Y, 1)
+    err = np.hypot((ra2 - ra) * np.cos(np.radians(dec)), dec2 - dec).max() * 3600
+    return out, float(err)
+
+
+def resample_to_tan(img, hdr, step=16):
+    """`img` (rows from the top, as an image file) with the TAN-SIP WCS
+    `hdr`, resampled onto the plain TAN WCS of `linear_tan(hdr)` (bilinear;
+    BG outside), since Aladin Lite cannot draw SIP images. The pixel map is
+    exact on a grid every `step` px and cubic in between (SIP is smooth).
+    Returns (image, plain TAN keywords, largest sky shift the plain WCS
+    alone would have had, arcsec)."""
+    tan, err = linear_tan(hdr)
+    if err == 0:
+        return img, tan, 0.0
+    from astropy.wcs import WCS
+    from scipy.ndimage import map_coordinates
+    ny, nx = img.shape[:2]
+    ws, wl = WCS(fits.Header(hdr)), WCS(fits.Header(tan))
+    r = np.r_[np.arange(0, ny, step), ny - 1]
+    c = np.r_[np.arange(0, nx, step), nx - 1]
+    C, Rr = np.meshgrid(c, r)
+    # target row r, col c = FITS (c + 1, ny - r); back to the source image's
+    ra, dec = wl.all_pix2world(C + 1.0, ny - Rr, 1)
+    si, sj = ws.all_world2pix(ra, dec, 1)
+    src_c, src_r = si - 1.0, ny - sj
+    # cubic interpolation of the coarse map to every pixel
+    fr = np.interp(np.arange(ny), r, np.arange(r.size))
+    fc = np.interp(np.arange(nx), c, np.arange(c.size))
+    FR, FC = np.meshgrid(fr, fc, indexing='ij')
+    rows = map_coordinates(src_r, [FR, FC], order=3, mode='nearest')
+    cols = map_coordinates(src_c, [FR, FC], order=3, mode='nearest')
+    del FR, FC
+    bands = [img] if img.ndim == 2 else [img[..., k] for k in range(img.shape[2])]
+    out = [np.clip(map_coordinates(b.astype(np.float32), [rows, cols], order=1,
+                                   cval=BG) + 0.5, 0, 255).astype(np.uint8)
+           for b in bands]
+    return (out[0] if img.ndim == 2 else np.dstack(out)), tan, err
+
+
+def _no_data(img):
+    """Pixels the picture shows as background (BG in every band), less
+    isolated ones (a sky pixel can be BG by chance): a 3 x 3 opening."""
+    from scipy.ndimage import binary_opening
+    m = img == BG if img.ndim == 2 else np.all(img == BG, axis=2)
+    return binary_opening(m, structure=np.ones((3, 3), bool))
+
+
+def write_overlay(path, img, quality=OVERLAY_QUALITY) -> int:
+    """The binned picture as a WebP data URI in a small script
+    (`window.RZ_OVERLAY = "data:..."`), background transparent. A script,
+    because a page opened from disk (file://) may load scripts next to it,
+    but WebGL may not use images from there; a data URI it may. Returns
+    the file size in bytes."""
+    from PIL import Image
+    rgb = img if img.ndim == 3 else np.repeat(img[..., None], 3, axis=2)
+    alpha = np.where(_no_data(img), 0, 255).astype(np.uint8)
+    im = Image.fromarray(np.ascontiguousarray(np.dstack([rgb, alpha])), 'RGBA')
+    buf = io.BytesIO()
+    im.save(buf, 'WEBP', quality=quality, method=4)
+    with open(path, 'w') as f:
+        f.write('window.RZ_OVERLAY = "data:image/webp;base64,'
+                + base64.b64encode(buf.getvalue()).decode() + '";\n')
+    return os.path.getsize(path)
+
+
+def hips_candidates(src, zdir, final_dir=None) -> list:
+    """Relative URLs (from the zoom folder) where the mosaic's HiPS may be:
+    <mosaic>/<label>[_<display tag>]_hips, as roman-mosaic / roman-hips
+    write it. Checked by the page (over http only), not here: roman-mosaic
+    makes the HiPS after the zoom."""
+    if not isinstance(src, MosaicSource):
+        return []
+    from roman_mosaic import _display_tag
+    tag = _display_tag(src.display)
+    names = [f'{src.mp.label}_{tag}_hips'] if tag else []
+    names.append(f'{src.mp.label}_hips')
+    if final_dir and final_dir.startswith('s3://'):
+        return ['../' + n for n in names]
+    base = os.path.join(final_dir, os.path.basename(zdir)) if final_dir else zdir
+    return [os.path.relpath(os.path.join(src.mp.root, n), base).replace(os.sep, '/')
+            for n in names]
+
+
 # ---------------------------------------------------------------------------
 # The HTML viewer
 # ---------------------------------------------------------------------------
@@ -899,6 +1094,7 @@ body { display: flex; }
 .rz-what td { padding: 1px 8px 1px 0; white-space: nowrap; }
 .rz-what td.num { text-align: right; color: #aaa; }
 .rz-what .res { margin-top: 4px; }
+.rz-what .res + .res { border-top: 1px solid #333; padding-top: 3px; }
 .rz-what .links { margin-top: 4px; }
 .rz-what .links > * { margin-right: 9px; }
 .rz-what button, #al-bar button, #al-bar select { background: #333; color: #eee; border: 1px solid #555; }
@@ -914,6 +1110,10 @@ body { display: flex; }
 <select id="al-survey" title="background survey"></select>
 <label title="move with the image view"><input type="checkbox" id="al-follow" checked> follow</label>
 <label title="turn and mirror the sky as in the image (off: north up, east left)"><input type="checkbox" id="al-orient" checked> same orientation</label>
+<span id="al-roman-ctl" title="the Roman picture as a layer over the survey" style="display:none">
+<label><input type="checkbox" id="al-roman" checked> Roman</label>
+<input type="range" id="al-alpha" min="0" max="1" step="0.05" value="0.5" title="Roman layer opacity" style="width:6em;vertical-align:middle">
+<button id="al-blink" title="switch the Roman layer on and off every 0.8 s">blink</button></span>
 <a id="al-tab" target="_blank" rel="noopener" href="#">new tab &#8599;</a>
 <button class="x" id="al-close" title="close">&times;</button></div><div id="al"></div></div>
 <script>
@@ -998,7 +1198,7 @@ if (C.colorbar || C.compass)
                                     (C.colorbar ? '<img src="' + C.colorbar + '">' : "") +
                                     '<div style="text-align:right;color:#888;font-size:10px">' + esc(C.tool) + "</div>");
 const coords = panel("bottomleft", "rz-coords", C.wcs ?
-  "move the cursor over the image\nright-click: what is this? (SIMBAD, Aladin)" : "").getContainer();
+  "move the cursor over the image\nright-click: what is this? (SIMBAD, Gaia, NED, Aladin)" : "").getContainer();
 
 function describe(u, v) {
   const z = map.getZoom(), per = Math.pow(2, C.zmax - z);
@@ -1049,11 +1249,12 @@ if (C.outlines.length) {
   L.control.layers(null, overlays, { position: "topright", collapsed: false }).addTo(map);
 }
 
-// "What is this?" (right-click; long press on touch screens): SIMBAD objects
-// near the point, as Aladin's own right-click query (radius 15 screen
-// pixels, at least 2"), links to Aladin Lite / SIMBAD / NED in a new tab, and
-// an Aladin Lite preview of the same sky in a side panel, at the image's
-// scale and orientation. Aladin Lite is only loaded when the panel opens.
+// "What is this?" (right-click; long press on touch screens): the nearest
+// SIMBAD, Gaia DR3 and NED objects at the point, within Aladin's own
+// right-click radius (15 screen pixels, at least 2"), links to Aladin Lite /
+// SIMBAD / Gaia / NED in a new tab, and an Aladin Lite preview of the same
+// sky in a side panel, at the image's scale and orientation, with the Roman
+// picture as a layer over the survey. Aladin Lite loads when the panel opens.
 const AL = C.aladin, enc = encodeURIComponent;
 const uvToRaDec = (u, v) => pix2world(C.x0 + u - 0.5, C.y1 - 0.5 - v);
 const raDecToUV = (ra, dec) => { const xy = world2pix(ra, dec); return xy && [xy[0] - C.x0 + 0.5, C.y1 - 0.5 - xy[1]]; };
@@ -1068,31 +1269,111 @@ const simbadUrl = (ra, dec, r) => "https://simbad.cds.unistra.fr/simbad/sim-coo?
 const nedUrl = (ra, dec, r) => "https://ned.ipac.caltech.edu/conesearch?search_type=Near%20Position%20Search" +
   "&in_csys=Equatorial&in_equinox=J2000&ra=" + ra.toFixed(6) + "d&dec=" + dec.toFixed(6) + "d&radius=" +
   (r / 60).toPrecision(3) + "&Z_CONSTRAINT=Unconstrained";
+const gaiaUrl = (ra, dec, r) => "https://vizier.cds.unistra.fr/viz-bin/VizieR-4?-source=I/355/gaiadr3&-c=" +
+  enc(radec(ra, dec)) + "&-c.rs=" + r.toFixed(2) + "&-out.add=_r&-sort=_r";
 const ext = (url, text) => '<a target="_blank" rel="noopener" href="' + url + '">' + text + " &#8599;</a>";
+const link = (url, text) => '<a target="_blank" rel="noopener" href="' + url + '">' + esc(text) + "</a>";
 
-let simbadAbort = null;
-function simbadNear(ra, dec, r) {   // nearest first, at most 10; r in arcsec
-  if (simbadAbort) simbadAbort.abort();
-  simbadAbort = new AbortController();
-  const pt = "POINT('ICRS', " + ra.toFixed(7) + ", " + dec.toFixed(7) + ")";
-  const q = "SELECT TOP 10 b.main_id, b.otype, d.description, f.G, f.J, f.H, " +
-    "DISTANCE(POINT('ICRS', b.ra, b.dec), " + pt + ") * 3600 AS sep " +
-    "FROM basic AS b LEFT JOIN otypedef AS d ON b.otype = d.otype LEFT JOIN allfluxes AS f ON f.oidref = b.oid " +
-    "WHERE CONTAINS(POINT('ICRS', b.ra, b.dec), CIRCLE('ICRS', " + ra.toFixed(7) + ", " + dec.toFixed(7) + ", " +
-    (r / 3600).toPrecision(6) + ")) = 1 ORDER BY sep";
-  return fetch(AL.simbad_tap + "?request=doQuery&lang=adql&format=json&query=" + enc(q), { signal: simbadAbort.signal })
-    .then((res) => { if (!res.ok) throw new Error("HTTP " + res.status); return res.json(); })
-    .then((j) => { const k = j.metadata.map((m) => m.name);
-                   return j.data.map((row) => Object.fromEntries(k.map((n, i) => [n, row[i]]))); });
+// The first of `urls` (mirrors) that answers within `ms` and parses; the
+// next one on an error, an HTTP error page or a timeout. `signal` cancels.
+function fetchFirst(urls, parse, signal, ms = 12000) {
+  let k = 0;
+  const next = (err) => {
+    if (signal.aborted) return Promise.reject(new DOMException("cancelled", "AbortError"));
+    if (k >= urls.length) return Promise.reject(err);
+    const ctl = new AbortController(), stop = () => ctl.abort();
+    signal.addEventListener("abort", stop);
+    let late = false;
+    const t = setTimeout(() => { late = true; ctl.abort(); }, ms);
+    return fetch(urls[k++], { signal: ctl.signal })
+      .then((res) => { if (!res.ok) throw new Error("HTTP " + res.status); return parse(res); })
+      .finally(() => { clearTimeout(t); signal.removeEventListener("abort", stop); })
+      .catch((e) => next(late ? new Error("no answer in " + ms / 1000 + " s") : e));
+  };
+  return next(new Error("no service"));
 }
-function simbadTable(rows) {
-  return "<table>" + rows.map((o) => {
-    const name = o.main_id.replace(/\s+/g, " ");
-    const mags = ["G", "J", "H"].filter((b) => o[b] !== null).map((b) => b + " " + o[b].toFixed(1)).join(" ");
-    return '<tr><td><a target="_blank" rel="noopener" href="https://simbad.cds.unistra.fr/simbad/sim-id?Ident=' +
-      enc(o.main_id) + '">' + esc(name) + "</a></td><td>" + esc(o.description || o.otype || "") +
-      '</td><td class="num">' + fmtArcsec(o.sep) + '</td><td class="num">' + mags + "</td></tr>";
-  }).join("") + "</table>";
+const tapRows = (res) => res.json().then((j) => {
+  const k = j.metadata.map((m) => m.name);
+  return j.data.map((row) => Object.fromEntries(k.map((n, i) => [n, row[i]])));
+});
+const tapUrl = (base, lang, q) => base + "?request=doQuery&lang=" + lang + "&format=json&query=" + enc(q);
+const pt = (ra, dec) => "POINT('ICRS', " + ra.toFixed(7) + ", " + dec.toFixed(7) + ")";
+const cone = (cra, cdec, ra, dec, r) => "CONTAINS(POINT('ICRS', " + cra + ", " + cdec + "), CIRCLE('ICRS', " +
+  ra.toFixed(7) + ", " + dec.toFixed(7) + ", " + (r / 3600).toPrecision(6) + ")) = 1";
+const sepCol = (cra, cdec, ra, dec) => "DISTANCE(POINT('ICRS', " + cra + ", " + cdec + "), " + pt(ra, dec) + ") * 3600 AS sep";
+function angSep(ra1, dec1, ra2, dec2) {   // arcsec
+  const a = Math.sin((dec2 - dec1) * D2R / 2) ** 2 +
+            Math.cos(dec1 * D2R) * Math.cos(dec2 * D2R) * Math.sin((ra2 - ra1) * D2R / 2) ** 2;
+  return 2 * Math.asin(Math.min(1, Math.sqrt(a))) / D2R * 3600;
+}
+function parseTsv(t) {   // VizieR asu-tsv: # comments, names, units, dashes, rows
+  const L = t.split("\n").filter((l) => l.trim() && l[0] !== "#");
+  if (!L.length) return [];
+  const names = L[0].split("\t").map((n) => n.trim());
+  if (!names.includes("Source")) throw new Error("not a VizieR table");
+  return L.slice(3).map((l) => { const v = l.split("\t");
+                                 return Object.fromEntries(names.map((n, i) => [n, (v[i] || "").trim()])); });
+}
+const num = (x) => x === null || x === undefined || x === "" ? null : +x;
+const fx = (x, d) => x === null ? "" : x.toFixed(d);
+
+// One entry per catalogue: near(ra, dec, r arcsec, signal) -> rows nearest
+// first (with .sep in arcsec), at most n; row(o) -> table cells.
+const CATS = [
+  { key: "simbad", label: "SIMBAD", n: 10,
+    near: (ra, dec, r, sig) => fetchFirst(AL.simbad_tap.map((u) => tapUrl(u, "adql",
+      "SELECT TOP 10 b.main_id, b.otype, d.description, f.G, f.J, f.H, " + sepCol("b.ra", "b.dec", ra, dec) + " " +
+      "FROM basic AS b LEFT JOIN otypedef AS d ON b.otype = d.otype LEFT JOIN allfluxes AS f ON f.oidref = b.oid " +
+      "WHERE " + cone("b.ra", "b.dec", ra, dec, r) + " ORDER BY sep")), tapRows, sig),
+    row: (o) => [link("https://simbad.cds.unistra.fr/simbad/sim-id?Ident=" + enc(o.main_id), o.main_id.replace(/\s+/g, " ")),
+                 esc(o.description || o.otype || ""),
+                 ["G", "J", "H"].filter((b) => o[b] !== null).map((b) => b + " " + o[b].toFixed(1)).join(" ")] },
+  // Gaia positions are at epoch 2016.0 (the separation too), not proper-motion corrected.
+  { key: "gaia", label: "Gaia DR3", n: 5,
+    near: (ra, dec, r, sig) => fetchFirst(AL.gaia.map((u) => u + "?-source=I/355/gaiadr3&-c=" + enc(radec(ra, dec)) +
+      "&-c.rs=" + r.toFixed(2) + "&-out=Source,RA_ICRS,DE_ICRS,Gmag,BP-RP,Plx,pmRA,pmDE&-out.add=_r&-sort=_r&-out.max=5"),
+      (res) => res.text().then(parseTsv), sig)
+      .then((rows) => rows.map((o) => Object.assign(o, { sep: angSep(ra, dec, +o.RA_ICRS, +o.DE_ICRS) }))),
+    row: (o) => { const g = num(o.Gmag), c = num(o["BP-RP"]), p = num(o.Plx), a = num(o.pmRA), d = num(o.pmDE);
+      return [link("https://vizier.cds.unistra.fr/viz-bin/VizieR-5?-source=I/355/gaiadr3&Source=" + o.Source, o.Source),
+              (g === null ? "" : "G " + fx(g, 2)) + (c === null ? "" : "  BP−RP " + fx(c, 2)),
+              (p === null ? "" : "ϖ " + fx(p, 2) + " mas") +
+              (a === null ? "" : "  µ " + Math.hypot(a, d || 0).toFixed(1) + " mas/yr")]; } },
+  // NED sends no CORS header: straight to NED first, then CDS's proxy.
+  { key: "ned", label: "NED", n: 5,
+    near: (ra, dec, r, sig) => { const q = tapUrl(AL.ned_tap, "ADQL",
+      "SELECT TOP 5 prefname, prefphytype, z, " + sepCol("ra", "dec", ra, dec) + " FROM NEDTAP.objdir WHERE " +
+      cone("ra", "dec", ra, dec, r) + " ORDER BY sep");
+      return fetchFirst([q].concat(AL.proxy.map((u) => u + "?url=" + enc(q))), tapRows, sig); },
+    row: (o) => [link("https://ned.ipac.caltech.edu/byname?objname=" + enc(o.prefname), o.prefname.replace(/\s+/g, " ")),
+                 esc(o.prefphytype || ""), o.z === null ? "" : "z " + (+o.z).toPrecision(3)] },
+];
+const catTable = (cat, rows) => "<table>" + rows.map((o) => { const [name, kind, more] = cat.row(o);
+  return "<tr><td>" + name + "</td><td>" + kind + '</td><td class="num">' + fmtArcsec(o.sep) +
+         '</td><td class="num">' + more + "</td></tr>"; }).join("") + "</table>";
+
+let whatAbort = null;
+function lookUp(cat, el, ra, dec, r, pop, sig) {
+  // Nothing at the spot (e.g. the edge of a galaxy): one wider search, up to 1'.
+  const r2 = Math.max(r, Math.min(5 * r, 60)), last = window.RZ.last;
+  const show = (rows, rr, none) => {
+    last.found[cat.key] = { r: rr, rows };
+    el.innerHTML = rows.length ? none + cat.label + " within " + fmtArcsec(rr) +
+      (rows.length === cat.n ? ", " + cat.n + " nearest:" : ":") + catTable(cat, rows)
+      : "Nothing in " + cat.label + " within " + fmtArcsec(rr) + ".";
+    pop.update();
+  };
+  el.textContent = cat.label + " within " + fmtArcsec(r) + ": asking…";
+  return cat.near(ra, dec, r, sig).then((rows) => {
+    if (rows.length || r2 === r) return show(rows, r, "");
+    el.textContent = "Nothing in " + cat.label + " within " + fmtArcsec(r) + "; asking within " + fmtArcsec(r2) + "…";
+    return cat.near(ra, dec, r2, sig).then((rows2) => show(rows2, r2, "Nothing within " + fmtArcsec(r) + ". "));
+  }).catch((e) => {
+    if (e.name === "AbortError") return;
+    last.found[cat.key] = { error: e.message };
+    el.textContent = cat.label + " did not answer (" + e.message + "); offline?";
+    pop.update();
+  });
 }
 function whatIsThis(latlng) {
   const p = toUV(latlng), [ra, dec] = uvToRaDec(p.x, p.y);
@@ -1100,26 +1381,17 @@ function whatIsThis(latlng) {
   const fov = Math.max(map.getSize().x * arcsecPerScreenPx() / 3600, 0.01);
   const div = L.DomUtil.create("div", "rz-what");
   div.innerHTML = '<div class="pos">' + sexa(ra, true) + "  " + sexa(dec, false) + "\n" + radec(ra, dec) + "</div>" +
-    '<div class="res">SIMBAD within ' + fmtArcsec(r) + ": asking…</div>" +
+    CATS.map((c) => '<div class="res ' + c.key + '"></div>').join("") +
     '<div class="links"><button class="pv">Aladin preview</button>' + ext(aladinUrl(ra, dec, fov), "Aladin Lite") +
-    ext(simbadUrl(ra, dec, r), "SIMBAD") + ext(nedUrl(ra, dec, Math.max(r, 6)), "NED") + "</div>";
+    ext(simbadUrl(ra, dec, r), "SIMBAD") + ext(gaiaUrl(ra, dec, Math.max(r, 5)), "Gaia") +
+    ext(nedUrl(ra, dec, Math.max(r, 6)), "NED") + "</div>";
   div.querySelector(".pv").onclick = () => openAladin(p.x, p.y);
-  const pop = L.popup({ maxWidth: 520, className: "rz-pop" }).setLatLng(latlng).setContent(div).openOn(map);
-  const res = div.querySelector(".res");
-  // Nothing at the spot (e.g. the edge of a galaxy): one wider search, up to 1'.
-  const r2 = Math.max(r, Math.min(5 * r, 60));
-  const show = (rows, rr, none) => {
-    res.innerHTML = rows.length ? none + "SIMBAD within " + fmtArcsec(rr) + (rows.length === 10 ? ", 10 nearest:" : ":") + simbadTable(rows)
-                                : "Nothing in SIMBAD within " + fmtArcsec(rr) + ".";
-    pop.update();
-  };
-  simbadNear(ra, dec, r).then((rows) => {
-    if (rows.length || r2 === r) return show(rows, r, "");
-    res.textContent = "Nothing in SIMBAD within " + fmtArcsec(r) + "; asking within " + fmtArcsec(r2) + "\u2026";
-    return simbadNear(ra, dec, r2).then((rows2) => show(rows2, r2, "Nothing within " + fmtArcsec(r) + ". "));
-  }).catch((e) => { if (e.name !== "AbortError") res.textContent = "SIMBAD did not answer (" + e.message + "); offline?"; });
+  const pop = L.popup({ maxWidth: 620, className: "rz-pop" }).setLatLng(latlng).setContent(div).openOn(map);
+  if (whatAbort) whatAbort.abort();
+  whatAbort = new AbortController();
+  window.RZ.last = { ra, dec, r, found: {} };
+  window.RZ.last.done = Promise.all(CATS.map((c) => lookUp(c, div.querySelector(".res." + c.key), ra, dec, r, pop, whatAbort.signal)));
   if (aladin && panelOpen()) showInAladin(p.x, p.y);
-  window.RZ.last = { ra, dec, r };
 }
 
 // Aladin Lite side panel
@@ -1128,13 +1400,19 @@ const alFollow = document.getElementById("al-follow"), alOrient = document.getEl
 for (const [id, label] of AL.surveys) alSurvey.add(new Option(label, id));
 let aladin = null, alLoading = null, alPoint = null, alBox = null, alAt = null;
 const panelOpen = () => alPanel.classList.contains("open");
+function loadScript(urls) {   // the first of `urls` that loads
+  return urls.reduce((prev, u) => prev.catch(() => new Promise((ok, fail) => {
+    const sc = document.createElement("script");
+    sc.src = u; sc.onload = ok;
+    sc.onerror = () => { sc.remove(); fail(new Error("could not load " + u)); };
+    document.head.appendChild(sc);
+  })), Promise.reject(new Error("nothing to load")));
+}
 function loadAladin() {
   if (!alLoading) {
-    alLoading = new Promise((ok, fail) => {
-      const sc = document.createElement("script");
-      sc.src = AL.js; sc.onload = ok; sc.onerror = () => fail(new Error("could not load " + AL.js));
-      document.head.appendChild(sc);
-    }).then(() => A.init).then(() => {
+    // CDS's script defines the global A; if CDS is down, the npm module
+    alLoading = loadScript([AL.js]).catch(() => import(AL.js_module).then((m) => { window.A = m.default; }))
+      .then(() => A.init).then(() => {
       aladin = A.aladin("#al", { survey: alSurvey.value, projection: "TAN", fov: 0.1, cooFrame: "ICRS",
                                  showContextMenu: true, showReticle: false, showCooGridControl: true });
       const foot = A.graphicOverlay({ name: "Roman image", color: "#69c", lineWidth: 2 });
@@ -1156,11 +1434,60 @@ function loadAladin() {
       aladin.addCatalog(alPoint);
       aladin.addCatalog(A.catalogHiPS(AL.simbad_hips, { name: "SIMBAD", shape: "circle", color: "#f8a",
                                                         sourceSize: 10, onClick: "showPopup" }));
+      addRoman().catch((e) => console.warn("roman-zoom: no Roman layer in Aladin:", e.message));
     });
     alLoading.catch((e) => { alDiv.textContent = "Aladin Lite did not load (" + e.message + "); offline?"; alLoading = null; });
   }
   return alLoading;
 }
+// The Roman picture as an Aladin layer over the survey: the mosaic's HiPS
+// (full resolution) when the page comes from a web server and the HiPS is
+// there, otherwise the picture binned to <= OVERLAY_PX (aladin_overlay.js,
+// a data URI: WebGL may not use image files from file:// pages).
+let romanLayer = null, romanKind = null, blinkTimer = null;
+const alRoman = document.getElementById("al-roman"), alAlpha = document.getElementById("al-alpha");
+const alBlink = document.getElementById("al-blink");
+function findHiPS() {
+  if (!/^https?:$/.test(location.protocol) || !AL.hips.length) return Promise.reject(new Error("no HiPS over file://"));
+  return AL.hips.reduce((prev, h) => prev.catch(() => fetch(h + "/properties").then((res) => {
+    if (!res.ok) throw new Error("no " + h);
+    return new URL(h, location.href).href.replace(/\/$/, "");
+  })), Promise.reject(new Error("no HiPS")));
+}
+function addRoman() {
+  const ov = AL.overlay;
+  return findHiPS().then((url) => {
+    romanLayer = aladin.setOverlayImageLayer(A.imageHiPS(url, { name: "Roman (HiPS)" }), "roman");
+    romanKind = "HiPS " + url;
+  }, () => {
+    if (!ov) throw new Error("this page has no Roman layer (--aladin-overlay 0, or no WCS)");
+    return loadScript([ov.file]).then(() => new Promise((ok, fail) => {
+      const img = A.image(window.RZ_OVERLAY, { name: "Roman", imgFormat: "png", wcs: ov.wcs,
+                                               successCallback: ok, errorCallback: fail });
+      romanLayer = aladin.setOverlayImageLayer(img, "roman");
+      romanKind = "picture binned x" + ov.k + (ov.sip_arcsec ? ", resampled from TAN-SIP to TAN" : "");
+    }));
+  }).then(() => {
+    document.getElementById("al-roman-ctl").style.display = "";
+    document.getElementById("al-roman-ctl").title = "the Roman picture over the survey (" + romanKind + ")";
+    romanOpacity();
+  });
+}
+function romanOpacity(on) {
+  if (!romanLayer) return;
+  romanLayer.setOpacity((on === undefined ? alRoman.checked : on) ? +alAlpha.value : 0);
+}
+function blink(start) {
+  clearInterval(blinkTimer); blinkTimer = null;
+  alBlink.textContent = "blink";
+  if (!start) { romanOpacity(); return; }
+  let on = true;
+  alBlink.textContent = "stop";
+  blinkTimer = setInterval(() => { on = !on; romanOpacity(on); }, 800);
+}
+alRoman.onchange = () => { blink(false); };
+alAlpha.oninput = () => { if (!blinkTimer) { alRoman.checked = true; romanOpacity(); } };
+alBlink.onclick = () => blink(!blinkTimer);
 function frameAt(u, v) {   // north angle (deg, counter-clockwise from up), parity and local "/px of the picture at (u, v)
   const [ra, dec] = uvToRaDec(u, v), d = 10 * C.scale / 3600;
   const n = raDecToUV(ra, dec + d), e = raDecToUV(ra + d / Math.cos(dec * D2R), dec);
@@ -1194,7 +1521,7 @@ function openAladin(u, v) {
   }
   loadAladin().then(() => showInAladin(u, v), () => {});
 }
-document.getElementById("al-close").onclick = () => { alPanel.classList.remove("open"); map.invalidateSize(); };
+document.getElementById("al-close").onclick = () => { blink(false); alPanel.classList.remove("open"); map.invalidateSize(); };
 alSurvey.onchange = () => { if (aladin) aladin.setBaseImageLayer(alSurvey.value); };
 alOrient.onchange = () => { if (aladin && alAt) aladinView(...alAt); };
 map.on("moveend", () => { if (aladin && panelOpen() && alFollow.checked) { const c = toUV(map.getCenter()); aladinView(c.x, c.y); } });
@@ -1209,12 +1536,16 @@ function fromHash() {
 if (!fromHash()) map.fitBounds(bounds);
 map.on("moveend", () => { const p = toUV(map.getCenter());
   history.replaceState(null, "", "#" + map.getZoom() + "/" + p.x.toFixed(0) + "/" + p.y.toFixed(0)); });
-window.RZ = { pix2world, world2pix, parseRaDec, map, C, whatIsThis, openAladin, frameAt, get aladin() { return aladin; } };
+window.RZ = { pix2world, world2pix, parseRaDec, map, C, whatIsThis, openAladin, frameAt, blink,
+               get aladin() { return aladin; }, get roman() { return romanLayer && { layer: romanLayer, kind: romanKind }; } };
 </script></body></html>
 """
 
 
-def write_html(path, src, *, zmax, ext, tool):
+def write_html(path, src, *, zmax, ext, tool, overlay=None, hips=()):
+    """index.html of the viewer. `overlay`: dict(file, k, wcs) of the
+    binned picture written by `write_overlay` (Roman layer in the Aladin
+    panel); `hips`: relative URLs of the mosaic's HiPS to try first."""
     x0, y1 = src.to_grid()
     w = src.wcs
     cfg = dict(
@@ -1226,9 +1557,12 @@ def write_html(path, src, *, zmax, ext, tool):
                round(abs(np.linalg.det(w.pixel_scale_matrix)) ** 0.5 * 3600, 5)),
         colorbar=src.colorbar(),
         compass=None if w is None else _compass_png(w.pixel_scale_matrix),
-        aladin=dict(js=ALADIN_JS, simbad_tap=SIMBAD_TAP,
-                    simbad_hips=SIMBAD_HIPS,
-                    surveys=[list(x) for x in ALADIN_SURVEYS]),
+        aladin=dict(js=ALADIN_JS, js_module=ALADIN_JS_NPM,
+                    simbad_tap=list(SIMBAD_TAP),
+                    simbad_hips=SIMBAD_HIPS, gaia=list(GAIA_VIZIER),
+                    ned_tap=NED_TAP, proxy=list(CORS_PROXY),
+                    surveys=[list(x) for x in ALADIN_SURVEYS],
+                    overlay=overlay, hips=list(hips)),
         outlines=[dict(sca=int(k), u=[round(x, 1) for x in u],
                        v=[round(y, 1) for y in v])
                   for k, (u, v) in src.outlines().items()])
@@ -1297,7 +1631,7 @@ def export(path_or_src, *, formats=('html',), out_dir=None, name=None,
            near=None, radius_arcmin=0.0, clip_to_scas=False, display=None,
            hdu=None, tile_format='jpg', quality=90, workers=4,
            tool='roman-zoom', work_dir=None, dest=None,
-           archive='tar') -> dict:
+           archive='tar', overlay_px=OVERLAY_PX) -> dict:
     """Write the deep-zoom products of one input (see the module doc).
     With `work_dir` (or `dest`) everything is built in a private folder under
     `work_dir` (default `default_work_dir()`), the html folder is packed into
@@ -1310,7 +1644,7 @@ def export(path_or_src, *, formats=('html',), out_dir=None, name=None,
                        name=name, near=near, radius_arcmin=radius_arcmin,
                        clip_to_scas=clip_to_scas, display=display, hdu=hdu,
                        tile_format=tile_format, quality=quality,
-                       workers=workers, tool=tool)
+                       workers=workers, tool=tool, overlay_px=overlay_px)
     import tempfile
     base = work_dir or default_work_dir()
     os.makedirs(base, exist_ok=True)
@@ -1322,7 +1656,8 @@ def export(path_or_src, *, formats=('html',), out_dir=None, name=None,
                         near=near, radius_arcmin=radius_arcmin,
                         clip_to_scas=clip_to_scas, display=display, hdu=hdu,
                         tile_format=tile_format, quality=quality,
-                        workers=workers, tool=tool, _src_dir=src_dir)
+                        workers=workers, tool=tool, overlay_px=overlay_px,
+                        _src_dir=src_dir, _final_dir=dest or out_dir or '')
         dest = dest or out_dir or src_dir['out_dir']
         out = {}
         for f, p in built.items():
@@ -1345,7 +1680,8 @@ def export(path_or_src, *, formats=('html',), out_dir=None, name=None,
 def _export(path_or_src, *, formats=('html',), out_dir=None, name=None,
             near=None, radius_arcmin=0.0, clip_to_scas=False, display=None,
             hdu=None, tile_format='jpg', quality=90, workers=4,
-            tool='roman-zoom', _src_dir=None) -> dict:
+            tool='roman-zoom', overlay_px=OVERLAY_PX, _src_dir=None,
+            _final_dir=None) -> dict:
     import time
     t0 = time.perf_counter()
     if 'tiff' in formats:
@@ -1398,13 +1734,34 @@ def _export(path_or_src, *, formats=('html',), out_dir=None, name=None,
         if hasattr(src, 'tiff_meta'):
             meta.update(src.tiff_meta())
         tiff_desc = json.dumps(meta)
+    ov = None
+    if 'html' in out and src.wcs is not None and overlay_px:
+        ov = dict(k=overview_factor(src.width, src.height, overlay_px))
     writer = _Writer(sinks, ext, quality, workers)
     try:
-        build_pyramid(src, writer, tiff=out.get('tiff'), tiff_desc=tiff_desc)
+        build_pyramid(src, writer, tiff=out.get('tiff'), tiff_desc=tiff_desc,
+                      overview=ov)
     finally:
         writer.close()
     if 'html' in out:
-        write_html(out['html'], src, zmax=zmax, ext=ext, tool=tool)
+        overlay = None
+        if ov is not None:
+            img = ov.pop('image')
+            img, wcs, sip = resample_to_tan(img, overlay_wcs(
+                src.wcs, *src.to_grid(), ov['k'], img.shape[1], img.shape[0]))
+            nbytes = write_overlay(os.path.join(zdir, 'aladin_overlay.js'), img)
+            overlay = dict(file='aladin_overlay.js', k=ov['k'], wcs=wcs,
+                           sip_arcsec=round(sip, 3))
+            _log(f"{name}: Aladin layer {img.shape[1]}x{img.shape[0]} px "
+                 f"(binned x{ov['k']}), {nbytes / 1e6:.1f} MB"
+                 + (f"; resampled from TAN-SIP to plain TAN (SIP bends up "
+                    f"to {sip:.2f}\" from it)" if sip else ''))
+        elif os.path.exists(os.path.join(zdir, 'aladin_overlay.js')):
+            os.remove(os.path.join(zdir, 'aladin_overlay.js'))
+        write_html(out['html'], src, zmax=zmax, ext=ext, tool=tool,
+                   overlay=overlay,
+                   hips=hips_candidates(src, zdir, src.out_dir
+                                        if _final_dir == '' else _final_dir))
         scheme = getattr(src, 'scheme', None)
         if scheme is not None:      # the colour settings used, for a rerun
             with open(os.path.join(os.path.dirname(out['html']),
@@ -1433,6 +1790,12 @@ def add_zoom_args(p):
                    help='JPEG quality of the tiles (default 90).')
     g.add_argument('--zoom-workers', type=int, default=4, metavar='N',
                    help='Tile-encoding threads (default 4).')
+    g.add_argument('--aladin-overlay', type=int, default=OVERLAY_PX,
+                   metavar='PX',
+                   help='html: the picture as a layer in the Aladin panel, '
+                        'binned by 2, 4, ... to at most PX pixels a side '
+                        f'(default {OVERLAY_PX}: one SCA at 0.22"/px, ~2 MB; '
+                        '4096 is ~4x the bytes). 0: no layer.')
     g.add_argument('--work-dir', nargs='?', const='auto', default=None,
                    metavar='DIR',
                    help='Build the products in a scratch folder on local disk '
@@ -1483,8 +1846,9 @@ image file (PNG, JPEG, TIFF, ...). Products go next to the input (--out-dir):
 Open index.html in a web browser (it works straight from disk; Leaflet is
 loaded from unpkg.com), or copy the whole <name>_zoom/ folder to a web
 server. The address bar keeps the view (#zoom/x/y), to share a spot.
-Right-click a spot for "what is this?": nearest SIMBAD objects, links to
-Aladin Lite / SIMBAD / NED, and an Aladin Lite preview of the same sky.
+Right-click a spot for "what is this?": nearest SIMBAD, Gaia DR3 and NED
+objects, links to Aladin Lite / SIMBAD / Gaia / NED, and an Aladin Lite
+preview of the same sky with the Roman picture as a layer (fade, blink).
 
 Examples:
   # Whole mosaic, browser viewer
@@ -1594,7 +1958,8 @@ Examples:
                                   stretch=args.stretch)
             export(src, formats=formats, out_dir=args.out_dir, name=args.name,
                    tile_format=args.tile_format, quality=args.quality,
-                   workers=args.zoom_workers, **stage_kwargs(args))
+                   workers=args.zoom_workers,
+                   overlay_px=args.aladin_overlay, **stage_kwargs(args))
         except (ValueError, FileNotFoundError, RuntimeError, OSError) as e:
             _log(f"rgb: {e}")
             sys.exit(1)
@@ -1609,7 +1974,8 @@ Examples:
                    clip_to_scas=args.clip_to_scas,
                    display=display_from_args(args), hdu=args.hdu,
                    tile_format=args.tile_format, quality=args.quality,
-                   workers=args.zoom_workers, **stage_kwargs(args))
+                   workers=args.zoom_workers,
+                   overlay_px=args.aladin_overlay, **stage_kwargs(args))
         except (ValueError, FileNotFoundError, RuntimeError, OSError) as e:
             _log(f"{path}: {e}")
             failed += 1
