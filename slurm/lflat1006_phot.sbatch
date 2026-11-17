@@ -4,7 +4,8 @@
 # One array task = one exposure (row of slurm/lists/lflat1006_vids.txt, 744 rows). IMG=data|dumo.
 # Same options as slurm/cp59_phot.sbatch (validated on SCA01 F106, notes/cp59_crowdphot_lflat_2026-11-14.md).
 #SBATCH --job-name=lf1006-phot
-#SBATCH --partition=cpun-2xlg
+# Partition is not set here: pass it at submit time, e.g. sbatch --partition=cpun-2xlg ...
+# (a comma list is allowed; SLURM starts the task on whichever partition has room).
 #SBATCH --array=1-744%7
 #SBATCH --cpus-per-task=36
 #SBATCH --mem=180G
