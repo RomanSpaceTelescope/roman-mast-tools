@@ -382,6 +382,7 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
 | `--near RA DEC`, `--radius ARCMIN` | Crop to a box around a position (default half-width: half an SCA) |
 | `--weight ivar\|uniform` | One 1/median err² weight per input SCA (default), or plain mean |
 | `--sky match\|keep\|overlap\|overlap-gain` | Common sky level (default), as calibrated, one offset per SCA fitted on the overlaps, or an offset and a gain per SCA ([below](#sky-levels-on-structured-backgrounds---sky-overlap)) |
+| `--sky-separate`, `--sky-mesh PX` | Calibrate the smooth background and the sources apart: the per-SCA zp correction k and the L-flat multiply only the sources, the background gets the filter's mean k (default off; mesh 64 px), see [below](#background-and-sources-calibrated-apart---sky-separate) |
 | `--feather PX` | Taper each input SCA's weight from 0 at its (trimmed) edge to full at PX px in (default 0 = off) |
 | `--destripe`, `--destripe-window ROWS` | Row destriping, see [below](#row-destriping---stack-destripe---destripe) |
 | `--clean`, `--clean-steps`, `--clean-psf`, `--clean-mask` | Mask bad pixels and fill saturated star cores first, for display: [clean.md](clean.md) |
@@ -417,7 +418,7 @@ label plus the number of exposures, e.g.
 | `<label>_binN.png` | Grayscale quick look: title, colorbar, N/E compass |
 | `<label>_nexp_binN.png` | Exposures per pixel, to see how well the gaps are filled |
 | `mosaic_members.csv` | Exposures, pointing offsets, `missing_scas` (never streamed) |
-| `mosaic_inputs.csv` | One row per input SCA: PHOTMJSR, `zp_k` / `zp_dmag` (flux-scale correction applied; 1 / 0 = none), sky subtracted, weight, registration shift, `stripe_rms`, used or left out, seconds; with `--sky overlap`: `sky_offset` (MJy/sr, subtracted), `sky_gain`, `n_overlaps` |
+| `mosaic_inputs.csv` | One row per input SCA: PHOTMJSR, `zp_k` / `zp_dmag` (flux-scale correction applied; 1 / 0 = none), sky subtracted, weight, registration shift, `stripe_rms`, used or left out, seconds; with `--sky overlap`: `sky_offset` (MJy/sr, subtracted), `sky_gain`, `n_overlaps`; with `--sky-separate`: `bkg_median` (MJy/sr), `bkg_k` (k given to the background), `src_frac` (fraction of pixels masked as sources), `bkg_boxes_filled`, `src_flat` (L-flat applied to the sources) |
 | `mosaic_overlaps.csv` | `--sky overlap` only: one row per overlapping pair of input SCAs: blocks used, measured difference ± error, scatter, used in the solve, residual after it |
 | `mosaic_selfcal.csv` | `--selfcal` only: one row per SCA: files, pointings, pattern rms (DN/s), fraction of pixels measured and masked as sources, minutes |
 | `mosaic_footprint.csv` | The first exposure's SCA outlines on the grid (written first, so it survives a crash); used by `--clip-to-scas`, `roman-color --sca` and the zoom overlay |
