@@ -100,6 +100,7 @@ One line per module; details in `docs/reference/module-notes.md` (same groups an
 - Paterson bundle has no r(λ); invert its R(d,λ) with v3's film formula to compare complex r (rms 2e-4): notes/r_complex_paterson_vs_v3_2026-11-11.md.
 - CAR-201 bundle was replaced 2026-11-10 21:03 UTC (Gaussian → Amber Student-t); their recipe can't reproduce their fit (free per-star/roll terms); their plot convention+star list explain most of the tighter look: notes/paterson_code_vs_recipe_2026-11-11.md.
 - Shareable SED-blind ice figures (numbered set + README, old plots in `old/`): notes/sed_blind_figures_2026-11-10.md.
+- roman-mosaic applies `calib/lflat/lflat_<FILTER>.json` by default (1006 dumo "both"); `--no-flat-correction` = old behaviour: notes/lflat_default_in_mosaic_2026-11-17.md.
 - Whole-SCA CrowdPhot joint fit + `psf_refine` (no tiles; 40 exp, 3 bands): 20 min, 105 GB on mem-big-st; gwcs → polynomial `to_sky`; spikes shred into fake sources: notes/m13_sca02_v2_newpin_2026-11-13.md.
 - After adding/removing a top-level `.py` module used as a script or import target, update `py-modules` in `pyproject.toml`, then run `pip install -e .` to pick up the change (editable installs don't auto-discover new modules).
 

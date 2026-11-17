@@ -386,7 +386,8 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
 | `--destripe`, `--destripe-window ROWS` | Row destriping, see [below](#row-destriping---stack-destripe---destripe) |
 | `--clean`, `--clean-steps`, `--clean-psf`, `--clean-mask` | Mask bad pixels and fill saturated star cores first, for display: [clean.md](clean.md) |
 | `--selfcal`, `--selfcal-save DIR`, `--selfcal-from DIR`, `--selfcal-min-pointings N` | Measure and subtract the fixed detector pattern, see [below](#fixed-detector-pattern---selfcal) |
-| `--flat-correction PATH` | Multiply every input SCA by a `roman-lflat` correction (L-flat JSON or `merge` folder), see [lflat.md](lflat.md) |
+| `--flat-correction PATH` | L-flat applied to every input SCA. **Default: `calib/lflat/lflat_<FILTER>.json` for each group's filter** (1006 dumo "both" fits, all 8 imaging filters; none for GRISM/PRISM). PATH = one JSON / `merge` folder, or a folder of `lflat_<FILTER>.json`; see [lflat.md](lflat.md) |
+| `--no-flat-correction` | No L-flat (back to per-SCA zp correction k[filter, SCA]) |
 | `--zp-correction PATH`, `--no-zp-correction` | WFI flux-scale correction table (default: the newest `calib/wfi_zp_correction_*.ecsv`, on), or none, see [below](#flux-scale-correction---zp-correction) |
 | `--no-register`, `--max-shift PX` | Trust the WCS; largest correction accepted (default 50) |
 | `--tile-size PX` | Full-resolution FITS tiles (default 4096; 0 = no tiles, binned products only) |
@@ -507,9 +508,15 @@ roman-mosaic --program 1084 --filter F158 --zp-correction my_table.ecsv
 roman-mosaic --program 1084 --filter F158 --no-zp-correction
 ```
 
-- **With `--flat-correction`** only the filter's focal-plane level is
-  applied: one k per filter, the geometric mean of its 18 SCAs
-  (`MOSZPMOD = level`). A roman-lflat L-flat's SCA steps are the same
+- **With an L-flat**, what happens depends on the magnitudes it was fitted on
+  (`mag_zp_correction.applied` in its JSON, written by `roman-lflat fit`):
+  - **fitted on zp-corrected roman-phot catalogs** (the default
+    `calib/lflat` 1006 fits): its SCA steps are what is *left* after
+    k[filter, SCA], so the mosaic applies **both in full** (`MOSZPMOD = sca`).
+    A warning is logged if the L-flat's zp table differs from the mosaic's.
+  - **fitted without it** (MAST L4 catalogs, merge folders, JSONs older than
+    2026-11-17): only the filter's focal-plane level is applied, one k per
+    filter, the geometric mean of its 18 SCAs (`MOSZPMOD = level`). Such an L-flat's SCA steps are the same
   per-SCA levels (1059 F158: the L-flat's steps and the table's k agree to
   2.3 % rms over 18 SCAs, correlation 0.95, against 6–7 % spread), so
   applying both would correct them twice. The L-flat's own gauge (mean over

@@ -198,7 +198,8 @@ def _fnum(a):
 def summary_info(path):
     """{sca: {zp_ab, pixel_area_sr, flat, ...}} from an exposure summary."""
     cols = _read_columns(path, ['sca', 'zp_ab', 'pixel_area_sr', 'flat', 'photom',
-                                'crds_context', 'zp_correction_dmag', 'psf_flux_scale'])
+                                'crds_context', 'zp_correction_dmag', 'psf_flux_scale',
+                                'zp_correction_table'])
     out = {}
     for k in range(len(cols.get('sca', []))):
         try:
@@ -724,6 +725,31 @@ def _cells_map(rows, key, sca, nb, scale=1.0):
     return a
 
 
+def mag_zp_correction(data):
+    """Was the WFI zp correction (roman-phot's zp_correction_dmag, in zp_ab)
+    in the magnitudes the L-flat was fitted on? Counted over the (exposure,
+    SCA) pairs that gave stars. roman-mosaic reads `applied`: True = the
+    L-flat is relative to the zp-corrected SCAs, so the mosaic applies the
+    per-SCA k and the L-flat; False (e.g. MAST L4 catalogs) = the L-flat
+    holds the SCA steps itself, only the filter level of k is applied."""
+    cat = data['cat']
+    pairs = {(int(e), int(s)) for e, s in zip(cat['exp'], cat['sca'])}
+    n_with, tables = 0, set()
+    for e, s in pairs:
+        d = data['exposures'][e]['summary'].get(s, {})
+        try:
+            dz = float(d.get('zp_correction_dmag', 0.0))
+        except (TypeError, ValueError):
+            dz = 0.0
+        if np.isfinite(dz) and dz != 0.0:
+            n_with += 1
+            if d.get('zp_correction_table'):
+                tables.add(str(d['zp_correction_table']))
+    return dict(applied=bool(pairs) and n_with > len(pairs) / 2,
+                n_sca_exposures=len(pairs), n_with_correction=n_with,
+                tables=sorted(tables))
+
+
 def write_products(filt, data, fit, before, out_dir, *, bin_=32, cv=None, title='',
                    args=None, astrom_degree=3, plots=True):
     from astropy.io import fits as afits
@@ -808,7 +834,8 @@ def write_products(filt, data, fit, before, out_dir, *, bin_=32, cv=None, title=
                                             'R = point-source response (no PAM)'),
                 L_mag='L = -2.5 log10 S = sum coef * P_i(u) P_j(v)',
                 pam=bool(args.pam) if args else True, astrom_degree=astrom_degree,
-                zp_mode=fit['zp_mode'], floor_mag=fit['floor'], fit=fit['info'], stats=stats,
+                zp_mode=fit['zp_mode'], mag_zp_correction=mag_zp_correction(data),
+                floor_mag=fit['floor'], fit=fit['info'], stats=stats,
                 cross_validation=cv, n_exposures=len(data['exposures']),
                 exposures=[e['exp_label'] for e in data['exposures']],
                 exp_start=min((e['exp_start'] for e in data['exposures'] if e['exp_start']),

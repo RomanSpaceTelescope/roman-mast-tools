@@ -84,9 +84,12 @@ resampling, one scalar inverse-variance weight. In addition:
   ``calib/wfi_zp_correction_*.ecsv``, the table roman-phot adds to its
   zp_ab as dmag = -2.5 log10 k): the CRDS flats aren't normalised per SCA
   and photom is the end-of-life throughput, so uncorrected SCAs differ by
-  up to ~20 % and the filter level is 3-12 % off. With ``--flat-correction``
-  only the filter's focal-plane mean k is applied, because an L-flat's SCA
-  steps are the same per-SCA levels (1059 F158: correlation 0.95). Recorded
+  up to ~20 % and the filter level is 3-12 % off. With an L-flat fitted on
+  zp-corrected magnitudes (roman-phot catalogs, e.g. the calib/lflat 1006
+  fits) both k[filter, SCA] and the L-flat are applied in full; with one
+  fitted without it (MAST L4 catalogs: its SCA steps are the same per-SCA
+  levels, 1059 F158 correlation 0.95) only the filter's mean k is
+  (``flat_has_zp``). Recorded
   as ``zp_k`` / ``zp_dmag`` in mosaic_inputs.csv and MOSZPCOR / MOSZPMOD in
   the headers;
 * ``--sky match`` (default) subtracts each input SCA's sigma-clipped median
@@ -100,7 +103,8 @@ resampling, one scalar inverse-variance weight. In addition:
   the sky-subtracted, source-masked per-pointing means; see the section
   comment) and subtracts it on the detector grid before destriping;
   ``--selfcal-save`` / ``--selfcal-from`` keep and reuse it;
-* ``--flat-correction PATH`` (off by default) multiplies data and err by a
+* ``--flat-correction PATH`` (default: calib/lflat/lflat_<FILTER>.json
+  for each group's filter when present; ``--no-flat-correction`` = off) multiplies data and err by a
   per-SCA flat correction on the detector grid, after the selfcal pattern:
   a `roman-lflat fit` L-flat (JSON) or a `roman-lflat merge` folder that
   also brings in new per-pixel flats (`roman_lflat`);
@@ -505,6 +509,38 @@ def default_zp_table(calib_dir=ZP_CALIB_DIR) -> Optional[str]:
     import glob
     hits = sorted(glob.glob(os.path.join(calib_dir, ZP_TABLE_GLOB)))
     return hits[-1] if hits else None
+
+
+LFLAT_CALIB_DIR = os.path.join(ZP_CALIB_DIR, 'lflat')
+
+
+def find_flat_correction(spec, filt, calib_dir=LFLAT_CALIB_DIR):
+    """Flat-correction path for a group of filter `filt`, or None.
+
+    spec None = automatic: calib/lflat/lflat_<FILTER>.json if it exists
+    (None for filters without one, e.g. GRISM/PRISM). spec a folder of
+    L-flat JSONs: its lflat_<FILTER>.json (None if missing). spec a
+    `roman-lflat merge` folder (flatcorr_scaNN.fits) or a JSON file: used
+    as given, for every group."""
+    import glob
+    folder = calib_dir if spec is None else spec
+    if spec is not None and not os.path.isdir(spec):
+        return spec
+    if spec is not None and glob.glob(os.path.join(spec, 'flatcorr_sca*.fits')):
+        return spec
+    f = os.path.join(folder, f'lflat_{str(filt).upper()}.json')
+    return f if os.path.isfile(f) else None
+
+
+def flat_has_zp(flat) -> bool:
+    """True when an L-flat was fitted on magnitudes that already had the WFI
+    zp correction (roman-phot catalogs; `mag_zp_correction.applied` in the
+    JSON): its SCA steps are what is left after k[filter, SCA], so the mosaic
+    applies both in full. False (MAST L4 catalogs, merge folders, older JSONs
+    without the field): the L-flat carries the SCA steps, only the filter
+    level of k is applied, so they aren't corrected twice."""
+    meta = getattr(flat, 'meta', None) or {}
+    return bool((meta.get('mag_zp_correction') or {}).get('applied', False))
 
 
 class ZpCorrection:
@@ -2974,16 +3010,24 @@ Examples:
                    help='Multiply every input SCA (data and err) by a flat '
                         'correction before resampling: an L-flat JSON from '
                         '`roman-lflat fit` (1 / S) or a `roman-lflat merge` '
-                        'folder (flatcorr_scaNN.fits). One filter: a group of '
-                        'another filter is refused.')
+                        'folder (flatcorr_scaNN.fits), or a folder of '
+                        'lflat_<FILTER>.json picked per group. Default: '
+                        'calib/lflat/lflat_<FILTER>.json for the group\'s '
+                        'filter when it exists (1006 dumo "both" fits). A '
+                        'single JSON/merge folder is for one filter: groups '
+                        'of another filter are refused.')
+    p.add_argument('--no-flat-correction', action='store_true',
+                   help='Do not apply any L-flat (not even the calib/lflat '
+                        'default).')
     p.add_argument('--zp-correction', default=None, metavar='PATH',
                    help='WFI flux-scale correction table (default: the newest '
                         'calib/wfi_zp_correction_*.ecsv). On by default: every '
                         'input SCA in MJy/sr is multiplied by its k[filter, SCA] '
                         '= 10^(-0.4 dmag), the same correction roman-phot adds '
-                        'to zp_ab. With --flat-correction only the filter\'s '
-                        'focal-plane mean k is applied (the L-flat carries the '
-                        'SCA-to-SCA steps). Filters not in the table (GRISM, '
+                        'to zp_ab. Kept per SCA with an L-flat fitted on '
+                        'zp-corrected magnitudes (calib/lflat); with one '
+                        'fitted without it (L4 catalogs) only the filter\'s '
+                        'mean k is applied. Filters not in the table (GRISM, '
                         'PRISM) and DN/s inputs are left as they are.')
     p.add_argument('--no-zp-correction', action='store_true',
                    help='Mosaic the L2 MJy/sr as they are (no flux-scale '
@@ -3174,25 +3218,44 @@ Examples:
                 '--selfcal-save DIR first, then --selfcal-from DIR')
     if args.selfcal_from and not os.path.isdir(args.selfcal_from):
         p.error(f'--selfcal-from {args.selfcal_from}: no such folder')
+    if args.flat_correction and args.no_flat_correction:
+        p.error('--flat-correction and --no-flat-correction: one or the other')
+    if args.flat_correction and not os.path.exists(args.flat_correction):
+        p.error(f'--flat-correction {args.flat_correction}: no such file or folder')
+    from roman_lflat import FlatCorrection
+    _flat_cache = {}
+
+    def flat_for(filt):
+        """FlatCorrection for one group's filter (None = no flat); the
+        L-flat is looked up per filter (find_flat_correction)."""
+        if args.no_flat_correction:
+            return None
+        path = find_flat_correction(args.flat_correction, filt)
+        if path is None:
+            return None
+        if path not in _flat_cache:
+            try:
+                _flat_cache[path] = FlatCorrection(path)
+            except (OSError, ValueError, KeyError) as e:
+                p.error(f'flat correction {path}: {e} '
+                        f'(--no-flat-correction runs without it)')
+        return _flat_cache[path]
     flat = None
-    if args.flat_correction:
-        from roman_lflat import FlatCorrection
-        try:
-            flat = FlatCorrection(args.flat_correction)
-        except (OSError, ValueError, KeyError) as e:
-            p.error(f'--flat-correction {args.flat_correction}: {e}')
-        _log(f'--flat-correction: {flat.describe()}')
     from roman_clean import cleaner_from_args
     clean = cleaner_from_args(args, p.error)
     if clean is not None:
         _log(f'--clean: {clean.describe()}')
     try:
-        zp = zp_correction_from_args(args.zp_correction, args.no_zp_correction,
-                                     flat=flat)
+        zp_sca = zp_correction_from_args(args.zp_correction,
+                                         args.no_zp_correction)
+        zp_level = zp_correction_from_args(args.zp_correction,
+                                           args.no_zp_correction, flat=True)
     except (OSError, ValueError) as e:
         p.error(f'--zp-correction: {e} (--no-zp-correction runs without it)')
+    zp = zp_sca
     if zp is not None and not args.list:
-        _log(f'flux-scale correction: {zp.describe()}')
+        _log(f'flux-scale correction: {zp.describe()} (filter level only '
+             f'with an L-flat fitted without it)')
     if args.grid_from and not os.path.exists(args.grid_from):
         p.error(f'--grid-from {args.grid_from}: no such file')
     if args.split_stage is not None and not args.list:
@@ -3297,6 +3360,17 @@ Examples:
                        else first.visit_id[:5])
             out_dir = os.path.join(_phot_output_root(quiet=True), program,
                                    'mosaics', name)
+        filt = str(members[0].optical_element).upper()
+        flat = flat_for(filt)
+        zp = zp_sca if flat is None or flat_has_zp(flat) else zp_level
+        if flat is not None and zp is not None and flat_has_zp(flat):
+            tabs = flat.meta['mag_zp_correction'].get('tables') or []
+            if tabs and zp.name not in tabs:
+                _log(f"{name}: WARNING the L-flat was fitted with zp table "
+                     f"{tabs}, the mosaic uses {zp.name}")
+        _log(f"{name}: flat correction: "
+             f"{flat.describe() if flat is not None else 'none'}; zp "
+             f"{zp.mode if zp is not None else 'off'}")
         if flat is not None and flat.filter and any(
                 str(m.optical_element).upper() != str(flat.filter).upper()
                 for m in members):

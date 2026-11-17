@@ -16,6 +16,10 @@ roman-lflat merge $ROOT/01059/l4/analysis/lflat/lflat_F158.json \
 roman-mosaic --program 1061 --filter F158 --flat-correction flatcorr_F158
 ```
 
+`roman-mosaic` picks up `calib/lflat/lflat_<FILTER>.json` on its own (see
+`calib/lflat/README.md`); to install a new L-flat, copy its
+`lflat_F.json` there. `--no-flat-correction` turns it off.
+
 ## Inputs
 
 Any roman-phot-style program folder works: roman-phot outputs, or MAST's
