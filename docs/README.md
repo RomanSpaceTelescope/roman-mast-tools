@@ -19,6 +19,7 @@ tool on master.
 | [trending.md](workflows/trending.md) | measure repeatability and throughput trends in a revisited field (1043) |
 | [ice.md](workflows/ice.md) | from L2 to an ice growth rate per SCA and cell: data + dumo photometry, trend, thin-film ice model (1043) |
 | [mosaics.md](workflows/mosaics.md) | put dithered exposures on one sky grid and pan around it in a browser (1084) |
+| [pixel-clarity-colour.md](workflows/pixel-clarity-colour.md) | set colours by eye in Pixel Clarity, export the JSON, and make the full-resolution browser zoom and colour HiPS with them (any number of filters) |
 | [ramps-to-l2.md](workflows/ramps-to-l2.md) | make L2 from L1 ramps on SLURM, use local L2, fit non-linearity (1024) |
 | [telemetry.md](workflows/telemetry.md) | trend engineering telemetry, mark CARs, run the RCS ice monitor |
 | [m13-light-curves.md](workflows/m13-light-curves.md) | use or reuse the M13 (1055) F146 light curves: what exists, how they were made, how good they are, where the code is |

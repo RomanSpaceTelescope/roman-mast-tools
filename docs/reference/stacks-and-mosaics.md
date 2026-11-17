@@ -852,6 +852,37 @@ roman-zoom --rgb <F062 dir> <F184 dir> <F213 dir>
 - The offset between filters is measured once, on 2048 px at the first
   exposure's centre, and applied in whole pixels.
 
+### Colours set in Pixel Clarity (`roman-zoom --color-json`)
+
+Pick the colours in Pixel Clarity on the HiPS, export them as JSON, and
+render the full-resolution mosaics with them: any number of filters, each
+with its limits, stretch curve, contrast/bias and red/green/blue mix, plus
+the file's saturation "look". Step by step, with the JSON fields explained:
+[workflows/pixel-clarity-colour.md](../workflows/pixel-clarity-colour.md).
+
+```bash
+roman-zoom --color-json mosaic_color.json <folder holding the mosaics> --format html,tiff
+roman-zoom --color-json mosaic_color.json <F184 dir> <F158 dir> <F129 dir> <F087 dir>
+```
+
+| Option | What it means |
+| --- | --- |
+| `--color-json JSON` | Pixel Clarity colour settings (`format: pixel-clarity-color`) |
+| `PATH ...` | Mosaic folders, their `<label>_hips` folders, or folders holding mosaics. Each channel is found by the folder name in the file (`inputs[].file` = `<label>_hips`), else by its filter |
+| `--near RA DEC --radius ARCMIN`, `--format`, `--out-dir`, `--name`, `--work-dir`/`--dest` | As for one mosaic |
+
+- Mosaics on one grid (`--grid-from`) are read pixel for pixel. Others are
+  resampled onto the biggest one's grid through their WCS (normalized
+  bilinear). There is no cross-correlation shift, the same as the HiPS in
+  Pixel Clarity.
+- Product: `<json name>_<filters>_zoom/` next to the mosaic folders, with a
+  copy of the JSON (`pixel_clarity_color.json`). With `tiff`, the JSON is
+  also in the ImageDescription.
+- The display flags (`--stretch`, ...) are ignored. Pixel Clarity's
+  `mosaic.sky` / `fluxCalibrated` are not copied (a warning is printed
+  when they are on).
+- 48 Mpx × 4 filters: 8 s, 0.94 GB peak.
+
 ---
 
 ## `roman-hips`: mosaics as HiPS (Aladin, Pixel Clarity)
@@ -884,6 +915,9 @@ roman-hips <F062 dir> <F129 dir> <F213 dir> --format fits
 # unless <mosaic>/<label>_hips already exists
 roman-hips --rgb <F062 dir> <F129 dir> <F213 dir>
 
+# A colour HiPS with the colours set in Pixel Clarity (any number of filters)
+roman-hips --color-json mosaic_color.json <folder holding the mosaics>
+
 # Look at it: Aladin Lite in the browser (tiles need http, not file://)
 cd <out-dir>/<label>/<label>_hips && python -m http.server   # → http://localhost:8000/
 ```
@@ -909,7 +943,8 @@ What is in a HiPS folder:
 | display flags | Preview tiles only, as [above](#display-flags); limits from full-resolution pixels of the mosaic |
 | `--rgb` | The three PATHs are blue, green, red: mosaic folders (any grids) or roman-hips folders with FITS tiles of one order |
 | `--red-limits LO HI` (and green, blue) | `--rgb` stretch limits in MJy/sr (`auto` keeps one side), as roman-color |
-| `--rebuild` | `--rgb` with mosaic folders: remake their HiPS even if they exist |
+| `--rebuild` | `--rgb` / `--color-json` with mosaic folders: remake their HiPS even if they exist |
+| `--color-json JSON` | Colour HiPS with the colours set in Pixel Clarity (exported JSON): any number of channels. PATHs = the HiPS folders, their mosaic folders, or a folder holding mosaics; channels found by folder name, else filter ([workflow](../workflows/pixel-clarity-colour.md)) |
 
 How the pixels are made: each HiPS pixel is one HEALPix cell. Its value is
 a normalized bilinear interpolation of the full-resolution mosaic at the
@@ -920,6 +955,8 @@ stretches the three FITS tiles of every order with roman-color's
 per-channel asinh limits (sky − 1 rms to sky + 30/25/20 rms for
 blue/green/red, measured on the deepest tiles); pixels missing in any
 channel are left out (transparent).
+`--color-json` colours each order's FITS tiles with the Pixel Clarity
+recipe instead. It writes a copy of the JSON into the HiPS folder.
 
 ### Results (PR #142)
 

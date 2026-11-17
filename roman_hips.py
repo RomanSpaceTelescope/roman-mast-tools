@@ -816,8 +816,160 @@ def export_rgb(blue, green, red, *, out_dir=None, name=None, fmt='png',
     return root
 
 
+def _color_image(rgb, ok, ext):
+    """PIL image of an (h, w, 3) uint8 FITS-ordered tile: transparent (PNG)
+    / black (JPEG) where `ok` is False; rows flipped (image row 0 = top)."""
+    from PIL import Image
+    rgb = rgb.copy()
+    rgb[~ok] = 0
+    if ext == 'png':
+        rgb = np.dstack([rgb, np.where(ok, 255, 0).astype(np.uint8)])
+    return Image.fromarray(np.flipud(rgb), 'RGBA' if ext == 'png' else 'RGB')
+
+
+def export_color(scheme, roots, *, out_dir=None, name=None, fmt='png',
+                 quality=90, workers=4, base_dir=None) -> str:
+    """Colour HiPS (png or jpg tiles) from HiPS folders with FITS tiles,
+    coloured with a Pixel Clarity colour-settings file
+    (`roman_pixclarity.ColorScheme`): `roots` = one list of HiPS folders
+    per channel of `scheme` (one per channel input). Every order is
+    rendered from the channels' own FITS tiles of that order, as Pixel
+    Clarity draws a HiPS. Returns the folder (default
+    <base_dir>/<name>_hips)."""
+    import json
+    import shutil
+    import roman_pixclarity as pc
+    t0 = time.perf_counter()
+    if isinstance(scheme, (str, os.PathLike)):
+        scheme = pc.ColorScheme.load(scheme)
+    uniq = []
+    for rs in roots:
+        for r in rs:
+            if r not in uniq:
+                uniq.append(r)
+    props = {r: read_properties(r) for r in uniq}
+    for r, p in props.items():
+        if 'fits' not in p.get('hips_tile_format', ''):
+            raise ValueError(f"{r}: no FITS tiles (hips_tile_format = "
+                             f"{p.get('hips_tile_format')})")
+    orders = {int(p['hips_order']) for p in props.values()}
+    widths = {int(p['hips_tile_width']) for p in props.values()}
+    if len(orders) > 1 or len(widths) > 1:
+        raise ValueError(f"the HiPS differ in order {sorted(orders)} or tile "
+                         f"width {sorted(widths)}: rebuild with the same "
+                         f"--order / --tile-width")
+    order, width = orders.pop(), widths.pop()
+    filters = [ch.filter or props[rs[0]].get('roman_filter', '')
+               for ch, rs in zip(scheme.channels, roots)]
+    name = name or pc.default_name(scheme, filters)
+    root = out_dir or os.path.join(base_dir or os.path.dirname(uniq[0]),
+                                   f'{name}_hips')
+    if os.path.exists(os.path.join(root, 'properties')):
+        for d in os.listdir(root):
+            if d.startswith('Norder'):
+                shutil.rmtree(os.path.join(root, d))
+    os.makedirs(root, exist_ok=True)
+    _log(scheme.describe())
+    _log(f"color: → {root} (order {order}, {fmt})")
+    n = nbytes = 0
+    deepest = []
+    for o in range(order, -1, -1):
+        have = [set(_tiles_on_disk(r, o)) for r in uniq]
+        tiles = sorted(set.intersection(*have) if scheme.require_all
+                       else set.union(*have))
+        made = set()
+
+        def one(npix, o=o):
+            cache = {}
+            for r in uniq:
+                p = tile_path(r, o, npix, 'fits')
+                cache[r] = (fits.getdata(p).astype(np.float32)
+                            if os.path.exists(p)
+                            else np.full((width, width), np.nan, np.float32))
+            rgb, ok = scheme.render([[cache[r] for r in rs] for rs in roots])
+            if not ok.any():
+                return None
+            p = tile_path(root, o, npix, fmt)
+            d = os.path.dirname(p)
+            if d not in made:
+                os.makedirs(d, exist_ok=True)
+                made.add(d)
+            _color_image(rgb, ok, fmt).save(
+                p, **({'quality': quality} if fmt == 'jpg' else {}))
+            return npix, os.path.getsize(p)
+
+        with ThreadPoolExecutor(max(1, workers)) as pool:
+            res = [r for r in pool.map(one, tiles) if r is not None]
+        n += len(res)
+        nbytes += sum(b for _, b in res)
+        if o == order:
+            deepest = [t for t, _ in res]
+        _log(f"color: order {o}: {len(res)} tiles")
+    if not deepest:
+        raise ValueError("the HiPS have no tile in common")
+    write_moc(os.path.join(root, 'Moc.fits'), order, deepest)
+    b = props[uniq[0]]
+    with open(os.path.join(root, 'pixel_clarity_color.json'), 'w') as f:
+        json.dump(scheme.raw, f, indent=1)
+    out = _base_properties(
+        title=f"{name.replace('_', ' ')} (Pixel Clarity colour, "
+              f"{', '.join(filters)})",
+        order=order, width=width,
+        did=f"ivo://roman-mast-tools/P/roman/color/{_did_part(name)}",
+        formats=[fmt], ra=float(b['hips_initial_ra']),
+        dec=float(b['hips_initial_dec']), fov=float(b['hips_initial_fov']),
+        ntiles=len(deepest), extra={
+            'dataproduct_subtype': 'color',
+            'obs_collection': 'Roman WFI mosaics (roman-mosaic)',
+            'obs_description': '; '.join(
+                f"{ch.color}: " + '+'.join(
+                    f"{props[r].get('roman_mosaic')} {props[r].get('roman_filter')}"
+                    for r in rs)
+                + f" [{ch.lo:.4g}, {ch.hi:.4g}] mix {' '.join(f'{m:g}' for m in ch.mix)}"
+                for ch, rs in zip(scheme.channels, roots)),
+            'prov_progenitor': ' '.join(uniq),
+            'roman_color_json': os.path.basename(scheme.path or '') or None,
+        })
+    write_properties(os.path.join(root, 'properties'), out)
+    write_index(root, out)
+    _log(f"color: {n} tiles, {nbytes / 1e6:.0f} MB, "
+         f"{(time.perf_counter() - t0) / 60:.1f} min → {root}")
+    return root
+
+
 def _is_hips(path) -> bool:
     return os.path.isfile(os.path.join(path, 'properties'))
+
+
+def _hips_candidates(paths, *, rebuild=False, **kw):
+    """(keys, filter, HiPS folder) for every HiPS / roman-mosaic folder in
+    `paths` (or in folders holding them). A mosaic folder stands for its
+    <label>_hips, made first (FITS tiles) unless it exists."""
+    import roman_pixclarity as pc
+    is_mosaic = pc.is_mosaic_dir
+    out, seen = [], set()
+    for p in pc.subdirs_or_self(paths, lambda q: _is_hips(q) or is_mosaic(q)):
+        keys = [os.path.basename(p)]
+        if not _is_hips(p):
+            from roman_mosaic import MosaicProducts
+            mp = MosaicProducts(p)
+            h = default_out(mp.root, mp.label)
+            keys += [mp.label, f'{mp.label}_hips']
+            if _is_hips(h) and not rebuild:
+                _log(f"color: reusing {h} (--rebuild to remake it)")
+            else:
+                h = export_mosaic(mp, out_dir=h, name=mp.label,
+                                  formats=['fits'], **kw)
+            p = h
+        if p in seen:
+            continue
+        seen.add(p)
+        pr = read_properties(p)
+        if pr.get('roman_mosaic'):
+            keys += [pr['roman_mosaic'], f"{pr['roman_mosaic']}_hips"]
+        keys.append(os.path.basename(p))
+        out.append((keys, pr.get('roman_filter', ''), p))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -877,6 +1029,11 @@ Examples:
   # Colour HiPS from three mosaics (blue, green, red); each mosaic's HiPS
   # is made first unless it already exists
   roman-hips --rgb <F062 dir> <F129 dir> <F213 dir>
+
+  # Colour HiPS with the colours set in Pixel Clarity (exported JSON), any
+  # number of channels: the folder holding the mosaics (or the HiPS / mosaic
+  # folders themselves)
+  roman-hips --color-json mosaic_color.json <out-dir>
 """)
     p.add_argument('paths', nargs='+', metavar='PATH')
     p.add_argument('--format', default='fits,png', metavar='FMT[,FMT]',
@@ -920,16 +1077,47 @@ Examples:
                          metavar=('LO', 'HI'), default=None,
                          help=f'--rgb: {ch} stretch limits (MJy/sr; "auto" '
                               'keeps one side), as roman-color.')
+    pcg = p.add_argument_group(
+        'Pixel Clarity colours (--color-json)',
+        'Colour settings exported from Pixel Clarity (format '
+        'pixel-clarity-color): a colour HiPS of any number of channels with '
+        'their limits, curves, red/green/blue mix and "look". PATHs: the '
+        'HiPS folders Pixel Clarity opened, their mosaic folders, or folders '
+        'holding them; each channel is found by the folder name in the file, '
+        'else by its filter.')
+    pcg.add_argument('--color-json', default=None, metavar='JSON',
+                     help='Pixel Clarity colour-settings file.')
     add_display_args(p, 'preview stretch (png/jpg tiles; --rgb uses --stretch only)')
     args = p.parse_args()
     try:
         formats = parse_formats(args.format)
     except ValueError as e:
         p.error(str(e))
-    if (args.name or args.out_dir) and len(args.paths) > 1 and not args.rgb:
+    if ((args.name or args.out_dir) and len(args.paths) > 1
+            and not (args.rgb or args.color_json)):
         p.error('--name / --out-dir take one PATH')
     kw = dict(order=args.order, width=args.tile_width, quality=args.quality,
               workers=args.workers)
+    if args.color_json:
+        if args.rgb:
+            p.error('--color-json and --rgb: pick one')
+        import roman_pixclarity as pc
+        img = [f for f in formats if f != 'fits'] or ['png']
+        try:
+            scheme = pc.ColorScheme.load(args.color_json)
+            cands = _hips_candidates(args.paths, rebuild=args.rebuild, **kw)
+            roots = pc.match_inputs(scheme, cands)
+            # next to the mosaics: the folder holding the first one
+            base = os.path.dirname(roots[0][0])
+            if pc.is_mosaic_dir(base):
+                base = os.path.dirname(base)
+            export_color(scheme, roots, out_dir=args.out_dir, name=args.name,
+                         fmt=img[0], quality=args.quality,
+                         workers=args.workers, base_dir=base)
+        except (ValueError, FileNotFoundError, OSError) as e:
+            _log(f"color: {e}")
+            sys.exit(1)
+        return
     if args.rgb:
         if len(args.paths) != 3:
             p.error('--rgb takes three PATHs: blue, green, red')

@@ -33,6 +33,9 @@ flags: limits measured on full-resolution pixels), any 2-D FITS image
 (stretched the same way; its TAN WCS gives RA/Dec), or an image already
 rendered (PNG/JPEG/TIFF from roman-color, roman-fits, roman-phot, ...;
 loaded whole). All are shown with FITS row 0 at the bottom, like the PNGs.
+Colour: `--rgb` (three mosaics on one grid, roman-color's limits) or
+`--color-json` (any number of mosaics coloured with a Pixel Clarity
+colour-settings file, `roman_pixclarity`; `ColorMosaicSource`).
 
 Memory: besides the input strip, only the half-resolution level stays in
 RAM (8 bits per pixel: ~130 MB for a full-field mosaic, x3 for RGB).
@@ -276,6 +279,169 @@ class RGBMosaicSource:
         x0, y1 = self.to_grid()
         return {sca: ([x - x0 + 0.5 for x in xs], [y1 - 0.5 - y for y in ys])
                 for sca, (xs, ys) in sorted(self.mp.footprint.items())}
+
+
+def _mosaic_candidates(paths):
+    """(keys, filter, MosaicProducts) for every roman-mosaic folder in
+    `paths`: mosaic folders, HiPS folders inside one (`<mosaic>/<label>_hips`,
+    as roman-mosaic / roman-hips write them) or folders holding mosaics."""
+    from roman_mosaic import MosaicProducts
+    import roman_pixclarity as pc
+    is_mosaic = pc.is_mosaic_dir
+
+    def wanted(p):
+        return is_mosaic(p) or (
+            os.path.isfile(os.path.join(p, 'properties'))
+            and is_mosaic(os.path.dirname(p)))
+    out, seen = [], set()
+    for p in pc.subdirs_or_self(paths, wanted):
+        keys = [os.path.basename(p)]
+        if not is_mosaic(p):                 # a HiPS folder: its mosaic
+            p = os.path.dirname(p)
+        if p in seen:
+            continue
+        seen.add(p)
+        mp = MosaicProducts(p)
+        keys = [mp.label, os.path.basename(p), f'{mp.label}_hips'] + keys
+        out.append((keys, mp.filter, mp))
+    return out
+
+
+class _OnGrid:
+    """Full-resolution pixels of mosaic `mp` on the grid `ref` (`MosaicGrid`).
+    Same grid: read as is. Otherwise normalized bilinear resampling through
+    the two TAN WCSs (the pixel mapping computed every `NODE` px and
+    interpolated in between: < 1e-4 px off for TAN to TAN), NaN where `mp`
+    has no data. Values are surface brightness, so no flux rescaling."""
+    NODE = 32
+    ROWS = 256              # resampled rows per pass (bounds the memory)
+
+    def __init__(self, mp, ref):
+        self.mp, self.ref = mp, ref
+        self.same = _same_grid(ref, mp.grid)
+
+    def load(self, x0, x1, y0, y1):
+        if self.same:
+            return self.mp.load(1, (x0, x1, y0, y1), quiet=True)[0]
+        out = np.full((y1 - y0, x1 - x0), np.nan, np.float32)
+        for r0 in range(y0, y1, self.ROWS):
+            r1 = min(r0 + self.ROWS, y1)
+            out[r0 - y0:r1 - y0] = self._resample(x0, x1, r0, r1)
+        return out
+
+    def _resample(self, x0, x1, y0, y1):
+        from scipy.ndimage import map_coordinates
+        n = self.NODE
+        nx = np.r_[np.arange(x0, x1, n), x1 - 1].astype(np.float64)
+        ny = np.r_[np.arange(y0, y1, n), y1 - 1].astype(np.float64)
+        gx, gy = np.meshgrid(nx, ny)
+        sx, sy = self.mp.grid.to_pixel(*self.ref.wcs.wcs_pix2world(gx, gy, 0))
+        out = np.full((y1 - y0, x1 - x0), np.nan, np.float32)
+        g = self.mp.grid
+        if not (np.isfinite(sx).all() and np.isfinite(sy).all()):
+            return out
+        bx = (max(0, int(np.floor(sx.min())) - 2),
+              min(g.nx, int(np.ceil(sx.max())) + 3),
+              max(0, int(np.floor(sy.min())) - 2),
+              min(g.ny, int(np.ceil(sy.max())) + 3))
+        if bx[1] - bx[0] < 2 or bx[3] - bx[2] < 2:
+            return out
+        src = self.mp.load(1, bx, quiet=True)[0]
+        valid = np.isfinite(src).astype(np.float32)
+        src = np.where(valid > 0, src, 0.0).astype(np.float32)
+        # node index of every output pixel, then the source pixel there
+        u = np.interp(np.arange(x0, x1), nx, np.arange(len(nx)))
+        v = np.interp(np.arange(y0, y1), ny, np.arange(len(ny)))
+        vv, uu = np.meshgrid(v, u, indexing='ij')
+        px = map_coordinates(sx, [vv, uu], order=1) - bx[0]
+        py = map_coordinates(sy, [vv, uu], order=1) - bx[2]
+        w = map_coordinates(valid, [py, px], order=1, cval=0.0)
+        val = map_coordinates(src, [py, px], order=1, cval=0.0)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            out[:] = np.where(w >= 0.5, val / w, np.nan)
+        return out
+
+
+class ColorMosaicSource:
+    """Any number of roman-mosaic folders coloured with a Pixel Clarity
+    colour-settings file (`roman_pixclarity.ColorScheme`): each channel of
+    the file is found among `paths` by its folder name (`<label>_hips`, the
+    HiPS Pixel Clarity opened) or its filter, and drawn on one grid at full
+    resolution. Mosaics made on one grid (`roman-mosaic --write-grid` /
+    `--grid-from`) are read pixel for pixel; others are resampled onto the
+    grid of the largest one through their WCS. No cross-correlation shift:
+    the HiPS Pixel Clarity showed are placed by WCS alone too."""
+    bands = 3
+    MAX_PIX = 2_000_000          # pixels rendered at a time (float64 work)
+
+    def __init__(self, scheme, paths, *, near=None, radius_arcmin=0.0):
+        import roman_pixclarity as pc
+        self.scheme = (scheme if isinstance(scheme, pc.ColorScheme)
+                       else pc.ColorScheme.load(scheme))
+        _log(self.scheme.describe())
+        cands = _mosaic_candidates(paths)
+        per_ch = pc.match_inputs(self.scheme, cands)
+        mps = []
+        for objs in per_ch:
+            for mp in objs:
+                if not mp.has_pixels:
+                    raise ValueError(f"{mp.root}: no full-resolution tiles")
+                if all(mp is not m for m in mps):
+                    mps.append(mp)
+        ref = self.mp = max(mps, key=lambda m: m.grid.npix)
+        self.on = {id(m): _OnGrid(m, ref.grid) for m in mps}
+        self.inputs = [[self.on[id(m)] for m in objs] for objs in per_ch]
+        for m in mps:
+            _log(f"color: {m.label} ({m.filter}): "
+                 + ('reference grid' if m is ref else
+                    'same grid' if self.on[id(m)].same else
+                    f'resampled onto {ref.label}\'s grid'))
+        self.box = (ref.box_near(near[0], near[1], radius_arcmin)
+                    if near is not None else ref.whole())
+        x0, x1, y0, y1 = self.box
+        self.width, self.height = x1 - x0, y1 - y0
+        filters = [ch.filter for ch in self.scheme.channels]
+        self.name = pc.default_name(self.scheme, filters)
+        if near is not None:
+            self.name += f'_near{near[0]:.4f}{near[1]:+.4f}'
+        self.out_dir = os.path.dirname(ref.root)
+        lines = [f'Pixel Clarity colour  ({os.path.basename(self.scheme.path or "")})']
+        for ch, objs in zip(self.scheme.channels, per_ch):
+            lines.append(f'{ch.color}: ' + ' + '.join(
+                f'{m.label} {m.filter} {m.n_exposures()} exp' for m in objs)
+                + f'  [{ch.lo:.3g}, {ch.hi:.3g}] {ref.units} {ch.stretch_name}')
+        lines += ref.title(1, self.box).replace(
+            'shown binned x1', 'zoom to full resolution').split('\n')[1:]
+        self.title = '\n'.join(lines)
+        self.wcs = ref.grid.wcs
+
+    def read(self, r0, r1):
+        x0, x1, _, y1 = self.box
+        gy0, gy1 = y1 - r1, y1 - r0
+        pix = [[np.flipud(o.load(x0, x1, gy0, gy1)) for o in objs]
+               for objs in self.inputs]
+        out = np.empty((r1 - r0, x1 - x0, 3), np.uint8)
+        step = max(1, self.MAX_PIX // max(1, x1 - x0))
+        for a in range(0, r1 - r0, step):
+            b = min(a + step, r1 - r0)
+            rgb, ok = self.scheme.render([[p[a:b] for p in ps] for ps in pix])
+            rgb[~ok] = BG
+            out[a:b] = rgb
+        return out
+
+    def colorbar(self):
+        return None
+
+    def to_grid(self):
+        return self.box[0], self.box[3]
+
+    def outlines(self):
+        x0, y1 = self.to_grid()
+        return {sca: ([x - x0 + 0.5 for x in xs], [y1 - 0.5 - y for y in ys])
+                for sca, (xs, ys) in sorted(self.mp.footprint.items())}
+
+    def tiff_meta(self):
+        return {'pixel_clarity': self.scheme.raw}
 
 
 def _same_grid(a, b) -> bool:
@@ -1229,6 +1395,8 @@ def _export(path_or_src, *, formats=('html',), out_dir=None, name=None,
         if isinstance(src, _Stretched):
             meta.update(unit=src.unit, lo=src.lo, hi=src.hi,
                         stretch=src.display['stretch'])
+        if hasattr(src, 'tiff_meta'):
+            meta.update(src.tiff_meta())
         tiff_desc = json.dumps(meta)
     writer = _Writer(sinks, ext, quality, workers)
     try:
@@ -1237,6 +1405,11 @@ def _export(path_or_src, *, formats=('html',), out_dir=None, name=None,
         writer.close()
     if 'html' in out:
         write_html(out['html'], src, zmax=zmax, ext=ext, tool=tool)
+        scheme = getattr(src, 'scheme', None)
+        if scheme is not None:      # the colour settings used, for a rerun
+            with open(os.path.join(os.path.dirname(out['html']),
+                                   'pixel_clarity_color.json'), 'w') as f:
+                json.dump(scheme.raw, f, indent=1)
     el = time.perf_counter() - t0
     _log(f"{name}: {writer.n} tiles, {writer.bytes / 1e6:.0f} MB, "
          f"{el / 60:.1f} min")
@@ -1324,6 +1497,10 @@ Examples:
   # Colour from three mosaics on one grid (roman-mosaic --grid-from)
   roman-zoom --rgb <F062 dir> <F158 dir> <F213 dir> --format html,mbtiles
 
+  # Colours set in Pixel Clarity (exported JSON), any number of mosaics:
+  # the folders holding them, or the mosaic / HiPS folders themselves
+  roman-zoom --color-json mosaic_color.json <out-dir> --format html,tiff
+
   # A roman-color RGB PNG or a roman-fits stack SCA
   roman-zoom rgb_full.png
   roman-zoom stack/sca_04.fits
@@ -1366,6 +1543,20 @@ Examples:
                          metavar=('LO', 'HI'), default=None,
                          help=f'--rgb: {ch} stretch limits (MJy/sr; "auto" '
                               'keeps one side), as roman-color.')
+    pc = p.add_argument_group(
+        'Pixel Clarity colours (--color-json)',
+        'Colour settings exported from Pixel Clarity (format '
+        'pixel-clarity-color) applied to the roman-mosaic folders behind the '
+        'HiPS it showed: any number of channels, each with its limits, '
+        'stretch curve and red/green/blue mix, plus its saturation "look". '
+        'PATHs: mosaic folders, their <label>_hips folders, or folders '
+        'holding them; each channel is found by the folder name in the file '
+        '(inputs[].file, <label>_hips), else by its filter. Mosaics on one '
+        'grid (roman-mosaic --grid-from) are used pixel for pixel, others '
+        'resampled onto the largest one. Ignores --stretch and the display '
+        'flags.')
+    pc.add_argument('--color-json', default=None, metavar='JSON',
+                    help='Pixel Clarity colour-settings file.')
     add_zoom_args(p)
     add_display_args(p, 'display (mosaics and FITS; image files are used as is)')
     args = p.parse_args()
@@ -1373,6 +1564,21 @@ Examples:
         formats = parse_formats(args.format)
     except ValueError as e:
         p.error(str(e))
+    if args.color_json:
+        if args.rgb or args.clip_to_scas or args.hdu:
+            p.error('--color-json does not combine with --rgb, '
+                    '--clip-to-scas or --hdu')
+        try:
+            src = ColorMosaicSource(args.color_json, args.paths,
+                                    near=args.near, radius_arcmin=args.radius)
+            export(src, formats=formats, out_dir=args.out_dir, name=args.name,
+                   tile_format=args.tile_format, quality=args.quality,
+                   workers=args.zoom_workers, **stage_kwargs(args))
+        except (ValueError, FileNotFoundError, RuntimeError, OSError,
+                json.JSONDecodeError) as e:
+            _log(f"color: {e}")
+            sys.exit(1)
+        return
     if args.rgb:
         if len(args.paths) != 3:
             p.error('--rgb takes three PATHs: blue, green, red')

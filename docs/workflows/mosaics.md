@@ -329,6 +329,14 @@ rgb: 790 tiles, 417 MB, 0.2 min → .../prog01043_dither01_n02_f062-f129-f213_rg
 (`<mosaic>/<label>_hips/`, FITS tiles in MJy/sr) is what Pixel Clarity
 reads; open the folder in Aladin Desktop, or serve it as above.
 
+### 5.7 Colours set in Pixel Clarity
+
+To choose the colours by eye (any number of filters, each with its own
+colour), open the `<label>_hips` folders in Pixel Clarity, export its colour
+settings as JSON, then run `roman-zoom --color-json mosaic_color.json
+$O/01054/mosaics` (browser zoom) or `roman-hips --color-json ...` (colour
+HiPS). Step by step: [pixel-clarity-colour.md](pixel-clarity-colour.md).
+
 ## 6. Other ways to combine exposures
 
 | You have | Use |
