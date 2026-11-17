@@ -659,22 +659,244 @@ def _feather(inp, n: int, edge_trim: int = 0):
     inp.mask *= np.minimum(ty[:, None], tx[None, :])
 
 
+# ---------------------------------------------------------------------------
+# --sky-separate: calibrate the background and the sources apart (issue #227)
+# ---------------------------------------------------------------------------
+#
+# The per-SCA flux-scale factor k[filter, SCA] and the star L-flat 1/S are
+# measured on point sources. The L2 sky is already flat to a few % without
+# them (1006 F213: 2.8 % SCA-to-SCA before k, 9.6 % after; corr(sky, k) <
+# 0.2; notes/lflat_mosaic_artifacts_2026-11-17.md), so multiplying the whole
+# image by k/S draws SCA steps into the sky and into smooth extended
+# emission (1060's NGC 1316 halo). With --sky-separate each input SCA is
+# split on its detector grid into a smooth background B (source-masked,
+# clipped box medians on a `mesh`-px grid, 3x3 median-filtered, bilinear
+# back to full res) and the rest, I - B (stars, compact galaxies, structure
+# finer than the mesh):
+#
+#     out = PHOTMJSR x [ k_level x B + k[filter, SCA] / S x (I - B) ]
+#
+# k_level is the filter's geometric-mean k (a throughput error that applies
+# to all light, so the absolute surface-brightness scale is kept), and the
+# additive per-input sky offsets that are left are for --sky overlap to
+# solve. Point-source photometry on the mosaic is unchanged (I - B carries
+# every star with its full correction); smooth light keeps the sky's own,
+# flatter calibration.
+
+SKY_MESH = 64                 # px, box size of the background mesh
+_SKY_NSIG = 3.0               # source mask: above B0 + NSIG x local sigma
+_SKY_GROW = 2                 # source mask grown by this many px
+_SKY_MIN_FRAC = 0.3           # a box needs this fraction of usable pixels
+_SKY_MAX_AREA = 4.0           # masked blobs > this many boxes = extended
+
+
+def _box_stats(img, good, mesh):
+    """Per `mesh` x `mesh` box of `img`: median and a lower-half sigma
+    (median - 15.87th percentile, robust to sources above) of the `good`
+    pixels, and their usable fraction. Partial boxes at the far edges are
+    padded with NaN."""
+    ny, nx = img.shape
+    my, mx = -(-ny // mesh), -(-nx // mesh)
+    pad = np.full((my * mesh, mx * mesh), np.nan, np.float32)
+    pad[:ny, :nx] = np.where(good, img, np.nan)
+    cube = pad.reshape(my, mesh, mx, mesh).swapaxes(1, 2).reshape(my, mx, -1)
+    del pad
+    frac = np.isfinite(cube).mean(axis=2)
+    with np.errstate(all='ignore'):
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)
+            p16, med = np.nanpercentile(cube, [15.87, 50.0], axis=2)
+    return med.astype(np.float32), (med - p16).astype(np.float32), frac
+
+
+def _fill_mesh(m, ok):
+    """Mesh values where `ok`, nearest good box elsewhere (all NaN -> 0)."""
+    from scipy.ndimage import distance_transform_edt
+    if ok.all():
+        return m
+    if not ok.any():
+        return np.zeros_like(m)
+    _, (iy, ix) = distance_transform_edt(~ok, return_indices=True)
+    return m[iy, ix]
+
+
+def _extend(m):
+    """Mesh padded by one box per side, extrapolated linearly (so the half
+    box between the outer box centres and the SCA edge follows the trend
+    instead of staying flat)."""
+    m = np.asarray(m, np.float64)
+    if m.shape[0] > 1:
+        m = np.vstack([2 * m[:1] - m[1:2], m, 2 * m[-1:] - m[-2:-1]])
+    else:
+        m = np.vstack([m, m, m])
+    if m.shape[1] > 1:
+        m = np.hstack([2 * m[:, :1] - m[:, 1:2], m, 2 * m[:, -1:] - m[:, -2:-1]])
+    else:
+        m = np.hstack([m, m, m])
+    return m.astype(np.float32)
+
+
+def _mesh_to_image(m, shape, mesh):
+    """Bilinear interpolation of box-centre values back to full res."""
+    from scipy.ndimage import map_coordinates
+    ny, nx = shape
+    yy = (np.arange(ny, dtype=np.float32) - (mesh - 1) / 2.0) / mesh + 1
+    xx = (np.arange(nx, dtype=np.float32) - (mesh - 1) / 2.0) / mesh + 1
+    me = _extend(m)
+    out = np.empty(shape, np.float32)
+    band = 512
+    for a in range(0, ny, band):
+        y = yy[a:a + band]
+        coords = np.array(np.meshgrid(y, xx, indexing='ij'))
+        map_coordinates(me, coords, output=out[a:a + band],
+                        order=1, mode='nearest', prefilter=False)
+    return out
+
+
+def smooth_background(data, good, mesh=SKY_MESH, nsig=_SKY_NSIG,
+                      grow=_SKY_GROW, min_frac=_SKY_MIN_FRAC,
+                      max_area_boxes=_SKY_MAX_AREA):
+    """Smooth background of one SCA (detector grid, same units as `data`).
+
+    Two passes, as SExtractor / photutils Background2D: box medians give a
+    first background B0; pixels above B0 + `nsig` x the box's lower-half
+    sigma, grown by `grow` px, are sources; box medians of what is left,
+    boxes with < `min_frac` usable pixels filled from the nearest good one,
+    3x3 median filter, bilinear back to full res. Masked regions larger
+    than `max_area_boxes` boxes are extended emission and are not masked;
+    mostly masked boxes take their unmasked median. Light on scales above
+    ~`mesh` px (sky, a large galaxy's smooth halo) ends up in B; stars,
+    knots and anything finer stay in data - B. Returns (B, source mask,
+    info dict)."""
+    from scipy.ndimage import binary_dilation, median_filter
+    good = np.asarray(good, bool)
+    med, _, frac = _box_stats(data, good, mesh)
+    ok = np.isfinite(med) & (frac >= min_frac)
+    b0 = _mesh_to_image(median_filter(_fill_mesh(med, ok), size=3,
+                                      mode='nearest'), data.shape, mesh)
+    # Detect on a 3x3 mean (as SExtractor's filter): single noisy pixels
+    # and cosmic-ray remnants don't make the mask a speckle, PSF-wide
+    # sources still do. Its noise is measured on it, per box (L2 pixel
+    # noise is correlated, so it isn't sigma / 3).
+    from scipy.ndimage import uniform_filter
+    gw = uniform_filter(good.astype(np.float32), 3)
+    det = uniform_filter(np.where(good, data - b0, 0.0).astype(np.float32), 3)
+    det /= np.maximum(gw, 1e-3)
+    del b0
+    dgood = good & (gw > 0.5)
+    _, sig, _ = _box_stats(det, dgood, mesh)
+    oks = ok & np.isfinite(sig)
+    sig = _fill_mesh(np.where(oks, sig, np.nan), oks)
+    s_img = _mesh_to_image(median_filter(sig, size=3, mode='nearest'),
+                           data.shape, mesh)
+    src = dgood & (det > nsig * np.maximum(s_img, 0.0))
+    del s_img, gw, det
+    if grow > 0 and src.any():
+        src = binary_dilation(src, iterations=int(grow))
+    # A "source" much bigger than a box is extended emission (a galaxy's
+    # bright core above the first, too smooth B0), not something to mask:
+    # it stays in the background.
+    n_ext = 0
+    if src.any():
+        from scipy.ndimage import label
+        lab, nlab = label(src)
+        if nlab:
+            area = np.bincount(lab.ravel())
+            big = area > max_area_boxes * mesh * mesh
+            big[0] = False
+            n_ext = int(big.sum())
+            if n_ext:
+                src &= ~big[lab]
+        del lab
+    med2, _, frac2 = _box_stats(data, good & ~src, mesh)
+    ok2 = np.isfinite(med2) & (frac2 >= min_frac)
+    # Boxes mostly masked: their unmasked median (pass 1), else the
+    # nearest good box.
+    use1 = ~ok2 & ok
+    med2 = np.where(use1, med, med2)
+    ok2 = ok2 | use1
+    m = median_filter(_fill_mesh(med2, ok2), size=3, mode='nearest')
+    B = _mesh_to_image(m, data.shape, mesh)
+    info = dict(src_frac=float(src[good].mean()) if good.any() else 0.0,
+                boxes_filled=int((~ok2).sum()), boxes_pass1=int(use1.sum()),
+                extended_kept=n_ext, boxes=int(ok2.size))
+    return B, src, info
+
+
+def _crop_flat(f, inp):
+    """The part of a full-SCA flat-correction array under `inp` (crops
+    carry their detector origin); None if it doesn't fit."""
+    if f is None:
+        return None
+    f = np.asarray(f, np.float32)
+    ny, nx = inp.data.shape
+    x0, y0 = inp.origin
+    if f.shape == (ny, nx):
+        out = f
+    elif f.shape[0] >= y0 + ny and f.shape[1] >= x0 + nx:
+        out = f[y0:y0 + ny, x0:x0 + nx]
+    else:
+        return None
+    return np.where(np.isfinite(out) & (out > 0), out, 1.0).astype(np.float32)
+
+
+def _separate(inp, cal, k_src, k_bkg, flat_arr, mesh):
+    """In place, `inp` in its native units: data = cal x (k_bkg x B +
+    k_src x flat x (data - B)), var x (cal x k_src x flat)^2. Returns the
+    median of B in output units and the smooth_background info."""
+    good = (inp.mask > 0) & (inp.jump == 0)
+    B, _, info = smooth_background(inp.data, good, mesh=mesh)
+    use = inp.mask > 0
+    fs = np.float32(cal * k_src)
+    if flat_arr is not None:
+        fs = fs * flat_arr
+    res = (inp.data - B) * fs
+    res += B * np.float32(cal * k_bkg)
+    inp.data[...] = np.where(use, res, 0.0)
+    del res
+    inp.var *= fs * fs
+    inp.weight /= (cal * k_src) ** 2
+    bmed = float(np.median(B[good][::13])) * cal * k_bkg if good.any() else 0.0
+    return bmed, info
+
+
 def _prepare(inp, mjy: bool, sky: str, edge_trim: int = 0, feather: int = 0,
-             zp=None):
+             zp=None, separate=None, flat=None):
     """In place: edge trim, feather, MJy/sr units (x the WFI flux-scale
     correction k when `zp`, a `ZpCorrection`, is given) and per-SCA sky
     subtraction. Returns (photcal or None, sky level subtracted, in output
-    units, k, dmag). DN/s inputs (no PHOTMJSR) are not corrected: the table
-    is relative to CRDS photom."""
+    units, k, dmag, extra row fields). DN/s inputs (no PHOTMJSR) are not
+    corrected: the table is relative to CRDS photom.
+
+    `separate` (--sky-separate): None, or dict(mesh=PX): k[filter, SCA] and
+    `flat` (callable sca -> 1/S array, then not applied at stream time)
+    multiply only data - B; the smooth background B gets the filter's mean k
+    (`_separate`)."""
     _trim_edges(inp, edge_trim)
     _feather(inp, feather, edge_trim)
     cal = _photcal(inp) if mjy else None
     if mjy and cal is None:
         raise ValueError("no PHOTMJSR")
     k, dmag = 1.0, 0.0
-    if cal is not None:
-        if zp is not None:
-            k, dmag = zp.lookup(inp.exp.optical_element, inp.sca)
+    extra = {}
+    if cal is not None and zp is not None:
+        k, dmag = zp.lookup(inp.exp.optical_element, inp.sca)
+    if separate is not None:
+        k_bkg = 1.0
+        if cal is not None and zp is not None:
+            lev = zp.level.get(str(inp.exp.optical_element or '').upper())
+            k_bkg = 1.0 if lev is None else 10.0 ** (-0.4 * lev)
+        fa = None
+        if flat is not None:
+            fa = _crop_flat(flat(inp.sca), inp)
+        bmed, info = _separate(inp, 1.0 if cal is None else cal, k, k_bkg,
+                               fa, separate.get('mesh', SKY_MESH))
+        extra = dict(bkg_median=round(bmed, 6), bkg_k=round(k_bkg, 6),
+                     src_frac=round(info['src_frac'], 4),
+                     bkg_boxes_filled=info['boxes_filled'],
+                     src_flat=fa is not None)
+    elif cal is not None:
         f = cal * k
         inp.data *= np.float32(f)
         inp.var *= np.float32(f * f)
@@ -683,7 +905,7 @@ def _prepare(inp, mjy: bool, sky: str, edge_trim: int = 0, feather: int = 0,
     if sky == 'match':
         level = _sky_level(inp)
         inp.data -= np.float32(level) * inp.mask
-    return cal, level, k, dmag
+    return cal, level, k, dmag, extra
 
 
 def _fill_ref(acc: _Accumulators, res):
@@ -703,7 +925,7 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                      sky='match', max_workers=3, retry_waits=(60, 180),
                      destripe=None, edge_trim=0, feather=0, start=0,
                      ref_exp=None, n_total=None, store=None, pattern=None,
-                     flat=None, clean=None, zp=None):
+                     flat=None, clean=None, zp=None, separate=None):
     """Resample every SCA of `exposures` onto `grid` and add it to `acc`.
     SCAs that fail to stream (MAST has 401/5xx spells lasting minutes) are
     tried again after each wait in `retry_waits` (seconds). `destripe`:
@@ -716,6 +938,9 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
     data and err multiplied by it on the detector grid. `clean`: a
     `roman_clean.Cleaner` run on every input SCA as it streams (--clean).
     `zp`: a `ZpCorrection` (WFI flux-scale table), each input's MJy/sr x its k.
+    `separate`: None, or dict(mesh=PX) for --sky-separate: k and `flat`
+    multiply only each input's sources (data - smooth background), the
+    background gets the filter's mean k (`_prepare`).
 
     A split run (`run_split_stage`) passes one chunk of the group:
     `exposures` are members `start`, `start` + 1, ... of a group of
@@ -749,7 +974,8 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
         for inp in _inputs_with_retry(exp, missions, expected, seen,
                                       weight=weight, max_workers=max_workers,
                                       waits=retry_waits, destripe=destripe,
-                                      pattern=pattern, flat=flat,
+                                      pattern=pattern,
+                                      flat=None if separate else flat,
                                       clean=clean):
             t_in = time.perf_counter()
             seen.add(inp.sca)
@@ -759,9 +985,16 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                 if zp is not None:
                     _log(f"  flux-scale correction: {zp.describe()}" if mjy else
                          "  flux-scale correction: not applied (DN/s inputs)")
+                if separate:
+                    _log(f"  --sky-separate: background on "
+                         f"{separate.get('mesh', SKY_MESH)}-px boxes gets the "
+                         f"filter's mean k only; k[SCA]"
+                         f"{' and the flat' if flat is not None else ''} "
+                         f"multiply the rest")
             try:
-                cal, level, zp_k, zp_dmag = _prepare(inp, mjy, sky, edge_trim,
-                                                     feather, zp=zp)
+                cal, level, zp_k, zp_dmag, sep_row = _prepare(
+                    inp, mjy, sky, edge_trim, feather, zp=zp,
+                    separate=separate, flat=flat if separate else None)
             except ValueError as e:
                 _log(f"  SCA {inp.sca:02d}: {e}; skipped")
                 continue
@@ -807,7 +1040,8 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
             if clean is not None:
                 row.update(clean.row_for(exp, inp.sca))
             row.update(photmjsr=cal, zp_k=round(zp_k, 6),
-                       zp_dmag=round(zp_dmag, 5), sky=round(level, 6),
+                       zp_dmag=round(zp_dmag, 5), **sep_row,
+                       sky=round(level, 6),
                        x0=res[1].start if res is not None else -1,
                        y0=res[0].start if res is not None else -1,
                        seconds=round(time.perf_counter() - t_in, 1))
@@ -1866,7 +2100,7 @@ def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
                    edge_trim=0, tile=4096, bin_='auto', max_side=8192, png=True,
                    compress=False, display=None, tiles_mode='full',
                    zoom=None, selfcal=None, hips=None, flat=None,
-                   clean=None, zp=None) -> dict:
+                   clean=None, zp=None, separate=None) -> dict:
     """Tiles, binned FITS, PNGs and CSVs of a filled grid, and with `zoom`
     (roman_zoom.export keyword arguments) the deep-zoom pyramid and with
     `hips` (roman_hips.export_mosaic keyword arguments) the HiPS, both
@@ -1901,6 +2135,8 @@ def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
                      'WFI flux-scale table applied (x k per SCA)'),
         'MOSZPMOD': (zp.mode if zp is not None and units == 'MJy/sr' else 'off',
                      "'sca': k per filter x SCA; 'level': per filter"),
+        'MOSSKSEP': (int((separate or {}).get('mesh', 0)),
+                     'Sky split: bkg mesh px, k/S on rest (0=off)'),
         'SKYLEVEL': (round(sky0, 6), f'Common sky level [{units}]'),
         'MOSREF': (f'{exps[0].visit_id}_{exps[0].exposure:04d}',
                    'First exposure (registration reference)'),
@@ -1989,7 +2225,8 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
                 tiles_mode='full', zoom=None, selfcal=False,
                 selfcal_from=None, selfcal_save=None,
                 selfcal_min_pointings=SELFCAL_MIN_POINTINGS, hips=None,
-                overlap_opts=None, flat=None, clean=None, zp=None):
+                overlap_opts=None, flat=None, clean=None, zp=None,
+                separate=None):
     """Plan, accumulate and write one mosaic. Returns a summary dict.
     `selfcal`: measure the detector pattern from the group's inputs first
     (`build_patterns`; `selfcal_save` = folder for it); `selfcal_from`: a
@@ -1997,7 +2234,8 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
     arguments for the HiPS folder, None = no HiPS. `flat`: a
     `roman_lflat.FlatCorrection` (or any callable sca -> array) applied to
     every input SCA. `clean`: a `roman_clean.Cleaner`; its CSVs land in
-    `out_dir`. `zp`: a `ZpCorrection` (WFI flux-scale table)."""
+    `out_dir`. `zp`: a `ZpCorrection` (WFI flux-scale table). `separate`:
+    None or dict(mesh=PX), --sky-separate (`_prepare`)."""
     t0 = time.perf_counter()
     exps = list(exps)
     grid, predicted = plan_mosaic(
@@ -2036,7 +2274,8 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
             weight=weight, register=register, max_shift_reg=max_shift_reg,
             sky=sky, max_workers=workers, destripe=destripe,
             edge_trim=edge_trim, feather=feather, store=store,
-            pattern=pattern, flat=flat, clean=clean, zp=zp)
+            pattern=pattern, flat=flat, clean=clean, zp=zp,
+            separate=separate)
         del pattern
         if overlap:
             sky_overlap(store, acc, gain=sky == 'overlap-gain',
@@ -2048,7 +2287,7 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
             destripe=destripe, edge_trim=edge_trim, tile=tile, bin_=bin_,
             max_side=max_side, png=png, compress=compress, display=display,
             tiles_mode=tiles_mode, zoom=zoom, selfcal=tag, hips=hips,
-            flat=flat, clean=clean, zp=zp)
+            flat=flat, clean=clean, zp=zp, separate=separate)
         if clean is not None:
             clean.write_csv(out_dir)
     finally:
@@ -2206,7 +2445,8 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
                     edge_trim=0, feather=0, grid_from=None, tiles_mode='full',
                     zoom=None, selfcal=False, selfcal_from=None,
                     selfcal_save=None, selfcal_min_pointings=None, hips=None,
-                    overlap_opts=None, flat=None, clean=None, zp=None):
+                    overlap_opts=None, flat=None, clean=None, zp=None,
+                    separate=None):
     """One stage of a split mosaic: 'ref', a part number (1, 2, ...) or
     'merge'. Every stage must get the same group and options. Only a saved
     pattern (`selfcal_from`), no `selfcal`."""
@@ -2227,7 +2467,8 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
                   max_shift_reg=max_shift_reg, sky=sky, max_workers=workers,
                   destripe=destripe, edge_trim=edge_trim, feather=feather,
                   n_total=len(exps),
-                  ref_exp=exps[0], flat=flat, clean=clean, zp=zp)
+                  ref_exp=exps[0], flat=flat, clean=clean, zp=zp,
+                  separate=separate)
     if selfcal_from and stage != 'merge':
         acc_kw['pattern'] = load_patterns(selfcal_from)
 
@@ -2279,7 +2520,8 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
                                    png=png, compress=compress,
                                    display=display, tiles_mode=tiles_mode,
                                    zoom=zoom, selfcal=selfcal_from, hips=hips,
-                                   flat=flat, clean=clean, zp=zp)
+                                   flat=flat, clean=clean, zp=zp,
+                                   separate=separate)
         else:
             a, b = parts[k]
             if k:
@@ -2361,6 +2603,11 @@ def _merge_parts(acc, split_dir, parts, exps, out_dir, label, *, sky,
                            f"--zp-correction / --no-zp-correction")
     members = [m for i in infos for m in i['members']]
     rows = [r for i in infos for r in i['rows']]
+    sep = {('bkg_k' in r) for r in rows}
+    if rows and sep != {bool(write_kw.get('separate'))}:
+        raise RuntimeError(f"{label}: parts and merge disagree on "
+                           f"--sky-separate; run every stage with the same "
+                           f"options")
     skies = [v for i in infos for v in i['skies']]
     _log(f"{label}: merged {len(infos)} part(s), {len(rows)} input SCA(s)")
     return write_products(acc, exps, out_dir, label, members, rows,
@@ -2968,6 +3215,21 @@ Examples:
                    help='--sky overlap-gain: prior σ on gain − 1 (e.g. 0.01): '
                         'gains are pulled to 1 unless the overlaps need '
                         'them. Default: none.')
+    p.add_argument('--sky-separate', action='store_true',
+                   help='Calibrate background and sources apart: split each '
+                        'input SCA into a smooth, source-masked background B '
+                        '(--sky-mesh boxes) and the rest; the per-SCA zp '
+                        'correction k and the L-flat multiply only the rest '
+                        '(stars, knots, fine structure), B gets the filter\'s '
+                        'mean k. Stops k/S from drawing SCA steps into the '
+                        'sky and into smooth extended emission; star fluxes '
+                        'are as without it. Pair with --sky overlap '
+                        '--sky-anchor plane for the additive offsets. Off by '
+                        'default.')
+    p.add_argument('--sky-mesh', type=int, default=SKY_MESH, metavar='PX',
+                   help=f'--sky-separate: background box size in detector '
+                        f'px (default {SKY_MESH}). Light smoother than this '
+                        f'is calibrated as sky.')
     p.add_argument('--feather', type=int, default=0, metavar='PX',
                    help='Taper each input SCA\'s weight from 0 at its '
                         '(trimmed) edge to full at PX px in (default 0 = '
@@ -3219,6 +3481,9 @@ Examples:
                 '--selfcal-save DIR first, then --selfcal-from DIR')
     if args.selfcal_from and not os.path.isdir(args.selfcal_from):
         p.error(f'--selfcal-from {args.selfcal_from}: no such folder')
+    if args.sky_mesh < 8:
+        p.error('--sky-mesh: at least 8 px')
+    separate = dict(mesh=int(args.sky_mesh)) if args.sky_separate else None
     if args.flat_correction and args.no_flat_correction:
         p.error('--flat-correction and --no-flat-correction: one or the other')
     if args.flat_correction and not os.path.exists(args.flat_correction):
@@ -3403,7 +3668,8 @@ Examples:
                 selfcal_from=args.selfcal_from,
                 selfcal_save=args.selfcal_save,
                 selfcal_min_pointings=args.selfcal_min_pointings,
-                hips=hips, flat=flat, clean=clean, zp=zp, overlap_opts=dict(
+                hips=hips, flat=flat, clean=clean, zp=zp, separate=separate,
+                overlap_opts=dict(
                     anchor=args.sky_anchor, gain_per=args.sky_gain_per,
                     gain_prior=args.sky_gain_prior)))
         except (ValueError, RuntimeError) as e:
