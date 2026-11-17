@@ -158,3 +158,20 @@ def test_crop_flat_uses_origin():
     assert c.shape == (4, 3)
     assert c[0, 0] == f[2, 5]
     assert M._crop_flat(None, inp) is None
+
+
+def test_bkg_sca_keeps_k_on_sky_flat_on_sources_only(zp_table):
+    """--sky-separate sca: the background gets its SCA's own k, the L-flat
+    still multiplies the sources only."""
+    s, _ = stars()
+    flat = np.full((N, N), 1.1, np.float32)
+    inp = make_input(1.0 + s, sca=4, noise=0.001)
+    _, _, k, _, extra = M._prepare(inp, True, 'keep', zp=zp_table,
+                                   separate=dict(mesh=32, bkg='sca'),
+                                   flat=lambda sca: flat)
+    assert k == pytest.approx(1.2)
+    assert extra['bkg_k'] == pytest.approx(1.2)
+    B, src, _ = M.smooth_background(inp.data, inp.mask > 0, mesh=32)
+    assert np.median(inp.data[~src]) == pytest.approx(0.5 * 1.2, rel=0.005)
+    assert (inp.data - B).sum() == pytest.approx(0.5 * 1.2 * 1.1 * s.sum(),
+                                                 rel=0.02)

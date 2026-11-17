@@ -103,6 +103,11 @@ resampling, one scalar inverse-variance weight. In addition:
   the sky-subtracted, source-masked per-pointing means; see the section
   comment) and subtracts it on the detector grid before destriping;
   ``--selfcal-save`` / ``--selfcal-from`` keep and reuse it;
+* ``--sky-separate [level|sca]`` (off by default) splits each input SCA
+  into a smooth background and the rest, and applies k[filter, SCA]
+  ('level') and the L-flat to the rest only (`smooth_background`,
+  `_prepare`); the background gets the filter's mean k ('level') or its
+  SCA's k ('sca');
 * ``--flat-correction PATH`` (default: calib/lflat/lflat_<FILTER>.json
   for each group's filter when present; ``--no-flat-correction`` = off) multiplies data and err by a
   per-SCA flat correction on the detector grid, after the selfcal pattern:
@@ -663,25 +668,26 @@ def _feather(inp, n: int, edge_trim: int = 0):
 # --sky-separate: calibrate the background and the sources apart (issue #227)
 # ---------------------------------------------------------------------------
 #
-# The per-SCA flux-scale factor k[filter, SCA] and the star L-flat 1/S are
-# measured on point sources. The L2 sky is already flat to a few % without
-# them (1006 F213: 2.8 % SCA-to-SCA before k, 9.6 % after; corr(sky, k) <
-# 0.2; notes/lflat_mosaic_artifacts_2026-11-17.md), so multiplying the whole
-# image by k/S draws SCA steps into the sky and into smooth extended
-# emission (1060's NGC 1316 halo). With --sky-separate each input SCA is
-# split on its detector grid into a smooth background B (source-masked,
-# clipped box medians on a `mesh`-px grid, 3x3 median-filtered, bilinear
-# back to full res) and the rest, I - B (stars, compact galaxies, structure
-# finer than the mesh):
+# Hypothesis (notes/lflat_mosaic_artifacts_2026-11-17.md): the per-SCA
+# flux-scale factor k[filter, SCA] and the star L-flat 1/S are point-source
+# corrections, so multiplying the whole image by k/S draws SCA steps into
+# the sky and into smooth extended emission. With --sky-separate each input
+# SCA is split on its detector grid into a smooth background B
+# (source-masked, clipped box medians on a `mesh`-px grid, 3x3
+# median-filtered, bilinear back to full res) and the rest, I - B (stars,
+# compact galaxies, structure finer than the mesh):
 #
-#     out = PHOTMJSR x [ k_level x B + k[filter, SCA] / S x (I - B) ]
+#     out = PHOTMJSR x [ k_bkg x B + k[filter, SCA] / S x (I - B) ]
 #
-# k_level is the filter's geometric-mean k (a throughput error that applies
-# to all light, so the absolute surface-brightness scale is kept), and the
-# additive per-input sky offsets that are left are for --sky overlap to
-# solve. Point-source photometry on the mosaic is unchanged (I - B carries
-# every star with its full correction); smooth light keeps the sky's own,
-# flatter calibration.
+# k_bkg is the filter's geometric-mean k ('level': a throughput error that
+# applies to all light) or the SCA's own k ('sca': only the L-flat is kept
+# off B). Star fluxes are unchanged; additive per-input offsets are left to
+# --sky overlap.
+#
+# Tested on 1060 F158/F213 (NGC 1316; notes/mosaic_sky_separate_2026-11-17.md):
+# the hypothesis does not hold there. The overlaps want k on the smooth
+# light too (offsets = (k/k_bkg - 1) B, r 0.83/0.97), so this stays an
+# opt-in experiment.
 
 SKY_MESH = 64                 # px, box size of the background mesh
 _SKY_NSIG = 3.0               # source mask: above B0 + NSIG x local sigma
@@ -869,9 +875,11 @@ def _prepare(inp, mjy: bool, sky: str, edge_trim: int = 0, feather: int = 0,
     units, k, dmag, extra row fields). DN/s inputs (no PHOTMJSR) are not
     corrected: the table is relative to CRDS photom.
 
-    `separate` (--sky-separate): None, or dict(mesh=PX): k[filter, SCA] and
-    `flat` (callable sca -> 1/S array, then not applied at stream time)
-    multiply only data - B; the smooth background B gets the filter's mean k
+    `separate` (--sky-separate): None, or dict(mesh=PX, bkg='level'|'sca'):
+    `flat` (callable sca -> 1/S array, then not applied at stream time) and,
+    with bkg 'level', k[filter, SCA] multiply only data - B; the smooth
+    background B gets the filter's mean k ('level') or its own k[filter,
+    SCA] too ('sca': only the L-flat is kept off the background)
     (`_separate`)."""
     _trim_edges(inp, edge_trim)
     _feather(inp, feather, edge_trim)
@@ -885,8 +893,11 @@ def _prepare(inp, mjy: bool, sky: str, edge_trim: int = 0, feather: int = 0,
     if separate is not None:
         k_bkg = 1.0
         if cal is not None and zp is not None:
-            lev = zp.level.get(str(inp.exp.optical_element or '').upper())
-            k_bkg = 1.0 if lev is None else 10.0 ** (-0.4 * lev)
+            if separate.get('bkg', 'level') == 'sca':
+                k_bkg = k
+            else:
+                lev = zp.level.get(str(inp.exp.optical_element or '').upper())
+                k_bkg = 1.0 if lev is None else 10.0 ** (-0.4 * lev)
         fa = None
         if flat is not None:
             fa = _crop_flat(flat(inp.sca), inp)
@@ -938,9 +949,10 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
     data and err multiplied by it on the detector grid. `clean`: a
     `roman_clean.Cleaner` run on every input SCA as it streams (--clean).
     `zp`: a `ZpCorrection` (WFI flux-scale table), each input's MJy/sr x its k.
-    `separate`: None, or dict(mesh=PX) for --sky-separate: k and `flat`
-    multiply only each input's sources (data - smooth background), the
-    background gets the filter's mean k (`_prepare`).
+    `separate`: None, or dict(mesh=PX, bkg='level'|'sca') for
+    --sky-separate: `flat` (and with 'level' k) multiply only each input's
+    sources (data - smooth background); the background gets the filter's
+    mean k ('level') or its SCA's k ('sca') (`_prepare`).
 
     A split run (`run_split_stage`) passes one chunk of the group:
     `exposures` are members `start`, `start` + 1, ... of a group of
@@ -985,7 +997,12 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                 if zp is not None:
                     _log(f"  flux-scale correction: {zp.describe()}" if mjy else
                          "  flux-scale correction: not applied (DN/s inputs)")
-                if separate:
+                if separate and separate.get('bkg', 'level') == 'sca':
+                    _log(f"  --sky-separate sca: background on "
+                         f"{separate.get('mesh', SKY_MESH)}-px boxes gets "
+                         f"k[SCA]; the flat "
+                         f"{'multiplies the rest only' if flat is not None else 'is off'}")
+                elif separate:
                     _log(f"  --sky-separate: background on "
                          f"{separate.get('mesh', SKY_MESH)}-px boxes gets the "
                          f"filter's mean k only; k[SCA]"
@@ -2137,6 +2154,8 @@ def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
                      "'sca': k per filter x SCA; 'level': per filter"),
         'MOSSKSEP': (int((separate or {}).get('mesh', 0)),
                      'Sky split: bkg mesh px, k/S on rest (0=off)'),
+        'MOSSKBGK': ((separate or {}).get('bkg', 'off'),
+                     "Sky split: bkg k 'level' (filter mean) or 'sca'"),
         'SKYLEVEL': (round(sky0, 6), f'Common sky level [{units}]'),
         'MOSREF': (f'{exps[0].visit_id}_{exps[0].exposure:04d}',
                    'First exposure (registration reference)'),
@@ -3215,17 +3234,17 @@ Examples:
                    help='--sky overlap-gain: prior σ on gain − 1 (e.g. 0.01): '
                         'gains are pulled to 1 unless the overlaps need '
                         'them. Default: none.')
-    p.add_argument('--sky-separate', action='store_true',
+    p.add_argument('--sky-separate', nargs='?', const='level', default=None,
+                   choices=['level', 'sca'], metavar='level|sca',
                    help='Calibrate background and sources apart: split each '
                         'input SCA into a smooth, source-masked background B '
-                        '(--sky-mesh boxes) and the rest; the per-SCA zp '
-                        'correction k and the L-flat multiply only the rest '
-                        '(stars, knots, fine structure), B gets the filter\'s '
-                        'mean k. Stops k/S from drawing SCA steps into the '
-                        'sky and into smooth extended emission; star fluxes '
-                        'are as without it. Pair with --sky overlap '
-                        '--sky-anchor plane for the additive offsets. Off by '
-                        'default.')
+                        '(--sky-mesh boxes) and the rest. The L-flat (and, '
+                        "with 'level', the default, the per-SCA zp "
+                        'correction k) multiply only the rest (stars, knots, '
+                        "fine structure); B gets the filter's mean k "
+                        "('level') or its SCA's k ('sca'). Star fluxes are "
+                        'as without it. Pair with --sky overlap for the '
+                        'additive offsets. Off by default.')
     p.add_argument('--sky-mesh', type=int, default=SKY_MESH, metavar='PX',
                    help=f'--sky-separate: background box size in detector '
                         f'px (default {SKY_MESH}). Light smoother than this '
@@ -3483,7 +3502,8 @@ Examples:
         p.error(f'--selfcal-from {args.selfcal_from}: no such folder')
     if args.sky_mesh < 8:
         p.error('--sky-mesh: at least 8 px')
-    separate = dict(mesh=int(args.sky_mesh)) if args.sky_separate else None
+    separate = (dict(mesh=int(args.sky_mesh), bkg=args.sky_separate)
+                if args.sky_separate else None)
     if args.flat_correction and args.no_flat_correction:
         p.error('--flat-correction and --no-flat-correction: one or the other')
     if args.flat_correction and not os.path.exists(args.flat_correction):

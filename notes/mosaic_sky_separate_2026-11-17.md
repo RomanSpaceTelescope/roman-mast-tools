@@ -13,14 +13,16 @@ dark areas without taking flux from the bright regions, possibly by treating bac
 2. On top of that there are **additive** per-SCA sky pedestals (±0.01–0.07 MJy/sr). A multiplicative
    correction cannot remove them.
 
-Multiplying the whole image by k/S therefore puts SCA-shaped steps into the sky. Where there is
+**The hypothesis tested here:** multiplying the whole image by k/S puts SCA-shaped steps into the sky. Where there is
 bright smooth emission (the galaxy's halo), the step is (k − 1) × the emission, so it changes with
 brightness. A constant offset per input (`--sky overlap`) cannot fix that. `--sky match` removes the
 offsets but also removes the galaxy.
 
 ## What was built
 
-A new `roman-mosaic` option, `--sky-separate` (off by default), with `--sky-mesh PX` (default 64).
+A new `roman-mosaic` option, `--sky-separate [level|sca]` (off by default), with `--sky-mesh PX`
+(default 64). `level` (the default when the flag is given) is described below. `sca` gives the
+background its SCA's own k, so only the L-flat is kept off the background.
 Each input SCA is split, on its own detector grid and before resampling, into:
 
 - **B**, a smooth, source-masked background: light smoother than ~64 px (7″). This is sky and smooth
@@ -96,8 +98,137 @@ with a different `--sky-separate` setting.
 - An L-flat with +10 % on half the SCA changes star fluxes by 10 % but leaves the sky alone.
 - Masked corners get filled, and the flat is cropped by the input's origin.
 
-All 59 repo tests pass with `.venv-scratch` (pytest added to that env).
+There is also a test for `--sky-separate sca`: the background keeps its SCA's k, and the L-flat goes on the sources only. All 60 repo tests pass with `.venv-scratch` (pytest added to that env).
 
 ## Real-data check: 1060 F158 on NGC 1316
 
-RESULTS_PLACEHOLDER
+**Bottom line: on 1060 the split does not help, and the premise behind it does not hold here.** Per-SCA k
+and the L-flat correct the smooth light (sky and the NGC 1316 halo) as well as they correct stars. What
+removes galaxy flux and draws SCA rectangles is `--sky match`, the default. `--sky overlap` (already in
+the code) keeps the galaxy and leaves the dark sky as smooth as the noise allows. `--sky-separate` stays
+in as an opt-in option for testing other fields and filters. See the PR questions.
+
+![](figures/mosaic_sky_separate_summary_2026-11-17.jpg)
+
+(a) With the split, the per-input offsets that the overlap solve needs track exactly the sky step k would
+have removed (r = 0.83 F158, 0.97 F213). The data put k back. (b) Disagreement between overlapping SCAs
+after the offset solve, for each way of calibrating; lower is smoother. (c) NGC 1316's radial profile
+relative to `--sky keep`: `--sky match` loses 15–80 % beyond 1′; `--sky overlap` keeps it to ≤ 1.4 %; the
+split makes the galaxy 3 % (F158) to 6–7 % (F213) brighter, because it gets k̄ instead of the k of the SCAs it lands on.
+
+### What was run
+
+No SLURM on this machine (7.8 GB RAM, 10 cores). Everything ran on the login shell, one job at a time,
+from local copies of the L2 files. Env: `/workspace/roman_mast_tools/.venv-scratch` with
+`PYTHONPATH=<worktree>` (pytest added to that env). Scripts are in `~/claude-issue-runs/issue-227/scripts/` (not committed).
+
+```mermaid
+flowchart LR
+  L[roman-mosaic --list, program 1060] --> S["which_scas.py: SCAs of 9 F158 exposures<br/>(odd numbers = one per pointing)<br/>landing on a 14' box at NGC 1316"]
+  S --> D[roman-asdf: 69 F158 + 69 F213 cal files, 15 GB each]
+  D --> R["roman-mosaic --l2-dir, 8 configurations F158, 3 F213<br/>~5 min each"]
+  R --> A[analyse.py / steps64.py / summary.py / money.py]
+```
+
+```bash
+# 1. the files (once per filter; SCA lists from which_scas.py)
+MAST_API_TOKEN=$(cat ~/.mast_token) roman-asdf --program 1060 --filter F158 --exposure 1 --scas 1,2,10,11,13,14 \
+    --output-root l2cache --workers 4          # ... and so on for exposures 3, 5, ..., 17
+# 2. the mosaics: common part
+C="--l2-dir l2cache --program 1060 --filter F158 --exposures 1,3,5,7,9,11,13,15,17 --near 50.674 -37.208 --radius 7 \
+   --no-clean --no-hips --tiles none --workers 2 --no-png"
+roman-mosaic $C --out-dir runs/A_keep --sky keep                               # as the 1060 mosaics
+roman-mosaic $C --out-dir runs/B_overlap_plane --sky overlap --sky-anchor plane  # note's recommendation
+roman-mosaic $C --out-dir runs/C_sep_overlap --sky-separate --sky overlap        # NEW
+roman-mosaic $C --out-dir runs/D_sep_overlap_plane --sky-separate --sky overlap --sky-anchor plane
+roman-mosaic $C --out-dir runs/E_match --sky match                              # the default
+roman-mosaic $C --out-dir runs/F_overlapgain_sca --sky overlap-gain --sky-gain-per sca
+roman-mosaic $C --out-dir runs/G_sepsca_overlap --sky-separate sca --sky overlap   # only the L-flat kept off the sky
+roman-mosaic $C --out-dir runs/H_noflat_overlap --no-flat-correction --sky overlap
+# F213: same with --filter F213: --sky overlap; --sky-separate --sky overlap; --sky overlap-gain --sky-gain-per sca
+```
+
+The grid is 7639 × 7638 px (0.11″). 69 input SCAs and 615 overlapping pairs per run. Run A (`--sky keep`)
+was killed by the OOM killer while drawing its 7639 × 9324 PNG, after its FITS was written. The other runs
+used `--no-png`.
+
+### Numbers
+
+Overlap statistics come from the `sky overlap:` log line. The pair σ is the MAD of differences between
+overlapping input SCAs, before and after the per-input offsets are solved. "After" is what an offset
+can't fix: the smaller it is, the more consistent the inputs.
+
+| Filter | Calibration of the smooth light | pair σ before → after (mMJy/sr) | offsets rms | notes |
+|---|---|---|---|---|
+| F158 | k[SCA] and L-flat on everything (current) | 6.8 → **1.6** | 3.7 | with `--sky-anchor plane` |
+| F158 | + one sky gain per SCA (`overlap-gain --sky-gain-per sca`) | 5.0 → 1.7 | 5.0 | gains rms 1.8 %, corr with k 0.08 |
+| F158 | **split**: k̄ and no L-flat on the background | 14.4 → 2.8 | 20.1 | offsets track (k/k̄ − 1)·B, r = 0.83, slope 1.35 |
+| F158 | split `sca`: k[SCA] but no L-flat on the background | 7.0 → 1.8 | 10.7 | same as no L-flat at all |
+| F158 | no L-flat at all | 7.0 → 1.8 | 10.8 | |
+| F213 | k[SCA] and L-flat on everything (current) | 28.5 → 4.8 | 30.7 | |
+| F213 | + one sky gain per SCA | 23.2 → 4.7 | 20.3 | gains rms 3.3 %, slope vs log k +0.17 (k wrong for sky would give −1) |
+| F213 | **split** | 42.9 → **4.0** | 90.9 | offsets track (k/k̄ − 1)·B, r = 0.97 |
+
+Mosaic-level checks (`analyse.py`, `steps64.py`). Dark = the faintest half of the box; high-pass = 64-px
+block medians minus a 576-px median filter. Stars: 198 (F158) / 158 (F213) bright isolated stars,
+5-px aperture minus an 8–12-px annulus, compared between runs.
+
+| Run | high-pass rms, dark half (mMJy/sr) | galaxy / keep, r < 1′, 1–3′, 3–5′ | star flux ratio (median, rMAD) |
+|---|---|---|---|
+| F158 `--sky keep` | 2.05 | 1, 1, 1 | 1.0000 |
+| F158 `--sky overlap --sky-anchor plane` | 1.99 | 1.000, 1.001, 1.014 | reference |
+| F158 `--sky-separate --sky overlap` | 2.05 | 1.032, 1.031, 1.106 | 1.0000, 1e-4 |
+| F158 `--sky-separate --sky overlap --sky-anchor plane` | 2.03 | 1.032, 1.031, 1.044 | 1.0000, 1e-4 |
+| F158 `--sky match` (default) | **4.19** | 0.98, **0.86, 0.73** | 1.0000, 4e-4 |
+| F213 `--sky overlap` | 2.29 | reference | reference |
+| F213 `--sky-separate --sky overlap` | 2.30 | 1.059, 1.068, 1.096 | 1.0000, 2e-4 |
+| F213 `--sky overlap-gain --sky-gain-per sca` | 2.29 | 1.007, 1.004, 0.983 | 1.0037, **0.017** |
+
+![](figures/mosaic_sky_separate_f158_runs_2026-11-17.jpg)
+
+F158 runs. Top: 16-px block medians. Middle: high-pass, ±0.027 MJy/sr. Bottom: galaxy profile relative
+to `--sky keep`, and star fluxes. Only `--sky match` shows SCA rectangles and loses the halo.
+
+![](figures/mosaic_sky_separate_f158_steps64_2026-11-17.jpg)
+
+A tighter stretch, ±0.008 MJy/sr (2.7 % of the 0.29 MJy/sr sky), on 64-px blocks. `keep`, `overlap` and the
+split look the same. With 9 overlapping pointings, per-input offsets of ~0.004 MJy/sr average down below
+the noise.
+
+![](figures/mosaic_sky_separate_f213_steps64_2026-11-17.jpg)
+
+F213, same stretch: no difference between the three runs.
+
+![](figures/mosaic_sky_separate_sca_split_2026-11-17.jpg)
+
+One input SCA (exposure 1, SCA 1) as split by `smooth_background`. The NGC 1316 halo goes to B; stars,
+globular clusters and background galaxies go to I − B. 22.6 % of the pixels are masked as sources. That
+is high, but it is a deep field full of faint sources, and the mask only keeps them out of the box medians.
+
+### What it means
+
+1. **The premise of the split does not hold on 1060.** If k were a point-source-only correction, the
+   overlaps would prefer the background without k. They prefer it with k: the offsets they need with the
+   split are the k step (r = 0.83 / 0.97), and the per-SCA gains fitted after k are small and don't
+   undo it (F213 slope +0.17, not −1). The 1006 note's per-SCA `bkg_level` test pointed the other way.
+   Why they disagree is not known. That test compares roman-phot's background level per SCA within
+   one exposure, which assumes the 18 SCAs see the same sky. The overlap test compares the same patch
+   of sky seen by two SCAs, which needs no such assumption. Another field and filter could still
+   behave differently.
+2. **The L-flat helps the sky too, a little** (F158 after σ 1.6 with it vs 1.8 without, offsets 3.7 vs 10.8).
+3. **F213 is the only case where the split looks better** after the solve (4.0 vs 4.8 mMJy/sr), but the
+   images and dark-sky rms are the same (2.29 vs 2.30). The gain fit doesn't support it either.
+4. **What does take flux from the bright regions:** `--sky match` (default), −14 % at 1–3′ and −27 % at
+   3–5′, plus SCA rectangles (dark high-pass rms 2× the others). Notes/mosaic_background_patches.md
+   shows that `--selfcal` can also carve extended light, when the dithers are smaller than the galaxy.
+5. **What flattens the dark areas and keeps the galaxy:** `--sky overlap`. The anchor plane changed the
+   galaxy by ≤ 1.4 % inside 5′. In this 9-pointing stack, `--sky keep` was nearly as smooth.
+6. **`overlap-gain` moves star fluxes:** 1.7 % rMAD in F213, because the gains are applied to stars too.
+   That is a "stars treated differently" problem worth fixing only if real per-SCA sky gains are ever
+   found. Here they are within noise.
+
+### Limits of this test
+
+- One field and two filters. A 14′ box with one exposure per pointing, not the full 18-exposure, 18-SCA
+  mosaics where the issue saw ±3 % steps. Their outer parts have less overlap, so offsets average down less.
+- The original note's figures and scratch maps are not on this machine, so its steps could not be compared directly.

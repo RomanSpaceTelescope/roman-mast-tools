@@ -648,6 +648,50 @@ What to look at:
 - `--feather` makes pixels near SCA edges noisier where only one SCA
   covers them (lower weight there, same value). It also narrows
   the overlap the fit can use, by about a third of PX.
+- `overlap-gain` applies each gain to the whole input, stars included:
+  on 1060 F213 star fluxes moved by 1.7 % (rMAD) against `overlap`.
+
+### Fields with a large galaxy or nebula: which `--sky`?
+
+Tested on 1060 F158 and F213 (NGC 1316, 9 pointings, 14′ box; notes/mosaic_sky_separate_2026-11-17.md):
+
+| `--sky` | Dark sky (high-pass rms, 64-px blocks) | Galaxy light vs `keep` at 1–3′ / 3–5′ |
+| --- | --- | --- |
+| `match` (default) | 4.2 mMJy/sr, SCA rectangles | **0.86 / 0.73** |
+| `keep` | 2.05 | 1 / 1 |
+| `overlap --sky-anchor plane` | 1.99 | 1.001 / 1.014 |
+
+Use `--sky overlap` on such fields. `match` subtracts each SCA's median,
+and on a galaxy that median is galaxy light.
+
+### Background and sources calibrated apart (`--sky-separate`)
+
+An experiment for issue #227. Off by default. Each input SCA is split,
+on its own detector grid, into a smooth source-masked background B (boxes
+of `--sky-mesh` px, default 64) and the rest (stars, knots, anything
+finer). The L-flat goes on the rest only. With `--sky-separate` (=
+`level`), k[filter, SCA] also goes on the rest only, and B gets the
+filter's mean k. With `--sky-separate sca`, B keeps its SCA's k. Star
+fluxes are the same as without it.
+
+```bash
+# The split, with the overlap offsets for the additive part
+roman-mosaic ... --sky-separate --sky overlap
+# Only the L-flat kept off the background
+roman-mosaic ... --sky-separate sca --sky overlap
+```
+
+The idea was that k and the L-flat, measured on stars, are wrong for the
+sky. **On 1060 they are not.** With the split, the overlaps need
+per-input offsets equal to the sky step k would have removed (r = 0.83 in
+F158, 0.97 in F213). The SCA-to-SCA disagreement left after the solve gets
+worse in F158 (1.6 → 2.8 mMJy/sr) and slightly better in F213 (4.8 → 4.0),
+while the mosaics look the same. The galaxy comes out 3 % (F158) to 6–7 %
+(F213) brighter, because it gets k̄ instead of the k of the SCAs it lands on.
+
+Costs: ~2 s and ~0.5 GB per input SCA. `mosaic_inputs.csv` gets
+`bkg_median`, `bkg_k`, `src_frac`, `bkg_boxes_filled`, `src_flat`; the
+header gets `MOSSKSEP` (mesh px, 0 = off) and `MOSSKBGK`.
 
 ---
 
