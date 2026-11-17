@@ -49,7 +49,7 @@ set -euo pipefail
 source "$ROMAN_PHOT_ENV"
 
 if [[ $# -lt 1 ]]; then
-    echo "usage: sbatch $0 [--partition=PART] <roman-phot|roman-mosaic|roman-color|roman-fits|roman-flat|roman-hips|roman-lolo|roman-catalog|roman-catalog-force|roman-psf-grating|roman-stars> [args...]" >&2
+    echo "usage: sbatch $0 [--partition=PART] <roman-phot|roman-mosaic|roman-color|roman-fits|roman-flat|roman-hips|roman-lolo|roman-catalog|roman-catalog-force|roman-psf-grating|roman-stars|roman-zoom> [args...]" >&2
     exit 2
 fi
 
@@ -63,7 +63,7 @@ TOOL="$1"
 shift
 
 case "$TOOL" in
-    roman-phot|roman-mosaic|roman-color|roman-fits|roman-flat|roman-hips|roman-lolo|roman-catalog|roman-catalog-force|roman-psf-grating|roman-stars|roman-nea|roman-trend|roman-cog|roman-lflat|roman-background) ;;
+    roman-phot|roman-mosaic|roman-color|roman-fits|roman-flat|roman-hips|roman-lolo|roman-catalog|roman-catalog-force|roman-psf-grating|roman-stars|roman-nea|roman-trend|roman-cog|roman-lflat|roman-background|roman-zoom) ;;
     *) echo "unsupported tool: $TOOL" >&2; exit 2 ;;
 esac
 
