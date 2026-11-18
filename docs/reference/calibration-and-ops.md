@@ -180,6 +180,14 @@ How it works:
    plus the lamp-on observations after it in the same pass and filter.
    On 1024 pass 27 that is 7 sets, one per filter; F106 has four lamp levels
    (LED counts 60, 300, 600, 1200) on one lamp-off observation.
+   When the observations of a pass and filter use more than one telescope
+   pointing (V1 RA/Dec more than 30″ apart), each pointing is its own set,
+   labelled `<lamp-off visit>_<filter>_p<N>`. 1024 pass 34 (F106 only)
+   takes every observation at 3 pointings, 2 exposures each, about 0, 3700
+   and 10 000 px apart: 3 sets, LED counts 60 / 300 / 600 / 1200 / 3000
+   at every pointing, plus one 15000-count exposure at pointing 1.
+   Averaging the 6 exposures of an observation (what the tool did before)
+   mixed three fields.
 2. **Pedestal map.** The lamp is not flat, so φ = k·P(x, y): P is a
    degree-4 polynomial through 32-px cell medians of Δ over source-free
    pixels, and k is fitted per lamp level.
@@ -269,7 +277,8 @@ sbatch slurm/run_tool.sbatch roman-lolo report lolo
 | `inputs ...` | Folders, `*_cal.asdf` files or `.txt` lists |
 | `--program N`, `--pass P` | MAST L2 instead of local files |
 | `--scas 1-6`, `--filter F106,F158`, `--sets LABEL,...` | Subsets. A set label is the lamp-off visit ID and the filter, as `list` prints it |
-| `--inventory lolo_files.csv` | Reuse the file list of an earlier `list --out-dir` instead of reading every header (what array tasks should do) |
+| `--inventory lolo_files.csv` | Reuse the file list of an earlier `list --out-dir` instead of reading every header (what array tasks should do). Inventories written before the per-pointing sets have no `ra_v1`/`dec_v1` columns: their files count as one pointing, so write a new one for pass 34 |
+| `--counts 60,300,...` | Only lamp-on observations with these LED counts (default all). E.g. leave out pass 34's single 15000-count exposure, whose DQ otherwise sets the saturation cut for the stars of every level |
 | `--out-dir DIR` | Output folder (required for `run`) |
 
 `run` only:

@@ -221,6 +221,9 @@ class FileInfo:
     counts: Optional[int] = None
     exptime: float = float('nan')
     start: str = ''
+    ra_v1: float = float('nan')     # telescope V1 pointing (deg): tells the
+    dec_v1: float = float('nan')    # pointings of a multi-pointing observation apart
+    pointing: int = 0               # 1, 2, ... per (pass, filter); set by find_sets
 
     @property
     def lamp(self):
@@ -264,6 +267,13 @@ def _as_int(v):
         return None
 
 
+def _as_float(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return float('nan')
+
+
 def read_local_info(path):
     """FileInfo from a local L2 ASDF (header only), filename as fallback."""
     import asdf
@@ -283,7 +293,9 @@ def read_local_info(path):
             led=_led(_m(meta, 'rcs.led', '')),
             counts=_as_int(_m(meta, 'rcs.counts')),
             exptime=float(_m(meta, 'exposure.exposure_time', np.nan)),
-            start=str(_m(meta, 'exposure.start_time', '')))
+            start=str(_m(meta, 'exposure.start_time', '')),
+            ra_v1=_as_float(_m(meta, 'pointing.ra_v1')),
+            dec_v1=_as_float(_m(meta, 'pointing.dec_v1')))
 
 
 def local_paths(inputs):
@@ -330,7 +342,7 @@ def scan_mast(program, *, pass_=None, scas=None, filters=None):
     missions = roman_mast.connect()
     cols = ['fileSetName', 'visit_id', 'detector', 'optical_element',
             'exposure_type', 'active', 'led', 'counts', 'exposure_time',
-            'exposure_start_time']
+            'exposure_start_time', 'ra_v1', 'dec_v1']
     searches = []
     for det in (scas or [None]):
         s = {'program': int(program), 'product_type': 'l2'}
@@ -356,7 +368,9 @@ def scan_mast(program, *, pass_=None, scas=None, filters=None):
                 led=_led(r['led']),
                 counts=_as_int(r['counts']),
                 exptime=float(r['exposure_time']),
-                start=str(r['exposure_start_time']))
+                start=str(r['exposure_start_time']),
+                ra_v1=_as_float(r['ra_v1']) if 'ra_v1' in r.colnames else np.nan,
+                dec_v1=_as_float(r['dec_v1']) if 'dec_v1' in r.colnames else np.nan)
             if filters and fi.filter not in filters:
                 continue
             infos.append(fi)
@@ -370,6 +384,7 @@ class LoloSet:
     off_visit: str
     on_visits: List[str]
     files: List[FileInfo] = field(default_factory=list)
+    pointing: int = 0           # 0: one pointing in the (pass, filter)
 
     def scas(self):
         off = {f.sca for f in self.files if f.visit_id == self.off_visit}
@@ -382,10 +397,39 @@ class LoloSet:
                       key=lambda f: f.exposure)
 
 
+POINTING_TOL_ARCSEC = 30.0
+
+
+def assign_pointings(files, tol_arcsec=POINTING_TOL_ARCSEC):
+    """Number the distinct telescope pointings (V1 RA/Dec within
+    `tol_arcsec`) of one (pass, filter), 1, 2, ... in order of first use,
+    in f.pointing. Program 1024 pass 34 takes each observation at 3
+    pointings (2 exposures each, 0 / ~3700 / ~10000 px apart): averaging
+    them would mix three fields. Files without a V1 pointing (old
+    inventories) join the first pointing. Returns the number of pointings."""
+    centres = []
+    for f in sorted(files, key=lambda f: (f.start, f.visit_id, f.exposure)):
+        ra, dec = f.ra_v1, f.dec_v1
+        if not (np.isfinite(ra) and np.isfinite(dec)):
+            f.pointing = 1
+            continue
+        for i, (r0, d0) in enumerate(centres):
+            dra = ((ra - r0 + 180.0) % 360.0 - 180.0) * np.cos(np.radians(d0))
+            if np.hypot(dra, dec - d0) * 3600.0 <= tol_arcsec:
+                f.pointing = i + 1
+                break
+        else:
+            centres.append((ra, dec))
+            f.pointing = len(centres)
+    return max(len(centres), 1)
+
+
 def find_sets(infos):
-    """Group lamp-off and lamp-on observations per pass and filter; each
-    lamp-on observation goes with the last lamp-off one that started before
-    it (else the nearest)."""
+    """Group lamp-off and lamp-on observations per pass, filter and
+    pointing; each lamp-on observation goes with the last lamp-off one that
+    started before it at the same pointing (else the nearest). With more
+    than one pointing in a (pass, filter), each pointing is its own set,
+    labelled <off visit>_<filter>_p<N>."""
     by_key = {}
     for f in infos:
         if f.lamp is None:
@@ -393,26 +437,32 @@ def find_sets(infos):
         by_key.setdefault((f.visit_id[:10], f.filter), []).append(f)
     sets = []
     for (pass_id, filt), files in sorted(by_key.items()):
-        start = {}
-        for f in files:
-            start[f.visit_id] = min(start.get(f.visit_id, f.start), f.start)
-        offs = sorted({f.visit_id for f in files if f.lamp == 'off'},
-                      key=lambda v: start[v])
-        ons = sorted({f.visit_id for f in files if f.lamp == 'on'},
-                     key=lambda v: start[v])
-        if not offs or not ons:
-            continue
-        pairs = {}
-        for on in ons:
-            before = [v for v in offs if start[v] <= start[on]]
-            off = before[-1] if before else offs[0]
-            pairs.setdefault(off, []).append(on)
-        for off, on_list in pairs.items():
-            keep = {off, *on_list}
-            sets.append(LoloSet(
-                label=f'{off}_{filt.lower()}', filter=filt, off_visit=off,
-                on_visits=on_list,
-                files=[f for f in files if f.visit_id in keep]))
+        n_point = assign_pointings(files)
+        for ip in range(1, n_point + 1):
+            pf = [f for f in files if f.pointing == ip]
+            start = {}
+            for f in pf:
+                start[f.visit_id] = min(start.get(f.visit_id, f.start), f.start)
+            offs = sorted({f.visit_id for f in pf if f.lamp == 'off'},
+                          key=lambda v: start[v])
+            ons = sorted({f.visit_id for f in pf if f.lamp == 'on'},
+                         key=lambda v: start[v])
+            if not offs or not ons:
+                continue
+            pairs = {}
+            for on in ons:
+                before = [v for v in offs if start[v] <= start[on]]
+                off = before[-1] if before else offs[0]
+                pairs.setdefault(off, []).append(on)
+            for off, on_list in pairs.items():
+                keep = {off, *on_list}
+                label = f'{off}_{filt.lower()}'
+                if n_point > 1:
+                    label += f'_p{ip}'
+                sets.append(LoloSet(
+                    label=label, filter=filt, off_visit=off, on_visits=on_list,
+                    files=[f for f in pf if f.visit_id in keep],
+                    pointing=ip if n_point > 1 else 0))
     return sets
 
 
@@ -436,7 +486,8 @@ def read_inventory(path):
                 exposure=int(r['exposure']), sca=int(r['sca']), filter=r['filter'],
                 exp_type=r['exp_type'], rcs_active=_as_bool(r['rcs_active']),
                 led=r['led'], counts=_as_int(r['counts']),
-                exptime=float(r['exptime'] or 'nan'), start=r['start']))
+                exptime=float(r['exptime'] or 'nan'), start=r['start'],
+                ra_v1=_as_float(r.get('ra_v1')), dec_v1=_as_float(r.get('dec_v1'))))
     return out
 
 
@@ -460,12 +511,13 @@ def write_inventory(out_dir, infos, sets):
 
     def set_rows(f):
         w = csv.writer(f)
-        w.writerow(['set', 'filter', 'off_visit', 'on_visits', 'led', 'counts',
-                    'n_scas'])
+        w.writerow(['set', 'filter', 'pointing', 'off_visit', 'on_visits', 'led',
+                    'counts', 'n_scas'])
         for s in sets:
             lev = [s.exposures(v, s.scas()[0])[0] if s.scas() else None
                    for v in s.on_visits]
-            w.writerow([s.label, s.filter, s.off_visit, ' '.join(s.on_visits),
+            w.writerow([s.label, s.filter, s.pointing, s.off_visit,
+                        ' '.join(s.on_visits),
                         ' '.join(str(e.led) for e in lev if e),
                         ' '.join(str(e.counts) for e in lev if e),
                         len(s.scas())])
@@ -1129,17 +1181,22 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
         src0, _ = source_mask(off.data, off.err, bad0)
         P0, p_rms0 = pedestal_map(delta, bad0 | src0, kind=p.pedestal,
                                    deg=p.deg, box=p.box, channels=p.channels)
-        ons.append({'on': on, 'visit_id': v, 'P': P0, 'p_rms': float(p_rms0)})
+        del delta, bad0, src0
+        # The full map is only needed for a shared pedestal shape; keep
+        # its median otherwise (67 MB per level: pass 34 has 6 levels).
+        ons.append({'on': on, 'visit_id': v, 'P_med': float(np.nanmedian(P0)),
+                    'P': P0 if p.shared_pedestal_shape else None,
+                    'p_rms': float(p_rms0)})
+        del P0
 
     # Saturation reference: DQ of the brightest-pedestal lamp-on observation.
     sat_dq = None
     if p.sat_check_max_pedestal and len(ons) >= 2:
-        imax = int(np.argmax([o['on'].counts or np.nanmedian(o['P'])
-                              for o in ons]))
+        imax = int(np.argmax([o['on'].counts or o['P_med'] for o in ons]))
         sat_dq = ons[imax]['on'].dq
         _log(f'{lset.label} SCA {sca:02d}: saturation check uses DQ of '
              f'{ons[imax]["visit_id"]} (counts {ons[imax]["on"].counts}, '
-             f'P_median {np.nanmedian(ons[imax]["P"]):.3g} DN/s)')
+             f'P_median {ons[imax]["P_med"]:.3g} DN/s)')
 
     # Pedestal-shape reference: the level with the lowest P_cell_rms (the
     # most believable polynomial). Normalize to its median so median(shape)=1.
@@ -1164,6 +1221,9 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
             on = o['on']
             lv = level_blocks(off, on, pp, rng, sat_dq=sat_dq,
                               pedestal_shape=pedestal_shape)
+            # Δ is recomputed from the lamp-on observation when the FITS is
+            # written: one fewer full-size array per level.
+            lv.pop('delta_full', None)
             if light:       # alternative reference: keep only what is fitted
                 lv = {k: lv[k] for k in ('pixel', 'star', 'info')}
             lv.update(visit_id=o['visit_id'], led=on.led, counts=on.counts,
@@ -1182,7 +1242,7 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
     for lv in levels:
         # Record which reference(s) were used, for traceability.
         lv['info']['sat_dq_from'] = (ons[int(np.argmax([
-            o2['on'].counts or np.nanmedian(o2['P']) for o2 in ons]))]['visit_id']
+            o2['on'].counts or o2['P_med'] for o2 in ons]))]['visit_id']
             if sat_dq is not None else '')
         lv['info']['pedestal_shape_from'] = (ons[int(np.argmin([
             o2['p_rms'] if np.isfinite(o2['p_rms']) else np.inf
@@ -1250,27 +1310,28 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
             result['levels'][j]['star_residuals_n_sharp'] = sr['n_sharp'] if sr else 0
     ef_rows, ef_summ = exposure_fluxes(off, ons, p)
     result['exposure_flux'] = ef_summ
-    # Free the per-level lamp-on arrays now that fits are done.
-    for o in ons:
-        o['on'] = None
-    del ons
-    result['seconds'] = round(time.time() - t0, 1)
-    if out_dir:
-        d = unit_dir(out_dir, lset.label, sca, p.image)
+    d = unit_dir(out_dir, lset.label, sca, p.image) if out_dir else None
+    if d:
         os.makedirs(d, exist_ok=True)
-        write_bins(os.path.join(d, 'bins.csv'), bins)
-        write_rows(os.path.join(d, 'exposure_flux.csv'), ef_rows)
-        for lv, fl in zip(levels, fits_per_level):
+        for o, lv, fl in zip(ons, levels, fits_per_level):
             fit = fl.get('pixel')
-            if fit is None or 'delta_full' not in lv:
+            if fit is None or 'P_full' not in lv:
                 continue
             cnt = lv.get('counts')
             tag = f'counts{cnt}' if cnt is not None else f"v{lv['visit_id']}"
             write_delta_minus_pedestal_fits(
                 os.path.join(d, f'delta_minus_pedestal_{tag}.fits'),
-                lv['delta_full'], lv['P_full'], fit['k'][0], fit['alpha'],
-                lv['info'], cnt, lv.get('led', ''), lv['visit_id'],
-                result['off_visit'], result['filter'], sca)
+                o['on'].data - off.data, lv['P_full'], fit['k'][0],
+                fit['alpha'], lv['info'], cnt, lv.get('led', ''),
+                lv['visit_id'], result['off_visit'], result['filter'], sca)
+    # Free the per-level lamp-on arrays now that fits are done.
+    for o in ons:
+        o['on'] = None
+    del ons
+    result['seconds'] = round(time.time() - t0, 1)
+    if d:
+        write_bins(os.path.join(d, 'bins.csv'), bins)
+        write_rows(os.path.join(d, 'exposure_flux.csv'), ef_rows)
         # Free the full-res arrays now that FITS is written.
         for lv in levels:
             lv.pop('delta_full', None)
@@ -2593,6 +2654,10 @@ def _add_input_args(ap):
                     help='Filters, e.g. F106,F158 (default all).')
     ap.add_argument('--sets', type=lambda s: s.split(','),
                     help='Only these set labels (see `roman-lolo list`).')
+    ap.add_argument('--counts', type=_int_list,
+                    help='Only lamp-on observations with these LED counts, '
+                         'e.g. 60,300,600,1200,3000 (default all; pass 34 '
+                         'adds a single 15000-count exposure).')
     ap.add_argument('--inventory', metavar='CSV',
                     help='Reuse the lolo_files.csv of an earlier `list --out-dir` '
                          '(no header reads; what SLURM array tasks should use).')
@@ -2614,6 +2679,8 @@ def _inventory(args):
         raise SystemExit('[lolo] give local L2 inputs or --program')
     if args.scas:
         infos = [f for f in infos if f.sca in args.scas]
+    if getattr(args, 'counts', None):
+        infos = [f for f in infos if f.lamp != 'on' or f.counts in args.counts]
     sets = find_sets(infos)
     return infos, sets
 
