@@ -1308,7 +1308,10 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
             star_res.append(sr)
             result['levels'][j]['star_residuals'] = residual_summary(sr)
             result['levels'][j]['star_residuals_n_sharp'] = sr['n_sharp'] if sr else 0
-    ef_rows, ef_summ = exposure_fluxes(off, ons, p)
+    # The pedestal map of each level: level_blocks' P_full (the per-level
+    # maps of the loading loop are not kept, to save memory).
+    ef_rows, ef_summ = exposure_fluxes(
+        off, [{**o, 'P': lv.get('P_full', o['P'])} for o, lv in zip(ons, levels)], p)
     result['exposure_flux'] = ef_summ
     d = unit_dir(out_dir, lset.label, sca, p.image) if out_dir else None
     if d:
