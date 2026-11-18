@@ -330,6 +330,12 @@ sbatch slurm/run_tool.sbatch roman-lolo report lolo
 walks through one set on one SCA with the same functions: images of
 lamp-off, lamp-on, Δ and the pedestal map, roman-lolo's two diagnostic
 plots, pixel vs star response, all lamp levels, and an injection test.
+[`notebooks/lolo_pass34_exploration.ipynb`](../../notebooks/lolo_pass34_exploration.ipynb)
+does pass 34 (one SCA and pointing from local L2: `LOLO_L2_DIR`, `LOLO_SCA`,
+`LOLO_POINTING`, optional `LOLO_RUN_DIR` = a `roman-lolo run --out-dir`):
+residual stamp mosaics of stars and galaxies, the shift / blur of every
+exposure (common mode), one α per star, α of galaxy pixels, and per-level α
+of every SCA and pointing.
 
 ### Does it work?
 
@@ -380,6 +386,25 @@ detection. **These numbers test the tool, not the detector.**
   - data + dumo moves the joint pixel α from 0.99954 to 0.99994 (±0.00004)
     and the star α by −0.00002; per level, by −0.001 to +0.0009.
 
+- Pass 34 (archive romancal L2, F106, SCAs 2, 3, 10, 15, 3 pointings,
+  LED counts 60–3000, 2026-11-18, issue #229;
+  [notes](../../notes/lolo_pass34_2026-11-18.md)):
+  - Joint star α 0.9945–1.0014 (errors 0.0002–0.0003) over the 12
+    (SCA, pointing) units; the same SCA at different pointings differs
+    by up to 0.004. Joint pixel α 0.9981–1.0025.
+  - The per-level αs have the same shape on almost every SCA and pointing: lowest
+    at LED 300, highest at 1200 (pixel mode: 0.994–0.999 at 300, 1.000–1.004
+    at 1200).
+    One power law doesn't fit (p < 0.01 for 11 of 12 star fits).
+  - Every exposure moves by the same amount on all four SCAs (0.001–0.006 px
+    SCA-to-SCA rms): up to 0.065 px between the two lamp-off exposures,
+    up to 0.045 px for lamp-on ones. That is pointing motion. The L2 WCS of the
+    lamp-on files is about 0.1–0.3 px off in y from where the stars are.
+  - As in pass 27, the two lamp-off exposures differ: at pointing 1, bright
+    stars are 0.3–1.0 % fainter and slightly blurred (Δσ² = +0.013 px²) in
+    exposure 2 on all four SCAs; star α against each one alone differs by
+    0.002–0.006.
+
 ### Things to know
 
 - Both images (the default) double the run time: two fits per unit, the
@@ -392,7 +417,8 @@ detection. **These numbers test the tool, not the detector.**
 - Joint fits treat the lamp levels as independent although they share the
   lamp-off frame, so joint α errors are somewhat optimistic.
 - Rates stay in DN/s as in L2; no gain is applied (α does not depend on it).
-- All 1024 observations are at one pointing. Persistence or drift that
+- Pass 27 observations are at one pointing (pass 34: 3 per observation,
+  one set each). Persistence or drift that
   differs between lamp-off and lamp-on would look like CRNL. The null tests
   only cover two exposures within one observation; `exposure_flux.png`
   covers all of them, but only for stars.

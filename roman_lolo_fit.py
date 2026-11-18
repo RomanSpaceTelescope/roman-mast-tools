@@ -2469,7 +2469,9 @@ def plot_alpha(path, rows):
                             [r['crnl_pct_dex'] for r in sel],
                             yerr=[r['crnl_pct_dex_err'] for r in sel], fmt=mk + '-',
                             ms=4, alpha=0.6, color='C0' if m == 'pixel' else 'C3',
-                            label=f'{m}, SCA {sca:02d} ({sel[0]["filter"]})')
+                            label=f'{m}, SCA {sca:02d} ({sel[0]["filter"]}'
+                                  + (f', p{lset.rsplit("_p", 1)[1]})'
+                                     if re.search(r'_p\d+$', lset) else ')'))
     a1.set_xticks(range(len(filts)))
     a1.set_xticklabels(filts)
     a1.axhline(0, color='k', ls=':', lw=1)
