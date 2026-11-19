@@ -32,7 +32,7 @@ tool on master.
 | [stacks-and-mosaics.md](reference/stacks-and-mosaics.md) | `roman-fits --stack` (repeats, reprojected dithers, drizzle, destripe), `roman-mosaic` (+ `--selfcal` detector pattern), `roman-stack-depth`, `roman-zoom`, `roman-hips`, `roman-group-batch` |
 | [roman-color.md](reference/roman-color.md) | `roman-color` (RGB and grayscale; single SCA, focal plane, stacks, mosaic folders) |
 | [roman-phot.md](reference/roman-phot.md) | `roman-phot`, `roman-phot-rezp` (fix older zeropoints), `roman-zp-correct` (WFI zp correction on finished outputs), `roman-zodi`, `roman-rbt`, grism/prism sky |
-| [ssc-spec.md](reference/ssc-spec.md) | `roman-ssc-spec`: list, plot, export SSC prism `*_spec.asdf` spectra (flux, wav, edges, cutout box) |
+| [ssc-spec.md](reference/ssc-spec.md) | `roman-ssc-spec`: list, plot, export SSC prism `*_spec.asdf` spectra (flux, wav, edges, cutout box); `roman-ssc-ice`: compare epochs for ice |
 | [epsf-library.md](reference/epsf-library.md) | `roman-epsf-lib`, `roman-epsf-lib-batch`, `roman-phot --epsf-lib` |
 | [psf-grating.md](reference/psf-grating.md) | `roman-psf-grating` (grating spectra in saturated-star wings) |
 | [halo.md](reference/halo.md) | `roman-halo` (remove saturated-star halos down to the background) |

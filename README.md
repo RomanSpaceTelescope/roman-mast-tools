@@ -2241,6 +2241,7 @@ which command made a folder. Setup, sizing and retries:
 | `roman-catalog-force` | Forced aperture + ePSF photometry of every catalog source in every covering exposure (re-streams once), filling the gaps | [program-tools](docs/reference/program-tools.md) |
 | `roman-catalog-plots` | Diagnostic plots of that catalog: Hess, colour-colour, counts, depth, repeatability, Gaia | [program-tools](docs/reference/program-tools.md) |
 | `roman-trend` | Repeatability and epoch-to-epoch photometric trends for revisited fields | [program-tools](docs/reference/program-tools.md) |
+| `roman-ssc-ice` | Spectroscopic ice monitor: SSC prism spectra (`*_spec.asdf`) of many epochs, per-star ratio to a reference epoch per SCA, thin-film fit of the ice change | [ssc-spec](docs/reference/ssc-spec.md#epoch-comparison-roman-ssc-ice) |
 | `roman-sky` | All programs in an output root on one all-sky map (PNG + interactive HTML) | [program-tools](docs/reference/program-tools.md) |
 | `roman-stars` | Every good star in all programs of an output root: one star catalog, Gaia/2MASS/PS1 matches, CMDs, colour terms, zeropoint checks per program and SCA | [program-tools](docs/reference/program-tools.md#roman-stars-every-good-star-in-the-whole-output-tree) |
 | `roman-ext-vet` | Flag extended sources that are detector features, persistence or deblending artifacts | [program-tools](docs/reference/program-tools.md) |
