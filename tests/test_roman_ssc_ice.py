@@ -109,3 +109,19 @@ def test_fitted_dref_and_null(spec_dir, tmp_path):
     rat = [x for x in csv.DictReader(open(out / "ssc_ice_ratios.csv"))
            if x["epoch"] == "EP1 P2" and x["det"] == "0" and x["ratio"] not in ("", "nan")]
     assert np.allclose([float(x["ratio"]) for x in rat], 1.0)
+
+
+def test_times_and_rate(spec_dir, tmp_path):
+    """--times (a roman-mast CSV) gives days since the reference and a rate:
+    +40 nm at day 4 and +100 nm at day 10 -> 10 nm/day."""
+    t = tmp_path / "times.csv"
+    t.write_text("visit_id,exposure,exposure_start_time\n"
+                 "0104201002001001001,1,2026-10-27T00:00:00\n"
+                 "0104202002001001001,1,2026-10-31T00:00:00\n"
+                 "0104204002001001001,1,2026-11-06T00:00:00\n")
+    out = tmp_path / "out3"
+    rsi.main([str(spec_dir), "--out-dir", str(out), "--d-ref", str(D0), "--times", str(t)])
+    import csv
+    rows = [r for r in csv.DictReader(open(out / "ssc_ice_fit.csv")) if r["det"] == "0"]
+    assert [float(r["dt_days"]) for r in rows] == pytest.approx([4.0, 10.0])
+    assert float(rows[0]["rate_nm_day"]) == pytest.approx(10.0, abs=0.3)
