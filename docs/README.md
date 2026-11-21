@@ -19,6 +19,7 @@ tool on master.
 | [trending.md](workflows/trending.md) | measure repeatability and throughput trends in a revisited field (1043) |
 | [ice.md](workflows/ice.md) | from L2 to an ice growth rate per SCA and cell: data + dumo photometry, trend, thin-film ice model (1043) |
 | [mosaics.md](workflows/mosaics.md) | put dithered exposures on one sky grid and pan around it in a browser (1084) |
+| [mosaic-from-l3.md](workflows/mosaic-from-l3.md) | make the same mosaics from MAST's L3 visit coadds (`roman-mosaic --l3`), and see them side by side with mosaics from the L2 files (1084, M13) |
 | [pixel-clarity-colour.md](workflows/pixel-clarity-colour.md) | set colours by eye in Pixel Clarity, export the JSON, and make the full-resolution browser zoom and colour HiPS with them (any number of filters) |
 | [ramps-to-l2.md](workflows/ramps-to-l2.md) | make L2 from L1 ramps on SLURM, use local L2, fit non-linearity (1024) |
 | [telemetry.md](workflows/telemetry.md) | trend engineering telemetry, mark CARs, run the RCS ice monitor |
@@ -29,7 +30,7 @@ tool on master.
 | Page | Tools |
 | --- | --- |
 | [data-access.md](reference/data-access.md) | `roman-mast`, `roman-fits` (incl. L3 `--coadd`), `roman-asdf`, `roman-diff`/`roman-ratio`, `roman-metadata`, `roman-view-sca`, `--l2-dir`; selecting data; Python API; MAST quirks |
-| [stacks-and-mosaics.md](reference/stacks-and-mosaics.md) | `roman-fits --stack` (repeats, reprojected dithers, drizzle, destripe), `roman-mosaic` (+ `--selfcal` detector pattern), `roman-stack-depth`, `roman-zoom`, `roman-hips`, `roman-group-batch` |
+| [stacks-and-mosaics.md](reference/stacks-and-mosaics.md) | `roman-fits --stack` (repeats, reprojected dithers, drizzle, destripe), `roman-mosaic` (+ `--selfcal` detector pattern, `--l3` from L3 visit coadds), `roman-stack-depth`, `roman-zoom`, `roman-hips`, `roman-group-batch` |
 | [roman-color.md](reference/roman-color.md) | `roman-color` (RGB and grayscale; single SCA, focal plane, stacks, mosaic folders) |
 | [roman-phot.md](reference/roman-phot.md) | `roman-phot`, `roman-phot-rezp` (fix older zeropoints), `roman-zp-correct` (WFI zp correction on finished outputs), `roman-zodi`, `roman-rbt`, grism/prism sky |
 | [ssc-spec.md](reference/ssc-spec.md) | `roman-ssc-spec`: list, plot, export SSC prism `*_spec.asdf` spectra (flux, wav, edges, cutout box) |

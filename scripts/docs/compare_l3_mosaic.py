@@ -150,6 +150,7 @@ def main():
     d32, _ = cKDTree(xy2).query(xy3) if len(xy2) else (np.full(len(xy3), np.inf), None)
     only2, only3 = xy2[d23 > 1.5], xy3[d32 > 1.5]
     xy = xy2[d23 <= 1.5]
+    n_match_all = int(len(xy))
     dist, _ = cKDTree(xy).query(xy, k=2)
     edge = 25
     keep = ((dist[:, 1] > 15) & (xy[:, 0] > edge) & (xy[:, 1] > edge)
@@ -203,7 +204,7 @@ def main():
         flux_ratio_bright_half=rb, flux_ratio_bright_mad=rbm,
         offset_mas_x=[oxm, oxs], offset_mas_y=[oym, oys],
         n_found_ours=int(len(xy2)), n_found_l3=int(len(xy3)),
-        n_matched=int(len(xy)), n_only_ours=int(len(only2)),
+        n_matched=n_match_all, n_matched_isolated=int(len(xy)), n_only_ours=int(len(only2)),
         n_only_l3=int(len(only3)), mag_min=a.mag_min,
         aperture_px=R_AP, units=m2.units, sky_mode_l3=m3.sky, sky_mode_l2=m2.sky,
         l2_zp=str(m2.header.get('MOSZPCOR')), l3_zp=str(m3.header.get('MOSZPCOR')),

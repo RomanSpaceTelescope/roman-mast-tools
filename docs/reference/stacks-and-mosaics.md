@@ -655,6 +655,110 @@ What to look at:
 
 ---
 
+## Mosaics from MAST's L3 visit coadds (`roman-mosaic --l3`)
+
+MAST serves each imaging visit, per filter, as an **L3 visit coadd**:
+romancal's own L2 → L3 mosaic (flux, sky matching, outlier detection,
+drizzle), cut into ~100 *skycell* tiles of 5000 × 5000 px at 0.055″/px.
+`roman-fits --coadd` shows one visit coadd
+([data-access.md](data-access.md#l3-visit-coadds---coadd)). `roman-mosaic
+--l3` takes the same selection flags as an L2 mosaic, but puts the L3 tiles
+on the grid instead of the L2 SCAs. Several visit coadds become one mosaic,
+in the same kind of folder: tiles, binned FITS, PNG, NEXP map, HiPS,
+`--zoom`. So `--from-tiles`, `roman-zoom`, `roman-color`, `roman-hips` and
+Pixel Clarity read it as they read any mosaic. Workflow with side-by-side
+examples: [mosaic-from-l3.md](../workflows/mosaic-from-l3.md).
+
+```bash
+# Which visit coadds cover a position, and how they would be grouped
+roman-mosaic --l3 --program 1084 --pass 2 --filter F158 --near 264.286 73.050 --radius 1.5 --list
+# One mosaic of the 6 visit coadds there (12 tiles, 2.2 min, 1.1 GB peak)
+roman-mosaic --l3 --program 1084 --pass 2 --filter F158 --near 264.286 73.050 --radius 1.5 --out-dir l3
+# L3 and L2 on the same pixels: write the grid once, use it for both
+roman-mosaic --l3 --visit-id 0108402002001001001 --filter F158 --near 264.286 73.050 --radius 1.5 --write-grid grid.json
+roman-mosaic --l3 --visit-id 0108402002001001001 --filter F158 --grid-from grid.json --out-dir l3
+roman-mosaic      --visit-id 0108402002001001001 --filter F158 --grid-from grid.json --group-by none --out-dir l2
+```
+
+### What happens to each tile
+
+```mermaid
+flowchart LR
+    S["MAST search<br/>product_type p_visit_coadd"] --> G["visit coadds → groups<br/>(--group-by dither: visit centres<br/>within --dither-radius)"]
+    G --> P["north-up grid over the tiles<br/>(or --grid-from), --near crop;<br/>keep tiles that reach it"]
+    P --> T["per tile: stream data + err,<br/>block-average to the grid pixel<br/>(x2 for 0.11″)"]
+    T --> R["resample by the tile's TAN WCS<br/>(no registration)"]
+    R --> O["offset to the visit's tiles<br/>already on the grid (shared margin)<br/>then keep only new pixels"]
+    O --> A["accumulate (scalar weight)"]
+    A --> V["per visit: --sky match level,<br/>or --sky overlap per visit"]
+    V --> W["tiles, binned FITS, PNG,<br/>NEXP, HiPS, --zoom"]
+```
+
+| Step | What it means |
+| --- | --- |
+| Binning | When the grid pixel is ≥ 1.5 × the tile's, the tile is block-averaged first (b = round(ratio); 2 for 0.11″/px), on its projection cell's pixel grid, NaN-aware. Then bilinear resampling doesn't alias the noise. `--pixel-scale 0.055` keeps the native pixels. |
+| Registration | None: romancal aligned each visit to Gaia, and the tiles of one visit are one image. Star centroids agree with the L2 mosaic to ~4 mas (1084). |
+| Tile offsets | MAST makes **each skycell tile from the L2 files that touch it and sky-matches it on its own**. Neighbouring tiles of one visit hold the same pixels on their shared 200-px margin, up to a constant: −0.0036 MJy/sr in 1084 pass 2 visit 1, with zero scatter. Up to 0.007 MJy/sr (5 % of the sky) was seen. Each tile after the first is shifted by the median difference to the visit's tiles already on the grid (`tile_offset` in mosaic_inputs.csv). Without that, every tile edge is a sky step. |
+| One copy per visit | Where the visit already has pixels on the grid (the 200-px margins, or a second projection cell), the new tile's pixels are dropped. NEXP counts visit coadds, and ERR doesn't count the same pixels twice. |
+| Flux scale | MJy/sr as served, times the **filter level** of the WFI flux-scale correction (the geometric-mean k over the SCAs; `MOSZPMOD level`). A coadd mixes SCAs, so the per-SCA steps can't be taken out, and neither can the L-flat. `--no-zp-correction` keeps MAST's values. |
+| Weight | One per tile: 1 / median(err²) (`--weight ivar`) or 1 (`uniform`). Not per pixel: per-pixel inverse-variance weights make stars faint (PR #132). |
+
+### `--sky` with `--l3`
+
+| `--sky` | What it means |
+| --- | --- |
+| `match` (default) | One level per visit coadd: the median of its tiles' clipped medians (after the tile offsets), subtracted; the median over visits added back. Never per tile. |
+| `keep` | As served (after the tile offsets, so the visit's level is that of its first tile on the grid). |
+| `overlap`, `overlap-gain` | One offset (and gain) per **visit coadd**, fitted where visit coadds overlap (`sky_overlap(groups=visit)`). Needs ≥ 2 overlapping visits; with one, the sky is kept. `--sky-anchor` works; `--sky-gain-per sca` is refused. |
+
+### Options and outputs
+
+Same as an L2 mosaic, plus:
+
+| Option | What it means |
+| --- | --- |
+| `--l3` | Build the mosaic(s) from L3 visit coadds |
+| `--max-tiles N` | Refuse a mosaic that needs more than N tiles (default 200; each is ~200 MB to stream) |
+| `--group-by` | `dither` (default; also `field`: visit centres within `--dither-radius`), `filter`, `visit` (or `visit_id`: one mosaic per visit coadd), `none` |
+
+Refused with `--l3` (they work on L2 SCAs): `--split-stage`, `--selfcal`,
+`--selfcal-from`, `--destripe`, `--feather`, `--flat-correction`, `--scas`,
+`--exposures`, `--l2-dir`. Ignored: `--clean`, `--edge-trim`, `--no-register`,
+`--max-shift`, `--north-up` (the grid is always north up unless
+`--grid-from`).
+
+Folder name: `<label>_nNN`, where `<label>` is
+`prog01084_filter_F158_l3field01` (`dither`), `prog01084_filter_F158_l3`
+(`filter`), `r01084_p_v02002001001001_f158_l3` (`visit`), and NN is the
+number of visit coadds that reach the grid. `mosaic_members.csv` has one row
+per visit coadd (centre, tiles, sky). `mosaic_inputs.csv` has one row per
+tile: skycell, file, weight, `zp_k`, `tile_offset` and its MAD, `n_common`,
+`tile_sky`, `sky`. Headers: `MOSINP = 'L3'`, `NTILES`, `MOSL3BIN`. No
+`mosaic_footprint.csv` (there are no SCA outlines), so `--clip-to-scas` has
+nothing to clip to.
+
+### Things to know
+
+- **Cost:** each tile streams once: data + err, ~200 MB, ~5–10 s. Up to 3
+  stream at a time. Peak RAM was 1.0–1.3 GB in the tests. Scratch is 26 bytes
+  per covered grid pixel: the 18 of an L2 mosaic, plus two per-visit maps.
+- **Cosmic rays:** L3 coadds have romancal's outlier detection, and roman-mosaic
+  has none. In a 3′ box of 1084 the L2 mosaic had 403 sharp detections (≥ 30σ)
+  that the L3 mosaic doesn't have, mostly single-pixel spikes. The L3 mosaic
+  had 43 that the L2 one doesn't.
+- **Star fluxes:** L3 / L2 mosaic = 0.978 ± 0.013 on 323 stars in 1084
+  (r = 0.44″, both without the zp correction). That is romancal's per-pixel
+  ivm weighting (PR #132), not this tool.
+- **Sky level:** the L3 sky is 15 % below the L2 mosaic's in 1084: romancal's
+  sky matching keeps the lowest input's level, and roman-mosaic's `match` keeps
+  the median of the inputs. Both are equally flat on 64-px blocks.
+- MAST lists every tile of a visit, even with `--near`. The cut to the grid
+  uses the tile centres MAST gives plus a 5 % margin, so a tile whose corner
+  only just reaches the grid may stream and add nothing ("does not reach the
+  grid" in mosaic_inputs.csv).
+- A visit that is in the selection but has no tile on the grid is dropped
+  before the folder is named.
+
 ## Re-rendering a mosaic (`roman-mosaic --from-tiles`)
 
 Reads a finished mosaic folder back, one tile at a time, and writes a new PNG

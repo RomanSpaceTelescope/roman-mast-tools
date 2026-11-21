@@ -371,6 +371,15 @@ plus `<label>_hips/`, the mosaic as HiPS for Aladin and Pixel Clarity (see
 [`roman-hips`](#roman-hips--mosaics-as-hips-aladin-pixel-clarity); `--no-hips`
 skips it).
 
+From MAST's **L3 visit coadds** instead of the L2 files (several visits on
+one grid, the same outputs; `--grid-from` puts them on an L2 mosaic's pixels
+for a side-by-side comparison). See
+[docs/workflows/mosaic-from-l3.md](docs/workflows/mosaic-from-l3.md):
+
+```bash
+roman-mosaic --l3 --program 1084 --pass 2 --filter F158 --near 264.286 73.050 --radius 1.5
+```
+
 Re-render the PNG later from the tiles on disk, with other display settings,
 without streaming anything (`--stretch asinh|sqrt|log|linear`, `--lo-sigma`,
 `--hi-pct`, `--hi-sigma`, or `--lo` / `--hi` in MJy/sr; the same flags set the

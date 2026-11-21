@@ -347,6 +347,7 @@ HiPS). Step by step: [pixel-clarity-colour.md](pixel-clarity-colour.md).
 | A small dither, and want the result on the first exposure's 18 SCA grids | `roman-fits --stack` (reprojected automatically when pointings differ by > 0.5 px) |
 | Sub-pixel dithers, and want a finer grid | `roman-fits --stack --stack-oversample 2` (drizzle, 0.055″/px) |
 | Many groups (a whole program) | `slurm/submit_groups.sh` on a SLURM cluster |
+| MAST's own L3 visit coadds, several visits on one grid | `roman-mosaic --l3` ([mosaic-from-l3.md](mosaic-from-l3.md)) |
 
 All are in [stacks-and-mosaics.md](../reference/stacks-and-mosaics.md),
 with their results on 1031, 1055 (M13) and 1084.
