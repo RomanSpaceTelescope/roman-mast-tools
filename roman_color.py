@@ -1362,14 +1362,15 @@ def _draw_colorbar(im, draw, lo, hi, unit, *, x0, y0, width, fs,
     draw.text((cx, unit_y), unit, fill=255, font=font, anchor='ma')
 
 
-def _sky_unit_label(unit, sky=None):
+def _sky_unit_label(unit, sky=None, what='SCA'):
     """Colorbar label for data whose per-SCA sky offsets were removed and
     replaced by one common level `sky` (same units): values stay `unit`, but
     the background is that level everywhere, not the sky each detector
-    measured. `sky` None = data as calibrated, plain `unit`."""
+    measured. `sky` None = data as calibrated, plain `unit`. `what`: the
+    inputs whose offsets went ('visit' for roman-mosaic --l3)."""
     if sky is None or not unit or not np.isfinite(sky):
         return unit
-    return f'{unit}  (SCA sky offsets removed, sky = {sky:.4g})'
+    return f'{unit}  ({what} sky offsets removed, sky = {sky:.4g})'
 
 
 def _draw_watermark(im, draw, fs, tool='roman-color', fill=_GRAY_LABEL):

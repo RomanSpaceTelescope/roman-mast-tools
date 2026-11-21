@@ -160,7 +160,8 @@ class MosaicSource(_Stretched):
             bits.append('scas')
         self.name = '_'.join(bits)
         self.out_dir = mp.root
-        self.unit = unit_label(mp.units, mp.sky, mp.sky0)
+        self.unit = unit_label(mp.units, mp.sky, mp.sky0,
+                               mp.header.get('MOSINP'))
         self.title = mp.title(1, self.box).replace('shown binned x1',
                                                    'zoom to full resolution')
         self.wcs = mp.grid.wcs

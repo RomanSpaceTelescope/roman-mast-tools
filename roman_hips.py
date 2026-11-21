@@ -565,7 +565,7 @@ def export_mosaic(path, *, out_dir=None, name=None, order=None,
     disp = _display(display)
     step = max(1, int(math.sqrt(mp.grid.npix / 2_000_000)))
     lo, hi, sky, rms = _stretch(mp.sample(mp.whole(), step), display)
-    unit = unit_label(mp.units, mp.sky, mp.sky0)
+    unit = unit_label(mp.units, mp.sky, mp.sky0, mp.header.get('MOSINP'))
     _log(f"{mp.label}: preview stretch sky={sky:.4g} rms={rms:.4g} → "
          f"[{lo:.4g}, {hi:.4g}] {unit} ({disp['stretch']})")
     _log(f"{mp.label}: {mp.grid.nx}x{mp.grid.ny} px at {mp.pixel_scale:.4f}\"/px"

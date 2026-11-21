@@ -1722,12 +1722,15 @@ def _compass(draw, cd, x, y, length, fs, fill=255):
                   fill=fill, font=font, anchor='mm')
 
 
-def unit_label(units, sky, sky0) -> str:
+def unit_label(units, sky, sky0, inputs=None) -> str:
     """Colorbar label: `units`, plus a note when --sky replaced each input
     SCA's sky with the common level `sky0` (pixel values are still `units`,
-    but the background is sky0 everywhere, not what each detector saw)."""
+    but the background is sky0 everywhere, not what each detector saw).
+    `inputs` 'L3' (MOSINP): the offsets were per visit coadd."""
     from roman_color import _sky_unit_label
-    return _sky_unit_label(units, sky0 if sky == 'match' else None)
+    return _sky_unit_label(units, sky0 if sky == 'match' else None,
+                           'visit' if str(inputs or '').upper() == 'L3'
+                           else 'SCA')
 
 
 def write_png(sci, grid: MosaicGrid, b: int, path: str, *, title: str,
@@ -2007,7 +2010,8 @@ def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
         title = (mosaic_title(label, exps, grid, units, b) if title is None
                  else title)
         pngs.append(write_png(sci_b, bgrid, b, stem + '.png', title=title,
-                              unit=unit_label(units, sky, sky0),
+                              unit=unit_label(units, sky, sky0,
+                                              extra.get('MOSINP', ('',))[0]),
                               display=display))
         pngs.append(write_nexp_png(
             nexp_b, os.path.join(out_dir, f'{label}_nexp_bin{b}.png'),
@@ -2861,7 +2865,8 @@ def render_tiles(path, *, bin_='auto', near=None, radius_arcmin=0.0, sca=None,
     if sca is not None:
         title = title.replace('\n', f'  |  WFI{sca:02d} of the first exposure\n', 1)
     write_png(sci, MosaicGrid(wb, sci.shape[1], sci.shape[0]), b, png,
-              title=title, unit=unit_label(mp.units, mp.sky, mp.sky0),
+              title=title, unit=unit_label(mp.units, mp.sky, mp.sky0,
+                                           mp.header.get('MOSINP')),
               tool=tool, display=display)
     return png
 
