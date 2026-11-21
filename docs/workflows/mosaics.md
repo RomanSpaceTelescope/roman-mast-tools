@@ -4,6 +4,8 @@ Several exposures of a dithered field on one sky grid, chip gaps filled,
 then panned and zoomed in a web browser. Real program 1084 (F158), run on
 2026-10-07 in an 8 GB container. Reference:
 [stacks-and-mosaics.md](../reference/stacks-and-mosaics.md).
+MAST's L3 coadd vs `roman-mosaic`, and the four `--sky` modes side by side:
+[mosaic-sky-and-l3.md](mosaic-sky-and-l3.md).
 
 ```bash
 export MAST_API_TOKEN=$(cat ~/.mast_token)

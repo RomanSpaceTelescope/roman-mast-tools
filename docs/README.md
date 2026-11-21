@@ -19,6 +19,7 @@ tool on master.
 | [trending.md](workflows/trending.md) | measure repeatability and throughput trends in a revisited field (1043) |
 | [ice.md](workflows/ice.md) | from L2 to an ice growth rate per SCA and cell: data + dumo photometry, trend, thin-film ice model (1043) |
 | [mosaics.md](workflows/mosaics.md) | put dithered exposures on one sky grid and pan around it in a browser (1084) |
+| [mosaic-sky-and-l3.md](workflows/mosaic-sky-and-l3.md) | compare MAST's L3 visit coadd with your own `roman-mosaic`, and see what each `--sky` mode does (1084) |
 | [pixel-clarity-colour.md](workflows/pixel-clarity-colour.md) | set colours by eye in Pixel Clarity, export the JSON, and make the full-resolution browser zoom and colour HiPS with them (any number of filters) |
 | [ramps-to-l2.md](workflows/ramps-to-l2.md) | make L2 from L1 ramps on SLURM, use local L2, fit non-linearity (1024) |
 | [telemetry.md](workflows/telemetry.md) | trend engineering telemetry, mark CARs, run the RCS ice monitor |
@@ -37,7 +38,6 @@ tool on master.
 | [psf-grating.md](reference/psf-grating.md) | `roman-psf-grating` (grating spectra in saturated-star wings) |
 | [halo.md](reference/halo.md) | `roman-halo` (remove saturated-star halos down to the background) |
 | [clean.md](reference/clean.md) | `--clean` / `roman-clean` (mask bad pixels and fill saturated star cores for display) |
-| [program-tools.md](reference/program-tools.md) | `roman-catalog`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-phot-batch` |
 | [grating-spec.md](reference/grating-spec.md) | `roman-grating-spec` (clean grating spectrum of one bright star vs a stellar template) |
 | [program-tools.md](reference/program-tools.md) | `roman-catalog`, `roman-l4`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-stars`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-phot-batch` |
 | [calibration-and-ops.md](reference/calibration-and-ops.md) | `roman-l1-batch`, `roman-lolo`, `roman-flat`, `roman-cmdlog`, `roman-phot-digest`, `roman-s3-check` |

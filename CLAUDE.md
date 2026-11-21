@@ -105,6 +105,7 @@ One line per module; details in `docs/reference/module-notes.md` (same groups an
 - LOLO 1024 pass 34: every observation = 3 pointings × 2 exposures, so roman-lolo makes one set per pointing (`_p1/_p2/_p3`): notes/lolo_pass34_2026-11-18.md.
 - Whole-SCA CrowdPhot joint fit + `psf_refine` (no tiles; 40 exp, 3 bands): 20 min, 105 GB on mem-big-st; gwcs → polynomial `to_sky`; spikes shred into fake sources: notes/m13_sca02_v2_newpin_2026-11-13.md.
 - Aladin Lite 3.8.2 (roman-zoom panel): image layers ignore SIP and alpha; CDS outages kill SIMBAD/VizieR/Aladin at once, so roman-zoom has CfA/jsDelivr mirrors: notes/roman_zoom_gaia_ned_aladin_layer_2026-11-16.md.
+- Public-release docs audit (issue #233): status of the 10 requested workflows, root clutter, order of work: notes/docs_release_audit_2026-11-21.md.
 - After adding/removing a top-level `.py` module used as a script or import target, update `py-modules` in `pyproject.toml`, then run `pip install -e .` to pick up the change (editable installs don't auto-discover new modules).
 
 ## Pull request descriptions
