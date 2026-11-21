@@ -5,7 +5,8 @@ MAST serves an L3 visit coadd for most imaging visits, made by romancal.
 the two side by side on one small patch of sky. It also runs all four
 `roman-mosaic --sky` modes on the same data, so you can see what each one
 does. Program 1084, one F158 visit of 6 × 294 s exposures, on a
-6′ × 6′ box where SCAs 1, 2, 4 and 5 meet. Run on 2026-11-21 in an
+6′ × 6′ box where SCAs 1, 2, 4 and 5 meet; then the four modes again on a
+dithered 1084 selection (§ 4b), where they behave differently. Run on 2026-11-21 in an
 8 GB container (10 cores, no SLURM). Every command below was run as shown.
 Reference: [stacks-and-mosaics.md](../reference/stacks-and-mosaics.md),
 [data-access.md](../reference/data-access.md#l3-visit-coadds---coadd).
@@ -24,6 +25,8 @@ flowchart LR
     S["roman-mosaic --list<br/>roman-fits --coadd --list<br/>(what exists)"] --> L3["roman-fits --coadd<br/>L3 skycell tiles → one FITS"]
     S --> A["roman-asdf --scas 1,2,4,5<br/>L2 _cal.asdf to disk<br/>(once, ~5 GB)"]
     A --> M["roman-mosaic --l2-dir ...<br/>--near RA DEC --radius 3<br/>× 4 --sky modes"]
+    S --> D["roman-mosaic from MAST<br/>4 dithered exposures<br/>× 4 --sky modes"]
+    D --> P["sky maps,<br/>overlap pair differences"]
     M --> H["&lt;label&gt;_hips/<br/>open in Pixel Clarity"]
     L3 --> C["compare: sky per SCA,<br/>star fluxes"]
     M --> C
@@ -156,10 +159,67 @@ What this shows:
   The 60 pairs are all the same SCA in two exposures
   (4 SCAs × 15 exposure pairs). No pair links two different SCAs, so the
   fit can only make exposures of one SCA agree with each other. For these
-  modes to remove SCA-to-SCA steps, use a dithered selection. The 1083
+  modes to remove SCA-to-SCA steps, use a dithered selection (next
+  section).
+
+### 4b. The same four modes on a dithered selection
+
+Program 1084 plan 2 pass 2 (visit `0108402002001001001`, F158) has 4
+pointings ~3′ apart, 3 exposures each. One exposure per pointing, 8′ × 8′
+box between them, streamed straight from MAST (no L2 download):
+
+```bash
+for sky in keep match overlap overlap-gain; do
+  roman-mosaic --visit-id 0108402002001001001 --filter F158 --exposures 1,4,7,10 \
+      --near 264.286 73.050 --radius 4 --north-up --sky $sky \
+      --out-dir $OUT/dither/sky_$sky --scratch-dir $OUT/scratch --workers 4
+done
+```
+
+Each run took 2.0–2.4 min: 11 input SCAs, 4366 × 4366 px, ≥ 2 exposures on
+93 % of the box. `--sky overlap` now finds 25 overlapping pairs, 16 of them
+between *different* SCAs:
+
+```
+sky overlap: 11 input(s), 25 overlapping pair(s) (≥ 50 common 8x8 blocks)
+sky overlap: 25/25 pair(s) used; pair differences σ 0.00181 → 0.000364 MJy/sr (MAD); offsets rms 0.00262
+```
+
+<p align="center"><img src="../img/mosaic_1084_sky_dither_maps.jpg" width="900" alt="four sky modes on a dithered 1084 selection, images and large-scale sky maps"></p>
+
+*Top: the four mosaics. Bottom: their large-scale sky (sigma-clipped
+median of each 64 × 64 px block, 7″) minus the median, ±4 kJy/sr. Red
+blobs are bright stars and galaxies.*
+
+<p align="center"><img src="../img/mosaic_1084_sky_dither_pairs.jpg" width="520" alt="pair differences before and after --sky overlap"></p>
+
+| `--sky` | large-scale sky rms (kJy/sr) | 5–95 % range (kJy/sr) |
+| --- | --- | --- |
+| `keep` | 1.71 | 6.4 |
+| `match` | **1.40** | 5.7 |
+| `overlap` | 1.55 | 6.1 |
+| `overlap-gain` | 1.54 | 6.1 |
+
+- **`keep` shows SCA 10 as a brighter patch** (top right of the sky map).
+  Its sky (clipped median, `mosaic_inputs.csv` of the `match` run) is
+  0.1293–0.1297 MJy/sr in exposures 1 and 10, against 0.1233–0.1265 for
+  the other 9 inputs, ~4 % higher. The other three modes remove it:
+  `keep − match` differs by ~3 kJy/sr between that patch and the rest.
+- **`overlap` makes the inputs agree where they overlap**: the rms
+  difference between overlapping pairs drops from 2.53 to 0.45 kJy/sr
+  (second figure). `overlap-gain` gives the same here (gains rms 1.3 %).
+- **On this sparse field, `match` still gives the flattest picture.** The
+  overlap fit keeps the mean level and can leave a gentle mosaic-wide tilt
+  (blue at bottom right in the overlap maps). `--sky-anchor plane` is
+  meant for that; it was not tried here. On nebulae and crowded fields
+  `match` removes real emission, and `overlap` is the one to use (the 1083
   Orion and 1054 Galactic Centre mosaics in
-  [mosaics.md § 5](mosaics.md#5-colour-mosaics-of-a-nebula-or-a-crowded-field-1083-1054)
-  do that.
+  [mosaics.md § 5](mosaics.md#5-colour-mosaics-of-a-nebula-or-a-crowded-field-1083-1054)).
+- The diagonal stripes are the same in all four sky maps, so they come
+  from the inputs, not from the sky fit. They may be detector row
+  striping, which `--destripe` removes (see
+  [stacks-and-mosaics.md](../reference/stacks-and-mosaics.md#row-destriping---stack-destripe---destripe));
+  not checked here.
 
 ## 5. Do the fluxes agree?
 
@@ -171,14 +231,24 @@ local sky annulus (1.8–2.6″):
 
 - **169 sources: roman-mosaic / L3 = 0.879 (median), 3.4 % MAD.** The
   same for all four `--sky` modes, because the local annulus removes the
-  sky offset. `roman-mosaic`'s zero-point correction is `zp_k` = 0.874
-  (dashed line). The L-flat accounts for the remaining 0.5 %. So the
-  difference is the flux-scale correction (`roman-zp-correct`), applied on
-  purpose. `--no-zp-correction --no-flat-correction` would give L3's scale.
-- **The 3.4 % scatter is larger than the photon noise of bright stars.**
-  The likely causes are the per-SCA L-flat and zero-point terms (which L3
-  doesn't have) and L3's resampling onto 0.055″ pixels. This was not
-  checked further.
+  sky offset. So the plot shows `--sky match` only.
+- **The ratio is `roman-mosaic`'s zero-point correction, SCA by SCA.**
+  `roman-mosaic` scales each SCA by its own `zp_k` (in
+  `mosaic_inputs.csv`; the WFI flux-scale correction of
+  `roman-zp-correct`). L3 doesn't. Per SCA, the median ratio sits on that
+  SCA's `zp_k` (dashed lines):
+
+  | SCA | sources | median ratio | `zp_k` |
+  | --- | --- | --- | --- |
+  | 1 | 45 | 0.789 | 0.785 |
+  | 2 | 34 | 0.892 | 0.874 |
+  | 4 | 10 | 0.920 | 0.900 |
+  | 5 | 70 | 0.876 | 0.871 |
+
+  The remaining 0.4–2 % is about the size of the L-flat. Within SCAs 2 and
+  5 the scatter is 1.1 % (MAD), so most of the 3.4 % overall comes from
+  SCA 1's much larger correction (0.26 mag). `--no-zp-correction
+  --no-flat-correction` would give L3's flux scale.
 - **1207 sources ≥ 30σ in the L3 coadd, 885 in the mosaic; 773 of the L3
   detections have no mosaic counterpart.** Most are the single-pixel
   speckles you can see in the L3 panel (hot pixels, cosmic rays).
@@ -213,12 +283,16 @@ roman-zoom $OUT/mosaics/sky_match/prog01084_filter_F158_dither01_n06
 
 ## Reproduce the plots
 
-The figures above come from a short script (not part of the package)
-that reprojects the L3 FITS onto the `roman-mosaic` grid
-(`reproject_interp`), measures sky inside each SCA footprint
-(`mosaic_footprint.csv`), and does aperture photometry with `photutils`:
-[`scripts/docs/plot_sky_modes.py`](../../scripts/docs/plot_sky_modes.py).
+The figures above come from two short scripts (not part of the package).
+[`scripts/docs/plot_sky_modes.py`](../../scripts/docs/plot_sky_modes.py)
+reprojects the L3 FITS onto the `roman-mosaic` grid (`reproject_interp`),
+measures the sky inside each SCA footprint (`mosaic_footprint.csv`), and
+does aperture photometry with `photutils`.
+[`scripts/docs/plot_sky_dither.py`](../../scripts/docs/plot_sky_dither.py)
+makes the 64 × 64 px block-median sky maps and reads the pair differences
+from `mosaic_overlaps.csv`.
 
 ```bash
-python scripts/docs/plot_sky_modes.py $OUT plots/
+python scripts/docs/plot_sky_modes.py $OUT $OUT/plots          # sections 2–5
+python scripts/docs/plot_sky_dither.py $OUT/dither $OUT/plots  # section 4b
 ```

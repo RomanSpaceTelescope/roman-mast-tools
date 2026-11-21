@@ -152,28 +152,42 @@ def flux(im):
 
 f3 = flux(l3)
 ratios = {}
-fig, ax = plt.subplots(figsize=(7, 4.5), constrained_layout=True)
-for m, c in zip(MODES, ['C1', 'C2', 'C3', 'C4']):
+for m in MODES:
     r = flux(imgs[f'--sky {m}']) / f3
     good = (f3 > 0) & np.isfinite(r)
     ratios[m] = dict(n=int(good.sum()), median=float(np.median(r[good])),
                      mad=float(np.median(np.abs(r[good] - np.median(r[good])))))
-    ax.semilogx(f3[good], r[good], '.', ms=3, color=c, alpha=0.6,
-                label=f'--sky {m}: median {ratios[m]["median"]:.3f}')
-zpk = [float(x) for x in np.genfromtxt(os.path.join(R, 'mosaics/sky_keep', LABEL, 'mosaic_inputs.csv'),
-                                       delimiter=',', names=True, dtype=None, encoding=None)['zp_k']]
-ax.axhline(np.median(zpk), color='k', ls='--', lw=1,
-           label=f'roman-mosaic zp correction zp_k = {np.median(zpk):.3f}')
+inp = np.genfromtxt(os.path.join(R, 'mosaics/sky_keep', LABEL, 'mosaic_inputs.csv'),
+                    delimiter=',', names=True, dtype=None, encoding=None)
+zpk = [float(x) for x in inp['zp_k']]
+# All four --sky modes give the same ratios (the annulus removes the sky),
+# so plot --sky match only, one colour per SCA, with that SCA's
+# zero-point correction zp_k as a line of the same colour.
+r_match = flux(imgs['--sky match']) / f3
+ix, iy = np.round(xy[:, 0]).astype(int), np.round(xy[:, 1]).astype(int)
+per_sca = {}
+fig, ax = plt.subplots(figsize=(7.5, 4.5), constrained_layout=True)
+for (s, mk), c in zip(sorted(masks.items()), ['C0', 'C1', 'C2', 'C3', 'C4', 'C5']):
+    on = mk[iy, ix] & (f3 > 0) & np.isfinite(r_match)
+    if on.sum() < 5:
+        continue
+    rr = r_match[on]
+    k = float(np.median(inp['zp_k'][inp['in_sca'] == s]))
+    per_sca[s] = dict(n=int(on.sum()), median=float(np.median(rr)),
+                      mad=float(np.median(np.abs(rr - np.median(rr)))), zp_k=k)
+    ax.semilogx(f3[on], rr, 'o', ms=3.5, color=c, alpha=0.8,
+                label=f'SCA{s:02d}: {on.sum()} sources, median {np.median(rr):.3f}, zp_k {k:.3f}')
+    ax.axhline(k, color=c, ls='--', lw=1.2)
 ax.axhline(1, color='gray', lw=0.6)
 ax.set_ylim(0.6, 1.2)
-ax.set_xlabel('L3 star flux in r = 10 px (1.1″) aperture  [MJy/sr · px]')
-ax.set_ylabel('roman-mosaic / L3')
-ax.set_title(f'{len(f3)} sources ≥ 30σ in both the L3 coadd and the --sky match mosaic')
-ax.legend(fontsize=8)
+ax.set_xlabel('L3 source flux in r = 10 px (1.1″) aperture  [MJy/sr · px]')
+ax.set_ylabel('roman-mosaic (--sky match) / L3')
+ax.set_title('Sources ≥ 30σ in both images; dashed: each SCA\'s zp correction zp_k', fontsize=10)
+ax.legend(fontsize=8, loc='lower right')
 fig.savefig(os.path.join(OUT, 'sky_modes_flux.png'), dpi=100)
 plt.close(fig)
 
-json.dump(dict(sky_per_sca=sky, flux_ratio=ratios, zp_k_median=float(np.median(zpk)),
+json.dump(dict(sky_per_sca=sky, flux_ratio=ratios, per_sca=per_sca, zp_k_median=float(np.median(zpk)),
                n_stars=int(len(f3)), n_l3=int(len(xy3)), n_mosaic=int(len(xym)), n_l3_only=n_l3_only, shape=list(shape)),
           open(os.path.join(OUT, 'sky_modes_summary.json'), 'w'), indent=1)
-print(json.dumps(dict(flux_ratio=ratios, n_l3=len(xy3), n_mosaic=len(xym), n_l3_only=n_l3_only, n_used=len(f3)), indent=1))
+print(json.dumps(dict(per_sca=per_sca, flux_ratio=ratios, n_l3=len(xy3), n_mosaic=len(xym), n_l3_only=n_l3_only, n_used=len(f3)), indent=1))
