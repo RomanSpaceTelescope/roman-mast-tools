@@ -1358,28 +1358,45 @@ def _anchor_trend(items, g, o, kind):
 
 def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
                 out_dir=None, units='', anchor=None, gain_per='input',
-                gain_prior=None):
+                gain_prior=None, groups=None):
     """Measure, solve and apply the per-input corrections (see above).
     Updates each input's row (sky_offset, sky_gain, n_overlaps) and writes
     OVERLAPS_CSV to `out_dir`. Returns a summary dict.
     `anchor` ('plane'/'quad'): take the mosaic-scale trend from the inputs'
     sky levels (`_anchor_trend`). `gain_per` 'sca': one gain per detector,
-    shared by all its exposures; `gain_prior`: σ of a prior on gain − 1."""
+    shared by all its exposures; `gain_prior`: σ of a prior on gain − 1.
+    `groups`: a key per stored input; inputs with the same key share one
+    offset and gain, and pairs within a key are not used (roman-mosaic
+    --l3: the skycell tiles of one visit coadd, which romancal already
+    sky-matched and whose 200-px margins hold the same pixels)."""
     items = store.items
-    n = len(items)
+    n_items = len(items)
     t0 = time.perf_counter()
     pairs = _overlap_pairs(items)
-    _log(f"sky overlap: {n} input(s), {len(pairs)} overlapping pair(s) "
+    # grp[k]: the unknown input k is solved with (itself, or its --l3 visit).
+    if groups is not None:
+        _, grp = np.unique(np.asarray(groups, dtype=str), return_inverse=True)
+        grp = np.asarray(grp, int).ravel()
+        pairs = [p for p in pairs if grp[p[0]] != grp[p[1]]]
+        gain_per = 'input'
+        n = int(grp.max()) + 1 if n_items else 0
+    else:
+        grp = np.arange(n_items)
+        n = n_items
+    _log(f"sky overlap: {n} input(s)"
+         + (f" ({n_items} stored)" if groups is not None else '')
+         + f", {len(pairs)} overlapping pair(s) "
          f"(≥ {_OVERLAP_MIN_BLOCKS} common {OVERLAP_BIN}x{OVERLAP_BIN} blocks)")
     g = np.ones(n)
-    ij = [(i, j) for i, j, *_ in pairs]
+    ij_items = [(i, j) for i, j, *_ in pairs]
+    ij = [(int(grp[i]), int(grp[j])) for i, j in ij_items]
 
     def vals(p, gi=1.0, gj=1.0):
         i, j, si, sj, ok = p
         return (items[i]['val'][si][ok] * np.float32(gi),
                 items[j]['val'][sj][ok] * np.float32(gj))
 
-    rec = [dict(i=i, j=j) for i, j in ij]
+    rec = [dict(i=i, j=j) for i, j in ij_items]
     if gain and pairs:
         # a − b ≈ (o_i − o_j) − (ε_i − ε_j)·m with g = 1 + ε: the slopes
         # give the gains, then the offsets are measured on gain-corrected
@@ -1404,19 +1421,23 @@ def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
             r.update(slope=f['slope'] if f else np.nan,
                      slope_err=f['slope_err'] if f else np.nan,
                      m0=f['m0'] if f else np.nan, used_gain=bool(u))
-    fits_o = [_robust_fit(*vals(p, g[p[0]], g[p[1]]), slope=False)
+    fits_o = [_robust_fit(*vals(p, g[grp[p[0]]], g[grp[p[1]]]), slope=False)
               for p in pairs]
     d = np.array([f['off'] if f else np.nan for f in fits_o])
     de = np.array([f['off_err'] if f else np.nan for f in fits_o])
     o, use, resid, eff = _solve_graph(n, ij, d, de)
     anchor_info = None
     if anchor and n:
-        trend, anchor_info = _anchor_trend(items, g, o, anchor)
+        trend, anchor_info = _anchor_trend(items, g[grp], o[grp], anchor)
+        if groups is not None:
+            # One value per group, so a visit's tiles stay tied together.
+            trend = (np.bincount(grp, weights=trend, minlength=n)
+                     / np.maximum(np.bincount(grp, minlength=n), 1))
         o = o + trend
         if anchor_info:
             _log(f"sky overlap: --sky-anchor {anchor}: removed a mosaic-scale "
                  f"trend of {anchor_info['trend_ptp']:.3g} {units} peak to "
-                 f"peak ({anchor_info['n_used']}/{n} input sky levels, "
+                 f"peak ({anchor_info['n_used']}/{n_items} input sky levels, "
                  f"scatter {anchor_info['resid_mad']:.3g})")
     before, after = d[use], resid[use]
     n_pairs = np.zeros(n, int)
@@ -1431,7 +1452,8 @@ def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
                  resid=float(rr), err_eff=float(ee))
 
     # Apply: Σ W·A += W·((g − 1)·A − o·B) from the saved windows.
-    for it, oi, gi in zip(items, o, g):
+    for it, k in zip(items, grp):
+        oi, gi = o[k], g[k]
         it['row'].update(sky_offset=round(float(oi), 7),
                          sky_gain=round(float(gi), 6))
         if oi != 0.0 or gi != 1.0:
@@ -1441,8 +1463,8 @@ def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
                 np.float32(gi - 1.0) * ab[0] - np.float32(oi) * ab[1])
             del ab
         os.remove(it['path'])
-    for it, k in zip(items, n_pairs):
-        it['row']['n_overlaps'] = int(k)
+    for it, k in zip(items, grp):
+        it['row']['n_overlaps'] = int(n_pairs[k])
     acc.flush()
 
     def rms(v):
@@ -1812,13 +1834,15 @@ def _n_pointings(exps, tol_arcsec=1.0) -> int:
 
 
 def _title(label, *, prog, filt, n_exp, n_point, ra, dec, start, end,
-           nx, ny, scale, b, region=None) -> str:
+           nx, ny, scale, b, region=None, what=None) -> str:
+    """Three-line PNG title. `what` replaces 'mosaic of N exposures (P
+    pointings)' (roman-mosaic --l3: 'mosaic of N L3 visit coadds ...')."""
     where = (f"{nx}x{ny} px" if region is None else
              f"{region[1] - region[0]}x{region[3] - region[2]} px at "
              f"({region[0]}, {region[2]}) of the {nx}x{ny} grid")
     return '\n'.join([
-        f"Program {prog}  {filt}  mosaic of {n_exp} exposures "
-        f"({n_point} pointings)",
+        f"Program {prog}  {filt}  "
+        + (what or f"mosaic of {n_exp} exposures ({n_point} pointings)"),
         f"RA: {ra:.3f}°  |  DEC: {dec:.3f}°"
         + (f"  |  {start} → {end}" if start else ''),
         f"{where} at {scale:.3f}\"/px, shown binned x{b}  |  {label}",
@@ -1912,12 +1936,14 @@ def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
                    edge_trim=0, tile=4096, bin_='auto', max_side=8192, png=True,
                    compress=False, display=None, tiles_mode='full',
                    zoom=None, selfcal=None, hips=None, flat=None,
-                   clean=None, zp=None) -> dict:
+                   clean=None, zp=None, title=None, header=None) -> dict:
     """Tiles, binned FITS, PNGs and CSVs of a filled grid, and with `zoom`
     (roman_zoom.export keyword arguments) the deep-zoom pyramid and with
     `hips` (roman_hips.export_mosaic keyword arguments) the HiPS, both
     straight from the accumulators. `tiles_mode`: 'full' (SCI + ERR +
-    NEXP), 'sci' or 'none'. Returns a summary dict (no timing)."""
+    NEXP), 'sci' or 'none'. `title`: PNG title (default `mosaic_title`);
+    `header`: more cards for every FITS header (roman_mosaic_l3). Returns a
+    summary dict (no timing)."""
     grid = acc.grid
     if not rows:
         raise RuntimeError(f"{label}: no input SCA landed on the grid")
@@ -1951,6 +1977,7 @@ def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
         'MOSREF': (f'{exps[0].visit_id}_{exps[0].exposure:04d}',
                    'First exposure (registration reference)'),
     }
+    extra.update(header or {})
     cov = coverage_stats(acc)
     _log(f"coverage: {cov}")
     tiles = []
@@ -1977,7 +2004,8 @@ def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
     pngs = []
     if png:
         bgrid = MosaicGrid(bw, sci_b.shape[1], sci_b.shape[0])
-        title = mosaic_title(label, exps, grid, units, b)
+        title = (mosaic_title(label, exps, grid, units, b) if title is None
+                 else title)
         pngs.append(write_png(sci_b, bgrid, b, stem + '.png', title=title,
                               unit=unit_label(units, sky, sky0),
                               display=display))
@@ -2711,13 +2739,17 @@ class MosaicProducts:
         cx, cy = (box[0] + box[1] - 1) / 2.0, (box[2] + box[3] - 1) / 2.0
         ra, dec = self.grid.wcs.wcs_pix2world([cx], [cy], 0)
         start, end = self.times()
+        what = None
+        if str(self.header.get('MOSINP', '')).upper() == 'L3':
+            what = (f"mosaic of {self.n_exposures()} L3 visit coadd(s) "
+                    f"({self.header.get('NTILES', '?')} skycell tiles)")
         return _title(
             self.label, prog=self.header.get('PROGRAM', '?'),
             filt=self.filter, n_exp=self.n_exposures(),
             n_point=self.n_pointings(), ra=float(ra[0]) % 360.0,
             dec=float(dec[0]), start=start, end=end, nx=self.grid.nx,
             ny=self.grid.ny, scale=self.pixel_scale, b=b,
-            region=None if tuple(box) == self.whole() else box)
+            region=None if tuple(box) == self.whole() else box, what=what)
 
 
 def _read_footprint(path) -> dict:
@@ -2912,6 +2944,9 @@ Examples:
 
   # One mosaic per dither group of program 1084 F158
   roman-mosaic --program 1084 --filter F158
+
+  # The same field from MAST's L3 visit coadds, on the L2 mosaic's grid
+  roman-mosaic --program 1084 --filter F158 --l3 --grid-from grid.json
 
   # Only around one position (5' half-width box), north up
   roman-mosaic --program 1084 --filter F158 --near 264.3 73.05 --radius 5 --north-up
@@ -3136,6 +3171,23 @@ Examples:
                    help='SCAs downloading at once (default 3, ~0.25 GB each).')
     p.add_argument('--list', action='store_true',
                    help='Show the groups and their members, stream nothing.')
+    l3 = p.add_argument_group(
+        'L3 inputs (--l3)',
+        "Mosaic MAST's L3 visit coadds (romancal's skycell tiles, "
+        "0.055\"/px) instead of the L2 SCAs: the same selection flags, "
+        "grid options (--grid-from to share an L2 mosaic's pixels), --sky, "
+        "outputs and HiPS. Tiles are block-averaged to the grid pixel, put "
+        "on the grid by their WCS (no registration), one copy per visit; "
+        "--sky match/overlap work per visit coadd. Only the filter level "
+        "of the flux-scale correction is applied (a coadd mixes SCAs). "
+        "--group-by: dither (default: visits within --dither-radius), "
+        "filter, visit or none. See docs/workflows/mosaic-from-l3.md.")
+    l3.add_argument('--l3', action='store_true',
+                    help="Build the mosaic(s) from L3 visit coadds.")
+    l3.add_argument('--max-tiles', type=int, default=200,
+                    help='--l3: refuse a mosaic that needs more L3 tiles '
+                         'than this (default 200; ~1 min and 200 MB of '
+                         'download each).')
     p.add_argument('--groups-json', default=None, metavar='PATH',
                    help='With --list: also write the groups and their '
                         'members to PATH as JSON (what roman-group-batch '
@@ -3233,8 +3285,9 @@ Examples:
                         order=args.hips_order, display=display)
         except ValueError as e:
             p.error(f'--hips-format: {e}')
-    if args.from_tiles:
-        # --clean (default on) works on L2 files as they stream: nothing to do on tiles
+    if args.from_tiles or args.l3:
+        # --clean (default on) works on L2 files as they stream: nothing to
+        # do on tiles or on L3 coadds
         args.clean = False
     if args.from_tiles:
         if args.png and len(args.from_tiles) > 1:
@@ -3308,11 +3361,15 @@ Examples:
     except (OSError, ValueError) as e:
         p.error(f'--zp-correction: {e} (--no-zp-correction runs without it)')
     zp = zp_sca
-    if zp is not None and not args.list:
+    if zp is not None and not args.list and not args.l3:
         _log(f'flux-scale correction: {zp.describe()} (filter level only '
              f'with an L-flat fitted without it)')
     if args.grid_from and not os.path.exists(args.grid_from):
         p.error(f'--grid-from {args.grid_from}: no such file')
+    if args.l3:
+        import roman_mosaic_l3
+        sys.exit(roman_mosaic_l3.run_cli(args, p, display=display, zoom=zoom,
+                                         hips=hips, zp=zp_level))
     if args.split_stage is not None and not args.list:
         st = args.split_stage.strip().lower()
         if not (st in ('ref', 'merge') or (st.isdigit() and int(st) >= 1)):
