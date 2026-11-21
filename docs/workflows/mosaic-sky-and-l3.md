@@ -15,8 +15,10 @@ Reference: [stacks-and-mosaics.md](../reference/stacks-and-mosaics.md),
 
 *The money plot. The same 6′ × 6′ box, five ways, north up, each with the
 same tight stretch around its own sky. Left: MAST's L3 coadd. SCA 1 (top
-left) is visibly brighter than its neighbours, and the speckles are hot
-pixels and cosmic rays left in the coadd. Right four: `roman-mosaic` from
+left) is visibly brighter than its neighbours: its archive flux scale is
+0.26 mag off, which `roman-mosaic`'s zero-point correction removes
+(§ 4, § 5). The speckles are hot pixels and cosmic rays left in the
+coadd. Right four: `roman-mosaic` from
 the same 24 L2 files. The white cross is the gap between the SCAs. This
 visit has no dithers, so nothing fills it.*
 
@@ -133,8 +135,9 @@ L3 coadd has none of these.
 <p align="center"><img src="../img/mosaic_1084_sky_modes_steps.jpg" width="560" alt="sky per SCA, L3 vs four sky modes"></p>
 
 *Sky inside each SCA footprint (2.5σ-clipped median), minus the mean of the
-four SCAs. The L3 coadd's SCA 1 is 16 kJy/sr above the mean. The
-L2-based mosaics all agree to ±2 kJy/sr.*
+four SCAs. The L3 coadd's SCA 1 is 16 kJy/sr above the mean. Multiplied
+by each SCA's zero-point correction `zp_k` (light blue), the L3 sky is
+within ±2.5 kJy/sr, like the `roman-mosaic` mosaics.*
 
 | image | mean sky (MJy/sr) | SCA-to-SCA spread (max − min) |
 | --- | --- | --- |
@@ -146,12 +149,27 @@ L2-based mosaics all agree to ±2 kJy/sr.*
 
 What this shows:
 
-- **The L2 skies already agree.** `--sky keep` has only a 2.3 kJy/sr spread
-  (1.8 % of the sky), so there's not much left to fix on this field.
 - **The L3 coadd has a large step**: SCA 1 is ~0.02 MJy/sr brighter than
-  SCAs 2, 4, 5. The L2 files don't show it, so the step comes from the L3
-  processing (presumably its sky matching), not from the sky. Worth
-  checking on other visits before relying on L3 skies.
+  SCAs 2, 4, 5.
+- **The step is the archive's per-SCA flux scale, not the sky.** Before
+  the zero-point correction, the L2 skies have the same step: `roman-color
+  --mosaic --gray` on exposure 1 of this visit had to move the 18 SCA skies
+  by −0.018 … +0.023 MJy/sr to match them. `roman-mosaic` multiplies each
+  SCA by its `zp_k` (`mosaic_inputs.csv`, from `roman-zp-correct`), and
+  L3 sky × `zp_k` lands on the `--sky keep` sky:
+
+  | SCA | `zp_k` | L3 sky × `zp_k` | `--sky keep` sky |
+  | --- | --- | --- | --- |
+  | 1 | 0.785 | 0.1310 | 0.1301 |
+  | 2 | 0.874 | 0.1266 | 0.1278 |
+  | 4 | 0.900 | 0.1285 | 0.1294 |
+  | 5 | 0.871 | 0.1300 | 0.1299 |
+
+  The 24 kJy/sr spread drops to 4.5 kJy/sr. The sky is an independent
+  check of the correction, which was derived from stars.
+- **After that correction the skies agree.** `--sky keep` has only a
+  2.3 kJy/sr spread (1.8 % of the sky), so there's not much left for the
+  sky modes to fix on this field.
 - **`match` is slightly worse than `keep` here** (3.1 vs 2.3 kJy/sr).
   It forces each SCA's median to one value, and a median still
   holds some light from stars and galaxies, which differs from SCA to SCA.
@@ -274,8 +292,9 @@ roman-zoom $OUT/mosaics/sky_match/prog01084_filter_F158_dither01_n06
 
 - **L3 coadd** (`roman-fits --coadd`): fastest way to get a stacked image
   of a whole visit, nothing to install beyond this repo, no L2
-  download. Mind the SCA sky steps, the leftover hot pixels and cosmic
-  rays, and that it has no WFI flux-scale correction.
+  download. It has no WFI flux-scale correction, which shows as SCA-to-SCA
+  steps in both sky and star fluxes (0.26 mag on SCA 1 here). It also
+  keeps hot pixels and cosmic rays that `roman-mosaic` masks.
 - **`roman-mosaic`**: several visits or programs on one grid, gap filling
   from dithers, your choice of sky handling, the flux-scale correction and
   L-flat, HiPS for Pixel Clarity. Costs the L2 download (~214 MB per SCA

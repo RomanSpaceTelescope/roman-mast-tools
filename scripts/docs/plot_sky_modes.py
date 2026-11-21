@@ -102,13 +102,22 @@ fig.savefig(os.path.join(OUT, 'sky_modes_panels.png'), dpi=80)
 plt.close(fig)
 
 # ---------------------------------------------------------------- steps bar chart
-fig, ax = plt.subplots(figsize=(8, 4.2), constrained_layout=True)
-nb = len(imgs)
+# L3 sky times each SCA's zero-point correction zp_k (what roman-mosaic
+# multiplies that SCA by): shows the L3 step is the per-SCA flux scale.
+inp = np.genfromtxt(os.path.join(R, 'mosaics/sky_keep', LABEL, 'mosaic_inputs.csv'),
+                    delimiter=',', names=True, dtype=None, encoding=None)
+zpk_sca = {s: float(np.median(inp['zp_k'][inp['in_sca'] == s])) for s in scas}
+sky_l3zp = {s: sky['L3 coadd (MAST)'][s] * zpk_sca[s] for s in scas}
+bars = dict(list(sky.items())[:1] + [('L3 × zp_k', sky_l3zp)] + list(sky.items())[1:])
+fig, ax = plt.subplots(figsize=(8.5, 4.4), constrained_layout=True)
+nb = len(bars)
 wbar = 0.8 / nb
-for i, (k, d) in enumerate(sky.items()):
+colors = ['C0', 'lightsteelblue', 'C1', 'C2', 'C3', 'C4']
+for i, (k, d) in enumerate(bars.items()):
     ref = np.mean([d[s] for s in scas])
     ax.bar(np.arange(len(scas)) + (i - nb / 2 + 0.5) * wbar,
-           [(d[s] - ref) * 1e3 for s in scas], wbar, label=f'{k} (mean {ref:.4f} MJy/sr)')
+           [(d[s] - ref) * 1e3 for s in scas], wbar, color=colors[i],
+           label=f'{k} (mean {ref:.4f} MJy/sr, spread {np.ptp([d[s] for s in scas]) * 1e3:.1f} kJy/sr)')
 ax.axhline(0, color='k', lw=0.6)
 ax.set_xticks(range(len(scas)), [f'SCA{s:02d}' for s in scas])
 ax.set_ylabel('sky − mean over the 4 SCAs  [kJy/sr]')
@@ -187,7 +196,7 @@ ax.legend(fontsize=8, loc='lower right')
 fig.savefig(os.path.join(OUT, 'sky_modes_flux.png'), dpi=100)
 plt.close(fig)
 
-json.dump(dict(sky_per_sca=sky, flux_ratio=ratios, per_sca=per_sca, zp_k_median=float(np.median(zpk)),
+json.dump(dict(sky_per_sca=sky, sky_l3_times_zpk=sky_l3zp, zp_k_per_sca=zpk_sca, flux_ratio=ratios, per_sca=per_sca, zp_k_median=float(np.median(zpk)),
                n_stars=int(len(f3)), n_l3=int(len(xy3)), n_mosaic=int(len(xym)), n_l3_only=n_l3_only, shape=list(shape)),
           open(os.path.join(OUT, 'sky_modes_summary.json'), 'w'), indent=1)
 print(json.dumps(dict(per_sca=per_sca, flux_ratio=ratios, n_l3=len(xy3), n_mosaic=len(xym), n_l3_only=n_l3_only, n_used=len(f3)), indent=1))
