@@ -134,7 +134,8 @@ from astropy.io import fits
 from roman_mast import _log, close_streams
 from roman_stack import (
     FIELD_RADIUS_ARCSEC, SCA_SIZE, _COARSE_STEP, _Shift, _accumulate,
-    _axis_samples, _iter_inputs, _register_pair, _resample, _row, _value,
+    _axis_samples, _iter_inputs, _measure_shift, _register_pair, _resample, _row,
+    _value,
     pointing_offset,
 )
 import roman_cmdlog
@@ -746,6 +747,35 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
         fits_done, deferred = [], []
         expected = _wanted_scas(exp, predicted, grid, scas)
         seen = set()
+        failed = []
+        def _commit(inp, win, res, row, cal, level, zp_k, zp_dmag, t_in):
+            nonlocal n_done
+            if res is not None:
+                if row.get('registered') and not np.isfinite(row['dx_fit']):
+                    sh = _borrowed(fits_done)
+                    cx = (res[1].start + res[1].stop) / 2.0
+                    cy = (res[0].start + res[0].stop) / 2.0
+                    d = sh(cx, cy)
+                    row.update(dx_fit=round(float(d[0]), 3),
+                               dy_fit=round(float(d[1]), 3))
+                _accumulate(win, res, inp.weight)
+                acc.mark(res[0], res[1])
+                _fill_ref(acc, res)
+                skies.append(level)
+                if store is not None:
+                    store.add(res, inp.weight, row)
+            row.pop('out_sca', None)
+            if clean is not None:
+                row.update(clean.row_for(exp, inp.sca))
+            row.update(photmjsr=cal, zp_k=round(zp_k, 6),
+                       zp_dmag=round(zp_dmag, 5), sky=round(level, 6),
+                       x0=res[1].start if res is not None else -1,
+                       y0=res[0].start if res is not None else -1,
+                       seconds=round(time.perf_counter() - t_in, 1))
+            rows.append(row)
+            n_done += 1
+            _log(_fmt(row))
+
         for inp in _inputs_with_retry(exp, missions, expected, seen,
                                       weight=weight, max_workers=max_workers,
                                       waits=retry_waits, destripe=destripe,
@@ -776,6 +806,15 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
             else:
                 res, row = _register_pair(win, inp, res, exp, max_shift_reg,
                                           max_post, fits_done, deferred)
+                if (row is not None and not row['used'] and _BORROW_ON_FAIL
+                        and row['note'].endswith('; left out')):
+                    # Its own fit failed (> --max-shift, or still off after
+                    # correction). Held until the exposure's other SCAs are
+                    # measured (they arrive in any order), then given their
+                    # median correction if that leaves <= _BORROW_MAX_POST.
+                    failed.append((inp, win, row, cal, level, zp_k, zp_dmag,
+                                   t_in))
+                    continue
                 if deferred:
                     # Nothing on the grid under this SCA yet: borrow the
                     # exposure's correction (or keep the WCS) right away
@@ -789,32 +828,33 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                     else:
                         row['note'] += '; nothing measured yet, WCS only'
                     del cin
-            if res is not None:
-                if row.get('registered') and not np.isfinite(row['dx_fit']):
-                    sh = _borrowed(fits_done)
-                    cx = (res[1].start + res[1].stop) / 2.0
-                    cy = (res[0].start + res[0].stop) / 2.0
-                    d = sh(cx, cy)
-                    row.update(dx_fit=round(float(d[0]), 3),
-                               dy_fit=round(float(d[1]), 3))
-                _accumulate(win, res, inp.weight)
-                acc.mark(res[0], res[1])
-                _fill_ref(acc, res)
-                skies.append(level)
-                if store is not None:
-                    store.add(res, inp.weight, row)
-            row.pop('out_sca', None)
-            if clean is not None:
-                row.update(clean.row_for(exp, inp.sca))
-            row.update(photmjsr=cal, zp_k=round(zp_k, 6),
-                       zp_dmag=round(zp_dmag, 5), sky=round(level, 6),
-                       x0=res[1].start if res is not None else -1,
-                       y0=res[0].start if res is not None else -1,
-                       seconds=round(time.perf_counter() - t_in, 1))
-            rows.append(row)
-            n_done += 1
-            _log(_fmt(row))
+            _commit(inp, win, res, row, cal, level, zp_k, zp_dmag, t_in)
             del inp, res, win
+        for (inp, win, row, cal, level, zp_k, zp_dmag, t_in) in failed:
+            res = None
+            why = row['note'].replace('; left out', '')
+            if fits_done:
+                res_b = _resample(win, inp, shift=_borrowed(fits_done))
+                post = None if res_b is None else _measure_shift(
+                    np.asarray(win.ref[res_b[0], res_b[1]]), _value(res_b))
+                if res_b is not None:
+                    left = None if post is None else math.hypot(*post[:2])
+                    if post is not None:
+                        row.update(dx_post=round(post[0], 3),
+                                   dy_post=round(post[1], 3))
+                    if left is not None and left > _BORROW_MAX_POST:
+                        row['note'] = (f"own fit rejected ({why}); borrowed "
+                                       f"correction leaves {left:.2f} px "
+                                       f"(> {_BORROW_MAX_POST:g}); left out")
+                    else:
+                        res = res_b
+                        row.update(used=True, registered=True, note=(
+                            f"own fit rejected ({why}); correction borrowed "
+                            f"from {len(fits_done)} measured SCA(s)"
+                            + ('' if left is None else f"; {left:.2f} px left")))
+            _commit(inp, win, res, row, cal, level, zp_k, zp_dmag, t_in)
+            del inp, res, win
+        failed.clear()
         acc.flush()
         missing = sorted(expected - seen)
         members[-1]['missing_scas'] = ' '.join(f'{m:02d}' for m in missing)
@@ -1455,6 +1495,12 @@ def _inputs_with_retry(exp, missions, expected, seen, *, weight, max_workers,
                                 sip_degree=4, max_workers=max_workers,
                                 destripe=destripe, pattern=pattern, flat=flat,
                                 clean=clean)
+
+
+# Set from --strict-registration in main(); True = borrow the exposure's
+# correction for an SCA whose own registration fit is rejected.
+_BORROW_ON_FAIL = True
+_BORROW_MAX_POST = 1.0   # px left after a borrowed correction; more = left out
 
 
 def _borrowed(fits_done):
@@ -3037,6 +3083,12 @@ Examples:
                    help='--selfcal: distinct pointings needed per SCA and per '
                         f'pixel (default {SELFCAL_MIN_POINTINGS}; fewer = no '
                         'correction there).')
+    p.add_argument('--strict-registration', action='store_true',
+                   help="Leave out an SCA whose own registration fit is "
+                        "rejected (> --max-shift, or still > 0.5 px off). "
+                        "Default: use the median correction of the other "
+                        "SCAs of its exposure measured so far, and say so "
+                        "in mosaic_inputs.csv.")
     p.add_argument('--no-register', action='store_true',
                    help='Trust the WCS (default: cross-correlate each input '
                         'SCA against what is already on the grid, fit an '
@@ -3155,6 +3207,8 @@ Examples:
     p.add_argument('--max-rows', type=int, default=50,
                    help='Rows in the --list summary (default 50).')
     args = p.parse_args()
+    global _BORROW_ON_FAIL
+    _BORROW_ON_FAIL = not args.strict_registration
 
     bin_arg = str(args.bin).strip().lower()
     if bin_arg != 'auto' and not (bin_arg.isdigit() and int(bin_arg) >= 1):

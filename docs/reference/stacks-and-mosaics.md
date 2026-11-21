@@ -362,7 +362,11 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
   - registration against what is already on the grid (the first exposure,
     then every registered input as it fills new sky), affine fit in 1024-px
     tiles; inputs still > 0.5 px off are left out. An SCA on empty sky
-    borrows its exposure's median correction;
+    borrows its exposure's median correction. So does an SCA whose own
+    fit is rejected (> `--max-shift`, or still > 0.5 px off), if other SCAs
+    of its exposure were measured first and the borrowed correction leaves
+    ≤ 1 px (note `own fit rejected ...` in
+    `mosaic_inputs.csv`); `--strict-registration` leaves it out instead;
   - SCAs that fail to stream (MAST 401 spells) are tried again after 1 and
     3 minutes.
 - **Memory.** The sums live in memmaps (18 bytes per grid pixel) in `TMPDIR`
@@ -390,6 +394,7 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
 | `--no-flat-correction` | No L-flat (back to per-SCA zp correction k[filter, SCA]) |
 | `--zp-correction PATH`, `--no-zp-correction` | WFI flux-scale correction table (default: the newest `calib/wfi_zp_correction_*.ecsv`, on), or none, see [below](#flux-scale-correction---zp-correction) |
 | `--no-register`, `--max-shift PX` | Trust the WCS; largest correction accepted (default 50) |
+| `--strict-registration` | Leave out an SCA whose own registration fit is rejected, instead of using the correction of its exposure's other SCAs (default) |
 | `--tile-size PX` | Full-resolution FITS tiles (default 4096; 0 = no tiles, binned products only) |
 | `--tiles full\|sci\|none` | What the tiles hold: SCI + ERR + NEXP (default), SCI only (enough for roman-zoom, roman-color, `--from-tiles`; ~2–3 bytes/px with `--compress`), or no tiles (`--zoom` and the HiPS still work) |
 | `--write-grid PATH` | Plan one grid covering every selected group, write it as JSON and stop (reads one exposure's WCS) |

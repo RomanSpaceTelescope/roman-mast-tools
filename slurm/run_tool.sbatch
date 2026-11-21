@@ -37,7 +37,7 @@
 #
 # Same resource settings as phot_array.sbatch (18 CPUs, 60G, 4h).
 #SBATCH --job-name=roman-tool
-#SBATCH --partition=cpun-2xlg
+#SBATCH --partition=cpu-lg
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=28G
 #SBATCH --time=04:00:00
