@@ -33,6 +33,16 @@ file's encircled-energy fraction; `--out-dir` keeps it next to the default). `co
 detections exposure by exposure and SCA by SCA: counts, completeness,
 magnitude offsets and scatter, class agreement.
 
+`merge` goes the other way: it puts the L4 catalogs inside roman-phot
+exposure folders, as roman-phot itself now does for MAST and --l2-dir runs
+(`--no-l4` skips): the parquets in <exp>/l2/, an l4_* block (L4 label,
+separation, class, PSF / aperture / Kron AB magnitudes, flags) on every
+roman-phot catalog row that matches an L4 source on the sky (one to one,
+0.1"; extended rows 0.3"), {exp_label}_l4.csv with every L4 source and the
+roman-phot row it matched, and l4_* per-SCA columns in the summary:
+
+    roman-l4 merge /data/phot/01043                 # older roman-phot outputs
+
 Rows with a non-zero `warning_flags` or (stars, `--star-flux psf`)
 `psf_flags` are kept, with NaN fluxes (roman-catalog still matches them,
 roman-trend skips them); `--keep-flagged` keeps their fluxes.
@@ -562,6 +572,523 @@ def _plot(m, rows, path, snr_min):
 
 
 # ---------------------------------------------------------------------------
+# L4 next to roman-phot's own catalogs (roman-phot, `roman-l4 merge`)
+# ---------------------------------------------------------------------------
+
+# roman-phot catalogs that get the l4_* columns: (file suffix, kind, id column)
+PHOT_TABLES = (('point_sources', 'point', 'source_id'),
+               ('bright_stars', 'bright_star', 'source_id'),
+               ('extended_sources', 'extended', 'label'),
+               ('artifacts', 'artifact', 'label'))
+# Columns added to every roman-phot row (blank / NaN / -1 without a match).
+# Magnitudes are AB from the L4 nJy fluxes; mag_aper = 0.4" aperture divided
+# by the file's encircled-energy fraction (a total magnitude, like roman-phot's
+# ap_corr); fluxes in nJy as MAST gives them. Flags are kept, not applied.
+MERGE_COLUMNS = ('l4_label', 'l4_sep_mas', 'l4_class', 'l4_mag_psf', 'l4_mag_psf_err',
+                 'l4_mag_aper', 'l4_mag_aper_err', 'l4_mag_kron', 'l4_mag_kron_err',
+                 'l4_psf_flux', 'l4_aper04_flux', 'l4_kron_flux', 'l4_warning_flags',
+                 'l4_psf_flags', 'l4_image_flags', 'l4_psf_gof', 'l4_sharpness', 'l4_fwhm')
+_INT_COLUMNS = ('l4_label', 'l4_warning_flags', 'l4_psf_flags', 'l4_image_flags')
+# {exp_label}_l4.csv: every L4 row, with the roman-phot row it matched
+L4_TABLE_COLUMNS = ('sca', 'label', 'x', 'y', 'ra', 'dec', 'class', 'mag_psf', 'mag_psf_err',
+                    'mag_aper', 'mag_aper_err', 'mag_kron', 'mag_kron_err', 'psf_flux',
+                    'psf_flux_err', 'aper04_flux', 'aper04_flux_err', 'kron_flux',
+                    'kron_flux_err', 'segment_flux', 'warning_flags', 'psf_flags',
+                    'image_flags', 'psf_gof', 'sharpness', 'roundness1', 'fwhm',
+                    'segment_area', 'phot_table', 'phot_id', 'phot_sep_mas', 'phot_mag_ab')
+# Per-SCA columns added to roman-phot's {exp_label}_summary.csv
+SUMMARY_COLUMNS = ('l4_n_sources', 'l4_n_matched', 'l4_matched_frac', 'l4_point_matched_frac',
+                   'l4_n_dmag', 'l4_dmag_psf', 'l4_dmag_psf_rsigma', 'l4_dmag_aper',
+                   'l4_dmag_aper_rsigma', 'l4_romancal', 'l4_file')
+MATCH_RADIUS = 0.1          # arcsec, point-like rows (median separation 2-5 mas on 1043)
+EXT_MATCH_RADIUS = 0.3      # arcsec, extended rows (segment vs Kron centroids)
+
+
+def l4_filename(visit_id, exposure, sca, filt):
+    """The MAST L4 catalog name of one SCA file."""
+    return f'r{visit_id}_{int(exposure):04d}_wfi{int(sca):02d}_{filt.lower()}_cat.parquet'
+
+
+def _mag(flux, err):
+    flux, err = np.asarray(flux, float), np.asarray(err, float)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        mag = np.where(flux > 0, NJY_ZP - 2.5 * np.log10(flux), np.nan)
+        merr = np.where(flux > 0, 1.0857 * err / flux, np.nan)
+    return mag, merr
+
+
+def l4_rows(path):
+    """One L4 parquet as {L4_TABLE_COLUMNS name: array} (no phot_* yet) +
+    its flat metadata. Rows without a sky position are dropped."""
+    cols, meta = read_l4(path)
+    n = len(cols['label'])
+
+    def c(name, fill=np.nan, dtype=float):
+        return np.asarray(cols[name], dtype) if name in cols else np.full(n, fill, dtype)
+
+    ok = np.isfinite(c('ra')) & np.isfinite(c('dec'))
+    aper, aper_err, _ = star_flux(cols, meta, 'aper04') if 'aper04_flux' in cols else (
+        np.full(n, np.nan), np.full(n, np.nan), None)
+    out = dict(label=c('label', -1, np.int64), x=c('x_centroid'), y=c('y_centroid'),
+               ra=c('ra'), dec=c('dec'),
+               **{'class': np.where(c('is_extended', False, bool), 'extended', 'point')})
+    out['mag_psf'], out['mag_psf_err'] = _mag(c('psf_flux'), c('psf_flux_err'))
+    out['mag_aper'], out['mag_aper_err'] = _mag(aper, aper_err)
+    out['mag_kron'], out['mag_kron_err'] = _mag(c('kron_flux'), c('kron_flux_err'))
+    for k in ('psf_flux', 'psf_flux_err', 'aper04_flux', 'aper04_flux_err', 'kron_flux',
+              'kron_flux_err', 'segment_flux', 'psf_gof', 'sharpness', 'roundness1', 'fwhm',
+              'segment_area'):
+        out[k] = c(k)
+    for k in ('warning_flags', 'psf_flags', 'image_flags'):
+        out[k] = c(k, 0, np.int64)
+    return {k: v[ok] for k, v in out.items()}, meta
+
+
+def match_l4(ra, dec, radius, l4):
+    """One-to-one match of roman-phot rows (ra, dec; `radius` arcsec, a
+    scalar or one per row) to the L4 rows of the same SCA file: each row
+    takes its nearest L4 source within its radius, and an L4 source claimed
+    by several rows stays with the closest. Returns (L4 index or -1, sep arcsec)."""
+    ra, dec = np.asarray(ra, float), np.asarray(dec, float)
+    radius = np.broadcast_to(np.asarray(radius, float), ra.shape)
+    n = len(ra)
+    j, sep = np.full(n, -1), np.full(n, np.nan)
+    ok = np.isfinite(ra) & np.isfinite(dec)
+    if not ok.any() or not len(l4['ra']):
+        return j, sep
+    jj, ss = match_sides(dict(ra=ra[ok], dec=dec[ok]), l4, float(radius[ok].max()))
+    j[ok], sep[ok] = jj, ss
+    j[~(sep <= radius)] = -1
+    hit = np.flatnonzero(j >= 0)
+    hit = hit[np.argsort(sep[hit], kind='stable')]
+    _, first = np.unique(j[hit], return_index=True)
+    keep = np.zeros(n, bool)
+    keep[hit[first]] = True
+    j[~keep] = -1
+    sep[j < 0] = np.nan
+    return j, sep
+
+
+def merge_values(j, sep, l4):
+    """{MERGE_COLUMNS name: array} for rows matched (j, sep) to `l4` (l4_rows)."""
+    n, hit = len(j), j >= 0
+    jj = np.where(hit, j, 0)
+    out = {}
+    src = dict(l4_label='label', l4_class='class', l4_mag_psf='mag_psf',
+               l4_mag_psf_err='mag_psf_err', l4_mag_aper='mag_aper',
+               l4_mag_aper_err='mag_aper_err', l4_mag_kron='mag_kron',
+               l4_mag_kron_err='mag_kron_err', l4_psf_flux='psf_flux',
+               l4_aper04_flux='aper04_flux', l4_kron_flux='kron_flux',
+               l4_warning_flags='warning_flags', l4_psf_flags='psf_flags',
+               l4_image_flags='image_flags', l4_psf_gof='psf_gof',
+               l4_sharpness='sharpness', l4_fwhm='fwhm')
+    for name in MERGE_COLUMNS:
+        if name == 'l4_sep_mas':
+            out[name] = np.where(hit, sep * 1e3, np.nan)
+            continue
+        v = l4[src[name]][jj] if len(l4['ra']) else np.zeros(n, l4[src[name]].dtype)
+        if name == 'l4_class':
+            out[name] = np.where(hit, v, '').astype('U8')
+        elif name in _INT_COLUMNS:
+            out[name] = np.where(hit, v, -1).astype(np.int64)
+        else:
+            out[name] = np.where(hit, v, np.nan).astype(float)
+    return out
+
+
+def empty_merge_values(n):
+    """MERGE_COLUMNS for n rows without an L4 match."""
+    empty = {k: np.zeros(0, np.int64 if k in ('label', 'warning_flags', 'psf_flags',
+                                                'image_flags') else 'U8' if k == 'class'
+                         else float)
+             for k in ('ra', 'label', 'class', 'mag_psf', 'mag_psf_err', 'mag_aper',
+                       'mag_aper_err', 'mag_kron', 'mag_kron_err', 'psf_flux', 'aper04_flux',
+                       'kron_flux', 'warning_flags', 'psf_flags', 'image_flags', 'psf_gof',
+                       'sharpness', 'fwhm')}
+    return merge_values(np.full(n, -1), np.full(n, np.nan), empty)
+
+
+def merge_sca(phot, l4, *, radius=MATCH_RADIUS, ext_radius=EXT_MATCH_RADIUS, snr_min=50.0):
+    """Match one SCA file's roman-phot rows to its L4 rows.
+
+    phot: {kind: dict(ra, dec, id, mag, mag_err) arrays} for the PHOT_TABLES
+    kinds present. Returns ({kind: merge_values dict}, l4 with phot_table /
+    phot_id / phot_sep_mas / phot_mag_ab added, summary stats dict)."""
+    kinds = [k for _, k, _ in PHOT_TABLES if k in phot]
+    sizes = [len(phot[k]['ra']) for k in kinds]
+    cat = {f: np.concatenate([np.asarray(phot[k][f], float) for k in kinds]) if kinds
+           else np.zeros(0) for f in ('ra', 'dec', 'mag', 'mag_err')}
+    ids = np.concatenate([np.asarray(phot[k]['id']).astype(str) for k in kinds]) if kinds \
+        else np.zeros(0, 'U1')
+    kind = np.concatenate([np.full(s, k) for k, s in zip(kinds, sizes)]) if kinds \
+        else np.zeros(0, 'U1')
+    rad = np.where(kind == 'extended', ext_radius, radius)
+    j, sep = match_l4(cat['ra'], cat['dec'], rad, l4)
+    vals = merge_values(j, sep, l4)
+    per_kind, start = {}, 0
+    for k, s in zip(kinds, sizes):
+        per_kind[k] = {c: v[start:start + s] for c, v in vals.items()}
+        start += s
+    n4 = len(l4['ra'])
+    l4 = dict(l4)
+    l4['phot_table'] = np.full(n4, '', 'U12')
+    l4['phot_id'] = np.full(n4, '', object)
+    l4['phot_sep_mas'] = np.full(n4, np.nan)
+    l4['phot_mag_ab'] = np.full(n4, np.nan)
+    hit = np.flatnonzero(j >= 0)
+    l4['phot_table'][j[hit]] = kind[hit]
+    l4['phot_id'][j[hit]] = ids[hit]
+    l4['phot_sep_mas'][j[hit]] = sep[hit] * 1e3
+    l4['phot_mag_ab'][j[hit]] = cat['mag'][hit]
+    # roman-phot point sources vs clean L4 point sources, both SNR > snr_min
+    n_pt = int((kind == 'point').sum())
+    pt = (kind == 'point') & (j >= 0)
+    dpsf = dap = np.full(len(j), np.nan)
+    if n4:
+        jj = np.where(pt, j, 0)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            good = (pt & (1.0857 / cat['mag_err'] > snr_min)
+                    & (l4['mag_psf_err'][jj] < 1.0857 / snr_min)
+                    & (l4['class'][jj] == 'point') & (l4['warning_flags'][jj] == 0))
+        dpsf = np.where(good & (l4['psf_flags'][jj] == 0), l4['mag_psf'][jj] - cat['mag'], np.nan)
+        dap = np.where(good, l4['mag_aper'][jj] - cat['mag'], np.nan)
+
+    def med(x):
+        return float(np.nanmedian(x)) if np.isfinite(x).any() else np.nan
+
+    stats = dict(l4_n_sources=n4, l4_n_matched=int(len(hit)),
+                 l4_matched_frac=len(hit) / n4 if n4 else np.nan,
+                 l4_point_matched_frac=float(pt.sum() / n_pt) if n_pt else np.nan,
+                 l4_n_dmag=int(np.isfinite(dap).sum()),
+                 l4_dmag_psf=med(dpsf), l4_dmag_psf_rsigma=float(_rsig(dpsf)),
+                 l4_dmag_aper=med(dap), l4_dmag_aper_rsigma=float(_rsig(dap)))
+    return per_kind, l4, stats
+
+
+def write_l4_table(path, parts):
+    """{exp_label}_l4.csv from [(sca, l4 dict from merge_sca)]."""
+    cols = [[] for _ in L4_TABLE_COLUMNS]
+    for sca, l4 in parts:
+        n = len(l4['ra'])
+        for i, c in enumerate(L4_TABLE_COLUMNS):
+            cols[i].append(np.full(n, sca) if c == 'sca' else l4[c])
+    _write_csv(path, list(L4_TABLE_COLUMNS),
+               [np.concatenate(c) if c else [] for c in cols])
+
+
+_LOGINS = {}
+
+
+def _login(server=None):
+    """One MAST login per server for the whole run (merge of many folders)."""
+    if server not in _LOGINS:
+        from roman_mast import connect
+        _LOGINS[server] = connect(server=server)
+    return _LOGINS[server]
+
+
+def find_or_fetch(names, dest_dir, *, search_dirs=(), missions=None, server=None, workers=8,
+                  download=True, attempts=3, wait_s=15, quiet=False):
+    """{sca: path} of the L4 parquets `names` ({sca: MAST filename}) in
+    `dest_dir`: already there, else copied from the first of `search_dirs`
+    that has it (roman-l4 fetch's / roman-asdf's <program>/l2/ cache, the
+    folder of a local `_cal.asdf`), else downloaded from MAST (`missions`, or
+    a fresh login on `server`; not with download=False; `attempts` tries
+    per file, `wait_s` x try number apart). SCAs MAST has no catalog for are
+    left out."""
+    import shutil
+    out, todo = {}, []
+    for sca, fn in sorted(names.items()):
+        dest = os.path.join(dest_dir, fn)
+        if os.path.exists(dest):
+            out[sca] = dest
+            continue
+        src = next((os.path.join(d, fn) for d in search_dirs
+                    if d and os.path.exists(os.path.join(d, fn))), None)
+        if src:
+            os.makedirs(dest_dir, exist_ok=True)
+            tmp = f'{dest}.tmp-{os.getpid()}'
+            shutil.copyfile(src, tmp)
+            os.replace(tmp, dest)
+            out[sca] = dest
+        else:
+            todo.append((sca, fn, dest))
+    if todo and download:
+        from roman_asdf import download_files
+        if missions is None or getattr(missions, 'is_local', False):
+            missions = _login(server)
+        rows = download_files(missions, [(fn, d) for _, fn, d in todo], workers=workers,
+                              attempts=attempts, wait_s=wait_s)
+        state = {r['filename']: r for r in rows}
+        for sca, fn, dest in todo:
+            if state[fn]['state'] in ('ok', 'exists'):
+                out[sca] = dest
+        bad = [r for r in rows if r['state'] == 'failed']
+        if bad:
+            _log(f'WARNING: {len(bad)} L4 catalog download(s) failed: {bad[0]["error"]}')
+    if not out and os.path.isdir(dest_dir) and not os.listdir(dest_dir):
+        os.rmdir(dest_dir)          # nothing came: no empty l2/ left behind
+    if not quiet:
+        _log(f'L4 catalogs: {len(out)}/{len(names)} SCA(s) in {dest_dir}')
+    return out
+
+
+def _table_arrays(tbl, kind):
+    """dict(ra, dec, id, mag, mag_err) of an astropy table (roman-phot's)."""
+    n = len(tbl)
+
+    def col(name, fill=np.nan, dtype=float):
+        if name not in tbl.colnames:
+            return np.full(n, fill, dtype)
+        v = tbl[name]
+        v = v.filled(fill) if hasattr(v, 'filled') else v
+        return np.asarray(v, dtype)
+
+    idc = next(i for _, k, i in PHOT_TABLES if k == kind)
+    return dict(ra=col('ra'), dec=col('dec'), id=col(idc, -1, np.int64),
+                mag=col('mag_ab'), mag_err=col('mag_err'))
+
+
+_RESULT_KEYS = dict(point='point_table', bright_star='bright_star_table',
+                    extended='ext_table', artifact='artifact_table')
+
+
+def attach_to_results(results, l4_paths, *, radius=MATCH_RADIUS, ext_radius=EXT_MATCH_RADIUS,
+                      quiet=False):
+    """roman-phot: add MERGE_COLUMNS to every table of `results` (in place;
+    SCAs without an L4 catalog get blanks, so the tables still stack) and
+    return ({sca: summary stats}, [(sca, l4 rows)] for write_l4_table)."""
+    stats, parts = {}, []
+    for r in results:
+        sca = r['sca']
+        tables = {k: r[key] for k, key in _RESULT_KEYS.items() if r.get(key) is not None}
+        l4 = None
+        if sca in l4_paths:
+            try:
+                l4, meta = l4_rows(l4_paths[sca])
+            except Exception as exc:        # noqa: BLE001 - a bad file: blanks, not a crash
+                _log(f'WARNING: SCA {sca}: L4 catalog unreadable: {type(exc).__name__}: {exc}')
+        if l4 is None:
+            for t in tables.values():
+                for c, v in empty_merge_values(len(t)).items():
+                    t[c] = v
+            continue
+        per_kind, l4, st = merge_sca({k: _table_arrays(t, k) for k, t in tables.items()}, l4,
+                                     radius=radius, ext_radius=ext_radius)
+        for k, t in tables.items():
+            for c, v in per_kind[k].items():
+                t[c] = v
+        st.update(l4_romancal=meta.get('source_catalog.versions.romancal', ''),
+                  l4_file=os.path.basename(l4_paths[sca]))
+        stats[sca] = st
+        parts.append((sca, l4))
+        if not quiet:
+            _log(f'SCA {sca:2d}: {st["l4_n_matched"]}/{st["l4_n_sources"]} L4 sources matched; '
+                 f'roman-phot point sources with an L4 match {st["l4_point_matched_frac"]:.0%}; '
+                 f'L4 − roman-phot (SNR > 50, n {st["l4_n_dmag"]}): psf '
+                 f'{st["l4_dmag_psf"]:+.3f}, aper {st["l4_dmag_aper"]:+.3f} mag')
+    return stats, parts
+
+
+def summary_values(scas, stats):
+    """{SUMMARY_COLUMNS name: list} for the summary rows `scas` (counts are
+    ints, '' where the SCA has no L4 catalog)."""
+    out = {}
+    for c in SUMMARY_COLUMNS:
+        blank = '' if c in ('l4_romancal', 'l4_file') or c.startswith('l4_n_') else np.nan
+        out[c] = [stats.get(int(s), {}).get(c, blank) for s in scas]
+    return out
+
+
+def add_summary_columns(summary, stats):
+    """SUMMARY_COLUMNS on roman-phot's summary table (astropy), one per SCA row."""
+    from astropy.table import MaskedColumn
+    for c, v in summary_values(summary['sca'], stats).items():
+        if c.startswith('l4_n_'):
+            summary[c] = MaskedColumn([0 if x == '' else x for x in v], dtype=np.int64,
+                                      mask=[x == '' for x in v])
+        else:
+            summary[c] = np.array(v, dtype=str if isinstance(v[0], str) else float)
+
+
+# ---------------------------------------------------------------------------
+# `roman-l4 merge`: the same for roman-phot folders written before
+# ---------------------------------------------------------------------------
+
+def _scan_csv(path, names, text=()):
+    """(header, {name: array}) of selected columns, streamed (csv module:
+    point-source tables reach several GB). Floats (NaN where empty), except
+    the `text` columns (lists of str)."""
+    from array import array
+    with open(path, newline='') as f:
+        rd = csv.reader(f)
+        header = next(rd, [])
+        idx = {n: header.index(n) for n in names if n in header}
+        out = {n: [] if n in text else array('d') for n in idx}
+        for row in rd:
+            if not row:
+                continue
+            for n, i in idx.items():
+                v = row[i] if i < len(row) else ''
+                if n in text:
+                    out[n].append(v)
+                else:
+                    try:
+                        out[n].append(float(v))
+                    except ValueError:
+                        out[n].append(np.nan)
+    return header, {n: (v if n in text else np.frombuffer(v, float)) for n, v in out.items()}
+
+
+def _cell(v):
+    """A cell as roman-phot (astropy) writes it: NaN as 'nan'."""
+    if isinstance(v, (float, np.floating)):
+        return 'nan' if np.isnan(v) else repr(float(v))
+    return str(v)
+
+
+def _rewrite_csv(path, add, *, n_rows):
+    """Append the columns `add` ({name: array of n_rows}) to a CSV. Without
+    earlier l4_* columns every line is kept byte for byte and the cells go
+    on the end; with them (a re-run) the old cells are dropped first and the
+    lines rewritten by the csv module."""
+    names = list(add)
+    tmp = f'{path}.tmp-{os.getpid()}'
+    with open(path, newline='') as f, open(tmp, 'w', newline='') as g:
+        first = f.readline()
+        header = next(csv.reader([first]))
+        old = [i for i, h in enumerate(header) if h in MERGE_COLUMNS or h in add]
+        eol = '\r\n' if first.endswith('\r\n') else '\n'
+        w = csv.writer(g, lineterminator=eol)
+        if old:
+            keep = [i for i in range(len(header)) if i not in set(old)]
+            w.writerow([header[i] for i in keep] + names)
+        else:
+            g.write(first.rstrip('\r\n') + ',' + ','.join(names) + eol)
+        cols = [add[n] for n in names]
+        k = 0
+        for line in f:
+            if not line.strip():
+                continue
+            if k >= n_rows:
+                raise ValueError(f'{path}: more rows than read before')
+            extra = [_cell(c[k]) for c in cols]
+            if old:
+                row = next(csv.reader([line]))
+                w.writerow([row[i] for i in keep] + extra)
+            else:
+                g.write(line.rstrip('\r\n') + ',' + ','.join(
+                    f'"{e}"' if (',' in e or '"' in e) else e for e in extra) + eol)
+            k += 1
+        if k != n_rows:
+            raise ValueError(f'{path}: {k} rows, expected {n_rows}')
+    os.replace(tmp, path)
+
+
+def merge_exposure(exp_dir, *, radius=MATCH_RADIUS, ext_radius=EXT_MATCH_RADIUS,
+                   missions=None, server=None, search_dirs=(), workers=8, quiet=False,
+                   fetch=True):
+    """`roman-l4 merge` for one roman-phot exposure folder: L4 parquets into
+    <exp_dir>/l2/ (cache / MAST), l4_* columns on its catalogs, {label}_l4.csv
+    and the summary's l4_* columns. Returns the per-SCA stats, or None when
+    the exposure has no summary or no L4 catalog."""
+    from roman_catalog import _LABEL_RE
+    exp_dir = os.path.abspath(exp_dir)
+    label = os.path.basename(exp_dir)
+    m = _LABEL_RE.match(label)
+    sp = os.path.join(exp_dir, f'{label}_summary.csv')
+    if not m or not os.path.exists(sp):
+        _log(f'{label}: not a finished roman-phot exposure folder, skipped')
+        return None
+    _, s = _scan_csv(sp, ['sca'])
+    scas = sorted({int(x) for x in s.get('sca', []) if np.isfinite(x)})
+    names = {sca: l4_filename(m['visit_id'], m['exposure'], sca, m['filter']) for sca in scas}
+    prog_l2 = os.path.join(os.path.dirname(os.path.dirname(exp_dir)), 'l2')
+    dest = os.path.join(exp_dir, 'l2')
+    paths = find_or_fetch(names, dest, search_dirs=(prog_l2, *search_dirs), missions=missions,
+                          server=server, workers=workers, download=fetch, quiet=quiet)
+    if not paths:
+        _log(f'{label}: no L4 catalog for SCA(s) {scas}')
+        return None
+    l4s = {}
+    for sca, p in paths.items():
+        try:
+            l4s[sca] = l4_rows(p)
+        except Exception as exc:            # noqa: BLE001
+            _log(f'WARNING {label} SCA {sca}: L4 catalog unreadable: {exc}')
+    # roman-phot rows per table, grouped by SCA
+    tabs = {}
+    for suffix, kind, idc in PHOT_TABLES:
+        p = os.path.join(exp_dir, f'{label}_{suffix}.csv')
+        if os.path.exists(p):
+            _, t = _scan_csv(p, ['sca', 'ra', 'dec', idc, 'mag_ab', 'mag_err'], text=(idc,))
+            n = len(next(iter(t.values()), []))
+            nan = np.full(n, np.nan)
+            tabs[kind] = (p, n, dict(sca=t.get('sca', nan), ra=t.get('ra', nan),
+                                     dec=t.get('dec', nan),
+                                     id=np.array(t.get(idc, [''] * n)),
+                                     mag=t.get('mag_ab', nan), mag_err=t.get('mag_err', nan)))
+    add = {k: empty_merge_values(n) for k, (_, n, _) in tabs.items()}
+    stats, parts = {}, []
+    for sca in sorted(l4s):
+        l4, meta = l4s[sca]
+        sel = {k: np.flatnonzero(a['sca'] == sca) for k, (_, _, a) in tabs.items()}
+        phot = {k: {c: v[sel[k]] for c, v in tabs[k][2].items()} for k in tabs}
+        per_kind, l4, st = merge_sca(phot, l4, radius=radius, ext_radius=ext_radius)
+        for k in tabs:
+            for c, v in per_kind[k].items():
+                add[k][c][sel[k]] = v
+        st.update(l4_romancal=meta.get('source_catalog.versions.romancal', ''),
+                  l4_file=os.path.basename(paths[sca]))
+        stats[sca] = st
+        parts.append((sca, l4))
+    for k, (p, n, _) in tabs.items():
+        _rewrite_csv(p, add[k], n_rows=n)
+    # {label}_sources.csv = point rows then extended rows (roman-phot's vstack)
+    src = os.path.join(exp_dir, f'{label}_sources.csv')
+    if os.path.exists(src) and 'point' in tabs and 'extended' in tabs:
+        n_src = sum(1 for line in open(src) if line.strip()) - 1
+        n_pt, n_ex = tabs['point'][1], tabs['extended'][1]
+        if n_src == n_pt + n_ex:
+            _rewrite_csv(src, {c: np.concatenate([add['point'][c], add['extended'][c]])
+                               for c in MERGE_COLUMNS}, n_rows=n_src)
+        else:
+            _log(f'WARNING {label}: {label}_sources.csv has {n_src} rows, not point + '
+                 f'extended ({n_pt} + {n_ex}); left without l4_* columns')
+    write_l4_table(os.path.join(exp_dir, f'{label}_l4.csv'), parts)
+    # summary: l4_* columns per SCA row
+    _, s = _scan_csv(sp, ['sca'])
+    srows = [int(x) if np.isfinite(x) else -1 for x in s.get('sca', [])]
+    _rewrite_csv(sp, summary_values(srows, stats), n_rows=len(srows))
+    if not quiet:
+        tot = sum(st['l4_n_sources'] for st in stats.values())
+        hit = sum(st['l4_n_matched'] for st in stats.values())
+        dm = [st['l4_dmag_aper'] for st in stats.values() if np.isfinite(st['l4_dmag_aper'])]
+        _log(f'{label}: {len(stats)} SCA(s), {hit}/{tot} L4 sources matched'
+             + (f'; median L4 aper − roman-phot {np.median(dm):+.3f} mag' if dm else ''))
+    return stats
+
+
+def _merge_cli(args):
+    from roman_catalog import _exposure_dirs
+    dirs = _exposure_dirs([os.path.expanduser(p) for p in args.paths])
+    if not dirs:
+        raise SystemExit(f'[roman_l4] no roman-phot exposure folder in {args.paths}')
+    _log(f'{len(dirs)} roman-phot exposure folder(s)')
+    n_ok = 0
+    for i, d in enumerate(sorted(dirs), 1):
+        if not args.quiet:
+            _log(f'[{i}/{len(dirs)}] {os.path.basename(d)}')
+        st = merge_exposure(d, radius=args.match_radius, ext_radius=args.ext_match_radius,
+                            server=args.server, search_dirs=args.cache_dir or (),
+                            workers=args.workers, quiet=args.quiet,
+                            fetch=not args.no_download)
+        n_ok += st is not None
+    _log(f'{n_ok}/{len(dirs)} exposure folder(s) merged')
+    return 0 if n_ok else 1
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -700,12 +1227,31 @@ def main(argv=None):
     m.add_argument('--snr-min', type=float, default=50.0,
                    help='Δmag statistics from stars above this SNR in both (default 50)')
     m.add_argument('--quiet', action='store_true')
+
+    g = sub.add_parser('merge', help="Add the L4 catalogs to roman-phot exposure folders "
+                                     "(what roman-phot does by default now)")
+    g.add_argument('paths', nargs='+', metavar='PHOT_DIR',
+                   help='roman-phot exposure folder(s), exposures/ folders or program folders')
+    g.add_argument('--match-radius', type=float, default=MATCH_RADIUS, metavar='ARCSEC',
+                   help=f'Point sources, bright stars, artifacts (default {MATCH_RADIUS})')
+    g.add_argument('--ext-match-radius', type=float, default=EXT_MATCH_RADIUS, metavar='ARCSEC',
+                   help=f'Extended sources (default {EXT_MATCH_RADIUS})')
+    g.add_argument('--cache-dir', action='append', default=None, metavar='DIR',
+                   help='Also look here for *_cat.parquet before downloading (repeatable; '
+                        '<program>/l2/ is always looked in)')
+    g.add_argument('--no-download', action='store_true',
+                   help='Only use catalogs already on disk')
+    g.add_argument('--server', default=None, help='MAST server URL (default production)')
+    g.add_argument('--workers', type=int, default=8, help='Concurrent downloads (default 8)')
+    g.add_argument('--quiet', action='store_true')
     args = ap.parse_args(argv)
 
     if args.cmd == 'fetch':
         if args.list_kinds:
             ap.error('--list-kinds: roman-l4 always fetches cat_sca')
         return _fetch(args, ap)
+    if args.cmd == 'merge':
+        return _merge_cli(args)
     if args.cmd == 'convert':
         prog = os.path.normpath(args.program_dir)
         groups = convert(os.path.join(prog, 'l2'), args.out_dir or os.path.join(prog, 'l4'),

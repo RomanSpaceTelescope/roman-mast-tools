@@ -4558,13 +4558,15 @@ def _render_sca_overlay(thumb, pt, ext, out_path, *, art=None, bs=None, gaia=Non
 def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                       ra=None, dec=None, exp_start=None, pitch=None, roll=None,
                       pa_v3=None, exp_end=None, nea=None, program_dir=None, unit='MJy/sr',
-                      pool=None, timer=None):
+                      pool=None, timer=None, l4_paths=None):
     """Write CSV/PNG outputs from a completed photometry results list.
 
     Shared by both the MAST and URI-file code paths so the output logic
     lives in one place. `results` is the list returned by `phot_exposure` or
     `phot_exposure_mast`; everything else mirrors the local variables that
     both callers already have. `nea` = exposure_nea's result (or None).
+    `l4_paths` = exposure_l4's {sca: MAST L4 catalog} (or None): matched to
+    every catalog row (l4_* columns), {exp_label}_l4.csv, summary l4_*.
 
     CSVs are written here. PNG renders (overlays, mosaics, histograms) are
     submitted to `pool` and their futures returned, so they overlap with the
@@ -4584,6 +4586,18 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
         d = os.path.join(out_dir, subdir)
         os.makedirs(d, exist_ok=True)
         return os.path.join(d, name)
+
+    l4_stats = l4_parts = None
+    if l4_paths and _new_style:
+        import roman_l4
+        with _stage(timer, 'l4_merge'):
+            try:
+                l4_stats, l4_parts = roman_l4.attach_to_results(
+                    results, l4_paths, radius=getattr(args, 'l4_match_radius', None)
+                    or roman_l4.MATCH_RADIUS, quiet=args.quiet)
+            except Exception as exc:           # noqa: BLE001 - optional product
+                print(f'[roman_phot] WARNING: MAST L4 catalogs not merged: '
+                      f'{type(exc).__name__}: {exc}', file=sys.stderr)
 
     with _stage(timer, 'write_csv'):
         if args.per_sca:
@@ -4726,6 +4740,9 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
             # One value per exposure, repeated on every SCA row.
             for k, v in nea_stats.items():
                 summary[k] = [v] * len(summary)
+        if l4_stats is not None and len(summary) > 0:
+            roman_l4.add_summary_columns(summary, l4_stats)
+            roman_l4.write_l4_table(p(f'{exp_label}_l4.csv'), l4_parts)
         if len(summary) > 0:
             summary.write(p(f'{exp_label}_summary.csv'), format='ascii.csv', overwrite=True)
             if not args.quiet:
@@ -5483,6 +5500,19 @@ def build_parser():
                          'DELTA/ZETA telemetry from the MAST Engineering DB over the exposure: '
                          'nea_*_mas CSV columns, NEA in the mosaic titles, {exp}_nea.csv/.png). '
                          'Needs MAST_API_TOKEN and pandas; skipped with a warning without them')
+    ap.add_argument('--no-l4', action='store_true',
+                    help="Skip MAST's own (L4) source catalogs. By default (MAST and --l2-dir "
+                         'runs) each SCA\'s r..._cat.parquet is put in <exposure>/l2/ (from '
+                         '<program>/l2/ or next to the local _cal.asdf if there, else '
+                         'downloaded), matched to every catalog row (l4_* columns: L4 label, '
+                         'separation, class, PSF/aperture/Kron AB mags, flags), written whole '
+                         'to {exp}_l4.csv with the roman-phot row each L4 source matched, and '
+                         'summarised per SCA in the summary (l4_dmag_psf/aper = L4 - roman-phot '
+                         'for clean stars at SNR > 50). Needs pyarrow (and a MAST token to '
+                         'download); skipped with a warning without them')
+    ap.add_argument('--l4-match-radius', type=float, default=None, metavar='ARCSEC',
+                    help='Match radius for point sources, bright stars and artifacts '
+                         '(default 0.1; extended sources: 0.3)')
     ap.add_argument('--no-rbt', action='store_true',
                     help='Skip the STScI Roman Background Tool prediction (rbt_mosaic.png, '
                          'bkg_over_rbt_mosaic.png, rbt_* CSV columns). It downloads ~0.6 MB '
@@ -5796,7 +5826,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                   max_workers=n_workers, image_mosaic=args.image_mosaic,
                   quiet=args.quiet, exp_label=exp_label, use_mjy=use_mjy,
                   pool=pool, profile_dir=profile_dir)
-    ra = dec = exp_start = pitch_deg = roll_deg = pa_v3 = exp_end = nea = None
+    ra = dec = exp_start = pitch_deg = roll_deg = pa_v3 = exp_end = nea = l4_paths = None
     stream_timings = None
 
     with _maybe_cprofile(main_prof):
@@ -5845,6 +5875,13 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                 with timer.stage('nea'):
                     nea = exposure_nea(exp_start, exp_end, server=getattr(args, 'server', None),
                                        quiet=args.quiet)
+            # MAST's own (L4) source catalogs of the same SCA files, into <exp>/l2/.
+            if not getattr(args, 'no_l4', False) and results:
+                with timer.stage('l4_fetch'):
+                    l4_paths = exposure_l4(exp, [r['sca'] for r in results], out_dir,
+                                           missions=missions, program_dir=program_dir,
+                                           server=getattr(args, 'server', None),
+                                           quiet=args.quiet)
         elif job.stack_dir is not None:
             # Stacked-FITS path: load arrays from sca_NN.fits, dispatch
             # through the pool. No MAST exposure metadata available —
@@ -5885,7 +5922,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
             ra=ra, dec=dec, exp_start=exp_start, pitch=pitch_deg, roll=roll_deg,
             pa_v3=pa_v3, exp_end=exp_end, nea=nea, program_dir=program_dir,
             unit='DN/s' if args.DN else 'MJy/sr',
-            pool=pool, timer=timer,
+            pool=pool, timer=timer, l4_paths=l4_paths,
         )
 
     timer.freeze()
@@ -5926,6 +5963,37 @@ def exposure_nea(exp_start, exp_end, *, server=None, quiet=False):
         return None
     return dict(stats=stats, arrays=roman_nea.sample_arrays(samples, exp_start),
                 duration_s=(roman_nea._utc(exp_end) - roman_nea._utc(exp_start)).total_seconds())
+
+
+def exposure_l4(exp, scas, out_dir, *, missions=None, program_dir=None, server=None,
+                quiet=False):
+    """{sca: path} of MAST's L4 source catalogs (roman_l4) of the exposure's
+    SCA files, put in <out_dir>/l2/: already there, else copied from
+    <program>/l2/ (roman-l4 fetch / roman-asdf) or from next to a local
+    `_cal.asdf` (--l2-dir), else downloaded. None when that can't be done
+    (no pyarrow, no token, MAST down: a warning, the run goes on)."""
+    try:
+        import pyarrow  # noqa: F401 - roman_l4 reads the catalogs with it
+        import roman_l4
+    except Exception as exc:                   # noqa: BLE001 - optional product
+        print(f'[roman_phot] WARNING: MAST L4 catalogs not added: {exc}', file=sys.stderr)
+        return None
+    names = {s: roman_l4.l4_filename(exp.visit_id, exp.exposure, s, exp.optical_element)
+             for s in scas}
+    search = [os.path.join(program_dir, 'l2')] if program_dir else []
+    local = getattr(missions, 'is_local', False)
+    if local:
+        prefix = f'r{exp.visit_id}_{int(exp.exposure):04d}_'
+        search += sorted({os.path.dirname(p) for fn, p in missions.paths.items()
+                          if fn.startswith(prefix)})
+    try:
+        return roman_l4.find_or_fetch(names, os.path.join(out_dir, 'l2'), search_dirs=search,
+                                      missions=None if local else missions, server=server,
+                                      attempts=2, wait_s=5, quiet=quiet)
+    except Exception as exc:                   # noqa: BLE001
+        print(f'[roman_phot] WARNING: MAST L4 catalogs not added: {type(exc).__name__}: {exc}',
+              file=sys.stderr)
+        return None
 
 
 def _input_mode(job, missions=None):

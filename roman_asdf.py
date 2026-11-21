@@ -221,10 +221,11 @@ def download_one(missions, filename, dest, *, attempts=3, wait_s=15):
     return 'failed', str(err)
 
 
-def download_files(missions, plan, *, workers=4, overwrite=False):
+def download_files(missions, plan, *, workers=4, overwrite=False, attempts=3, wait_s=15):
     """Download every (filename, dest) of `plan`. Returns a list of dicts
     (filename, path, state, bytes, seconds, error); state is 'ok',
-    'exists' (skipped), 'missing' or 'failed'."""
+    'exists' (skipped), 'missing' or 'failed'. attempts / wait_s: as
+    download_one."""
     todo, rows = [], []
     for fn, dest in plan:
         if os.path.exists(dest) and not overwrite:
@@ -241,7 +242,7 @@ def download_files(missions, plan, *, workers=4, overwrite=False):
 
     def _one(fn, dest):
         t0 = time.time()
-        state, err = download_one(missions, fn, dest)
+        state, err = download_one(missions, fn, dest, attempts=attempts, wait_s=wait_s)
         dt = time.time() - t0
         size = os.path.getsize(dest) if state == 'ok' else 0
         with lock:

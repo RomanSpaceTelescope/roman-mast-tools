@@ -63,7 +63,7 @@ One line per module; details in `docs/reference/module-notes.md` (same groups an
 
 **Program level** (`program-tools.md`, `lflat.md`)
 - `roman_catalog.py`, `roman_catalog_force.py`, `roman_catalog_plots.py` — program source catalog (`--update`, Gaia names); forced gap filling; diagnostic plots.
-- `roman_l4.py` — MAST L4 catalogs as roman-phot-style folders.
+- `roman_l4.py` — MAST L4 catalogs as roman-phot-style folders; `roman-l4 merge` + roman-phot `--no-l4` matching (issue #205).
 - `roman_lflat.py` — large-scale flat from dithered stars.
 - `roman_ext_vet.py`, `roman_zoo_force.py`, `roman_zoo_align.py` — vet extended detections; forced cutouts; aligned zoo.
 - `roman_sky.py`, `roman_background.py`, `roman_stars.py` — all-sky map + pitch/roll; background vs pitch/roll; tree-wide star catalog.
