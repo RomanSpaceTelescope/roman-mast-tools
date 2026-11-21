@@ -55,6 +55,7 @@ One line per module; details in `docs/reference/module-notes.md` (same groups an
 - `roman_crowdphot.py`, `roman_crowd_epsf.py`, `roman_crowd_check.py` — CrowdPhot.jl for crowded SCAs (+ quality flags); its ePSF from its own stars; is crowded photometry right?
 - `roman_zp_correct.py`, `roman_phot_rezp.py` — WFI flux-scale correction table (default in roman-phot/mosaic) and in-place fix of finished outputs; pre-2026-10-21 zeropoint fix.
 - `roman_zoo_label.py`, `roman_zoo_stamps.py` — clickable zoo page, labels, class model; zoo-stamp FITS.
+- `roman_zoo_trainer.py` — `roman-zoo-trainer`: one labelling app over every program's zoo pages; repo-wide labels + model in `calib/zoo/` (roman-phot's default `--class-model` once good enough).
 - `roman_phot_batch.py` + `slurm/` — roman-phot as a SLURM array.
 
 **Bright-star wings** (`psf-grating.md`, `grating-spec.md`, `halo.md`)
