@@ -5664,17 +5664,14 @@ def exposure_output_dir(job, output_root):
 def _class_model_from_args(args):
     """--class-model path; None with --no-class-model. Without either, the
     repo-wide model calib/zoo/class_model.json (roman-zoo-trainer, issue
-    #235) if it exists, else None."""
+    #235) if it exists and is good enough for a default
+    (roman_zoo_trainer.default_model_status), else None."""
     if getattr(args, 'no_class_model', False):
         return None
     if getattr(args, 'class_model', None):
         return os.path.abspath(args.class_model)
     import roman_zoo_trainer
-    path = roman_zoo_trainer.default_model_path()
-    if path and not getattr(args, 'quiet', False):
-        print(f'[roman_phot] class model (default, --no-class-model to skip): {path}',
-              file=sys.stderr)
-    return path
+    return roman_zoo_trainer.default_model_path(quiet=getattr(args, 'quiet', False))
 
 
 def _zp_correction_from_args(args):

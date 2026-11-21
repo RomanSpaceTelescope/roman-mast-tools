@@ -67,11 +67,46 @@ def _log(msg):
     print(f'[roman_zoo_trainer] {msg}', file=sys.stderr)
 
 
-def default_model_path():
-    """calib/zoo/class_model.json if it exists, else None (roman-phot's
-    default --class-model)."""
+# roman-phot applies the store's model by default only when it is this good
+# (an explicit --class-model applies any model). On 1062 a model fitted on
+# 16 non-galaxies flagged 21 % of the extended rows, nearly all of them
+# galaxies, and 97 % of those at mag 18-19.
+DEFAULT_MIN_PER_CLASS = 50
+DEFAULT_MIN_GALAXY_KEPT = 0.9
+
+
+def default_model_status(model):
+    """(ok, why) for a model dict: may roman-phot use it without being asked?"""
+    if not model:
+        return False, 'no model'
+    ng, nn = int(model.get('n_galaxy') or 0), int(model.get('n_not_galaxy') or 0)
+    kept = (model.get('cv') or {}).get('galaxy_kept')
+    if ng < DEFAULT_MIN_PER_CLASS or nn < DEFAULT_MIN_PER_CLASS:
+        return False, (f'fitted on {ng} galaxies and {nn} non-galaxies; the default needs '
+                       f'>= {DEFAULT_MIN_PER_CLASS} of each')
+    if kept is None or not kept >= DEFAULT_MIN_GALAXY_KEPT:
+        return False, (f'cross-validated galaxies kept {kept if kept is None else f"{kept:.0%}"}; '
+                       f'the default needs >= {DEFAULT_MIN_GALAXY_KEPT:.0%}')
+    rem = (model.get('cv') or {}).get('not_galaxy_removed')
+    return True, (f'fitted on {ng} galaxies and {nn} non-galaxies, cross-validated: galaxies '
+                  f'kept {kept:.0%}, non-galaxies removed {rem:.0%}' if rem is not None else '')
+
+
+def default_model_path(quiet=True):
+    """roman-phot's default --class-model: calib/zoo/class_model.json if it
+    exists and passes default_model_status, else None."""
     p = os.path.join(STORE_DIR, MODEL_NAME)
-    return p if os.path.isfile(p) else None
+    if not os.path.isfile(p):
+        return None
+    try:
+        with open(p) as fh:
+            ok, why = default_model_status(json.load(fh))
+    except (OSError, ValueError) as exc:
+        ok, why = False, f'unreadable ({exc})'
+    if not quiet:
+        print(f'[roman_phot] class model {p}: ' + ('used by default (--no-class-model to skip); '
+              if ok else 'NOT used by default: ') + why, file=sys.stderr)
+    return p if ok else None
 
 
 # ---------------------------------------------------------------------------
@@ -439,12 +474,15 @@ class App:
         model = None
         if m:
             cv = (m.get('cv') or {})
+            ok, why = default_model_status(m)
             model = dict(created=m.get('created'), threshold=m.get('threshold'),
                          n_galaxy=m.get('n_galaxy'), n_not_galaxy=m.get('n_not_galaxy'),
                          filters=m.get('filters'), snr_min=m.get('snr_min'),
                          cv_balanced_accuracy=cv.get('balanced_accuracy'),
                          cv_galaxy_kept=cv.get('galaxy_kept'),
-                         cv_not_galaxy_removed=cv.get('not_galaxy_removed'))
+                         cv_not_galaxy_removed=cv.get('not_galaxy_removed'),
+                         roman_phot_default=ok, roman_phot_default_why=why,
+                         is_repo_store=os.path.realpath(self.store.dir) == os.path.realpath(STORE_DIR))
         ng, nn = _need(rows)
         return dict(programs=[dict(name=k, n_pages=len(v)) for k, v in self.pool.by_program.items()],
                     n_pages=len(self.pool.pages), n_labels=len(rows), by_label=by,
@@ -669,7 +707,9 @@ function showState(s){
   $('model').textContent=m?('model '+m.created+': '+m.n_galaxy+' galaxies / '+m.n_not_galaxy+
     ' not; cross-validated: galaxies kept '+pct(m.cv_galaxy_kept)+', artifacts+stars removed '+
     pct(m.cv_not_galaxy_removed)+', balanced accuracy '+pct(m.cv_balanced_accuracy)+
-    ' · threshold '+m.threshold+' · next refit in '+Math.max(0,s.retrain_every-s.since_fit)+' labels'):
+    ' · threshold '+m.threshold+' · next refit in '+Math.max(0,s.retrain_every-s.since_fit)+' labels'+
+    ' · roman-phot default: '+(m.roman_phot_default?'yes':'not yet ('+m.roman_phot_default_why+')')+
+    (m.is_repo_store?'':' if copied to calib/zoo')):
     ('no model yet: needs '+s.need_galaxy+' more galaxies and '+s.need_not_galaxy+
      ' more artifacts/stars among labelled extended rows; batches are random until then');
   $('msg').textContent=s.message||'';

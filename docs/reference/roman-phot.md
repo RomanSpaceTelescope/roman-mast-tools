@@ -562,6 +562,14 @@ Labels are matched on the sky, so they need a WCS good to ~0.3" between
 exposures. A label wins over the model. Details, the model report and the
 1062 test: [`roman-zoo-label`](program-tools.md#roman-zoo-label-mark-galaxies-in-the-zoo-and-feed-it-back).
 
+**Repo-wide model (issue #235).** `roman-zoo-trainer` labels candidates from
+every program in one app and keeps one label file and one model in
+`calib/zoo/`. When `calib/zoo/class_model.json` exists, roman-phot uses it
+as its default `--class-model` (flag only, the log says so); `--no-class-model`
+skips it, `--class-model PATH` uses another one. No model is installed
+there yet, so outputs don't change until someone trains and commits one.
+See [`roman-zoo-trainer`](program-tools.md#roman-zoo-trainer-one-labelling-app-for-every-program).
+
 ## ePSF library
 
 By default each SCA's ePSF is rebuilt from that exposure's own stars. An ePSF
@@ -647,7 +655,8 @@ Details: [epsf-library.md](epsf-library.md).
 | `--zoo-stamps-fits` | off | Also write `zoo_stamps.fits` (~300 MB) for `roman-zoo-align` without re-streaming |
 | `--no-zoo-html` | on | The labelling page `zoo/…_zoo.html` |
 | `--zoo-labels PATH` | | Labels from zoo pages (a `*_zoo_labels.csv`, a `roman-zoo-label collect` file or a folder; repeatable): each detection within 0.3" of a labelled object takes its class |
-| `--class-model JSON` | | Model from `roman-zoo-label train`: extended rows it doubts get `ext_flag` `model_doubt` |
+| `--class-model JSON` | `calib/zoo/class_model.json` if it exists | Model from `roman-zoo-trainer` / `roman-zoo-label train`: extended rows it doubts get `ext_flag` `model_doubt` |
+| `--no-class-model` | | Apply no model, not even the repo-wide `calib/zoo/class_model.json` |
 | `--class-model-action flag\|remove` | flag | `remove` moves the doubted rows to the artifact table instead (`psf_flag` `class_model`) |
 | `--no-bkg-mosaic` | on | Background and source-density mosaics, sky-model maps and `mosaic_data.npz` |
 | `--bkg-only` | | Background maps only, no photometry |

@@ -169,8 +169,15 @@ def test_roman_phot_default_class_model(tmp_path, monkeypatch):
     a = types.SimpleNamespace(class_model=None, no_class_model=False, quiet=True)
     monkeypatch.setattr(zt, 'STORE_DIR', str(tmp_path))
     assert roman_phot._class_model_from_args(a) is None          # no model in the store
-    (tmp_path / zt.MODEL_NAME).write_text('{}')
+    good = dict(n_galaxy=300, n_not_galaxy=80, cv=dict(galaxy_kept=0.95, not_galaxy_removed=0.8))
+    (tmp_path / zt.MODEL_NAME).write_text(json.dumps(good))
     assert roman_phot._class_model_from_args(a) == str(tmp_path / zt.MODEL_NAME)
+    # too few non-galaxies, or too many galaxies lost: not used unless asked for
+    for bad in (dict(good, n_not_galaxy=16), dict(good, cv=dict(galaxy_kept=0.75))):
+        (tmp_path / zt.MODEL_NAME).write_text(json.dumps(bad))
+        assert roman_phot._class_model_from_args(a) is None
+        assert not zt.default_model_status(bad)[0]
+    (tmp_path / zt.MODEL_NAME).write_text(json.dumps(good))
     a.no_class_model = True
     assert roman_phot._class_model_from_args(a) is None
     a.no_class_model, a.class_model = False, 'm.json'
