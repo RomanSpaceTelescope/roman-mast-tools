@@ -71,6 +71,41 @@ roman-fits --visit-id 0106201001001005001 --exposures 1 --to ds9 --dq-flags defa
 This gives all 18 SCAs as one WCS mosaic, the MAST L4 catalog as green
 (point) and yellow (extended) circles, and DQ bits as coloured layers.
 
+## 2b. Download once, then work locally (`roman-asdf`, `--l2-dir`)
+
+Streaming is fine for one look. If you will read the same files several
+times (several tools, several settings), download the `_cal.asdf` files as
+they are on MAST, then point any tool at the folder with `--l2-dir`. No
+MAST login is needed after that. Run on 2026-11-21, program 1084:
+
+```bash
+roman-asdf --visit-id 0108410003001001001 --exposures 1 \
+    --output-root ~/runs/data --workers 6
+# [roman_asdf] downloaded 18 file(s), 3.86 GB in 104s (37 MB/s)
+# → ~/runs/data/01084/l2/r0108410003001001001_0001_wfiNN_f158_cal.asdf
+
+# The whole focal plane from the local files (18 s), as a PNG
+roman-color --mosaic --no-ds9 --save-png --png-bin 8 --workers 4 \
+    --l2-dir ~/runs/data/01084/l2 --program 1084 --execution-plan 10 --pass 3 \
+    --exposure 1 --gray F158 --out-dir ~/runs/color
+```
+
+<p align="center"><img src="../img/focal_plane_1084_f158_gray.jpg" width="900" alt="1084 F158 exposure 1, all 18 SCAs, roman-color --mosaic --gray"></p>
+
+*All 18 SCAs of one 294 s F158 exposure (1084, a high-latitude field),
+binned 8×, in their focal-plane layout. `--gray` puts every SCA's sky on
+the median (here it moved the skies by −0.018 … +0.023 MJy/sr: mostly
+the per-SCA flux-scale error that `roman-zp-correct` fixes, see
+[mosaic-sky-and-l3.md](mosaic-sky-and-l3.md)).*
+
+- `--scas 1,2,4,5` downloads only some SCAs (~214 MB each).
+- Files already on disk are skipped, so re-running a download is cheap.
+- Positional `EXPOSURE_DIR` arguments put the files inside existing
+  `roman-phot` exposure folders instead (`<exposure>/l2/`).
+- Every tool that takes the MAST search flags takes `--l2-dir`
+  (`roman-mosaic`, `roman-phot`, `roman-color`, `roman-fits`, ...). The
+  flags then select among the local files.
+
 ## 3. A picture without DS9
 
 ```bash

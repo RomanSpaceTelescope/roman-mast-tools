@@ -42,7 +42,7 @@ notes or notebooks. "Figures" counts `<img>`/`![]` in the page itself.
 | 1 | roman-mosaic, L3 vs own, the `--sky` modes, a few programs | [mosaics.md](../docs/workflows/mosaics.md) (1084, 1083, 1054), **new** [mosaic-sky-and-l3.md](../docs/workflows/mosaic-sky-and-l3.md) (1084) | partial → mostly ok | 1 + 5 new | A second program small enough for a laptop where `match` fails (nebula, e.g. a 1083 crop) to show `overlap` winning; `--sky-anchor`, `--destripe` |
 | 2 | roman-phot, crowded and normal field, roman-zoo tutorial | [photometry.md](../docs/workflows/photometry.md) (1062, normal), [zoo-artifacts.md](../docs/workflows/zoo-artifacts.md), reference [crowded-photometry.md](../docs/reference/crowded-photometry.md), [crowdphot.md](../docs/reference/crowdphot.md) | partial | 0 | A crowded-field workflow page (1054 or M13 SCA, `--crowd`/CrowdPhot), zoo page screenshots, money plots (CMD, depth, sources on image) |
 | 3 | roman-catalog from roman-phot and from L4 | [program-catalog.md](../docs/workflows/program-catalog.md) (1062) | partial | 0 | `roman-l4` / `--no-l4` path: 0 mentions in the workflow page (10 in program-tools.md) |
-| 4 | roman-asdf / roman-fits | [look-at-an-exposure.md](../docs/workflows/look-at-an-exposure.md) (1062, run 2026-10-01) | partial | 0 (README has `gray_1062_sca10.jpg`) | `roman-asdf` → `--l2-dir` loop, figures, re-run on current master |
+| 4 | roman-asdf / roman-fits | [look-at-an-exposure.md](../docs/workflows/look-at-an-exposure.md) (1062, run 2026-10-01; § 2b added 2026-11-21 on 1084) | partial → mostly ok | 1 new (focal plane) | Re-run the 1062 sections on current master; a single-SCA figure |
 | 5 | ePSF workflows (1006) | [epsf-1059.md](../docs/workflows/epsf-1059.md) (1059, not 1006), notes `crowd_epsf_dumo_1006_*`, `epsf_gif_sca01_f106_p1006_*` | partial | 0 | A 1006 page; the 1059 page has no figures |
 | 6 | L1 → L2 batch, flavours incl. dropping frames | [ramps-to-l2.md](../docs/workflows/ramps-to-l2.md) (1024) | partial | 0 | Dropped-resultant flavour (`skip2` runs: `slurm/skip2_*.sbatch`, notes `p1024_pass27_skip3_*`, `romancal_1.2.0_upgrade_*`); needs SLURM to re-test |
 | 7 | ice | [ice.md](../docs/workflows/ice.md) (1043), [telemetry.md](../docs/workflows/telemetry.md) | ok, no figures in page | 0 (README has 4) | Move the README ice figures into the page; v3 (car-190) default from 2026-11-11 should be the headline |
@@ -94,7 +94,7 @@ some are one-off scripts and data:
 1. (this PR) audit + L3 vs `roman-mosaic` + `--sky` page, duplicates removed.
 2. Root cleanup: move the one-off scripts and data (table above), one PR,
    no code change.
-3. roman-asdf / roman-fits page refresh with figures (small, runs here).
+3. roman-asdf / roman-fits: re-run the 1062 sections on master (§ 2b with a figure is in this PR).
 4. roman-phot normal + crowded, with zoo screenshots (crowded part on SLURM).
 5. Catalog from roman-phot and from L4.
 6. 1006 ePSF, L1 → L2 with dropped frames (SLURM).
