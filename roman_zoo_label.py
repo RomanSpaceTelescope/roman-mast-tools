@@ -780,6 +780,33 @@ def plot_training(pred, rep, model, out_png):
     plt.close(fig)
 
 
+def save_model(model, pred, rep, path, *, threshold=0.5):
+    """Write the model JSON at `path` plus, next to it, {base}_report.txt /
+    .json / .png and {base}_labels.csv (every training label with its
+    in-sample and cross-validated P(galaxy)). Returns the report text."""
+    model['threshold'] = threshold
+    rep['thresholds'].setdefault(threshold, _rates((pred['p_cv'] >= threshold).astype(int),
+                                                   pred['y']))
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as fh:
+        json.dump(model, fh, indent=1)
+    os.replace(tmp, path)
+    load_model.cache_clear()
+    base = os.path.splitext(path)[0]
+    text = format_report(model, rep)
+    with open(base + '_report.txt', 'w') as fh:
+        fh.write(text + '\n')
+    with open(base + '_report.json', 'w') as fh:
+        json.dump(rep, fh, indent=1, default=float)
+    with open(base + '_labels.csv', 'w', newline='') as fh:
+        w = csv.writer(fh)
+        w.writerow(list(CSV_COLS) + ['p_galaxy', 'p_galaxy_cv'])
+        for r, pi, pc in zip(pred['rows'], pred['p_in'], pred['p_cv']):
+            w.writerow([r.get(c, '') for c in CSV_COLS] + [f'{pi:.4f}', f'{pc:.4f}'])
+    plot_training(pred, rep, model, base + '_report.png')
+    return text
+
+
 # ---------------------------------------------------------------------------
 # roman-phot side: apply labels / model to the classified table
 # ---------------------------------------------------------------------------
@@ -996,27 +1023,11 @@ def main(argv=None):
     except ValueError as exc:
         _log(f'ERROR: {exc}')
         return 1
-    model['threshold'] = args.threshold
-    rep['thresholds'].setdefault(args.threshold, _rates((pred['p_cv'] >= args.threshold).astype(int),
-                                                         pred['y']))
-    with open(args.output, 'w') as fh:
-        json.dump(model, fh, indent=1)
-    base = os.path.splitext(args.output)[0]
-    text = format_report(model, rep)
+    text = save_model(model, pred, rep, args.output, threshold=args.threshold)
     print(text)
-    with open(base + '_report.txt', 'w') as fh:
-        fh.write(text + '\n')
-    with open(base + '_report.json', 'w') as fh:
-        json.dump(rep, fh, indent=1, default=float)
-    with open(base + '_labels.csv', 'w', newline='') as fh:
-        w = csv.writer(fh)
-        w.writerow(list(CSV_COLS) + ['p_galaxy', 'p_galaxy_cv'])
-        for r, pi, pc in zip(pred['rows'], pred['p_in'], pred['p_cv']):
-            w.writerow([r.get(c, '') for c in CSV_COLS] + [f'{pi:.4f}', f'{pc:.4f}'])
-    plot_training(pred, rep, model, base + '_report.png')
+    base = os.path.splitext(args.output)[0]
     _log(f'model -> {args.output}; report, per-label table and plot -> {base}_report.*, {base}_labels.csv')
     return 0
-
 
 if __name__ == '__main__':
     sys.exit(main())
