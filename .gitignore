@@ -39,3 +39,6 @@ julia/crowdphot/Manifest.toml
 
 # Local run outputs (watch cycles, repro runs)
 _runs/
+# roman-zoo-trainer's repo-wide label store (issue #235): labels + refit history are shared
+!calib/zoo/zoo_labels.csv
+!calib/zoo/history.csv

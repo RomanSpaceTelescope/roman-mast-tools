@@ -1197,6 +1197,26 @@ using `--class-model-action remove`.
 
 ---
 
+## `roman-zoo-trainer` — One Labelling App for Every Program
+
+One app over every `*_zoo.html` page under an output root. It hands you
+batches of candidate extended sources from the program you pick, or from a
+random one. Every click goes to one repo-wide label file
+(`calib/zoo/zoo_labels.csv`). The model is refitted every 25 labels, and
+after that batches favour the objects it is least sure about. roman-phot
+uses `calib/zoo/class_model.json` as its default `--class-model` (flag
+only), once that model has ≥ 50 galaxies and ≥ 50 non-galaxies and keeps
+≥ 90 % of galaxies. No model is committed yet.
+
+```bash
+roman-zoo-trainer serve /data/phot                  # open http://127.0.0.1:8235/, pick a program or stay random
+roman-zoo-trainer train                             # refit from calib/zoo + learning curve, no app
+roman-phot ... --no-class-model                     # skip the repo-wide model for one run
+```
+→ [program-tools.md](docs/reference/program-tools.md#roman-zoo-trainer-one-labelling-app-for-every-program)
+
+---
+
 ## `roman-metadata` — Export ASDF Metadata to CSV
 
 Streams the same exposures `roman-fits` operates on, flattens each SCA's
@@ -2101,6 +2121,7 @@ roman-zoo-force /data/phot/01062 --n-objects 20 --workers 4         # same posit
 roman-zoo-force /data/phot/01062 --verdicts transient --n-objects 6 # look at what was flagged
 roman-zoo-align --program 1062 --nexus-dir /data/phot --n-objects 60   # aligned + difference zoos
 roman-zoo-label serve /data/phot                                    # click stamps: galaxy / star / artifact
+roman-zoo-trainer serve /data/phot                                  # the same over every program, one label file, model refits
 roman-phot ... --zoo-labels /data/phot/01062                        # use those labels in later runs
 ```
 

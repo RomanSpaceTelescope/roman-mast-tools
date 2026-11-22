@@ -1,4 +1,4 @@
-# Program-level tools: `roman-catalog`, `roman-l4`, `roman-catalog-force`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-background`, `roman-stars`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-phot-batch`
+# Program-level tools: `roman-catalog`, `roman-l4`, `roman-catalog-force`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-background`, `roman-stars`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-zoo-trainer`, `roman-phot-batch`
 
 `roman-phot` works one exposure at a time. These tools run it over many
 exposures, or read what it wrote for many exposures and combine them:
@@ -18,6 +18,7 @@ exposures, or read what it wrote for many exposures and combine them:
 | [`roman-zoo-force`](#roman-zoo-force-forced-cutouts-wherever-a-source-is-covered) | Cutouts and forced fluxes at chosen positions in every exposure that covers them |
 | [`roman-zoo-align`](#roman-zoo-align-the-same-objects-in-the-same-tiles-every-exposure) | The same objects in the same grid slot in every exposure, plus difference zoos |
 | [`roman-zoo-label`](#roman-zoo-label-mark-galaxies-in-the-zoo-and-feed-it-back) | Mark zoo stamps as galaxy / star / artifact in a web page, and feed the marks back to `roman-phot` |
+| [`roman-zoo-trainer`](#roman-zoo-trainer-one-labelling-app-for-every-program) | One labelling app over every program's zoo pages; one repo-wide label file; refits the artifact model as you label; roman-phot's default `--class-model` |
 | [`roman-phot-batch`](#roman-phot-batch-many-exposures-on-slurm) | `roman-phot` over many exposures as a SLURM job array |
 
 Most of them take the **program folder** that `roman-phot` wrote,
@@ -1913,6 +1914,149 @@ science labels): 95 galaxy, 16 star, 34 artifact.
 - A label is tied to a sky position: if a source moves into another class
   for a good reason later (deeper data), the label still wins. Erase it
   on the page and save again.
+
+## `roman-zoo-trainer`: one labelling app for every program
+
+`roman-zoo-label` works one exposure at a time, and its labels and models
+stay with that program. `roman-zoo-trainer` (issue #235) puts every
+program in one app. It finds all the `zoo/{exp}_zoo.html` pages roman-phot
+wrote under an output root and hands you batches of candidate extended
+sources, from the program you pick or from a random one. Every click goes
+to one label file. The model is refitted as you go, and roman-phot uses it
+by default.
+
+```
+roman-phot (any program)  -> <root>/<program>/exposures/<exp>/zoo/<exp>_zoo.html
+        │
+roman-zoo-trainer serve <root>          one app, all programs
+        │  batch of 60 stamps: random program (or the one you pick),
+        │  random rows until there is a model, then 70 % "least sure" + 30 % random
+        ▼
+you click artifact / star / galaxy / unsure  ──►  calib/zoo/zoo_labels.csv   (one file, append-only)
+        │                                                  │
+        │  every 25 labels                                 │
+        ▼                                                  ▼
+refit (roman_zoo_label's logistic model)  ──►  calib/zoo/class_model.json + report + history.csv
+        │
+        ▼
+roman-phot (default --class-model when the file exists): extended rows it doubts get ext_flag model_doubt
+```
+
+```bash
+roman-zoo-trainer serve /data/phot                    # all programs under the root; open http://127.0.0.1:8235/
+roman-zoo-trainer serve /data/phot --program 1062     # start on one program (the app can switch)
+roman-zoo-trainer train                               # refit from calib/zoo without the app + learning curve
+git add calib/zoo/zoo_labels.csv calib/zoo/class_model.json calib/zoo/history.csv   # share it
+```
+
+### The app
+
+| Control | What it does |
+| --- | --- |
+| Program | `random program` (each program equally likely, whatever its number of exposures) or one program |
+| Next batch (N) | 60 new stamps (`--batch`), none labelled before |
+| Unlabelled → galaxy, next batch (Enter) | Marks every stamp you didn't click as galaxy, then loads the next batch. Click the artifacts and stars first. |
+| 1–4, 0 | What a click marks: artifact, star, galaxy, unsure; 0 erases. Clicking a stamp again with the same label erases it. |
+| Refit now | Refit without waiting for the next 25 labels |
+| Learning curve | Held-out accuracy against number of labels, and every refit so far |
+| model report | The last refit's report (same as `roman-zoo-label train`) |
+
+Each stamp shows the SCA and AB mag, the model's P(galaxy) (bottom right),
+and why it was picked: `?` = the model is least sure about it, `r` =
+random. Hover for exposure, program, flags and the classifier's numbers.
+Each click is saved at once (no Download button).
+
+**What counts as a candidate:** rows of roman-phot's **extended** table,
+from the page's Extended and Screened tabs. These are the rows the model
+learns from and acts on. `--tables extended,artifact,point` adds the other
+tables' rows. Their labels still work with `--zoo-labels`, but the model
+ignores them (see `roman-zoo-label train`).
+
+**How batches get picked:** until the store has 10 galaxies and 10
+non-galaxies among labelled extended rows, batches are random. After that,
+70 % of each batch are the unlabelled rows whose P(galaxy) is closest to
+the model's threshold, taken only where the model acts (`snr_est` ≥ its
+faintest label). The other 30 % (`--explore`) stay random, so the model
+keeps seeing the whole population and not only its own boundary. Each
+batch comes from `--pages-per-batch` (2) random exposures. Only 2 pages
+stay in memory: a full-exposure page can hold tens of thousands of stamps.
+
+### The store (`calib/zoo/`, or `--store DIR`)
+
+| File | What |
+| --- | --- |
+| `zoo_labels.csv` | Every click, appended, with the object's exposure, program, SCA, position, mag, flags and the classifier's numbers. The newest label per object wins; an empty label is an erase. Same columns as a page's `*_zoo_labels.csv` (+ `program`, `page`), so `roman-zoo-label train/collect` and `roman-phot --zoo-labels calib/zoo` read it too. |
+| `class_model.json` | The model. roman-phot's default `--class-model` when the store is `calib/zoo` |
+| `class_model_report.*`, `class_model_labels.csv` | The last refit's report, plot, per-label predictions |
+| `history.csv` | One row per refit: number of labels, cross-validated galaxies kept / non-galaxies removed |
+| `learning_curve.png/.json` | From `train` or the app's button |
+
+`.gitignore` lets `zoo_labels.csv` and `history.csv` through, so the
+labels can be committed and shared. Older per-exposure label files can join
+the training with `--labels PATH` (repeatable).
+
+### roman-phot uses it
+
+When `calib/zoo/class_model.json` exists, roman-phot applies it to every
+run as if `--class-model calib/zoo/class_model.json` were given. The run
+log says so. `--no-class-model` turns it off for one run; `--class-model
+PATH` uses another model. The action stays `flag`: doubted rows stay in the
+extended catalog with `ext_flag` `model_doubt` and appear on the zoo page's
+Screened tab. The next labelling round can rescue them.
+`--class-model-action remove` moves them to the artifact table.
+**No model is committed yet**, so roman-phot output doesn't change until
+one is.
+
+| Option | Default | What it means |
+| --- | --- | --- |
+| `roots` | `config.ini` output_root | Output roots, program folders or single `*_zoo.html` pages |
+| `--program P` | random | Program to start on |
+| `--store DIR` | `calib/zoo` | Labels + model folder |
+| `--labels PATH` | | Extra label CSVs/folders to learn from (repeatable) |
+| `--batch N` | 60 | Stamps per batch |
+| `--retrain-every N` | 25 | Refit after N new labels (0 = only with the button) |
+| `--explore F` | 0.3 | Random share of a batch once there is a model |
+| `--pages-per-batch N` | 2 | Exposures a batch is drawn from |
+| `--tables LIST` | extended | Which catalog tables give candidates |
+| `--threshold P` | the current model's, else 0.5 | P(galaxy) below which roman-phot doubts a row |
+| `--port`, `--host` | 8235, 127.0.0.1 | Tunnel the port (`ssh -L 8235:localhost:8235 …`) to label from a laptop |
+
+### Real check (1062 F158, exposure 1 of visit 0106201001001005001, WFI01 + WFI10, 2026-11-21)
+
+The page held 4670 extended-table rows (4555 on Extended, 115 on Screened).
+Claude labelled 300 of them in the app from contact sheets, 6 batches of
+60, to test the code. These are not science labels: 263 galaxy, 4 star, 12
+artifact, 21 unsure. Artifacts in the extended table are rare (~5 % by
+eye: noise blobs, cuts at masked edges, hot-pixel clusters, diffuse
+streaks).
+
+- **Refits.** The first model came after 3 batches (10 non-galaxies). From
+  batch 4 on, 42 of the 60 stamps were "least sure" picks. With 16
+  non-galaxies the model is weak. Cross-validated, it keeps 75–80 % of
+  galaxies and removes 56 % of non-galaxies; held out, the learning curve
+  climbs from 54 % to 68 % balanced accuracy.
+- **roman-phot with that model as the default** (same exposure, run
+  again): the catalog has the same rows (4670 extended), plus `p_galaxy`
+  and `class_source`. 988 rows (21 %) got `model_doubt`: 97 % of the
+  extended sources at mag 18–19, 20 % at mag 22–23. By eye, nearly all of
+  them are galaxies (bright spirals among them). The few bright stars
+  among the labels taught the model that "big and bright" means "not a
+  galaxy". This is why roman-phot now uses the repo model by default only
+  when it was fitted on ≥ 50 galaxies and ≥ 50 non-galaxies and keeps ≥ 90 %
+  of galaxies (cross-validated). The app shows whether the current model
+  passes.
+- **Does "least sure first" help?** A simulated labeller on the same
+  page took roman-phot's own screens (`ext_flag` multi / on_spike / edge /
+  masked / star_blend, 5 %) as the truth, with 6 random seeds and up to
+  1200 labels. App batches collected 18 % more of the rare class (71 vs 60
+  non-galaxies in 1200 labels). Held-out accuracy was no better: 0.775 vs
+  0.775 balanced accuracy. Both level off at ~0.77 after ~250 labels. On
+  this truth, the 8 shape numbers limit the model, not the number of
+  labels: edges, masks and spikes aren't among the features.
+
+![simulated labeller](../../notes/figures/zoo_trainer_sim_active_vs_random_2026-11-21.png)
+
+Log: [notes/zoo_trainer_2026-11-21.md](../../notes/zoo_trainer_2026-11-21.md).
 
 ## `roman-phot-batch`: many exposures on SLURM
 

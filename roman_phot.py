@@ -5438,9 +5438,13 @@ def build_parser():
                          'takes its class: galaxy -> extended, star -> point, artifact -> '
                          "artifact (psf_flag 'user_label'). Column class_source = 'label'.")
     ap.add_argument('--class-model', default=None, metavar='JSON',
-                    help='Model from roman-zoo-label train: extended rows it scores below its '
-                         "threshold get ext_flag 'model_doubt' (see --class-model-action); "
-                         'every row gets p_galaxy. Labels (--zoo-labels) win over the model.')
+                    help='Model from roman-zoo-trainer / roman-zoo-label train: extended rows it '
+                         "scores below its threshold get ext_flag 'model_doubt' (see "
+                         '--class-model-action); every row gets p_galaxy. Labels (--zoo-labels) '
+                         'win over the model. Default: the repo-wide model '
+                         'calib/zoo/class_model.json when it exists (roman-zoo-trainer writes it).')
+    ap.add_argument('--no-class-model', action='store_true',
+                    help='Do not apply any class model (not even calib/zoo/class_model.json).')
     ap.add_argument('--class-model-action', choices=('flag', 'remove'), default='flag',
                     help="flag: doubted rows stay in the extended catalog with ext_flag "
                          "'model_doubt' (shown on the zoo page's Screened tab); remove: they go "
@@ -5657,6 +5661,19 @@ def exposure_output_dir(job, output_root):
     return os.path.join(output_root, program, _job_subdir(job), exp_label), exp_label
 
 
+def _class_model_from_args(args):
+    """--class-model path; None with --no-class-model. Without either, the
+    repo-wide model calib/zoo/class_model.json (roman-zoo-trainer, issue
+    #235) if it exists and is good enough for a default
+    (roman_zoo_trainer.default_model_status), else None."""
+    if getattr(args, 'no_class_model', False):
+        return None
+    if getattr(args, 'class_model', None):
+        return os.path.abspath(args.class_model)
+    import roman_zoo_trainer
+    return roman_zoo_trainer.default_model_path(quiet=getattr(args, 'quiet', False))
+
+
 def _zp_correction_from_args(args):
     import roman_zp_correct
     return roman_zp_correct.from_cli(getattr(args, 'zp_correction', None),
@@ -5701,8 +5718,7 @@ def phot_kwargs_from_args(args):
         epsf_lib_detect=not args.no_epsf_lib_detect,
         epsf_lib_add=bool(args.epsf_lib_add),
         zoo_labels=tuple(os.path.abspath(x) for x in (getattr(args, 'zoo_labels', None) or ())),
-        class_model=(os.path.abspath(args.class_model)
-                     if getattr(args, 'class_model', None) else None),
+        class_model=_class_model_from_args(args),
         class_model_action=getattr(args, 'class_model_action', 'flag'),
         conc_ext_nsigma=args.conc_ext_nsigma,
         psf_ext_nsigma=args.psf_ext_nsigma,
