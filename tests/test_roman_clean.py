@@ -250,3 +250,16 @@ def test_cleaner_survives_a_broken_file():
     info = c(Broken(), 3, 'x_cal.asdf')
     assert 'error' in info
     assert 'error' in c.stats['x_cal.asdf']
+
+
+def test_gw_corner_blocks_masked_with_padding():
+    m = C.gw_corner_mask()
+    # junk on 1084 WFI15 exp 1: detector x 12-28, y 4064-4082 (flag box 4060-4076)
+    assert m[4064:4082, 12:28].all() and m[12:28, 4064:4082].all()
+    assert not m[40, 40] and not m[4040, 12] and m.sum() == 2 * 28 * 36
+    data = np.ones((4088, 4088), np.float32)
+    dq = np.zeros(data.shape, np.uint32)
+    out = C.bad_pixel_masks(data, dq, None, 15)
+    assert out['gw_corners'].sum() == 2 * 28 * 36
+    off = C.bad_pixel_masks(data, dq, None, 15, cfg=C.CleanConfig(gw_corners=False))
+    assert 'gw_corners' not in off

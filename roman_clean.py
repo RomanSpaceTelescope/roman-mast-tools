@@ -97,6 +97,13 @@ DEFECT_BITS = DEAD | HOT | LOW_QE
 GW_OFFSET = (-3, -5)
 GW_OFFSET_3RD = (-5, -3)
 GW_MIN_SIZE = 16
+# Two more 16 x 16 GW_AFFECTED_DATA boxes sit near the corners of every L2
+# SCA, at detector (x, y) = (4060, 12) and (12, 4060), never DO_NOT_USE. One
+# of the two holds junk (+-300 to 6000 DN/s; (12, 4060) on SCAs 3, 6, ..., 18,
+# (4060, 12) on the others) about 4 px off the flagged box, so both are
+# masked, padded: [8:36] across, [4052:4088] along the far edge (1084 F129, all 18 SCAs;
+# notes/gw_corner_blocks_1084_f129_2026-12-01.md).
+GW_CORNER_BOXES = ((4052, 4088, 8, 36), (8, 36, 4052, 4088))   # x0, x1, y0, y1
 GW_GHOST_SCA = 12
 GW_GHOST_COLS = (2646, 2668)   # same columns in every exposure, the box's rows
 
@@ -132,6 +139,7 @@ class CleanConfig:
     max_rate: float = 5e4       # DN/s, brighter is not real
     circles: bool = True        # use DEFECT_CIRCLES
     guide_window: bool = True   # mask the guide window
+    gw_corners: bool = True     # mask the two GW corner blocks
     min_sat: int = 2            # SATURATED pixels in a group (1 = hot pixels)
     ring_gap: float = 1.5       # px from the core's edge to the fit ring
     ring_min: float = 5.0       # fit ring width, px, at least ...
@@ -172,6 +180,15 @@ def guide_window(guide_star, sca):
     return max(x0, 0), x1, max(y0, 0), y1
 
 
+def gw_corner_mask(shape=(SCA_SIZE, SCA_SIZE)):
+    """Boolean mask of GW_CORNER_BOXES (detector pixels; a smaller shape
+    is taken as the array starting at detector (0, 0))."""
+    mask = np.zeros(shape, bool)
+    for x0, x1, y0, y1 in GW_CORNER_BOXES:
+        mask[y0:y1, x0:x1] = True
+    return mask
+
+
 def circle_mask(sca, shape=(SCA_SIZE, SCA_SIZE)):
     """Boolean mask of the SCA's DEFECT_CIRCLES."""
     mask = np.zeros(shape, bool)
@@ -207,6 +224,10 @@ def bad_pixel_masks(data, dq, err, sca, guide_star=None, extra=None, cfg=None):
             if int(sca) == GW_GHOST_SCA:
                 m[y0:y1, GW_GHOST_COLS[0]:GW_GHOST_COLS[1]] = True
             out['guide_window'] = m
+    if cfg.gw_corners:
+        m = gw_corner_mask(data.shape)
+        if m.any():
+            out['gw_corners'] = m
     if cfg.circles and int(sca) in DEFECT_CIRCLES:
         out['circles'] = circle_mask(sca, data.shape)
     if extra is not None:
@@ -750,7 +771,7 @@ class Cleaner:
             return {}
         info = self.stats.get(name) or {}
         n_bad = sum(v for k, v in info.items() if k in (
-            'n_negative', 'n_too_bright', 'n_guide_window', 'n_circles', 'n_mask_file'))
+            'n_negative', 'n_too_bright', 'n_guide_window', 'n_gw_corners', 'n_circles', 'n_mask_file'))
         return dict(clean_bad=n_bad, clean_psf=info.get('n_star_psf', 0),
                     clean_plateau=info.get('n_star_plateau', 0),
                     clean_filled=info.get('n_filled', 0))
