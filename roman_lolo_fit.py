@@ -711,6 +711,23 @@ def pedestal_map(delta, mask, *, kind='poly', deg=4, cell=32, box=128,
     return P, rms
 
 
+def _cells_to_full(cg, shape):
+    """Bilinear map of a square cell grid (cells of shape[0] // n px, NaN =
+    nearest valid cell) to full resolution, edges held flat."""
+    from scipy import ndimage
+    cg = np.array(cg, dtype=np.float64)
+    bad = ~np.isfinite(cg)
+    if bad.any():
+        idx = ndimage.distance_transform_edt(bad, return_distances=False, return_indices=True)
+        cg = cg[tuple(idx)]
+    n = cg.shape[0]
+    cell = shape[0] // n
+    yc = (np.arange(n) + 0.5) * cell - 0.5
+    f = np.clip(np.interp(np.arange(shape[0]), yc, np.arange(n)), 0, n - 1)
+    Y, X = np.meshgrid(f, f, indexing='ij')
+    return ndimage.map_coordinates(cg, [Y, X], order=1, mode='nearest').astype(np.float32)
+
+
 def aperture_offsets(r):
     n = int(np.ceil(r))
     yy, xx = np.mgrid[-n:n + 1, -n:n + 1]
@@ -779,6 +796,232 @@ def image_motion(off_img, on_img, P, sky, sy, sx, dy, dx, n=500):
         med, err = _robust(v)
         out[k], out[k + '_err'] = float(med), float(err)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Re-centring (ePSF): move the lamp-off image onto the lamp-on star positions
+# ---------------------------------------------------------------------------
+#
+# A pointing shift d between lamp-off and lamp-on leaves R = on - off - P
+# ~ -F d.grad(psf) at every star: a dipole that is ~1 % of the peak pixel per
+# 0.01 px (F106 FWHM ~1.2 px). Aperture sums (star mode) cancel it, the
+# per-pixel fit does not. Pass 27: d_x = +3 / +1 / -5 mpx at LED 600 / 300 /
+# 1200 on every SCA, and pixel CRNL tracks it (-12 % per 4.4 dex at 1200).
+# Fix: build a 4x oversampled ePSF from the isolated stars of the lamp-off
+# image, measure d with ePSF centroid fits on both images, then add
+# A_i [E(u - d) - E(u)] around every source i of the lamp-off image. Only a
+# shift is removed: a width change is left in, because CRNL itself changes
+# the core / wing ratio (symmetric) and would be removed with it.
+
+RC_R = 10         # stamp half size for the ePSF build (px)
+RC_OS = 4         # ePSF oversampling
+RC_EH = 9         # ePSF half size (px)
+RC_CORE = 3       # centroid-fit core half size (7x7)
+RC_CR = 6         # correction stamp half size (px)
+
+
+class EPSF:
+    """Oversampled ePSF E(u, v) per unit 3-px aperture flux; u, v in px
+    from the star centre. Exact derivatives on the oversampled grid (finite
+    differences on the undersampled image under-predict the peak)."""
+
+    def __init__(self, grid, n_stars=0):
+        from scipy import ndimage
+        self.g = ndimage.gaussian_filter(grid, 0.6)
+        self.gy, self.gx = np.gradient(self.g, 1.0 / RC_OS)
+        self.n_stars = n_stars
+
+    def _ev(self, arr, u, v):
+        from scipy import ndimage
+        c = np.array([(v + RC_EH) * RC_OS, (u + RC_EH) * RC_OS])
+        return ndimage.map_coordinates(arr, c.reshape(2, -1), order=3,
+                                       mode='constant').reshape(u.shape)
+
+    def __call__(self, u, v):
+        return self._ev(self.g, u, v)
+
+    def grad(self, u, v):
+        return self._ev(self.gx, u, v), self._ev(self.gy, u, v)
+
+
+def _rc_grid(h):
+    oy, ox = np.mgrid[-h:h + 1, -h:h + 1]
+    return oy, ox
+
+
+def _rc_stamps(img, y, x, h):
+    oy, ox = _rc_grid(h)
+    return img[y[:, None, None] + oy[None], x[:, None, None] + ox[None]].astype(np.float64)
+
+
+def build_epsf(T, x0, y0, h=RC_R):
+    """Median of the flux-normalised stamps T on the 4x grid at
+    (pixel - centroid)."""
+    oy, ox = _rc_grid(h)
+    n = 2 * RC_EH * RC_OS + 1
+    u = (ox[None] - x0[:, None, None]).ravel()
+    v = (oy[None] - y0[:, None, None]).ravel()
+    val = T.ravel()
+    iu = np.round((u + RC_EH) * RC_OS).astype(int)
+    iv = np.round((v + RC_EH) * RC_OS).astype(int)
+    ok = (iu >= 0) & (iu < n) & (iv >= 0) & (iv < n) & np.isfinite(val)
+    key, val = iv[ok] * n + iu[ok], val[ok]
+    o = np.argsort(key, kind='stable')
+    key, val = key[o], val[o]
+    grid = np.zeros(n * n)
+    b = np.r_[0, np.nonzero(np.diff(key))[0] + 1, len(key)]
+    for i in range(len(b) - 1):
+        grid[key[b[i]]] = np.median(val[b[i]:b[i + 1]])
+    return EPSF(grid.reshape(n, n), n_stars=len(T))
+
+
+def fit_epsf(E, T, sig, x0, y0, n_iter=3, h=RC_R, fit_bg=True):
+    """Gauss-Newton fit of A E(pix - c) (+ b) to each stamp's 7x7 core.
+    T, sig: (n, 2h+1, 2h+1). Returns x0, y0, A (A in E's flux units)."""
+    oy, ox = _rc_grid(h)
+    cs = np.s_[:, h - RC_CORE:h + RC_CORE + 1, h - RC_CORE:h + RC_CORE + 1]
+    n = len(T)
+    w = 1 / sig[cs].reshape(n, -1) ** 2
+    d = T[cs].reshape(n, -1)
+    w = np.where(np.isfinite(d) & np.isfinite(w), w, 0)
+    d = np.nan_to_num(d)
+    A = np.ones(n) if n == 0 else np.maximum(d.sum(1), 1e-6) / 0.8
+    npar = 4 if fit_bg else 3
+    for _ in range(n_iter):
+        u = ox[None] - x0[:, None, None]
+        v = oy[None] - y0[:, None, None]
+        e = E(u, v)[cs].reshape(n, -1)
+        gx, gy = E.grad(u, v)
+        cols = [e, -A[:, None] * gx[cs].reshape(n, -1),
+                -A[:, None] * gy[cs].reshape(n, -1)]
+        if fit_bg:
+            cols.append(np.ones_like(e))
+        M = np.stack(cols, -1)
+        r = d - A[:, None] * e
+        AtA = np.einsum('npi,np,npj->nij', M, w, M) + 1e-9 * np.eye(npar)
+        Atb = np.einsum('npi,np,np->ni', M, w, r)
+        s = np.linalg.solve(AtA, Atb[..., None])[..., 0]
+        A = A + s[:, 0]
+        x0 = x0 + np.clip(s[:, 1], -0.3, 0.3)
+        y0 = y0 + np.clip(s[:, 2], -0.3, 0.3)
+    return x0, y0, A
+
+
+def epsf_from_image(img, err, bad, sky, *, n_iter=3, max_stars=4000):
+    """ePSF from the isolated (no neighbour within 21 px), clean, unsaturated
+    stars of one image, with centroids refined by fitting that ePSF.
+    Returns (EPSF, stars dict) or (None, {}) with < 50 stars."""
+    h = RC_R
+    ys, xs = find_stars(img, err, bad, sky, r=3.0, nsig=20.0,
+                        isolation=2 * h + 1, max_stars=max_stars)
+    m = ((ys > h + 2) & (ys < img.shape[0] - h - 3)
+         & (xs > h + 2) & (xs < img.shape[1] - h - 3))
+    ys, xs = ys[m], xs[m]
+    if len(ys) < 50:
+        return None, {}
+    oy, ox = _rc_grid(h)
+    rr = np.hypot(oy, ox)
+    in_ap = rr <= 3.0
+    T = _rc_stamps(img, ys, xs, h) - sky
+    sg = _rc_stamps(err, ys, xs, h)
+    F = np.nansum(T[:, in_ap], 1)
+    cs = np.s_[:, h - RC_CORE:h + RC_CORE + 1, h - RC_CORE:h + RC_CORE + 1]
+    badc = _rc_stamps(bad.astype(np.float32), ys, xs, h)[cs].reshape(len(ys), -1).any(1)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        keep = (F > 0) & (T[:, h, h] / F < 0.6) & ~badc
+    T, sg, F, ys, xs = T[keep], sg[keep], F[keep], ys[keep], xs[keep]
+    if len(ys) < 50:
+        return None, {}
+    c = np.clip(T[:, h - 1:h + 2, h - 1:h + 2], 0, None)
+    x0 = (c * ox[h - 1:h + 2, h - 1:h + 2]).sum((1, 2)) / c.sum((1, 2))
+    y0 = (c * oy[h - 1:h + 2, h - 1:h + 2]).sum((1, 2)) / c.sum((1, 2))
+    Tn, sn = T / F[:, None, None], sg / F[:, None, None]
+    E = build_epsf(Tn, x0, y0)
+    for _ in range(n_iter):
+        x0, y0, _A = fit_epsf(E, Tn, sn, x0, y0)
+        E = build_epsf(Tn, x0, y0)
+    return E, {'y': ys, 'x': xs, 'x0': x0, 'y0': y0, 'F': F}
+
+
+def measure_shift(E, stars, tgt, tgt_err, model='shift'):
+    """Centroids of the ePSF stars on the target image (pedestal and sky
+    removed), started at the reference centroids. Returns per-star d and the
+    applied field: 'shift' = clipped median of the bright half, 'affine' =
+    d(x, y) = a + b x + c y per axis (rotation / plate scale)."""
+    h = RC_R
+    y, x = stars['y'], stars['x']
+    T = _rc_stamps(tgt, y, x, h)
+    sg = _rc_stamps(tgt_err, y, x, h)
+    F = stars['F'][:, None, None]
+    x1, y1, A = fit_epsf(E, T / F, sg / F, stars['x0'].copy(), stars['y0'].copy())
+    dx, dy = x1 - stars['x0'], y1 - stars['y0']
+    good = np.isfinite(dx) & np.isfinite(dy) & (np.abs(dx) < 0.25) & (np.abs(dy) < 0.25)
+    bright = good & (stars['F'] >= np.nanmedian(stars['F'][good]))
+    out = {'n': int(good.sum())}
+    for k, v in (('dx', dx), ('dy', dy)):
+        med, err = _robust(v[bright])
+        out[k], out[k + '_err'] = float(med), float(err)
+    out['model'] = model
+    if model == 'affine' and good.sum() > 100:
+        X = np.c_[np.ones(good.sum()), (x[good] - 2044) / 2044., (y[good] - 2044) / 2044.]
+        for k, v in (('dx', dx[good]), ('dy', dy[good])):
+            keep = np.ones(len(v), bool)
+            for _ in range(3):
+                c, *_ = np.linalg.lstsq(X[keep], v[keep], rcond=None)
+                r = v - X @ c
+                s = 1.4826 * np.median(np.abs(r[keep]))
+                keep = np.abs(r) < 4 * max(s, 1e-6)
+            out[k + '_affine'] = [float(t) for t in c]
+    return out
+
+
+def shift_field(sh, y, x):
+    """Applied shift (dx, dy) at pixel positions y, x."""
+    if sh.get('model') == 'affine' and 'dx_affine' in sh:
+        u, v = (x - 2044) / 2044., (y - 2044) / 2044.
+        a, b = sh['dx_affine'], sh['dy_affine']
+        return a[0] + a[1] * u + a[2] * v, b[0] + b[1] * u + b[2] * v
+    return np.full(len(y), sh['dx']), np.full(len(y), sh['dy'])
+
+
+def recenter_image(img, err, bad, sky, E, sh, *, nsig=5.0, chunk=20000):
+    """Copy of img with every source moved by the shift field sh:
+    img + sum_i A_i [E(u_i - d) - E(u_i)] over a 13x13 stamp. Sources = all
+    local maxima above nsig * err (crowded ones too: the correction is first
+    order in d, so a rough flux is enough). Returns (image, n_sources)."""
+    from photutils.detection import find_peaks
+    h, H = RC_CR, RC_R
+    work = np.where(bad | ~np.isfinite(img), 0.0, img - sky)
+    thr = nsig * float(np.nanmedian(err[~bad]))
+    tab = find_peaks(work, thr, box_size=3, border_width=H + 2)
+    out = img.astype(np.float32).copy()
+    if tab is None or len(tab) == 0:
+        return out, 0
+    Y = np.asarray(tab['y_peak'], int)
+    X = np.asarray(tab['x_peak'], int)
+    oy, ox = _rc_grid(H)
+    oyc, oxc = _rc_grid(h)
+    errp = np.where(np.isfinite(err) & (err > 0), err, np.inf)
+    for s in range(0, len(Y), chunk):
+        y, x = Y[s:s + chunk], X[s:s + chunk]
+        T = _rc_stamps(work, y, x, H)
+        sg = _rc_stamps(errp, y, x, H)
+        c = np.clip(T[:, H - 1:H + 2, H - 1:H + 2], 0, None)
+        cw = c.sum((1, 2)) + 1e-12
+        x0 = (c * ox[H - 1:H + 2, H - 1:H + 2]).sum((1, 2)) / cw
+        y0 = (c * oy[H - 1:H + 2, H - 1:H + 2]).sum((1, 2)) / cw
+        x0, y0, A = fit_epsf(E, T, sg, x0, y0, n_iter=2)
+        ok = np.isfinite(A) & (A > 0) & np.isfinite(x0) & np.isfinite(y0)
+        y, x, x0, y0, A = y[ok], x[ok], x0[ok], y0[ok], A[ok]
+        ddx, ddy = shift_field(sh, y.astype(float), x.astype(float))
+        u = oxc[None] - x0[:, None, None]
+        v = oyc[None] - y0[:, None, None]
+        corr = A[:, None, None] * (E(u - ddx[:, None, None], v - ddy[:, None, None])
+                                   - E(u, v))
+        np.add.at(out, (y[:, None, None] + oyc[None], x[:, None, None] + oxc[None]),
+                  corr.astype(np.float32))
+        del T, sg, corr
+    return out, len(Y)
 
 
 # ---------------------------------------------------------------------------
@@ -930,6 +1173,15 @@ class Params:
     # intensity, so a shared shape is wrong model. Opt in when you have
     # evidence the lamp shape is stable.
     shared_pedestal_shape: bool = False
+    # External pedestal shape (FITS with a SHAPE extension, median 1), path
+    # with {sca} for the 2-digit SCA, e.g. scripts/lolo34/export_pedestal.py's
+    # lamp_shape_F106_LED3_sca{sca}.fits (3 dithers, 64-px cells). Every level
+    # is then amp * shape (amp = clipped median of delta / shape); no
+    # polynomial. Overrides shared_pedestal_shape. If the file has a
+    # LEVEL_SHAPES extension (cell grids, header LEVELS = LED counts) the
+    # shape of the matching level is used (lamp shape changes with level on
+    # SCAs 9 and 18 by 0.5-1.7 %), else SHAPE.
+    pedestal_shape_file: str = ''
     # Which lamp-off exposure Delta is taken against when there are two:
     # 'both' (default; each in turn, the other one selects), '1' or '2'
     # (Delta against that exposure, the other one selects). F106 pass 27:
@@ -945,6 +1197,13 @@ class Params:
     # Residual stamps around the stars (star_cutouts/_stacks PNGs,
     # star_decomp.csv/.png, fit.json levels[].star_residuals).
     star_residuals: bool = True
+    # Re-centre each lamp-off exposure onto the lamp-on star positions with a
+    # 4x ePSF from its isolated stars before the fit ('pixel' = pixel mode
+    # only; 'both' = star mode too; 'none' = off, default: on pass 27 it
+    # did not change pixel CRNL, notes/lolo_recenter_2026-11-21.md).
+    # recenter_model: 'shift' (one dx, dy per exposure pair) or 'affine'.
+    recenter: str = 'none'
+    recenter_model: str = 'shift'
 
 
 def write_delta_minus_pedestal_fits(path, delta, P, k, alpha, lv_info,
@@ -1059,10 +1318,32 @@ def level_blocks(off, on, p, rng, *, sat_dq=None, pedestal_shape=None):
     # flux change of the bright stars) enters Delta directly.
     off_null_img = off.second[0] - off.first[0] if split else None
     dy, dx = aperture_offsets(p.aperture)
+    # Re-centring: each lamp-off exposure moved onto the lamp-on star
+    # positions with its own ePSF and measured shift (see recenter_image).
+    rc_info, rc_img = {}, {}
+    if p.recenter != 'none':
+        tgt = on.data - P
+        for i, (img, err) in enumerate({id(h[0][0]): h[0] for h in halves}.values()
+                                       if not split else (off.first, off.second)):
+            tag = str(i + 1) if split else 'mean'
+            E, stars = epsf_from_image(img, err, bad, sky)
+            if E is None:
+                rc_info[tag] = {'n': 0}
+                continue
+            sh = measure_shift(E, stars, tgt, on.err, model=p.recenter_model)
+            img_c, n_src = recenter_image(img, err, bad, sky, E, sh)
+            rc_img[id(img)] = img_c
+            sh.update(n_epsf=E.n_stars, n_sources=int(n_src),
+                      epsf_peak=float(E.g.max()))
+            rc_info[tag] = sh
+            _log(f'  recenter off {tag}: d = ({sh["dx"] * 1e3:+.2f}, {sh["dy"] * 1e3:+.2f}) mpx '
+                 f'from {sh["n"]} stars; {n_src} sources moved')
     var_on = on.err ** 2
     parts = {'pixel': [], 'star': []}
     n_cand = 0
-    for (x_img, x_err), (r_img, r_err) in halves:
+    for (x_img0, x_err), (r_img0, r_err) in halves:
+        x_img = rc_img.get(id(x_img0), x_img0) if p.recenter in ('pixel', 'both') else x_img0
+        r_img = rc_img.get(id(r_img0), r_img0) if p.recenter in ('pixel', 'both') else r_img0
         D = on.data - r_img
         sig = var_on + r_err ** 2
         if len(halves) > 1:     # sig = sqrt(var * (1 + var_on / var))
@@ -1081,12 +1362,16 @@ def level_blocks(off, on, p, rng, *, sat_dq=None, pedestal_shape=None):
             'S': x_img[iy, ix].astype(np.float64), 'P': P[iy, ix].astype(np.float64),
             'D': D[iy, ix].astype(np.float64), 'sig': sig[iy, ix],
             'x': x_img[iy, ix].astype(np.float64),
+            'sy': iy.astype(np.int32), 'sx': ix.astype(np.int32),   # positions (superpixel fits)
             'null': null_img[iy, ix].astype(np.float64) if null_img is not None
             else np.full(len(iy), np.nan),
             'null_off': off_null_img[iy, ix].astype(np.float64)
             if off_null_img is not None else np.full(len(iy), np.nan)})
         # For star selection, add the brightest-lamp-on DQ (SATURATED etc.)
         # so the same stars survive at every lamp level of the set.
+        if p.recenter != 'both':
+            x_img, r_img = x_img0, r_img0
+            D = on.data - r_img
         star_bad = bad
         if sat_dq is not None:
             star_bad = star_bad | ((sat_dq & BAD_DQ) != 0)
@@ -1116,6 +1401,15 @@ def level_blocks(off, on, p, rng, *, sat_dq=None, pedestal_shape=None):
             'n_pix_candidates': int(n_cand), 'n_stars': int(len(out['star']['D'])),
             'n_bad_resid': n_bad_resid,
             **image_motion(off.data, on.data, P, sky, sy, sx, dy, dx)}
+    if rc_info:
+        info['recenter'] = rc_info
+        if split:
+            off_c = 0.5 * (rc_img.get(id(off.first[0]), off.first[0])
+                           + rc_img.get(id(off.second[0]), off.second[0]))
+        else:
+            off_c = rc_img.get(id(off.data), off.data)
+        info['recentered_motion'] = image_motion(off_c, on.data, P, sky, sy, sx, dy, dx)
+        del off_c
     # 4x-subsampled snapshots for the per-level diagnostic plots (16 MB -> 1 MB
     # per array). Cell-median residual of the pedestal map (full res, saved in
     # 32-px cells, ~16k cells) for the pedestal residual heatmap.
@@ -1201,7 +1495,25 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
     # Pedestal-shape reference: the level with the lowest P_cell_rms (the
     # most believable polynomial). Normalize to its median so median(shape)=1.
     pedestal_shape = None
-    if p.shared_pedestal_shape and len(ons) >= 2:
+    level_shapes = {}
+    if p.pedestal_shape_file:
+        from astropy.io import fits as _fits
+        path = p.pedestal_shape_file.format(sca=f'{sca:02d}')
+        with _fits.open(path) as hl:
+            shape = np.asarray(hl['SHAPE'].data, dtype=np.float32)
+            lev = {}
+            if 'LEVEL_SHAPES' in hl:
+                cnts = [int(c) for c in str(hl['LEVEL_SHAPES'].header['LEVELS']).split(',')]
+                cub = np.asarray(hl['LEVEL_SHAPES'].data, dtype=np.float64)
+                lev = {c: cub[i] for i, c in enumerate(cnts)}
+        shape = shape / np.float32(np.nanmedian(shape[shape > 0]))
+        pedestal_shape = (shape, float('nan'))
+        for c, cg in lev.items():
+            up = _cells_to_full(cg, shape.shape)
+            level_shapes[c] = (up / np.float32(np.nanmedian(up[up > 0])), float('nan'))
+        _log(f'{lset.label} SCA {sca:02d}: external pedestal shape {path}'
+             + (f' (per level: {sorted(level_shapes)})' if level_shapes else ''))
+    elif p.shared_pedestal_shape and len(ons) >= 2:
         ibest = int(np.argmin([o['p_rms'] if np.isfinite(o['p_rms']) else np.inf
                                for o in ons]))
         best = ons[ibest]
@@ -1220,7 +1532,7 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
         for o in ons:
             on = o['on']
             lv = level_blocks(off, on, pp, rng, sat_dq=sat_dq,
-                              pedestal_shape=pedestal_shape)
+                              pedestal_shape=level_shapes.get(on.counts, pedestal_shape))
             # Δ is recomputed from the lamp-on observation when the FITS is
             # written: one fewer full-size array per level.
             lv.pop('delta_full', None)
@@ -1247,7 +1559,9 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
         lv['info']['pedestal_shape_from'] = (ons[int(np.argmin([
             o2['p_rms'] if np.isfinite(o2['p_rms']) else np.inf
             for o2 in ons]))]['visit_id']
-            if pedestal_shape is not None else '')
+            if pedestal_shape is not None and not p.pedestal_shape_file
+            else p.pedestal_shape_file.format(sca=f'{sca:02d}') if p.pedestal_shape_file
+            else '')
         _log(f'{lset.label} SCA {sca:02d} {lv["visit_id"]}: pedestal '
              f'{lv["info"]["P_median"]:.3g} DN/s, {len(lv["pixel"]["D"])} px, '
              f'{len(lv["star"]["D"])} stars')
@@ -1339,7 +1653,8 @@ def analyse_unit(lset, sca, p, missions=None, out_dir=None, plot=True):
         for lv in levels:
             lv.pop('delta_full', None)
             lv.pop('P_full', None)
-        write_stars(os.path.join(d, 'stars.csv'), levels, fits_per_level, p)
+        write_stars(os.path.join(d, 'stars.csv'), levels, fits_per_level, p,
+                    joint=joint.get('star') if joint else None)
         if star_res:
             write_star_residuals(os.path.join(d, 'star_decomp.csv'), [
                 (lv.get('counts') if lv.get('counts') is not None else lv['visit_id'], sr)
@@ -1923,22 +2238,29 @@ def write_bins(path, rows):
                         for c in cols})
 
 
-def write_stars(path, levels, fits_per_level, p):
+def write_stars(path, levels, fits_per_level, p, joint=None):
+    """One row per star aperture and level. model_sum: the level's own fit
+    (alpha, k of that level); model_joint_sum / kept_joint: the joint fit
+    (one alpha, that level's k), when given."""
     with open(path, 'w', newline='') as f:
         w = csv.writer(f)
         w.writerow(['level', 'on_visit', 'x', 'y', 'flux_off', 'delta_sum',
-                    'delta_err', 'pedestal_sum', 'model_sum', 'null_sum', 'kept'])
+                    'delta_err', 'pedestal_sum', 'model_sum', 'null_sum', 'kept']
+                   + (['model_joint_sum', 'kept_joint'] if joint else []))
         for j, (lv, fl) in enumerate(zip(levels, fits_per_level)):
             b, fit = lv['star'], fl['star']
             if fit is None:
                 continue
             model = _block_model(b, fit['alpha'], fit['k'][0], p.s_cal)
+            mj = (_block_model(b, joint['alpha'], joint['k'][j], p.s_cal)
+                  if joint else None)
             for i in range(len(b['D'])):
                 w.writerow([j, lv['visit_id'], int(b['sx'][i]), int(b['sy'][i]),
                             f"{b['x'][i]:.5g}", f"{b['D'][i]:.5g}",
                             f"{b['sig'][i]:.4g}", f"{b['P'][i].sum():.5g}",
                             f'{model[i]:.5g}', f"{b['null'][i]:.4g}",
-                            int(fit['keep'][0][i])])
+                            int(fit['keep'][0][i])]
+                           + ([f'{mj[i]:.5g}', int(joint['keep'][j][i])] if joint else []))
 
 
 # ---------------------------------------------------------------------------
@@ -2383,7 +2705,9 @@ def summary_rows(results):
                              'method': m, **{k: f.get(k) for k in _SUMMARY_COLS
                                              if k in f},
                              **{k: lv.get(k) for k in ('P_cell_rms', 'shift_x',
-                                                       'shift_y', 'width_change')}})
+                                                       'shift_y', 'width_change')},
+                             **{f'{k}_recentered': (lv.get('recentered_motion') or {}).get(k)
+                                for k in ('shift_x', 'shift_y')}})
         for m, f in (r.get('joint') or {}).items():
             if not f:
                 continue
@@ -2771,6 +3095,9 @@ def cmd_run(argv):
                          'observation are dropped at every level, so the joint '
                          'fit sees the same star sample at every pedestal.')
     ap.set_defaults(sat_check_max_pedestal=True)
+    ap.add_argument('--pedestal-shape-file', default='',
+                    help='External pedestal shape FITS (SHAPE extension, median 1); '
+                         '{sca} = 2-digit SCA. Each level = amp * shape, no polynomial.')
     ap.add_argument('--shared-pedestal-shape', action='store_true',
                     help='Reuse a pedestal shape fitted at the lowest-residual '
                          'level across all levels (P_j = amp_j * shape). '
@@ -2799,6 +3126,14 @@ def cmd_run(argv):
     ap.add_argument('--no-star-residuals', dest='star_residuals', action='store_false',
                     help='Skip the residual stamps around the stars '
                          '(star_cutouts_*.png, star_stacks_*.png, star_decomp.*).')
+    ap.add_argument('--recenter', choices=('pixel', 'both', 'none'), default='none',
+                    help='Move each lamp-off exposure onto the lamp-on star '
+                         'positions (4x ePSF from its isolated stars, shift '
+                         'from ePSF centroids) before the fit: pixel mode only, '
+                         'both modes, or none (default).')
+    ap.add_argument('--recenter-model', choices=('shift', 'affine'), default='shift',
+                    help='Shift field applied by --recenter: one (dx, dy) per '
+                         'exposure, or affine in (x, y).')
     ap.add_argument('--workers', type=int, default=1,
                     help='Units in parallel (processes, ~1.5 GB each).')
     ap.add_argument('--task', type=int, help='Run only unit TASK of NTASKS (round robin).')
@@ -2826,10 +3161,12 @@ def cmd_run(argv):
                max_pedestal_resid=args.max_pedestal_resid,
                sat_check_max_pedestal=args.sat_check_max_pedestal,
                shared_pedestal_shape=args.shared_pedestal_shape,
+               pedestal_shape_file=args.pedestal_shape_file,
                off_exposure=args.off_exposure,
                compare_off_exposures=args.compare_off_exposures,
                image=args.image, dumo_jumps=args.dumo_jumps,
-               star_residuals=args.star_residuals)
+               star_residuals=args.star_residuals,
+               recenter=args.recenter, recenter_model=args.recenter_model)
     tasks = [(s, sca, p, args.out_dir, not args.no_plots,
               any(f.source == 'mast' for f in s.files)) for s, sca in todo]
     failed = []

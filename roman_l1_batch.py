@@ -189,7 +189,7 @@ def _fill_missing_keys(path):
     return changed
 
 
-def drop_first_resultants(path, nskip, tmp_dir):
+def drop_first_resultants(path, nskip, tmp_dir, nkeep=0):
     """Copy of the ramp `path` in `tmp_dir` with its first `nskip` resultants
     marked DO_NOT_USE, and the pipeline's dq_init already applied.
 
@@ -199,21 +199,35 @@ def drop_first_resultants(path, nskip, tmp_dir):
     other bits (adding 1 to a pixel with DO_NOT_USE set would turn it into
     SATURATED). The saved file has the original basename, so the products
     get the usual names. Returns its path."""
+    import numpy as np
     import roman_datamodels as rdm
     from romancal.dq_init import DQInitStep
     os.makedirs(tmp_dir, exist_ok=True)
     out = os.path.join(tmp_dir, os.path.basename(path))
     with rdm.open(path) as dm:
         res = DQInitStep.call(dm)
-        if res.groupdq.shape[0] <= nskip:
-            raise ValueError(f'cannot drop {nskip} resultants of a '
-                             f'{res.groupdq.shape[0]}-resultant ramp')
+        nres = res.groupdq.shape[0]
+        stop = nkeep if 0 < nkeep < nres else nres
+        if stop - nskip < 2:
+            raise ValueError(f'cannot fit resultants {nskip}..{stop - 1} of a '
+                             f'{nres}-resultant ramp')
         res.groupdq[:nskip, :, :] |= 1
+        if stop < nres:                    # --keep-resultants: drop the end of the ramp
+            # Run the saturation step here (the pipeline then skips it) and keep its flags
+            # only on the fitted resultants: otherwise saturation reached after resultant
+            # stop-1 still ends up as SATURATED in the L2 dq (roman-lolo/roman-phot reject
+            # those pixels). The data are not touched (a flattened end makes fake jumps).
+            from romancal.saturation import SaturationStep
+            res = SaturationStep.call(res)
+            res.groupdq[stop:, :, :] &= ~np.uint8(2)
+            res.groupdq[stop:, :, :] |= 1
+            sat = np.bitwise_or.reduce(res.groupdq[:stop] & 2, axis=0)
+            res.pixeldq[:] = (res.pixeldq & ~np.uint32(2)) | sat.astype(res.pixeldq.dtype)
         res.save(out)
     return out
 
 
-def _drop_resultants_from_dumo(nskip):
+def _drop_resultants_from_dumo(nskip, nkeep=0):
     """Make romancal's uniform-weight slope (the L2 `dumo` array = uniform - optimal)
     ignore the first `nskip` resultants too.
 
@@ -227,11 +241,14 @@ def _drop_resultants_from_dumo(nskip):
     from romancal.ramp_fitting import ramp_fit_step as rfs
 
     def slopes_uniform_weights(input_model, return_weights=False):
-        readtimes = rfs._get_readtimes(input_model)[nskip:]
+        allt = rfs._get_readtimes(input_model)
+        stop = nkeep if 0 < nkeep < len(allt) else len(allt)
+        readtimes = allt[nskip:stop]
         ni = np.array([len(t) for t in readtimes])
         ti = np.array([np.mean(t) for t in readtimes])
         N, Nt, Ntt = np.sum(ni), np.sum(ni * ti), np.sum(ni * ti ** 2)
-        w = np.concatenate([np.zeros(nskip), (N * ni * ti - Nt * ni) / (N * Ntt - Nt ** 2)])
+        w = np.concatenate([np.zeros(nskip), (N * ni * ti - Nt * ni) / (N * Ntt - Nt ** 2),
+                            np.zeros(len(allt) - stop)])
         if return_weights:
             return w
         data = input_model.data[0] if input_model.data.ndim == 4 else input_model.data
@@ -240,14 +257,113 @@ def _drop_resultants_from_dumo(nskip):
     rfs.slopes_uniform_weights = slopes_uniform_weights
 
 
-def calibrate_file(path, out_dir, *, skip=(), prefetch=True, skip_resultants=0):
+def _save_diffs_before_rampfit(out_dir, info):
+    """Make romancal's RampFitStep first write the consecutive differences of the
+    ramp it receives, then fit as usual (so the same run also gives the normal L2).
+
+    In romancal 1.2.0 the ramp fit input has had dq_init, saturation, refpix,
+    dark_decay, wfi18_transient and **linearity** applied; dark_current comes
+    *after* the ramp fit (it is subtracted from the slope), so the differences
+    still contain the dark rate (constant in time; cancels in lamp-on − lamp-off).
+
+    Written to `<out_dir>/<basename>_diffs.asdf` (lz4-compressed):
+      diff  float32 (nres-1, ny, nx): (R[i+1] - R[i]) / (t[i+1] - t[i]) in DN/s
+      dq    uint8   (nres-1, ny, nx): groupdq[i] | groupdq[i+1] (DO_NOT_USE=1,
+            SATURATED=2; no JUMP yet: jump detection is inside the ramp fit)
+      pixeldq uint32 (ny, nx), t_mid float64 (nres,) mean read time per resultant,
+      t_diff (nres-1,) midpoint of each difference, read_pattern, meta (ids).
+    In-process monkeypatch: only valid for a pipeline run in this interpreter."""
+    import numpy as np
+    import asdf
+    from romancal.ramp_fitting import ramp_fit_step as rfs
+    orig = rfs.RampFitStep.process
+    if getattr(orig, '_saves_diffs', False):
+        return
+
+    def process(self, input_model, *a, **k):
+        m = input_model
+        try:
+            ft = float(m.meta.exposure.frame_time)
+            rp = [list(r) for r in m.meta.exposure.read_pattern]
+            t = np.array([np.mean(r) * ft for r in rp])
+            data = np.asarray(m.data, dtype=np.float32)
+            gdq = np.asarray(m.groupdq)
+            dt = np.diff(t).astype(np.float32)[:, None, None]
+            diff = (data[1:] - data[:-1]) / dt
+            dq = (gdq[1:] | gdq[:-1]).astype(np.uint8)
+            name = os.path.basename(str(m.meta.filename or 'ramp'))
+            base = name.rsplit('_', 1)[0] if name.endswith('.asdf') else name
+            out = os.path.join(out_dir, f'{base}_diffs.asdf')
+            tree = {'diff': diff, 'dq': dq,
+                    'pixeldq': np.asarray(m.pixeldq).astype(np.uint32),
+                    't_mid': t, 't_diff': 0.5 * (t[1:] + t[:-1]),
+                    'read_pattern': rp, 'frame_time': ft,
+                    'meta': {'filename': name,
+                             'exposure_type': str(m.meta.exposure.type),
+                             'start_time': str(m.meta.exposure.start_time),
+                             'detector': str(m.meta.instrument.detector),
+                             'optical_element': str(m.meta.instrument.optical_element),
+                             'cal_step': {kk: str(v) for kk, v in
+                                          m.meta.cal_step.to_flat_dict().items()},
+                             'units': 'DN/s (linearity-corrected, dark not subtracted)'}}
+            asdf.AsdfFile(tree).write_to(out + '.part', all_array_compression='lz4')
+            os.replace(out + '.part', out)
+            info['diffs_file'] = out
+            info['diffs_shape'] = list(diff.shape)
+            _log(f'consecutive differences {diff.shape} -> {out}')
+            del data, diff, dq, gdq
+        except Exception as e:                       # the L2 still gets made
+            info['diffs_error'] = repr(e)
+            _log(f'WARNING: could not save differences: {e!r}')
+        return orig(self, input_model, *a, **k)
+
+    process._saves_diffs = True
+    rfs.RampFitStep.process = process
+
+
+def _resolve_ref(name):
+    """Local path for a reference: an existing path, else a CRDS file name
+    fetched into the cache."""
+    if os.path.exists(name):
+        return os.path.abspath(name)
+    _setup_crds()
+    import crds
+    from crds.client import api
+    api.dump_references(os.environ.get('CRDS_CONTEXT') or api.get_default_context('roman'),
+                        baserefs=[name], ignore_cache=False)
+    return crds.locate_file(name, 'roman')
+
+
+def _apply_overrides(ExposurePipeline, steps, overrides):
+    """Put override_<reftype> into every pipeline step that uses reftype."""
+    used = {}
+    for reftype, name in overrides.items():
+        path = _resolve_ref(name)
+        hit = [n for n, st in ExposurePipeline.step_defs.items()
+               if reftype in getattr(st, 'reference_file_types', [])]
+        if not hit:
+            raise SystemExit(f'--override {reftype}: no pipeline step uses that reftype')
+        for n in hit:
+            steps.setdefault(n, {})[f'override_{reftype}'] = path
+        used[reftype] = {'file': path, 'steps': hit}
+        _log(f'override {reftype} -> {path} (steps: {", ".join(hit)})')
+    return used
+
+
+def calibrate_file(path, out_dir, *, skip=(), prefetch=True, skip_resultants=0,
+                   keep_resultants=0, save_diffs=False, overrides=None):
     """Run ExposurePipeline on one local `_uncal.asdf`, saving its products
     (`_cal`, `_wcs`, `_cat`, `_segm`) in `out_dir`. Returns a dict of
     provenance (versions, CRDS context, steps run, timings).
 
     `skip_resultants` N > 0: the first N resultants are flagged DO_NOT_USE
     before the ramp fit (`drop_first_resultants`; dq_init is run there and
-    skipped in the pipeline; `dumo` is recomputed without them too). meta.exposure.read_pattern still lists them."""
+    skipped in the pipeline; `dumo` is recomputed without them too). meta.exposure.read_pattern still lists them.
+    `keep_resultants` K > 0: only resultants < K are fitted (the rest flagged
+    DO_NOT_USE the same way): shorter effective ramp, brighter stars unsaturated.
+    `overrides` {reftype: file}: use this reference instead of the CRDS choice
+    (romancal `override_<reftype>` on every step that uses that reftype). A bare
+    CRDS name (e.g. roman_wfi_linearity_0074.asdf) is fetched into CRDS_PATH."""
     ExposurePipeline = _pipeline()
     import romancal
     os.makedirs(out_dir, exist_ok=True)
@@ -258,15 +374,22 @@ def calibrate_file(path, out_dir, *, skip=(), prefetch=True, skip_resultants=0):
     info['prefetch_s'] = round(time.perf_counter() - t0, 1)
     info['keys_added'] = _fill_missing_keys(path)
     info['skip_resultants'] = int(skip_resultants)
+    info['keep_resultants'] = int(keep_resultants)
+    if save_diffs:
+        _save_diffs_before_rampfit(out_dir, info)
     steps = {name: {'skip': True} for name in skip}
+    if overrides:
+        info['overrides'] = _apply_overrides(ExposurePipeline, steps, overrides)
     dq_dir = None
-    if skip_resultants > 0:
+    if skip_resultants > 0 or keep_resultants > 0:
         dq_dir = os.path.join(out_dir, '.dqinit')
         with warnings.catch_warnings():
             warnings.filterwarnings('ignore', module='asdf')
-            path = drop_first_resultants(path, skip_resultants, dq_dir)
+            path = drop_first_resultants(path, skip_resultants, dq_dir, keep_resultants)
         steps['dq_init'] = {'skip': True}
-        _drop_resultants_from_dumo(skip_resultants)
+        if keep_resultants > 0:
+            steps['saturation'] = {'skip': True}
+        _drop_resultants_from_dumo(skip_resultants, keep_resultants)
     t1 = time.perf_counter()
     # The ramp fitter warns once per chunk on NaN/overflow pixels (hundreds
     # of lines); asdf warns that CRDS files were written by older packages.
@@ -311,15 +434,33 @@ def cmd_calibrate(argv):
     ap.add_argument('--skip-resultants', type=int, default=0, metavar='N',
                     help='Drop the first N resultants of the ramp (flag them '
                          'DO_NOT_USE before the ramp fit; default: 0).')
+    ap.add_argument('--keep-resultants', type=int, default=0, metavar='K',
+                    help='Fit only resultants 0..K-1 (flag the rest DO_NOT_USE; '
+                         'dumo too). Shorter ramp: brighter stars stay '
+                         'unsaturated. Default 0 = all.')
+    ap.add_argument('--save-diffs', action='store_true',
+                    help='Also write <name>_diffs.asdf: consecutive resultant '
+                         'differences (DN/s) of the linearity-corrected ramp, '
+                         'taken just before the ramp fit (dark not subtracted).')
     ap.add_argument('--no-prefetch', action='store_true',
                     help='Let the pipeline fetch CRDS files itself.')
+    ap.add_argument('--override', action='append', default=[], metavar='REFTYPE=FILE',
+                    help='Use FILE (path or CRDS name) instead of the CRDS choice for '
+                         'REFTYPE, e.g. linearity=roman_wfi_linearity_0074.asdf. Repeatable.')
     ap.add_argument('--info-json', default=None,
                     help='Write versions, CRDS context and timings here.')
     args = ap.parse_args(argv)
+    try:
+        overrides = dict(o.split('=', 1) for o in args.override)
+    except ValueError:
+        ap.error('--override takes REFTYPE=FILE')
     info = calibrate_file(args.uncal, args.out_dir,
                           skip=parse_skip(args.skip),
                           prefetch=not args.no_prefetch,
-                          skip_resultants=args.skip_resultants)
+                          skip_resultants=args.skip_resultants,
+                          keep_resultants=args.keep_resultants,
+                          save_diffs=args.save_diffs,
+                          overrides=overrides)
     if args.info_json:
         _write_json(args.info_json, info)
     _log(f"{os.path.basename(args.uncal)}: {info['exposure_type']}, "
