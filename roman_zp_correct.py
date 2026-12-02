@@ -144,17 +144,50 @@ def sca_number(detector):
     return int(m.group(1)) if m else None
 
 
-def lookup(spec, filter_name, detector, zp_ab=None):
+# L2s from romancal >= 1.2.0 with CRDS context >= roman_0102 (MAST reprocessing
+# from 2026-11-30) carry the fixed flats/photom: the table must not be added.
+NEW_CAL_VERSION = (1, 2, 0)
+NEW_CRDS_CONTEXT = 102
+
+
+def _version_tuple(v):
+    nums = re.findall(r'\d+', str(v or ''))
+    return tuple(int(n) for n in nums[:3]) if nums else None
+
+
+def _context_number(c):
+    m = re.search(r'roman_(\d+)', str(c or ''))
+    return int(m.group(1)) if m else None
+
+
+def needs_correction(l2_cal):
+    """False when the L2 was made by romancal >= 1.2.0 with CRDS context >=
+    roman_0102 (`l2_cal` = (meta.calibration_software_version,
+    meta.ref_file.crds.context)); True otherwise, also when unknown."""
+    if not l2_cal:
+        return True
+    ver, ctx = _version_tuple(l2_cal[0]), _context_number(l2_cal[1])
+    if ver is None or ctx is None:
+        return True
+    return not (ver >= NEW_CAL_VERSION and ctx >= NEW_CRDS_CONTEXT)
+
+
+def lookup(spec, filter_name, detector, zp_ab=None, l2_cal=None):
     """(dmag, table name) to add to this SCA's zp_ab; (0.0, '') when the
-    correction is off, the filter/SCA isn't in the table, or zp_ab is
-    roman-phot's 27.5 fallback (no CRDS zeropoint to correct)."""
+    correction is off, the filter/SCA isn't in the table, zp_ab is
+    roman-phot's 27.5 fallback (no CRDS zeropoint to correct), or `l2_cal` =
+    the L2's (calibration_software_version, crds context) is romancal >= 1.2.0
+    with context >= roman_0102 (see needs_correction)."""
     if not spec:
         return 0.0, ''
     if zp_ab is not None and abs(float(zp_ab) - FALLBACK_ZP) < 1e-9:
         return 0.0, ''
     sca = sca_number(detector)
-    d = spec['dmag'].get((str(filter_name).upper(), sca)) if sca is not None else None
+    key = (str(filter_name).upper(), sca)
+    d = spec['dmag'].get(key) if sca is not None else None
     if d is None:
+        return 0.0, ''
+    if not needs_correction(l2_cal):
         return 0.0, ''
     return float(d), spec['table']
 
@@ -194,7 +227,8 @@ def plan_exposure(folder, label, corr, remove=False):
 
     status: applied (first time), updated (other dmag or table), removed,
     current (nothing to do), and, all left alone: mosaic, no_zp (no zeropoint,
-    GRISM/PRISM/failed SCA), fallback (zp 27.5), not_in_table.
+    GRISM/PRISM/failed SCA), fallback (zp 27.5), not_in_table, new_cal
+    (romancal >= 1.2.0 + CRDS >= roman_0102 in the summary: no correction).
     """
     import roman_phot_rezp as rz
     rows = rz._read_rows(os.path.join(folder, f'{label}_summary.csv'))
@@ -220,6 +254,11 @@ def plan_exposure(folder, label, corr, remove=False):
             continue
         if abs(zp_old - d_old - FALLBACK_ZP) < 1e-6:
             target, table, status = 0.0, '', 'fallback'
+        elif not needs_correction((row.get('calibration_software_version', ''),
+                                   row.get('crds_context', ''))):
+            # romancal >= 1.2.0 + CRDS >= roman_0102 (summary columns written
+            # by roman-phot since 2026-12-01): never corrected.
+            target, table, status = 0.0, '', 'new_cal'
         elif remove:
             target, table, status = 0.0, '', 'removed'
         else:
@@ -235,7 +274,7 @@ def plan_exposure(folder, label, corr, remove=False):
                 status = 'current'
             out[sca] = dict(base, status=status)
             continue
-        if status in ('fallback', 'not_in_table'):
+        if status in ('fallback', 'not_in_table', 'new_cal'):
             status = 'removed'       # was corrected, table no longer covers it
         out[sca] = dict(base, status=status, delta=delta, zp_new=zp_old + delta,
                         dmag_new=target, table_new=table)

@@ -566,7 +566,8 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
     if phot_kwargs.get('zp_ab_fixed') is None:
         import roman_zp_correct
         dmag, table = roman_zp_correct.lookup(phot_kwargs.get('zp_correction'),
-                                              filter_name, detector, zp_ab)
+                                              filter_name, detector, zp_ab,
+                                              l2_cal=phot_kwargs.get('l2_cal_info'))
         zp_ab = float(zp_ab) + dmag
         diag['zp_correction_dmag'] = dmag
         diag['zp_correction_table'] = table
@@ -1311,8 +1312,12 @@ def roman_epsf_mask(dq, image):
 
 def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
                    image_mosaic, quiet, conversion_megajanskys, use_mjy,
-                   filter_name, start_time, pixel_area, wcs_hdr, timer, dumo=None):
+                   filter_name, start_time, pixel_area, wcs_hdr, timer, dumo=None,
+                   cal_info=None):
     """Photometry + background maps on one SCA's arrays (any input path).
+
+    `cal_info`: the L2's (romancal version, CRDS context); the WFI zp
+    correction is skipped for romancal >= 1.2.0 with context >= roman_0102.
 
     Shared by the S3/local, pre-fetched-array and in-worker MAST paths so they
     can't drift apart. Returns the per-SCA result dict.
@@ -1321,6 +1326,9 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
     if one fails the others are still returned, and the failure is recorded in
     the result's 'stage_errors' list (written to errors.json by the caller).
     """
+    if cal_info:
+        phot_kwargs = dict(phot_kwargs, l2_cal_info=tuple(cal_info))
+    _cal = tuple(cal_info) if cal_info else ('', '')
     data_dn = data  # keep DN/s copy for background maps
     err_dn = err    # and of err, for --crowdphot
     dumo_dn = dumo  # and of dumo, for --crowdphot-image dumo
@@ -1393,7 +1401,8 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
         # CrowdPhot's own zeropoint gets the same WFI correction (issue #213).
         import roman_zp_correct
         dmag, table = roman_zp_correct.lookup(phot_kwargs.get('zp_correction'),
-                                              filter_name, detector, diag.get('zp_ab_used'))
+                                              filter_name, detector, diag.get('zp_ab_used'),
+                                              l2_cal=phot_kwargs.get('l2_cal_info'))
         if dmag:
             for c in pts_phot.colnames:
                 if c.startswith('mag_') and not c.endswith('_err'):
@@ -1545,6 +1554,7 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
     # Full-resolution copy for the per-SCA overlay so every pixel is visible;
     # the multi-SCA mosaics stay on `thumb`.
     full_image = data.astype(np.float32) if image_mosaic else None
+    diag['calibration_software_version'], diag['crds_context'] = _cal
 
     return {
         'sca': sca_num,
@@ -1583,7 +1593,8 @@ def _zp_image_scale(diag, phot_kwargs, filter_name, detector):
         import roman_zp_correct
         dmag, _ = roman_zp_correct.lookup(phot_kwargs.get('zp_correction'),
                                           filter_name, detector,
-                                          diag.get('zp_ab_used'))
+                                          diag.get('zp_ab_used'),
+                                          l2_cal=phot_kwargs.get('l2_cal_info'))
     return float(10.0 ** (-0.4 * float(dmag)))
 
 
@@ -1644,7 +1655,7 @@ def phot_one_sca(uri, filename, *, phot_kwargs, bkg_kwargs=None, png_path=None,
             filter_name=meta.get('filter_name') or parsed['filter'].upper(),
             start_time=meta.get('start_time') or '2027-01-01T00:00:00',
             pixel_area=meta.get('pixel_area'),
-            wcs_hdr=_wcs_hdr, timer=timer,
+            wcs_hdr=_wcs_hdr, timer=timer, cal_info=meta.get('cal_info'),
         )
         return _finish_timing(res, timer, sca_num)
 
@@ -1655,7 +1666,7 @@ def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
                               conversion_megajanskys=None, use_mjy=True,
                               filter_name='UNKNOWN', start_time='2027-01-01T00:00:00',
                               pixel_area=None, wcs_hdr=None, err=None, dumo=None,
-                              profile_path=None):
+                              profile_path=None, cal_info=None):
     """Subprocess worker: run photometry on pre-loaded arrays (MAST --prefetch path).
 
     Like `phot_one_sca` but receives numpy arrays directly instead of
@@ -1669,7 +1680,7 @@ def phot_one_sca_from_arrays(data, dq, detector, sca_num, *,
             image_mosaic=image_mosaic, quiet=quiet,
             conversion_megajanskys=conversion_megajanskys, use_mjy=use_mjy,
             filter_name=filter_name, start_time=start_time, pixel_area=pixel_area,
-            wcs_hdr=wcs_hdr, timer=timer,
+            wcs_hdr=wcs_hdr, timer=timer, cal_info=cal_info,
         )
         return _finish_timing(res, timer, sca_num)
 
@@ -1683,7 +1694,13 @@ def _arrays_from_dm(dm, sca_num, dumo=False):
     out = {'data': np.asarray(dm.data[...]).astype(np.float32), 'dq': None, 'err': None,
            'dumo': None,
            'detector': f'WFI{sca_num:02d}', 'photcal': None, 'filter_name': 'UNKNOWN',
-           'start_time': '2027-01-01T00:00:00', 'pixel_area': None, 'wcs_hdr': None}
+           'start_time': '2027-01-01T00:00:00', 'pixel_area': None, 'wcs_hdr': None,
+           'cal_info': None}
+    try:
+        from roman_view_sca import l2_cal_info
+        out['cal_info'] = l2_cal_info(dm)
+    except Exception:
+        pass
     try:
         out['dq'] = np.asarray(dm.dq[...])
     except (AttributeError, KeyError):
@@ -1798,6 +1815,7 @@ def phot_one_sca_mast(sca_num, filename, *, phot_kwargs, bkg_kwargs=None,
             conversion_megajanskys=a['photcal'], use_mjy=use_mjy,
             filter_name=a['filter_name'], start_time=a['start_time'],
             pixel_area=a['pixel_area'], wcs_hdr=a['wcs_hdr'], timer=timer,
+            cal_info=a.get('cal_info'),
         )
         return _finish_timing(res, timer, sca_num)
 
@@ -3785,7 +3803,7 @@ def phot_exposure_mast(dm_dict, *, phot_kwargs=None, bkg_kwargs=None,
             conversion_megajanskys=a['photcal'], use_mjy=use_mjy,
             filter_name=a['filter_name'], start_time=a['start_time'],
             pixel_area=a['pixel_area'], wcs_hdr=a['wcs_hdr'], err=a['err'],
-            dumo=a.get('dumo'),
+            dumo=a.get('dumo'), cal_info=a.get('cal_info'),
             profile_path=_profile_path(profile_dir, exp_label, sca_num))))
 
     if not tasks:
@@ -4108,7 +4126,7 @@ def phot_exposure_stack(stack_arrays, *, phot_kwargs=None, bkg_kwargs=None,
             conversion_megajanskys=a['photcal'], use_mjy=use_mjy,
             filter_name=a['filter_name'], start_time=a['start_time'],
             pixel_area=a['pixel_area'], wcs_hdr=a['wcs_hdr'], err=a['err'],
-            dumo=a.get('dumo'),
+            dumo=a.get('dumo'), cal_info=a.get('cal_info'),
             profile_path=_profile_path(profile_dir, exp_label, sca_num))))
     if not tasks:
         _write_failures_json([], out_dir, exp_label=exp_label, quiet=quiet)
@@ -4226,6 +4244,8 @@ def build_summary(results, sca_maps_full_fit=None):
                 # roman-zp-correct reads these to move outputs to a new table).
                 'zp_correction_dmag': float(diag.get('zp_correction_dmag', 0.0)),
                 'zp_correction_table': str(diag.get('zp_correction_table', '')),
+                'calibration_software_version': str(diag.get('calibration_software_version', '')),
+                'crds_context': str(diag.get('crds_context', '')),
                 # Measured PSF FWHM (Fix D; NaN if off or too few stars): a free
                 # per-SCA image-quality monitor.
                 'fwhm_psf':    float(diag.get('fwhm_psf', float('nan'))),

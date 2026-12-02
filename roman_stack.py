@@ -292,6 +292,11 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None,
     header = _sca_header_from_sip(dm, exp, sca, sip, sip_degree)
     if dumo_used is not None and header is not None:
         header['STKDUMO'] = (bool(dumo_used), 'Input = data + dumo (uniform ramp fit)')
+    if header is not None:
+        from roman_view_sca import l2_cal_info
+        calver, ctx = l2_cal_info(dm)
+        header['CALVER'] = (calver[:60], 'L2 meta.calibration_software_version')
+        header['CRDSCTX'] = (ctx.replace('crds://', '')[:60], 'L2 meta.ref_file.crds.context')
     return _Input(exp=exp, sca=sca, data=data, mask=mask,
                   jump=jump.astype(np.uint8), var=var, weight=weight, gwcs=gw, header=header, center=_dm_center(dm),
                   stripes=stripes)

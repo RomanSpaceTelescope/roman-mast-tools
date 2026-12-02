@@ -130,6 +130,19 @@ def _compute_sip_wcs(dm, sip_degree=4):
     return gwcs.to_fits_sip(bounding_box=gwcs.bounding_box, degree=sip_degree)
 
 
+def l2_cal_info(dm):
+    """(meta.calibration_software_version, meta.ref_file.crds.context) of an
+    L2, '' when absent."""
+    out = []
+    for get in (lambda: dm.meta.calibration_software_version,
+                lambda: dm.meta.ref_file.crds.context):
+        try:
+            out.append(str(get()))
+        except (AttributeError, KeyError, TypeError):
+            out.append('')
+    return tuple(out)
+
+
 def stream_sca(uri, filename=None, *, sip_degree=4, asdf_file=None,
                return_photcal=False, return_meta=False, dumo=False):
     """Open an ASDF file and return (data_f32, detector, wcs_hdr, dq, err).
@@ -197,6 +210,7 @@ def stream_sca(uri, filename=None, *, sip_degree=4, asdf_file=None,
                 'filter_name': filter_name,
                 'start_time': start_time,
                 'pixel_area': pixel_area,
+                'cal_info': l2_cal_info(dm),
             }
             if dumo:
                 try:
