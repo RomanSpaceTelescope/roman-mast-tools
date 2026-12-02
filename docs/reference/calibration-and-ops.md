@@ -75,7 +75,22 @@ SLURM ([slurm/README.md](../../slurm/README.md#l1--l2-with-romancal-one-task-per
 `run`: `--index` (default `$SLURM_ARRAY_TASK_ID`), `--scratch` (where the
 ramp is downloaded, default `$TMPDIR`), `--keep-uncal`.
 `calibrate`: `--out-dir`, `--skip`, `--no-prefetch` (let romancal fetch CRDS
-files itself), `--info-json`.
+files itself), `--info-json`, `--skip-resultants N` / `--keep-resultants K`
+(fit only part of the ramp), `--save-diffs` (below), `--override REFTYPE=FILE`
+(use FILE instead of the CRDS choice, e.g. `--override linearity=roman_wfi_linearity_0074.asdf`; a bare CRDS name
+is downloaded; repeatable; recorded in `--info-json`). For RCS / DARK-filter ramps under CRDS 0093 add `--no-prefetch`
+(the ePSF rules reject DARK and the prefetch retries for ~90 s).
+
+`calibrate --save-diffs` also writes `<name>_diffs.asdf`: the consecutive
+differences of the ramp, taken just before the ramp fit, in DN/s. They have the
+reference-pixel, dark-decay, WFI18-transient and **linearity** corrections in,
+but not the dark (romancal 1.2.0 subtracts the dark from the slope after the
+fit) and not the flat. Arrays: `diff` (N−1, 4096, 4096) float32 =
+(R[i+1] − R[i]) / (t[i+1] − t[i]); `dq` uint8 = groupdq[i] | groupdq[i+1]
+(no JUMP flags: jumps are found inside the ramp fit); `pixeldq`; `t_mid` and
+`t_diff` (s); `read_pattern`; `meta`. About 1 GB per SCA for a 16-resultant ramp
+(lz4). The L2 from the same run is unchanged (checked bit for bit). Check:
+mean(diff) = L2 (data + dumo) × flat + dark to 0.1 %.
 
 `submit_l1.sh` settings, as environment variables: `THROTTLE` (tasks at
 once, default 18), `CHUNK` (1), `CPUS` / `MEM` / `TIME` per task (2 / 32G /
@@ -296,6 +311,8 @@ sbatch slurm/run_tool.sbatch roman-lolo report lolo
 | `--max-pixels` | 4e5 | Random subsample of fitted pixels per level |
 | `--off-exposure both\|1\|2` | both | With two lamp-off exposures: Δ against each in turn, or only against exposure 1 or 2 (the other one selects pixels and stars) |
 | `--no-compare-off-exposures` | | Skip the extra fits against each lamp-off exposure alone (they add ~50 % run time) |
+| `--recenter pixel\|both\|none` | none | Move each lamp-off exposure onto the lamp-on star positions before the fit: 4× ePSF from its ~2–3k isolated stars, shift from ePSF centroids (bright half, median), every source above 5σ moved by A·[E(u−d) − E(u)]. Removes the pointing dipole that pixel mode reads as CRNL. `both` = star mode too; `none` = old behaviour. fit.json `levels[].recenter` (shift per lamp-off exposure) and `recentered_motion` (shift left after) |
+| `--recenter-model shift\|affine` | shift | One (dx, dy) per exposure, or affine in (x, y) (rotation / scale across the SCA) |
 | `--image both\|data\|dumo` | both | Fit the L2 data (`sca_NN/`), data + dumo (`sca_NN/dumo/`), or both |
 | `--dumo-jumps clip\|keep\|data` | clip | data + dumo on JUMP_DET pixels: keep the uniform value unless it is a cosmic ray (clip), always (keep), or never (data); see `roman_dumo.uniform_delta` |
 | `--no-star-residuals` | | Skip the residual stamps around the stars (`star_cutouts_*`, `star_stacks_*`, `star_decomp.*`) |

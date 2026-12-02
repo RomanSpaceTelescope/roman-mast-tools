@@ -225,6 +225,10 @@ does not redraw the zodi or rbt maps.
    `--no-zp-correction` gives the CRDS calibration as before. Outputs made
    before this change keep uncorrected images and sky levels. Older outputs, and outputs made with an older
    table: [`roman-zp-correct`](#wfi-zp-correction-on-finished-outputs-roman-zp-correct).
+   **Not applied to L2s from romancal ≥ 1.2.0 with CRDS context ≥ `roman_0102`**
+   (MAST's reprocessing from 2026-11-30, fixed flats/photom), decided per SCA from
+   the L2's `meta.calibration_software_version` and `meta.ref_file.crds.context`;
+   both are written to the summary (`calibration_software_version`, `crds_context`).
 8. **Depth.** The 5σ point-source depth on empty sky, in aperture and in
    ePSF photometry (below; `--no-depth` skips it).
 9. **Background maps and sky models** (unless `--no-bkg-mosaic`): a fine
@@ -804,6 +808,12 @@ So:
   `wfi_zp_correction_YYYY-MM-DD.ecsv`), the same command moves everything
   by the difference, and new roman-phot runs use it too;
 - `--remove` takes the correction out again.
+
+SCAs whose summary says romancal ≥ 1.2.0 and CRDS ≥ `roman_0102` are left
+uncorrected (status `new_cal`; a correction applied to them earlier is taken out,
+status `removed`). Summaries from before 2026-12-01 have no such columns and count
+as old data: fill them with `scripts/zp_backfill_cal_columns.py LISTING.csv DIR...`
+from a MAST listing first.
 
 ```bash
 roman-zp-correct /data/phot --dry-run --report zp.csv          # what would change, per SCA

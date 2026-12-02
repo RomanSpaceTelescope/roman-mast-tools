@@ -48,6 +48,7 @@ drops, so another exposure fills the pixel.
 | Negative | Below zero and also 5 x `err` below the sky |
 | Too bright | Above 50000 DN/s |
 | Guide window | From `meta.guide_star`, 16 x 16 px; WFI12 also has a ghost of it |
+| GW corner blocks | Detector x 4052-4087, y 8-35 and x 8-35, y 4052-4087 on every SCA (`GW_CORNER_BOXES`) |
 | Defect circles | Round detector defects DQ does not flag (`DEFECT_CIRCLES`) |
 | Mask file | `badpixels_NN.fits[.gz]` from `--clean-mask DIR`, 1 = bad |
 
@@ -61,6 +62,15 @@ Why these rules:
   15 x 15 and 1 px off the real block of near-zero pixels. The header's window
   plus a fixed offset finds the block (every third SCA has its own offset). The
   block is 16 px wide whether the header's stop is 15 or 16 past its start.
+
+- **Two more guide-window blocks sit near the SCA corners.** Every L2 SCA has
+  16 x 16 boxes flagged GW_AFFECTED_DATA only (no DO_NOT_USE) at detector
+  (4060, 12) and (12, 4060). One of them is junk (±300 to 6000 DN/s;
+  (12, 4060) on SCAs 3, 6, …, 18), about 4 px off the flagged box, and
+  `--edge-trim 7` stops short of it. Before this step each one went into
+  mosaics as a bright patch (1084 F129). Both are masked with padding; the
+  dithers fill them. `CleanConfig(gw_corners=False)` turns it off.
+  notes/gw_corner_blocks_1084_f129_2026-12-01.md.
 
 ## Saturated stars (`--clean-steps desaturate`)
 

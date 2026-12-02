@@ -82,7 +82,7 @@ and `roman-color` take these. `roman-view-sca` has its own, shorter set
 | `--kinds cal,cat_sca` / `--kinds all` | Exact product kinds (table below); overrides `--data-level` |
 | `--list-kinds` | Print the kinds table and stop. Only `roman-mast` acts on it (see [Things to know](#things-to-know)). |
 | `--sca-only` | Per-SCA files only (drops the `p_visit_coadd` mosaic tiles); same as `--product-type l2` |
-| `--product-type l2\|p_visit_coadd` | Which row family MAST returns |
+| `--product-type l2\|p_visit_coadd\|any` | Which row family MAST returns. `any` = no product_type filter, not even the one `--kinds` implies (needed for 1024 pass 27 L1: those rows have no product_type, so `--kinds uncal` alone finds nothing; add `--enumerate-products`) |
 | `--enumerate-products` | Ask MAST for the real file list instead of building file names from `fileSetName`. Slow on wide searches; rarely needed. |
 | `--l2-dir PATH` | Read local L2 `_cal.asdf` files instead of MAST ([below](#local-l2-files---l2-dir)) |
 | `--server URL` | Another MAST host. The default, production `mast.stsci.edu`, holds the commissioning data. |

@@ -393,6 +393,7 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
 | `--flat-correction PATH` | L-flat applied to every input SCA. **Default: `calib/lflat/lflat_<FILTER>.json` for each group's filter** (1006 dumo "both" fits, all 8 imaging filters; none for GRISM/PRISM). PATH = one JSON / `merge` folder, or a folder of `lflat_<FILTER>.json`; see [lflat.md](lflat.md) |
 | `--no-flat-correction` | No L-flat (back to per-SCA zp correction k[filter, SCA]) |
 | `--zp-correction PATH`, `--no-zp-correction` | WFI flux-scale correction table (default: the newest `calib/wfi_zp_correction_*.ecsv`, on), or none, see [below](#flux-scale-correction---zp-correction) |
+| `--ice-correction VERSION`, `--ice-ref-time UTC` | Off by default. Each input × P(t_ref)/P(t_exp) of the car-190 public ice model (e.g. `v4`; flat F_nu, 32×32 cells per SCA): the zp table × L-flat describe the ice at t_ref (calib/lflat = 1006, use `2026-11-10T00:00:00`), this moves every exposure to that epoch. Needs the zp correction. See notes/mosaic_1043_deep_ice_2026-11-28.md |
 | `--no-register`, `--max-shift PX` | Trust the WCS; largest correction accepted (default 50) |
 | `--strict-registration` | Leave out an SCA whose own registration fit is rejected, instead of using the correction of its exposure's other SCAs (default) |
 | `--tile-size PX` | Full-resolution FITS tiles (default 4096; 0 = no tiles, binned products only) |
@@ -512,6 +513,12 @@ roman-mosaic --program 1084 --filter F158 --pass 2
 roman-mosaic --program 1084 --filter F158 --zp-correction my_table.ecsv
 roman-mosaic --program 1084 --filter F158 --no-zp-correction
 ```
+
+Input SCAs from romancal ≥ 1.2.0 with CRDS ≥ `roman_0102` (header `CALVER` /
+`CRDSCTX`, copied from the L2 by the stacking reader) get no correction (k = 1),
+like roman-phot. Caveat: the default L-flat (`calib/lflat`, built on corrected
+1006 data) still carries the per-SCA level, so for those inputs use
+`--no-flat-correction` until a flat from 1.2.0 data exists.
 
 - **With an L-flat**, what happens depends on the magnitudes it was fitted on
   (`mag_zp_correction.applied` in its JSON, written by `roman-lflat fit`):
