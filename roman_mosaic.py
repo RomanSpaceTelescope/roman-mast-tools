@@ -481,6 +481,18 @@ def _window_for(acc: _Accumulators, inp, margin: float) -> Optional[_Window]:
 # Per-input preparation
 # ---------------------------------------------------------------------------
 
+def _needs_zp(inp) -> bool:
+    """False for L2s from romancal >= 1.2.0 with CRDS >= roman_0102 (header
+    CALVER / CRDSCTX, from roman_stack): their flats/photom are already fixed,
+    so the WFI zp table must not be applied (roman_zp_correct.needs_correction).
+    Missing keys (older inputs) = corrected, as before."""
+    import roman_zp_correct
+    hdr = getattr(inp, 'header', None)
+    if hdr is None:
+        return True
+    return roman_zp_correct.needs_correction((hdr.get('CALVER', ''), hdr.get('CRDSCTX', '')))
+
+
 def _photcal(inp) -> Optional[float]:
     try:
         v = float(inp.header['PHOTMJSR'])
@@ -601,6 +613,60 @@ class ZpCorrection:
         return f'{self.name} ({what})'
 
 
+class IceCorrection:
+    """--ice-correction: per input SCA, the flux factor P(t_ref) / P(t_exp) of
+    the car-190 public ice model (roman_ice_public, flat-F_nu factor x gray),
+    on a `n` x `n` cell grid per SCA, bilinear onto the detector pixels.
+    t_ref = when the zp table x L-flat were calibrated: the L-flat is fitted
+    on zp-corrected magnitudes of its program (1006), so k x L is right at
+    that program's epoch; at any other time the ice has changed by
+    P(t_exp) / P(t_ref)."""
+
+    def __init__(self, version, ref_time, n=32):
+        import roman_ice_public as rip
+        self.rip = rip
+        self.version = version
+        self.ref_time = np.datetime64(str(ref_time).replace('Z', ''), 's')
+        self.n = int(n)
+        self.m, self.core, man = rip.load_release(version)
+        self.last_epoch = man.get('last_epoch_utc')
+        self._cache = {}
+
+    def _map(self, sca, filt, t):
+        key = (int(sca), filt, str(t))
+        if key not in self._cache:
+            self._cache[key] = self.rip.sca_map(self.m, self.core, sca, filt,
+                                                t, self.n)
+        return self._cache[key]
+
+    @staticmethod
+    def mid_time(exp):
+        t0 = np.datetime64(str(exp.exposure_start_time).replace('Z', '')[:26], 'ms')
+        dt = float(exp.exposure_time or 0.0)
+        return (t0 + np.timedelta64(int(dt * 500), 'ms')).astype('datetime64[s]')
+
+    def factor(self, inp):
+        """(full-resolution factor on inp.data's pixels, its median)."""
+        from scipy.ndimage import map_coordinates
+        filt = str(inp.exp.optical_element).upper()
+        c, pr = self._map(inp.sca, filt, self.ref_time)
+        _, pt = self._map(inp.sca, filt, self.mid_time(inp.exp))
+        g = pr / pt
+        ny, nx = inp.data.shape
+        x0, y0 = inp.origin
+        step = c[1] - c[0]
+        iy = (np.arange(y0, y0 + ny) - c[0]) / step
+        ix = (np.arange(x0, x0 + nx) - c[0]) / step
+        Y, X = np.meshgrid(iy, ix, indexing='ij')
+        full = map_coordinates(g, [Y, X], order=1, mode='nearest')
+        return full.astype(np.float32), float(np.median(g))
+
+    def describe(self):
+        return (f'car-190 ice model {self.version} (last epoch '
+                f'{self.last_epoch}), P(t_ref={self.ref_time}) / P(t_exp), '
+                f'{self.n}x{self.n} cells per SCA, flat F_nu')
+
+
 def zp_correction_from_args(path, disabled, flat=None):
     """The ZpCorrection for the CLI options (None = off). With a flat
     correction the per-SCA part is left to it ('level' mode)."""
@@ -674,12 +740,20 @@ def _prepare(inp, mjy: bool, sky: str, edge_trim: int = 0, feather: int = 0,
         raise ValueError("no PHOTMJSR")
     k, dmag = 1.0, 0.0
     if cal is not None:
-        if zp is not None:
+        if zp is not None and _needs_zp(inp):
             k, dmag = zp.lookup(inp.exp.optical_element, inp.sca)
         f = cal * k
         inp.data *= np.float32(f)
         inp.var *= np.float32(f * f)
         inp.weight /= f * f
+        ice = getattr(zp, 'ice', None)
+        if ice is not None:
+            g, gmed = ice.factor(inp)
+            inp.data *= g
+            inp.var *= g * g
+            inp.weight /= gmed * gmed      # scalar per input (roman_stack)
+            _log(f"  SCA {inp.sca:02d}: ice factor P(ref)/P(exp) median "
+                 f"{gmed:.4f} (range {g.min():.4f}-{g.max():.4f})")
     level = 0.0
     if sky == 'match':
         level = _sky_level(inp)
@@ -3075,6 +3149,16 @@ Examples:
                         'fitted without it (L4 catalogs) only the filter\'s '
                         'mean k is applied. Filters not in the table (GRISM, '
                         'PRISM) and DN/s inputs are left as they are.')
+    p.add_argument('--ice-correction', default=None, metavar='VERSION',
+                   help='Also multiply each input SCA by P(t_ref) / P(t_exp) of '
+                        'the car-190 public ice model release VERSION (e.g. v3; '
+                        'flat F_nu, 32x32 cells per SCA): the zp table x L-flat '
+                        'are right at --ice-ref-time, the ice changes since. '
+                        'Off by default.')
+    p.add_argument('--ice-ref-time', default=None, metavar='UTC',
+                   help='Epoch the zp table x L-flat describe (required with '
+                        '--ice-correction; calib/lflat = program 1006, see '
+                        'notes/mosaic_1043_deep_ice_2026-11-28.md).')
     p.add_argument('--no-zp-correction', action='store_true',
                    help='Mosaic the L2 MJy/sr as they are (no flux-scale '
                         'correction).')
@@ -3307,6 +3391,14 @@ Examples:
                                            args.no_zp_correction, flat=True)
     except (OSError, ValueError) as e:
         p.error(f'--zp-correction: {e} (--no-zp-correction runs without it)')
+    if args.ice_correction:
+        if zp_sca is None:
+            p.error('--ice-correction needs the zp correction (drop --no-zp-correction)')
+        if not args.ice_ref_time:
+            p.error('--ice-correction needs --ice-ref-time (epoch of the zp table x L-flat)')
+        ice = IceCorrection(args.ice_correction, args.ice_ref_time)
+        _log(f'ice correction: {ice.describe()}')
+        zp_sca.ice = zp_level.ice = ice
     zp = zp_sca
     if zp is not None and not args.list:
         _log(f'flux-scale correction: {zp.describe()} (filter level only '

@@ -307,6 +307,20 @@ def _factors_at(m, core, s, xd, yd, t, lam, w0, fnu, qe=None, qe_mode='shape'):
                 factor_flat_sed=ice_flat * gray, d_nm=m.thickness(s, xd, yd, t)[:, 0])
 
 
+def sca_map(m, core, sca, filt, t, n=32):
+    """Flat-F_nu ice x gray factor P (S(d)/S(0), 1 = no ice) of one SCA and filter at
+    time `t` on an n x n grid of science-pixel cell centres (roman-mosaic
+    --ice-correction). Returns (centres px (n,), P (n, n) [y, x])."""
+    lam, w0 = band_grid(filt, sca, m)
+    c = (np.arange(n) + 0.5) * (4088.0 / n)
+    yy, xx = np.meshgrid(c, c, indexing='ij')
+    xd = np.clip(np.round(xx.ravel() + BORDER).astype(int), 0, 4095)
+    yd = np.clip(np.round(yy.ravel() + BORDER).astype(int), 0, 4095)
+    s = np.full(xd.size, int(sca))
+    v = _factors_at(m, core, s, xd, yd, [str(t)], lam, w0, np.ones((1, lam.size)))
+    return c, np.asarray(v['factor_flat_sed'], float).reshape(n, n)
+
+
 def null_positions(null, sca, xd, yd):
     """[(s, x, y), ...] model positions for a spatial null / resolution test
     (notebooks/ice_public_model_framework.md, "Why the result can be trusted"):
@@ -834,6 +848,7 @@ def main(argv=None):
     pl.add_argument('--runs', nargs='+', help='scorecard runs for money_tests')
     pl.add_argument('--version-runs', nargs='+', help='scorecard runs for money_versions')
     pl.add_argument('--model-last-utc', help='shade the forecast from here on')
+    pl.add_argument('--until', metavar='UTC', help='leave out epochs after this time (e.g. to drop a bad reduction)')
     pl.add_argument('--label', default='1043')
     pl.add_argument('--no-maps', action='store_true')
     pl.add_argument('--out-dir', required=True)

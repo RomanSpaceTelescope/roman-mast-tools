@@ -23,6 +23,7 @@ DECON3_UTC = '2026-10-20T00:00'          # between EP4 P2 (10-18) and P3 (10-23)
 PA_CHANGE_UTC = '2026-10-18T09:00'        # EP4 P1 08:35 -> P2 09:34
 MJD0 = np.datetime64('1858-11-17T00:00:00')
 TARGET_BIAS, TARGET_SCA = 0.2, 0.5
+SEG_COLORS = ('C0', 'C9', 'C1', 'C4')
 
 
 def fp_axes(fig, rect=(0.04, 0.04, 0.92, 0.6), tile=0.88, **kw):
@@ -63,13 +64,16 @@ def _trend(path, mjd_from=None):
     return t
 
 
+XMAX = [36.0]   # last epoch (days since t0) + margin; set by run_plots from the data
+
+
 def _decorate(a, t0, last=None):
     a.axvline(_mjd(DECON3_UTC) - t0, color='0.55', lw=0.9, ls='-')
     a.axvline(_mjd(PA_CHANGE_UTC) - t0, color='0.55', lw=0.9, ls=':')
     if last:
         x0 = _mjd(last) - t0
-        a.axvspan(x0, x0 + 30, color='0.92', zorder=0)
-    a.set_xlim(-1.5, 36)
+        a.axvspan(x0, max(x0, XMAX[0]) + 30, color='0.92', zorder=0)
+    a.set_xlim(-1.5, XMAX[0])
     a.axhline(0, color='k', lw=0.5)
     a.grid(alpha=0.3)
 
@@ -97,8 +101,8 @@ def money_trend(raw, corr, out, label, last=None):
         model = m.pct_raw - m.pct_corr                       # predicted change
         for seg, g in m.groupby('segment'):
             gx = g.mjd_raw - t0
-            ax[0, j].errorbar(gx, g.pct_raw, g.pct_err_raw, fmt='o', color='C0' if seg == 1 else 'C9',
-                              ms=5, label='data (field median)' if seg == 1 else 'data, segment 2')
+            ax[0, j].errorbar(gx, g.pct_raw, g.pct_err_raw, fmt='o', color=SEG_COLORS[(int(seg) - 1) % 4],
+                              ms=5, label='data (field median)' if seg == 1 else f'data, segment {int(seg)}')
             ax[0, j].plot(gx, g.pct_raw - g.pct_corr, '-', color='C3',
                           label='public model, as is' if seg == 1 else None)
         ax[0, j].set_title(f.upper())
@@ -249,6 +253,10 @@ def run_plots(args):
     os.makedirs(args.out_dir, exist_ok=True)
     raw = _trend(args.raw)
     corr = _trend(args.corr, mjd_from=raw)
+    if getattr(args, 'until', None):
+        cut = _mjd(args.until)
+        raw, corr = raw[~(raw.mjd > cut)], corr[~(corr.mjd > cut)]
+    XMAX[0] = float(raw.mjd.max() - raw.mjd.min()) + 1.5
     money_trend(raw, corr, args.out_dir, args.label, args.model_last_utc)
     money_corrected(raw, corr, args.out_dir, args.label, args.model_last_utc)
     if args.scorecard:
