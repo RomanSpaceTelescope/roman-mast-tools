@@ -18,8 +18,10 @@ the NIRCam correction and the "calendar day (Jan 1 = 0)" indexing.
 
 What is added for Roman images:
 
-  * Band averaging, the same as roman_zodi: each WFI filter is a top-hat
-    between its half-maximum edges, averaged with 1/lambda weights.
+  * Band averaging with the CRDS photom effective area A(lambda) (calib/
+    wfi_effective_area_0090.npz, mean of the 18 SCAs, or one SCA via sca=):
+    weights A/lambda (photon counting). Falls back to a top-hat between the
+    half-maximum edges (as roman_zodi) if the table is missing.
   * Spatial interpolation. rbt takes the nearest HEALPix pixel. Here the
     pixel-centre values are interpolated linearly (on a tangent plane) so the
     focal-plane maps have no steps at pixel edges; it equals rbt at the
@@ -211,20 +213,77 @@ def calendar_day(obstime):
     return int(np.floor((t.utc - jan1).jd))
 
 
-def _band_weights(filter_name, n=N_LAMBDA):
+EFFAREA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'calib',
+                            'wfi_effective_area_0090.npz')
+
+
+@functools.lru_cache(maxsize=None)
+def _effarea_table():
+    """CRDS photom effective areas (m^2) per filter and SCA, or None if the
+    table is missing. npz keys: wave (um), sca (detector numbers, order of the
+    rows) and one (n_sca, n_wave) array per filter."""
+    if not os.path.exists(EFFAREA_FILE):
+        return None
+    z = np.load(EFFAREA_FILE)
+    return {k: z[k] for k in z.files}
+
+
+def build_effective_area_table(crds_dir, out=EFFAREA_FILE, first=73, last=90):
+    """Collect the effective_area curves of roman_wfi_photom_00{first..last}.asdf
+    (one file per SCA, WFI01..18) into one small npz in calib/."""
+    import asdf
+    tab, scas = {}, []
+    for n in range(first, last + 1):
+        with asdf.open(os.path.join(crds_dir, f'roman_wfi_photom_{n:04d}.asdf')) as a:
+            t = a['roman']
+            scas.append(int(str(t['meta']['instrument']['detector'])[3:]))
+            for f, e in t['phot_table'].items():
+                if e['effective_area'] is None:
+                    continue
+                w = np.asarray(e['wavelength'], float)
+                if 'wave' not in tab:
+                    tab['wave'] = w
+                assert np.allclose(w, tab['wave']), 'wavelength grids differ'
+                tab.setdefault(f, []).append(np.asarray(e['effective_area'], np.float32))
+    order = np.argsort(scas)
+    out_d = {'wave': tab.pop('wave'), 'sca': np.array(scas)[order]}
+    for f, rows in tab.items():
+        out_d[f] = np.stack(rows)[order]
+    np.savez_compressed(out, **out_d)
+    return out
+
+
+def _band_weights(filter_name, n=N_LAMBDA, sca=None):
+    """(wavelengths, weights) of the band average. Photon counting through a
+    filter: weight = effective area(lambda) / lambda, from the CRDS photom
+    files (mean over the 18 SCAs, or one SCA if `sca` is given). Falls back
+    to a top-hat between the half-maximum edges (ROMAN_BANDS) with 1/lambda
+    weights if the table or the filter is missing."""
+    tab = _effarea_table()
+    if tab is not None and filter_name in tab:
+        rows = tab[filter_name]
+        if sca is None:
+            A = rows.mean(axis=0)
+        else:
+            A = rows[list(tab['sca']).index(int(sca))]
+        lam = tab['wave']
+        keep = A > 1e-4 * A.max()
+        i = np.where(keep)[0]
+        sl = slice(i[0], i[-1] + 1)
+        return lam[sl], np.maximum(A[sl], 0.0) / lam[sl]
     lo, hi = ROMAN_BANDS[filter_name]
     lam = np.linspace(lo, hi, n)
     return lam, 1.0 / lam
 
 
-def pixel_band_values(pix, day, filter_name):
+def pixel_band_values(pix, day, filter_name, sca=None):
     """Band-averaged rbt components (MJy/sr) at one cache pixel on one day:
     dict with zodi, ism, thermal, total, plus the pixel centre ra/dec."""
     from scipy.integrate import trapezoid
     abs_wave, th_wave, th_flux = _static()
     ra, dec, nonzodi, day_index, zodi = _pixel(pix)
     k = day_index[day] if 0 <= day < day_index.size else -1
-    lam, w = _band_weights(filter_name)
+    lam, w = _band_weights(filter_name, sca=sca)
     norm = trapezoid(w, lam)
 
     def band(spec_on_thermal_grid):
@@ -239,20 +298,22 @@ def pixel_band_values(pix, day, filter_name):
     return out
 
 
-def rbt_mjysr(ra_deg, dec_deg, obstime, filter_name):
+def rbt_mjysr(ra_deg, dec_deg, obstime, filter_name, sca=None):
     """Band-averaged rbt background in MJy/sr at each (ra, dec).
 
     ra_deg/dec_deg: scalars or same-shape arrays (ICRS degrees). obstime: any
     astropy Time input (one time for all points). Returns (comps, info):
     comps maps 'total', 'zodi', 'ism' (in-field galactic light) and 'thermal'
     to arrays shaped like ra_deg; NaN for filters with no band (DARK) or a
-    day missing from the cache. info records model, filter, calendar day and
+    day missing from the cache. sca (1-18) picks that detector's effective
+    area for the band average (default: mean over SCAs). info records model, filter, calendar day and
     the cache pixels used.
     """
     ra = np.asarray(ra_deg, float)
     dec = np.asarray(dec_deg, float)
     filt = str(filter_name).upper()
-    info = {'model': MODEL_NAME, 'filter': filt, 'day': None, 'n_pix': 0}
+    info = {'model': MODEL_NAME, 'filter': filt, 'day': None, 'n_pix': 0,
+            'band': 'effective_area' if _effarea_table() is not None else 'tophat'}
     comps = {k: np.full(ra.shape, np.nan) for k in ('total', 'zodi', 'ism', 'thermal')}
     good = np.isfinite(ra) & np.isfinite(dec)
     if filt not in ROMAN_BANDS or not good.any():
@@ -272,7 +333,7 @@ def rbt_mjysr(ra_deg, dec_deg, obstime, filter_name):
             pixels.update(np.unique(ang2pix_ring(
                 NSIDE, rg + dx * step / cosd, np.clip(dg + dy * step, -90, 90))).tolist())
     pixels = sorted(pixels)
-    vals = [pixel_band_values(p, day, filt) for p in pixels]
+    vals = [pixel_band_values(p, day, filt, sca) for p in pixels]
     info['n_pix'] = len(pixels)
 
     # Gnomonic projection about the mean pointing, then linear interpolation
@@ -329,6 +390,7 @@ def build_parser():
     ap.add_argument('--dec', type=float, help='ICRS declination, deg')
     ap.add_argument('--time', help='UTC observation time, e.g. 2026-09-20T12:00:00')
     ap.add_argument('--csv', metavar='PATH', help='CSV with columns ra, dec, time (one pointing per row)')
+    ap.add_argument("--sca", type=int, help="use this SCA (1-18) effective area; default mean of all")
     ap.add_argument('--filter', default='all',
                     help=f'WFI filter or "all" (default). One of: {", ".join(ROMAN_BANDS)}')
     return ap
@@ -352,7 +414,7 @@ def main(argv=None):
     print('ra_deg,dec_deg,time,day,filter,rbt_mjysr,rbt_zodi_mjysr,rbt_ism_mjysr,rbt_thermal_mjysr')
     for ra, dec, t in rows:
         for f in filters:
-            c, info = rbt_mjysr(ra, dec, t, f)
+            c, info = rbt_mjysr(ra, dec, t, f, sca=args.sca)
             print(f'{ra:.5f},{dec:.5f},{t},{info["day"]},{f},'
                   + ','.join(f'{float(c[k]):.5g}' for k in ('total', 'zodi', 'ism', 'thermal')))
 

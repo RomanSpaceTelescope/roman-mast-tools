@@ -160,8 +160,30 @@ def epsf_metrics(arr, oversampling):
     cum = np.cumsum(a.ravel()[o]) / tot
     ee = {f'ee{int(f * 100)}_pix': float(rr[o][np.searchsorted(cum, f)] / oversampling)
           for f in (0.5, 0.8)}
-    return dict(fwhm_pix=float(fwhm), ellipticity=ellip,
+    return dict(fwhm_pix=float(fwhm), fwhm_contour_pix=fwhm_contour(a, oversampling),
+                ellipticity=ellip,
                 theta_deg=float(0.5 * np.degrees(np.arctan2(2 * qxy, qxx - qyy))), **ee)
+
+
+def fwhm_contour(arr, oversampling):
+    """FWHM from the area inside the interpolated half-maximum contour
+    (marching squares), 2*sqrt(A/pi) in native px. Same definition as
+    fwhm_pix but continuous: fwhm_pix counts whole oversampled pixels, so for
+    undersampled cores (~20 px above half-max) it moves in ~0.03 px steps.
+    NaN if no closed contour encloses the peak."""
+    from skimage.measure import find_contours, points_in_poly
+    a = np.asarray(arr, float)
+    if not np.isfinite(a).all() or a.max() <= 0:
+        return float('nan')
+    pk = np.array(np.unravel_index(np.argmax(a), a.shape), float)
+    best = np.nan
+    for c in find_contours(a / a.max(), 0.5):
+        if not np.allclose(c[0], c[-1]) or not points_in_poly(pk[None], c)[0]:
+            continue
+        y, x = c[:, 0], c[:, 1]
+        area = 0.5 * abs(np.dot(x, np.roll(y, 1)) - np.dot(y, np.roll(x, 1)))
+        best = np.nanmax([best, area])
+    return float(2 * np.sqrt(best / np.pi) / oversampling) if np.isfinite(best) else float('nan')
 
 
 def epsf_for_sca(merged, data_sub, err, bad, **kw):
@@ -464,7 +486,7 @@ def write_epsf_fits(path, arr, info, *, sca=None, detector=None, filter_name=Non
     for k, v in (('EXPOSURE', exp_label), ('SCA', sca), ('DETECTOR', detector),
                  ('FILTER', filter_name), ('OVERSAMP', info.get('oversampling')),
                  ('NSTARS', info.get('n_stars')), ('FWHM', info.get('fwhm_pix')),
-                 ('ELLIP', info.get('ellipticity')), ('EE50', info.get('ee50_pix')),
+                 ('FWHMC', info.get('fwhm_contour_pix')), ('ELLIP', info.get('ellipticity')), ('EE50', info.get('ee50_pix')),
                  ('EE80', info.get('ee80_pix')), ('EPSFSRC', info.get('source', 'exposure'))):
         if v is not None and not (isinstance(v, float) and not np.isfinite(v)):
             h[k] = v
