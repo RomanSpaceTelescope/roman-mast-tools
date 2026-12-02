@@ -1553,6 +1553,11 @@ def list_data(
         product_type = 'l2'
 
     kind_names = _resolve_kinds(kinds, data_level)
+    # product_type='any': no product_type filter at all, not even the automatic
+    # one below (some products, e.g. program 1024 pass 27 L1, have rows without it).
+    no_pin = product_type == 'any'
+    if no_pin:
+        product_type = None
 
     # MAST does not honor `visit_id` as a server-side filter for coadd rows
     # (their visit_id column is empty/masked). If the user asks for coadd
@@ -1587,7 +1592,7 @@ def list_data(
     # and the caller didn't pin product_type explicitly, push it server-side.
     # Without this, MAST returns rows from both families and its 5000-row cap
     # can silently drop the rows the caller actually wanted.
-    if product_type is None:
+    if product_type is None and not no_pin:
         families = _kinds_product_types(kind_names)
         if len(families) == 1:
             product_type = next(iter(families))
@@ -2642,8 +2647,9 @@ def add_list_data_args(parser):
     parser.add_argument('--exposure-type',   default=None,
                         help='Exposure type, e.g. WFI_IMAGE')
     parser.add_argument('--product-type',    default=None,
-                        help="MAST product_type: 'l2' (raw per-SCA) or "
-                             "'p_visit_coadd' (mosaic tile)")
+                        help="MAST product_type: 'l2' (raw per-SCA), "
+                             "'p_visit_coadd' (mosaic tile), or 'any' (no "
+                             "product_type filter, not even the one implied by --kinds)")
     parser.add_argument('--sca-only',        action='store_true',
                         help='Shortcut for --product-type l2 (raw per-SCA files only)')
     parser.add_argument('--data-level',      default='2',

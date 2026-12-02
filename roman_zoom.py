@@ -1403,16 +1403,20 @@ const panelOpen = () => alPanel.classList.contains("open");
 function loadScript(urls) {   // the first of `urls` that loads
   return urls.reduce((prev, u) => prev.catch(() => new Promise((ok, fail) => {
     const sc = document.createElement("script");
-    sc.src = u; sc.onload = ok;
-    sc.onerror = () => { sc.remove(); fail(new Error("could not load " + u)); };
+    const t = setTimeout(() => { sc.remove(); fail(new Error("no answer from " + u)); }, 10000);   // CDS outages often hang
+    sc.src = u; sc.onload = () => { clearTimeout(t); ok(); };
+    sc.onerror = () => { clearTimeout(t); sc.remove(); fail(new Error("could not load " + u)); };
     document.head.appendChild(sc);
   })), Promise.reject(new Error("nothing to load")));
 }
 function loadAladin() {
   if (!alLoading) {
     // CDS's script defines the global A; if CDS is down, the npm module
-    alLoading = loadScript([AL.js]).catch(() => import(AL.js_module).then((m) => { window.A = m.default; }))
-      .then(() => A.init).then(() => {
+    // (also when the CDS script loads but A.init never resolves or fails)
+    const viaNpm = () => import(AL.js_module).then((m) => { window.A = m.default; return A.init; });
+    const timeout = (p, ms) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error("A.init timeout")), ms))]);
+    alLoading = loadScript([AL.js]).then(() => timeout(Promise.resolve(A.init), 10000)).catch(viaNpm)
+      .then(() => {
       aladin = A.aladin("#al", { survey: alSurvey.value, projection: "TAN", fov: 0.1, cooFrame: "ICRS",
                                  showContextMenu: true, showReticle: false, showCooGridControl: true });
       const foot = A.graphicOverlay({ name: "Roman image", color: "#69c", lineWidth: 2 });
