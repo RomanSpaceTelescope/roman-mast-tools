@@ -1,0 +1,182 @@
+{
+ "1": {
+  "lin_ref": "/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/crds_cache/references/roman/wfi/roman_wfi_linearity_0074.asdf",
+  "rate": 221.37753295898438,
+  "Q_end": 12957.827699809684,
+  "corr_med": 0.3360182046890259,
+  "corr_p95": 0.4231458902359009,
+  "corr_max": 0.546872615814209,
+  "raw_med": 2.969715118408203,
+  "raw_drop_med": 4.572739499061623
+ },
+ "2": {
+  "lin_ref": "/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/crds_cache/references/roman/wfi/roman_wfi_linearity_0086.asdf",
+  "rate": 242.53579711914062,
+  "Q_end": 14199.040921004103,
+  "corr_med": 0.32153427600860596,
+  "corr_p95": 0.40008485317230225,
+  "corr_max": 0.4730224609375,
+  "raw_med": 2.855038642883301,
+  "raw_drop_med": 3.677594461660616
+ },
+ "3": {
+  "lin_ref": "/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/crds_cache/references/roman/wfi/roman_wfi_linearity_0083.asdf",
+  "rate": 231.95701599121094,
+  "Q_end": 13577.892697126083,
+  "corr_med": 0.27288496494293213,
+  "corr_p95": 0.35357385873794556,
+  "corr_max": 0.44681429862976074,
+  "raw_med": 2.476823329925537,
+  "raw_drop_med": 3.111905029181777
+ },
+ "4": {
+  "lin_ref": "/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/crds_cache/references/roman/wfi/roman_wfi_linearity_0080.asdf",
+  "rate": 244.19326782226562,
+  "Q_end": 14292.978322154806,
+  "corr_med": 0.2921879291534424,
+  "corr_p95": 0.3792208433151245,
+  "corr_max": 0.5448102951049805,
+  "raw_med": 3.517383337020874,
+  "raw_drop_med": 4.458803579349607
+ },
+ "5": {
+  "lin_ref": "/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/crds_cache/references/roman/wfi/roman_wfi_linearity_0085.asdf",
+  "rate": 245.11973571777344,
+  "Q_end": 14340.002763821447,
+  "corr_med": 0.2604246139526367,
+  "corr_p95": 0.3383737802505493,
+  "corr_max": 0.48473477363586426,
+  "raw_med": 2.7421772480010986,
+  "raw_drop_med": 3.4347304180398552
+ },
+ "6": {
+  "lin_ref": "/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/crds_cache/references/roman/wfi/roman_wfi_linearity_0088.asdf",
+  "rate": 241.632568359375,
+  "Q_end": 14142.923967916027,
+  "corr_med": 0.3020823001861572,
+  "corr_p95": 0.41071951389312744,
+  "corr_max": 0.6451606750488281,
+  "raw_med": 3.0922651290893555,
+  "raw_drop_med": 4.578734763858333
+ },
+ "7": {
+  "lin_ref": "/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/crds_cache/references/roman/wfi/roman_wfi_linearity_0079.asdf",
+  "rate": 229.88661193847656,
+  "Q_end": 13457.610756953622,
+  "corr_med": 0.34529268741607666,
+  "corr_p95": 0.4342079162597656,
+  "corr_max": 0.5179882049560547,
+  "raw_med": 3.002333641052246,
+  "raw_drop_med": 3.998017356089578
+ },
+ "8": {
+  "lin_ref": "/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/crds_cache/references/roman/wfi/roman_wfi_linearity_0089.asdf",
+  "rate": 252.10528564453125,
+  "Q_end": 14759.415865373037,
+  "corr_med": 0.2583324909210205,
+  "corr_p95": 0.33626851439476013,
+  "corr_max": 0.5282700061798096,
+  "raw_med": 3.299957513809204,
+  "raw_drop_med": 4.354014716366344
+ },
+ "9": {
+  "lin_ref": "/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/crds_cache/references/roman/wfi/roman_wfi_linearity_0082.asdf",
+  "rate": 240.90171813964844,
+  "Q_end": 14103.78787085594,
+  "corr_med": 0.25517940521240234,
+  "corr_p95": 0.3388005495071411,
+  "corr_max": 0.4703819751739502,
+  "raw_med": 3.338611125946045,
+  "raw_drop_med": 4.540802198099642
+ },
+ "10": {
+  "lin_ref": "/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/crds_cache/references/roman/wfi/roman_wfi_linearity_0077.asdf",
+  "rate": 239.2828369140625,
+  "Q_end": 14010.20071991699,
+  "corr_med": 0.296860933303833,
+  "corr_p95": 0.3847992420196533,
+  "corr_max": 0.9298443794250488,
+  "raw_med": 3.18148136138916,
+  "raw_drop_med": 4.235982302997904
+ },
+ "11": {
+  "lin_ref": "/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/crds_cache/references/roman/wfi/roman_wfi_linearity_0081.asdf",
+  "rate": 235.08734130859375,
+  "Q_end": 13759.003555356063,
+  "corr_med": 0.29723048210144043,
+  "corr_p95": 0.3866666555404663,
+  "corr_max": 0.45479536056518555,
+  "raw_med": 3.1057000160217285,
+  "raw_drop_med": 3.3615629978346053
+ },
+ "12": {
+  "lin_ref": "/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/crds_cache/references/roman/wfi/roman_wfi_linearity_0075.asdf",
+  "rate": 242.04312133789062,
+  "Q_end": 14164.593529780464,
+  "corr_med": 0.2721637487411499,
+  "corr_p95": 0.35592612624168396,
+  "corr_max": 0.49240589141845703,
+  "raw_med": 3.3003509044647217,
+  "raw_drop_med": 4.125479782162617
+ },
+ "13": {
+  "lin_ref": "/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/crds_cache/references/roman/wfi/roman_wfi_linearity_0078.asdf",
+  "rate": 237.34384155273438,
+  "Q_end": 13896.43502852619,
+  "corr_med": 0.3115653991699219,
+  "corr_p95": 0.38759171962738037,
+  "corr_max": 0.48831701278686523,
+  "raw_med": 2.8882086277008057,
+  "raw_drop_med": 3.9349486614426166
+ },
+ "14": {
+  "lin_ref": "/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/crds_cache/references/roman/wfi/roman_wfi_linearity_0084.asdf",
+  "rate": 239.1223907470703,
+  "Q_end": 13996.42464186588,
+  "corr_med": 0.29844045639038086,
+  "corr_p95": 0.37617769837379456,
+  "corr_max": 0.47827959060668945,
+  "raw_med": 2.9905319213867188,
+  "raw_drop_med": 3.6783145724261446
+ },
+ "15": {
+  "lin_ref": "/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/crds_cache/references/roman/wfi/roman_wfi_linearity_0090.asdf",
+  "rate": 218.89109802246094,
+  "Q_end": 12814.579501108281,
+  "corr_med": 0.30956268310546875,
+  "corr_p95": 0.4085286855697632,
+  "corr_max": 0.5109786987304688,
+  "raw_med": 2.735191583633423,
+  "raw_drop_med": 3.5869209997478055
+ },
+ "16": {
+  "lin_ref": "/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/crds_cache/references/roman/wfi/roman_wfi_linearity_0073.asdf",
+  "rate": 248.469482421875,
+  "Q_end": 14547.599151471175,
+  "corr_med": 0.31703412532806396,
+  "corr_p95": 0.40235280990600586,
+  "corr_max": 0.5059182643890381,
+  "raw_med": 3.0278265476226807,
+  "raw_drop_med": 3.950056646059663
+ },
+ "17": {
+  "lin_ref": "/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/crds_cache/references/roman/wfi/roman_wfi_linearity_0076.asdf",
+  "rate": 288.92425537109375,
+  "Q_end": 16903.780665848997,
+  "corr_med": 0.17063617706298828,
+  "corr_p95": 0.24518698453903198,
+  "corr_max": 0.35021305084228516,
+  "raw_med": 3.4102916717529297,
+  "raw_drop_med": NaN
+ },
+ "18": {
+  "lin_ref": "/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/crds_cache/references/roman/wfi/roman_wfi_linearity_0087.asdf",
+  "rate": 271.014404296875,
+  "Q_end": 15858.659271582488,
+  "corr_med": 0.22358298301696777,
+  "corr_p95": 0.310901403427124,
+  "corr_max": 0.41007399559020996,
+  "raw_med": 3.4545481204986572,
+  "raw_drop_med": 4.795059325367168
+ }
+}
