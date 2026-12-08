@@ -1,14 +1,6 @@
-For every request, always document your work in a dedicated markdown file as you go. Make appropriate use of flow diagrams to describe the code you write and actions you take. Explain everything at the level that a graduate student can easily follow and explain themselves. When writing notes, be explicit about what commands were sent, including any SLURM parameters. Add frequent plots including convincing "money plots". 
+# roman-mast-tools: notes for contributors and coding agents
 
-If it exists, load the ~/env.sh and activate the roman-mast-tools conda environment if you run the functions below.
-
-Before any `sbatch` submission, `source ~/env.sh` in the same shell, then export the MAST token from the repo: `export MAST_API_TOKEN="$(cat mast_api_token.txt)"`. `~/env.sh` does not set the token, and SLURM jobs inherit only the submitting shell's environment. Without it, `roman-nea` and other EDB/MAST steps fail with "API token must be provided" (job 35721 did, 4919 exposures without NEA).
-
-When you find it pertinent, augment this markdown with links to lessons learned that may be useful in the future. Keep it short: put the details in `docs/reference/module-notes.md` (per module) or a dated file in `notes/`, and add only a one-line link here.
-
-cd to the repo root before executing code in roman-mast-tools. The MAST token is in mast_api_token.txt and the config.ini sets where to save all outputs (typically, an S3 bucket)
-
-You are usually on the login node. Do any non-trivial processing through SLURM. 
+Modules live in `src/`, one per tool plus shared ones (`roman_mast.py`, `roman_token.py`, ...); console scripts are listed in `pyproject.toml`. Run the tests with `python -m pytest -q` (offline, a few minutes). Heavy processing belongs on SLURM (`slurm/README.md`), not on a login node.
 
 ## Where to look
 
@@ -16,16 +8,16 @@ You are usually on the login node. Do any non-trivial processing through SLURM.
 - `docs/reference/module-notes.md` — **the detail behind the file map below**: per module, design decisions, defaults, test results and traps. Read the section of a module before changing it.
 - `docs/reference/internals.md` — how streaming works, `config.ini`, environment variables, dependencies, other scripts and notebooks, FAQ.
 - `DEVELOPMENT.md` — setup, running a worktree with an existing env, iterating without re-streaming.
-- `.claude/skills/roman-mast-tools.md` — orientation skill for `roman_mast`/`roman_fits`/`roman_metadata`/`roman_view_sca`/`roman_phot` (MAST filter axes, 60 s pre-signed URL expiry, AsdfFile gc-on-close, conda env + SSL hook). Load it before working on those; it does not cover telemetry.
-- `notes/`, `notebooks/*.md` — dated handoffs and investigation logs.
+- `docs/lessons-learned.md` — what running these tools on WFI data taught us; read it before changing how data are fetched, batched or measured.
+- `tests/` — offline unit and workflow tests on synthetic L2 (`tests/synthetic.py`, `tests/conftest.py`); `tests/make_doc_figures.py` rebuilds the synthetic figures in `docs/img`.
 
 ## Common tasks
 
-- **Real-data run**: from the repo root, `MAST_API_TOKEN=$(cat mast_api_token.txt) roman-phot ...`; outputs go under the `config.ini` root as `<root>/<program>/exposures/<exp_label>/`. Local L2 instead of MAST: `--l2-dir PATH`.
-- **Many exposures / groups on SLURM**: `roman-phot-batch plan|run|report` (`slurm/README.md`), `roman-group-batch` for stacks/mosaics, `roman-l1-batch` for L1 → L2; `sbatch --array slurm/run_tool.sbatch roman-<tool> ... --slurm-array` for tools with `--count`/`--slurm-array`/`--merge`. Source `~/env.sh` and export the token first (above).
+- **Real-data run**: save the MAST token once with `roman-mast --save-token` (`~/.mast_token`; `roman_token.py` has the lookup order), then `roman-phot ...`; outputs go under `$ROMAN_PHOT_OUTPUT_ROOT` (else the `config.ini` root) as `<root>/<program>/exposures/<exp_label>/`. Local L2 instead of MAST: `--l2-dir PATH`.
+- **Many exposures / groups on SLURM**: `roman-phot-batch plan|run|report` (`slurm/README.md`), `roman-group-batch` for stacks/mosaics, `roman-l1-batch` for L1 → L2; `sbatch --array slurm/run_tool.sbatch roman-<tool> ... --slurm-array` for tools with `--count`/`--slurm-array`/`--merge`. Jobs source `$ROMAN_PHOT_ENV` (a copy of `slurm/env.sh.example`) and inherit only the submitting shell's environment, so the token must be readable there (`~/.mast_token` or `MAST_API_TOKEN`).
 - **Find what was run and what it wrote**: `roman-cmdlog --find PATH` (every roman-* CLI logs itself; new CLIs need `@roman_cmdlog.logged('roman-x')`).
-- **Add a module or console script**: `py-modules` / `[project.scripts]` in `pyproject.toml`, `pip install -e .`, a one-line entry in the file map below, a section in `docs/reference/module-notes.md`, user docs in `docs/reference/` + the README tools table.
-- **Change a tool's options or outputs**: update its `docs/reference/` page (and workflow page if the example output changes) and its module-notes section.
+- **Add a module or console script**: put it in `src/`, add it to `py-modules` / `[project.scripts]` in `pyproject.toml`, `pip install -e .`, a `--help` check comes free from `tests/test_cli_help.py`, a one-line entry in the file map below, a section in `docs/reference/module-notes.md`, user docs in `docs/reference/` + the README tools table.
+- **Change a tool's options or outputs**: update its `docs/reference/` page (and workflow page if the example output changes), its module-notes section, and its workflow test if one covers it.
 
 ## File map
 
@@ -33,8 +25,8 @@ One line per module; details in `docs/reference/module-notes.md` (same groups an
 
 **Data access, images, stacks, mosaics** (`data-access.md`, `stacks-and-mosaics.md`, `roman-color.md`, `clean.md`)
 - `roman_mast.py` — `roman-mast`: MAST login, search (`list_data` → `Exposure`s), visit-id parsing, streaming; `add_list_data_args` (incl. `--l2-dir` local `*_cal.asdf`, `LocalMissions`).
-- `roman_fits.py` — `roman-fits`: parallel streaming, FITS/DS9, SIP WCS, same-SCA and dither stacks, L3 coadds, `--group-by`.
-- `roman_metadata.py`, `roman_view_sca.py` — meta tree → CSV; one SCA in DS9/matplotlib.
+- `roman_fits.py` — `roman-fits`: parallel streaming, FITS, SIP WCS, same-SCA and dither stacks, L3 coadds, `--group-by`.
+- `roman_metadata.py`, `roman_view_sca.py` — meta tree → CSV; one SCA in matplotlib.
 - `roman_asdf.py` — `roman-asdf`: download MAST files as-is to `<root>/<program>/l1|l2|l3/` or into exposure folders.
 - `roman_ssc_spec.py` — `roman-ssc-spec`: list, plot, export SSC prism `*_spec.asdf` spectra, mask-aware re-extraction + `--diversity` plot (`docs/reference/ssc-spec.md`).
 - `roman_diff.py` — `roman-diff` / `roman-ratio`: A − B, A / B of two selections on the detector grid.
@@ -64,7 +56,7 @@ One line per module; details in `docs/reference/module-notes.md` (same groups an
 
 **Program level** (`program-tools.md`, `lflat.md`)
 - `roman_catalog.py`, `roman_catalog_force.py`, `roman_catalog_plots.py` — program source catalog (`--update`, Gaia names); forced gap filling; diagnostic plots.
-- `roman_l4.py` — MAST L4 catalogs as roman-phot-style folders; `roman-l4 merge` + roman-phot `--no-l4` matching (issue #205).
+- `roman_l4.py` — MAST L4 catalogs as roman-phot-style folders; `roman-l4 merge` + roman-phot `--no-l4` matching.
 - `roman_lflat.py` — large-scale flat from dithered stars.
 - `roman_ext_vet.py`, `roman_zoo_force.py`, `roman_zoo_align.py` — vet extended detections; forced cutouts; aligned zoo.
 - `roman_sky.py`, `roman_background.py`, `roman_stars.py` — all-sky map + pitch/roll; background vs pitch/roll; tree-wide star catalog.
@@ -73,7 +65,7 @@ One line per module; details in `docs/reference/module-notes.md` (same groups an
 **Trending and ice** (`program-tools.md`, `docs/workflows/ice.md`)
 - `roman_trend.py` — `roman-trend`: repeatability and epoch-to-epoch trends (segments/stitching, colour, drops).
 - `roman_cog.py`, `roman_dither.py` — aperture-ratio (PSF change) correction; across-dither repeatability and crowding.
-- `roman_ice.py`, `roman_ice_prior.py`, `roman_ice_public.py`, `roman_ice_public_plots.py`, `roman_ice_phase.py`, `roman_ice_rcs.py`, `roman_seds.py` — thin-film ice fit; car-190 public model as prior / applied correction; RCS LED comparison; measured SEDs.
+- `roman_ice.py`, `roman_ice_prior.py`, `roman_ice_public.py`, `roman_ice_public_plots.py`, `roman_ice_rcs.py`, `roman_seds.py` — thin-film ice fit; car-190 public model as prior / applied correction; RCS LED comparison; measured SEDs.
 
 **Calibration and operations** (`calibration-and-ops.md`)
 - `roman_l1_batch.py` + `slurm/submit_l1.sh` — romancal L1 → L2 on SLURM.
@@ -86,52 +78,13 @@ One line per module; details in `docs/reference/module-notes.md` (same groups an
 - `roman_telem_ice.py` — `--ice-monitor`: RCS photodiode trend over programs 1039 + 1063.
 - `roman_nea.py` — guiding noise-equivalent angle from FAC telemetry (`roman-nea fill|map`).
 
-## Issue routine (unattended)
-
-`/mast-tools-issue <N>` (`.claude/skills/mast-tools-issue/SKILL.md`, which lists what it may and may not do) works one issue in `.claude/worktrees/issue-<N>` and opens a PR. `scripts/claude_issue_queue.sh` runs it over approved issues (labels and skip rules in its header; `--dry-run`); `scripts/claude_issue_schedule.sh` runs the queue at 02:00/12:00/17:00 ET (start once per container with `setsid nohup ... &`); `scripts/claude_issue_watch.sh N` follows a session. Reports: `~/.claude/issue-queue/roman-mast-tools/summary.log`. A run killed mid-issue leaves `claude-working` on the issue: remove it by hand. Optional local push guard: `.claude/settings.local.json` (not committed), passed to each session with `--settings`.
-
 ## Dev workflow
 
-- The roman-phot watch cycles (`_runs/watch-*.out`) run the working tree: an uncommitted edit can stop all automatic reduction silently. If new data isn't reduced, look there first (notes/ice_1043_ep4_p6_p7_2026-11-06.md).
-- Empty `_runs/<stamp>/` folders = cycle died in the MAST search or product-list check (empty-fallback crash; product-list POST had no timeout and hung): notes/watch_empty_query_crash_2026-11-11.md, then notes/watch_empty_query_crash_2026-11-12_followup.md (timeout was on the wrong call).
-- Watch planning (2026-11-12): window searches go program-first (6 parallel); MAST's product list is off by default (1.4 s/row, drops ~7 % of rows at random): notes/watch_fast_planning_proposal_2026-11-12.md.
-- The CAR-201 modulated bundle (`rges-pit/ice_model/*_modulated.npz`) holds the colleague's fitted a_j/φ_j; basis = sin² bumps between LED wavelengths; replication in notes/stellar_modfit_2026-11-10.md.
-- Ice correction default (2026-11-11): v3 (car-190), scored and reported on all stars; CAR-201 recipe (notes/car201_recipe_correction_2026-11-10.md) kept for comparison only. Public scorecard: notes/v3_public_scorecard_2026-11-11.md.
-- v4 ice model on 1043 (2026-12-01): ≈ v3 through EP4 P7 (F213 better, F062 trades errors); EP5 unusable: roman-phot zp/flux-scale changed between EP4 and EP5 reductions (catalog mixes conventions): notes/ice_v4_scorecard_1043_2026-12-01.md.
-- SEDs behind the v3/v4 "bosz" ice corrections = `model_seds/full` (job 41396, BOSZ+MIST+Bayestar19, 19 bands, Roman mags pre-corrected with v3qe_noS0): notes/ice_sed_provenance_1043_2026-12-01.md.
-- SED-blind colour term needs a free offset (stars at c=0 aren't flat in-band); median-only metrics hide cancelling errors: notes/sed_blind_colour_offset_2026-11-11.md.
-- Paterson bundle has no r(λ); invert its R(d,λ) with v3's film formula to compare complex r (rms 2e-4): notes/r_complex_paterson_vs_v3_2026-11-11.md.
-- CAR-201 bundle was replaced 2026-11-10 21:03 UTC (Gaussian → Amber Student-t); their recipe can't reproduce their fit (free per-star/roll terms); their plot convention+star list explain most of the tighter look: notes/paterson_code_vs_recipe_2026-11-11.md.
-- Shareable SED-blind ice figures (numbered set + README, old plots in `old/`): notes/sed_blind_figures_2026-11-10.md.
-- roman-mosaic applies `calib/lflat/lflat_<FILTER>.json` by default (1006 dumo "both"); `--no-flat-correction` = old behaviour: notes/lflat_default_in_mosaic_2026-11-17.md.
-- roman-mosaic `--ice-correction v4 --ice-ref-time 2026-11-10T00:00:00` (car-190 P(t_ref)/P(t_exp), t_ref = 1006 epoch of calib/lflat); `~/env.sh` exports PARTITION=cpun-2xlg, overriding PARTITION= for submit_groups.sh: notes/mosaic_1043_deep_ice_2026-11-28.md.
-- L-flat quality on 1008 (CAR140-style per-SCA histograms): zp table + 1006 flat leaves per-SCA medians ≤ ±8 mmag, σ 10–15 mmag; the zp table does most of it: notes/lflat1008_residual_histograms_2026-11-23.md.
-- Mosaic SCA steps (1060) = additive per-SCA sky pedestals + the point-source zp k applied to the sky, not the L-flat or ice; use `--sky overlap`: notes/lflat_mosaic_artifacts_2026-11-17.md.
-- L-flat 1006 one-SCA-per-task split (small nodes, merge step): notes/lflat1006_sca_split_2026-11-15.md.
-- LOLO 1024 pass 34: every observation = 3 pointings × 2 exposures, so roman-lolo makes one set per pointing (`_p1/_p2/_p3`): notes/lolo_pass34_2026-11-18.md.
-- LOLO pass 34 summary (CRNL in % per 4.4 dex; stacks, Abell cluster, 3-dither pedestal, catalog LOLO, L1 skip-2 rerun): one global shift per exposure, not per star; limits = lamp-off pair + pedestal map; roman-phot PSF fluxes biased at high background: notes/lolo_pass34_summary_2026-11-20.md.
-- Whole-SCA CrowdPhot joint fit + `psf_refine` (no tiles; 40 exp, 3 bands): 20 min, 105 GB on mem-big-st; gwcs → polynomial `to_sky`; spikes shred into fake sources: notes/m13_sca02_v2_newpin_2026-11-13.md.
-- data + dumo: dumo ≈ −1e4 DN/s on SATURATED (DQ 2) pixels, which shreds bright stars in fits that do not mask DQ 2; set dumo = 0 there (uniform_delta does not): notes/m13_sca14_ep2_v2_2026-11-21.md (2026-11-23 section).
-- Aladin Lite 3.8.2 (roman-zoom panel): image layers ignore SIP and alpha; CDS outages kill SIMBAD/VizieR/Aladin at once, so roman-zoom has CfA/jsDelivr mirrors: notes/roman_zoom_gaia_ned_aladin_layer_2026-11-16.md.
-- LOLO pass 27 (single pointing) with the pass 34 pedestal: lamp drifted at large scale, so use pass-34 shape × own quadratic (`scripts/lolo34/hybrid_pedestal.py`); star CRNL then matches pass 34 at r = 0.80: notes/lolo_pass27_ped34_2026-11-20.md.
-- LOLO `--recenter` (ePSF shift of lamp-off onto lamp-on, opt-in): no effect on pass 27 pixel CRNL; a shift cancels in the pixel fit, the pixel−star gap is per-level and symmetric: notes/lolo_recenter_2026-11-21.md.
-- LOLO pixel mode ≠ CRNL: core/wing split shows a PSF width change in peak pixels (≈2 % fake CRNL per 1e-3 width) but pixel−star is driven by faint outer-wing pixels (SCA 4/12 −15 %); size_change reads ×0.2 of true width: notes/lolo_width_corewing_2026-11-22.md.
-- LOLO data vs dumo + romancal (2026-11-22): all 1024 L2 have `dumo`; dumo shifts star CRNL −0.8/−1.2; romancal 1.0.3 ≈ 1.2.0; pass 34 LED 300/600 dip = star flux changes between exposures; money plots + pass 27 L1→L2 (1.2.0) status: notes/lolo_dumo_moneyplots_2026-11-22.md.
-- LOLO run-for-record v2 (notes/figures/lolo_record/lolo_crnl_record_v2.png): pass difference treated as systematic; SCA 8 +0.84 ± 0.17 is the cleanest detection, typical SCA −0.3…−0.4 %/4.4 dex at LED 1200. LOLO fields: pass 27 (RA 294.75 +39.69, 145 s) and pass 34 (RA 69.18 −61.64, 47 s) are different fields; pass 27 field has 9× more usable stars (13× at 100–1000 DN/s). LOLO run-for-record figure: notes/figures/lolo_record/lolo_crnl_record.png (scripts/lolo34/run_for_record.py). LOLO per-exposure CRNL: exposures within a visit agree at the formal error, passes 27 vs 34 differ by +3.5–3.9 %/4.4 dex at LED ≤ 600 (the real error). LOLO panel (c) (LED 300 dip / LED 600 rise): PSF-core change per visit (peak pixel ↔ 0.5–3 px, ~0.2 % of F; not wings, not pedestal, not guiding, no field pattern, opposite sign in pass 27 vs 34); flux gain and CRNL are degenerate in a stamp (r ≈ 0.95); photometry impact ≤ 0.1 % (r ≥ 3 px aperture), ≤ 0.25 % (fixed PSF), +0.2–0.3 % biased with a PSF rebuilt from lamp-on: notes/lolo_panel_c_diagnosis_2026-11-23.md.
-- LOLO consecutive differences (`roman-l1-batch calibrate --save-diffs`, 1 GB/SCA; LED 1200 visit = 6.3 s diffs, others 9.5 s): star flux drifts 0.5–1.5 % within every pass 27 exposure; RCS photodiodes: lamp flat to 0.01 %; detector lamp rate vs accumulated DN = one ±1 % curve for all LED levels (linearity residual); star pixels follow it to 1.5e4 DN, then roll off −4 % at 3.7e4, −10 % at 6.5e4 DN at every lamp level = brighter-fatter (7×7 total conserved to 0.07 %, 1051 bright flats flat to 3.3e4 DN); PID 1027 RCS flats give the same curve to 0.1 % (1.5e3–1.2e4 DN) = classical NL residual: notes/lolo_consecutive_diffs_2026-11-23.md.
-- Compact RCS PD trend figure (since 2026-10-01, 10-06 step = CAR-177 MCE A→B swap + sRCS-B charge-up; side-B plot starts at pass 71): notes/rcs_ice_monitor_compact_2026-11-26.md.
-- 1084 F158 transient search: real difference images are full of spikes, trails, footprint-edge lines and ghost rings that fakes never show; cut by stamp shape + same-epoch crowding, and the ± sign null fails for multi-epoch events; the top 'SN-like' candidates were all warm detector pixels (same dithers repeat each plan, so they hit the same sky): trace to the L2 pixel before believing one; per-exposure veto + bright-star distance leave 4 promising of 1542; one-band SN fits cannot type them (sncosmo/eazy installed in env; SALT3 needs z ≥ 0.62 for F158): notes/sn1084_transient_search_2026-11-26.md §5, §7.6, §8, §9.
-- 1084 external RT26 list (15): single-L2 F129/F158/F184 test → 11 real (3 labelled BOGUS); our veto `pk_ok` + top-pixel 50 % rules dropped the brightest real ones: notes/sn1084_transient_search_2026-11-26.md §13.
-- 1084 filter overlap/gaps and greedy next-pointing ranking (F106 then F087 give the biggest gain): notes/coverage_1084_next_pointings_2026-11-26.md.
-- PID 1011 persistence focal-plane maps of the excess at 600 s (A·t^-B fits by tpal): notes/persistence_1011_fpa_maps_2026-11-27.md.
-- CRDS classical linearity residual, all 18 SCAs to 6.5e4 DN (PID 1011 RCS flats, 30 reads): raw −14…−22 % → ≤ 0.7 % (median superpixel), a ±0.3 % ripple (period ≈ 17k DN) common to all SCAs; SCA 5 worst: notes/crds_linearity_residual_wfi_2026-11-27.md.
-- roman_0093 CRDS context: new in-flight linearity files exist but CRDS never selects them for flight data (USEAFTER 2023-08-01 < ground 2026-09-01); `roman-l1-batch calibrate --override linearity=FILE` forces them; better ramps > 2e3 DN (1011/1025/1027), +1–2.5 % gain at low Q shifts LOLO CRNL by −1.8 %/4.4 dex; DARK-filter data need `--no-prefetch` under 0093: notes/crds_linearity_residual_wfi_0093_2026-11-28.md.
-- PID 1055 EP1 WFI09 filter ghosts of a G=6.3 star: 4 orders on a line, +135 px and +60 px radius per order; order 1 = 2-6e-4 of the star (Δm 8.1-9.3) in all filters, orders 2-4 only in F146; no model fits (STPSF lossless test fails); blobs near the core are detector features: notes/ghost_1055_ep1_wfi09_2026-11-28.md.
-- PID 1020 WFI06 dragon's-breath RGB composite; user cut-out sections are numpy [rows,cols], not DS9 [x,y]: notes/dragons_breath_1020_composite_2026-11-27.md.
-- L2 corner blocks: every SCA has 16x16 GW_AFFECTED_DATA boxes at det (4060,12)/(12,4060), no DO_NOT_USE, one is junk and ~4 px off the flag; roman-mosaic/--clean keep them = bright patches in mosaics: notes/gw_corner_blocks_1084_f129_2026-12-01.md.
-- 1024 pass 27 L1 rows on MAST have no product_type: `roman-asdf --product-type any --kinds uncal --enumerate-products` (plain `--kinds uncal` finds 0).
-- WFI zp correction is skipped per SCA for romancal ≥ 1.2.0 + CRDS ≥ roman_0102 (MAST reprocessing from 2026-11-30; also roman-zp-correct and roman-mosaic; L-flat not yet consistent): notes/zp_correction_post1128_refcheck_2026-12-01.md.
-- After adding/removing a top-level `.py` module used as a script or import target, update `py-modules` in `pyproject.toml`, then run `pip install -e .` to pick up the change (editable installs don't auto-discover new modules).
+- After adding/removing a module in `src/` used as a script or import target, update `py-modules` in `pyproject.toml`, then run `pip install -e .` to pick up the change (editable installs don't auto-discover new modules).
+- Every `roman-*` CLI needs `@roman_cmdlog.logged('roman-x')` on its `main`, and `--help` must exit 0.
+- The roman-phot watch cycles (`slurm/watch.sbatch`) run the working tree: an uncommitted edit can stop all automatic reduction silently.
+- Some MAST L1 rows have no `product_type`: `roman-asdf --product-type any --kinds uncal --enumerate-products` finds them (plain `--kinds uncal` finds 0).
+- Never commit a MAST token, on-orbit images, or outputs; outputs go under `$ROMAN_PHOT_OUTPUT_ROOT`, outside the repo.
 
 ## Pull request descriptions
 
@@ -144,14 +97,7 @@ Write PRs for a reader who knows the science but not the code: plain words, shor
 5. **Possible follow-ups (not in this PR)**: ideas found along the way, so they don't get lost.
 6. **How to try it**: a short code block with the few commands someone would actually run, each with a comment.
 
-End with the `🤖 Generated with [Claude Code](https://claude.com/claude-code)` line. No session links (see the workspace rules). PR #23 is the reference example.
+## MAST and Engineering DB
 
-## MAST EDB constraints
-
-- API tokens come from `MAST_API_TOKEN` (mast) / `MAST_API_TOKEN_INT` (int) env vars, or `--api-token`.
-- Mean WFI02 CrowdPhot ePSF per filter, program 1006 (cp59 dumo; header FWHM is quantised, so don't sigma-clip on it): notes/epsf1006_wfi02_mean_2026-11-26.md.
-- November 2026 programs ranked by zodipy zodi (NEP/1042/1096 lowest; zp-table and --no-stpsf state per program): notes/zodi_programs_nov2026_2026-12-01.md.
-- 5σ depth near zero pitch per filter (1020/1043/1087, from roman-background CSV + summary depth_ap): notes/depth_zero_pitch_2026-12-01.md.
-- LOLO field search (isolated F106 stars per flux bin vs 1024 pass 27, 25 programs): 1019 plane field 3-6× (bright 8×), 1093/1052 anticentre 4× and clean; LMC/bulge too crowded: notes/lolo_field_search_2026-12-01.md.
-- WFI02 (1006) PSF FWHM + ellipticity vs STPSF money plot: measured 2–5 % narrower, ellipticity 2–5 % ≈ STPSF: notes/psf_fwhm_ellip_1006_wfi02_2026-12-01.md.
-- roman_epsf FWHM: header FWHM / fwhm_pix moves in steps (1–5 values per filter in the blue); use fwhm_contour_pix (FWHMC) or EE50: notes/epsf1006_wfi02_mean_2026-11-26.md.
+- One token for MAST searches and the Engineering DB, found by `roman_token.get_token()`: `--api-token`, then `MAST_API_TOKEN`, then `~/.mast_token` (or `$MAST_TOKEN_FILE`).
+- MAST rejects more than four search filters in one query, and ignores `--visit-id` when `--detector` is given (use `--scas`).

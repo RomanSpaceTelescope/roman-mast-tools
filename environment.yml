@@ -22,7 +22,7 @@ dependencies:
       - romancal>=1.2.0
       - roman_datamodels>=1.2.0
       - rad>=1.2.1
-      - git+https://github.com/snbianco/astroquery.git@mast-beta-release
+      - git+https://github.com/snbianco/astroquery.git@0afaaeeeb602b7856ff5e83d568e42cad82c7f75   # same pin as pyproject.toml
       - fsspec[s3]
       - zodipy>=1.1
       - -e .

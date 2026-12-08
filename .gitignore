@@ -2,38 +2,26 @@
 config.ini
 .env
 *.pyc
+.mast_token
 mast_api_token.txt
 *.asdf
 *.parquet
 *.reg
 metadata*
 .DS_Store
-histogram.png
-roman_phot_bkg_mosaic.png
-roman_phot_combined.csv
-roman_phot_histograms.png
-roman_phot_summary.csv
-v0012001013001001001_exp01/sca_01.fits
 *.png
 *.csv
 *.npz
 *.log
 profile.txt
-.gitignore
 photometry.prof
 *.fits
-roman-phot_7780.txt
-.gitignore
-s3-nexus
-roman-phot_error_7780.txt
-tree.txt
 .claude/settings.json
 *.out
-s3-east2
 julia/crowdphot/Manifest.toml
 
 # Local run outputs (watch cycles, repro runs)
 _runs/
-# roman-zoo-trainer's repo-wide label store (issue #235): labels + refit history are shared
+# roman-zoo-trainer's repo-wide label store: labels + refit history are shared
 !calib/zoo/zoo_labels.csv
 !calib/zoo/history.csv

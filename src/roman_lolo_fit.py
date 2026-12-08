@@ -1174,7 +1174,7 @@ class Params:
     # evidence the lamp shape is stable.
     shared_pedestal_shape: bool = False
     # External pedestal shape (FITS with a SHAPE extension, median 1), path
-    # with {sca} for the 2-digit SCA, e.g. scripts/lolo34/export_pedestal.py's
+    # with {sca} for the 2-digit SCA, e.g.
     # lamp_shape_F106_LED3_sca{sca}.fits (3 dithers, 64-px cells). Every level
     # is then amp * shape (amp = clipped median of delta / shape); no
     # polynomial. Overrides shared_pedestal_shape. If the file has a
