@@ -2990,9 +2990,6 @@ Examples:
   # Only around one position (5' half-width box), north up
   roman-mosaic --program 1084 --filter F158 --near 264.3 73.05 --radius 5 --north-up
 
-  # View the full-resolution tiles in DS9
-  ds9 -mosaic wcs <label>/tiles/*.fits
-
   # Re-render the PNG from the tiles already on disk (no MAST): sqrt
   # stretch, brighter top end, binned x8
   roman-mosaic --from-tiles <out-dir>/<label> --stretch sqrt --hi-pct 99.9 --bin 8

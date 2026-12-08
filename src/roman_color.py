@@ -1,5 +1,5 @@
-"""Build an RGB composite of one SCA (or the full focal plane) in DS9 and/or
-as a PNG.
+"""Build an RGB composite of one SCA (or the full focal plane) as a PNG
+(and optionally stitched FITS).
 
 Each RGB channel is specified as a comma-separated key=value list of
 `roman_mast.list_data` filters, plus `exposure=N` to pick which exposure
@@ -35,8 +35,8 @@ Equivalent long form using explicit per-channel specs:
         --green filter=F129,exposure=4 \\
         --red   filter=F213,exposure=4
 
-Same SCA, also saved as a PNG. DS9 is optional: if it isn't running you
-still get the PNG. With no PATH the name says what is in it: each visit
+The PNG is always written (--save-png PATH to name it). With no PATH the
+name says what is in it: each visit
 field (program, execution plan, pass, segment, observation, visit), the
 exposure and the filters, a field written once when all three channels
 share it and as its blue-green-red values otherwise, e.g.
@@ -47,11 +47,11 @@ p01047_ep01_pass001_seg001_obs012-005-009_v001_exp0002_f087-f129-f184_rgb_sca07.
         --blue observation=12,exposure=2 --green observation=5,exposure=2 \\
         --red observation=9,exposure=2
 
-Full focal plane as a PNG with no DS9 at all. By default the SCAs are tiled
+Full focal plane as a PNG. By default the SCAs are tiled
 in the fixed WFI focal-plane layout (compact, no reprojection); add
 --png-wcs for a north-up reprojected frame, --save-fits for stitched FITS:
 
-    roman-color --mosaic --no-ds9 --save-png mosaic.png --program 1047 \\
+    roman-color --mosaic --save-png mosaic.png --program 1047 \\
         --pass 1 --blue observation=12,exposure=2 \\
         --green observation=5,exposure=2 --red observation=9,exposure=2
 
@@ -83,7 +83,7 @@ Grayscale, one filter: --gray FILTER (or a full spec) writes one exposure
 as a grayscale PNG at full resolution (--png-bin 1 by default in both
 modes), titled like roman-phot's image mosaics: visit/exposure/filter/
 exposure time, RA/DEC/start, ecliptic + galactic l/b and pitch/roll, with
-the SCA outlines + labels and an asinh colorbar. PNG only (no FITS, DS9):
+the SCA outlines + labels and an asinh colorbar. PNG only (no FITS):
 
     roman-color --gray F062 --exposure 4 --program 1043 --mosaic
     roman-color --gray filter=F062,exposure=4 --program 1043 --sca 7
@@ -96,7 +96,7 @@ match; the default for --gray), --sky keep shows them as calibrated (the
 default for RGB):
 
     roman-color --mosaic --program 1043 --exposure 4 --filters F062,F129,F213 \\
-        --sky match --no-ds9 --save-png
+        --sky match --save-png
 
 From roman-mosaic folders (no MAST): --mosaic-dir for grayscale, or one
 mosaic per channel for RGB. The blue mosaic's grid is the frame, binned to
@@ -136,26 +136,6 @@ from roman_fits import (
 )
 import roman_cmdlog
 from roman_clean import add_clean_args, cleaner_from_args
-
-# pyds9 is optional (not a declared dependency) — --no-ds9 / --save-png /
-# --save-fits must work on machines without DS9. Same guard as roman_fits.
-try:
-    import pyds9
-except ImportError:  # pragma: no cover
-    pyds9 = None
-
-DS9_TARGET = None  # None → pyds9 default; else the XPA target name
-
-
-def _connect_ds9():
-    if pyds9 is None:
-        raise ImportError(
-            "pyds9 is required to push into DS9. Install with `pip install "
-            "pyds9` (and run `ds9 &`), or pass --no-ds9 with --save-png / "
-            "--save-fits for file output only."
-        )
-    print('[rgb] connecting to DS9 via pyds9', file=sys.stderr)
-    return pyds9.DS9(target=DS9_TARGET) if DS9_TARGET else pyds9.DS9()
 
 def _default_out_dir(subdir: str, config_path=None) -> str:
     """Return output_root/subdir from config.ini (same logic as roman_phot),
@@ -478,12 +458,6 @@ def _hdulist_bytes(hdulist: fits.HDUList) -> bytes:
                 pass
 
 
-def _fits_bytes(data: np.ndarray, hdr: fits.Header) -> bytes:
-    hdulist = fits.HDUList([fits.PrimaryHDU(data=data.astype(np.float32),
-                                            header=hdr)])
-    return _hdulist_bytes(hdulist)
-
-
 def _clean_for_xcorr(img, saturate_sigma: float = 10.0):
     """Prep an image for FFT cross-correlation.
 
@@ -550,7 +524,7 @@ def align_to_ref(raw: np.ndarray, ref_aligned: np.ndarray, *,
 # Per-channel asinh stretch: limits = [median - LOW_SIGMA*rms,
 # median + GAIN_SIGMA[channel]*rms]. Red (F184) is pushed harder to make up
 # for its lower throughput so the composite doesn't go blue-dominated.
-# Shared by the DS9 pushes and the PNG renders in both modes. --gray uses
+# Shared by the PNG renders in both modes. --gray uses
 # the green gain.
 GAIN_SIGMA = {'blue': 30.0, 'green': 25.0, 'red': 20.0, 'gray': 25.0}
 LOW_SIGMA = 1.0
@@ -566,7 +540,7 @@ def _channel_limits(channel: str, med, std, *,
                     tag: str = '') -> tuple[float, float]:
     """(lo, hi) for one channel from its sky stats: [med - LOW_SIGMA*std,
     med + GAIN_SIGMA[channel]*std], with either side replaced by
-    CHANNEL_LIMITS[channel] when set. Logs the numbers so DS9 and PNG runs
+    CHANNEL_LIMITS[channel] when set. Logs the numbers so runs
     are comparable and the automatic limits can be read off for a rerun."""
     lo = float(med - LOW_SIGMA * std)
     hi = float(med + GAIN_SIGMA[channel] * std)
@@ -595,23 +569,6 @@ def _sca_limits(arr, channel: str, *, tag: str = '') -> tuple[float, float]:
     else:
         med, std = 0.0, 1.0
     return _channel_limits(channel, med, std, tag=tag)
-
-
-def _run_ds9(layers, blue):
-    """Push the three aligned layers into DS9 as an RGB frame."""
-    d = _connect_ds9()
-    d.set('frame delete all')
-    d.set('frame new rgb')
-    for channel in ('red', 'green', 'blue'):
-        lyr = layers[channel]
-        d.set(f'rgb channel {channel}')
-        d.set('fits', _fits_bytes(lyr['aligned'], blue['hdr']))
-        lo, hi = _sca_limits(lyr['aligned'], channel, tag='ds9 ')
-        d.set(f'scale limits {lo} {hi}')
-        d.set('scale asinh')
-    d.set('rgb channel red')
-    d.set('wcs align no')  # image-aligned display; WCS not yet trustworthy
-    d.set('zoom to fit')
 
 
 def _block_mean(arr, d):
@@ -665,8 +622,8 @@ def _sca_png(layers, limits, png_path: str, *, png_bin: int = 1,
              title=None):
     """Render the three aligned single-SCA layers to an RGB PNG.
 
-    Same per-channel asinh limits as the DS9 push (`_sca_limits`, passed
-    in as `limits`), array row 0 at the bottom like DS9's default display
+    Same per-channel asinh limits as the other modes (`_sca_limits`, passed
+    in as `limits`), array row 0 at the bottom like a FITS viewer's default display
     and the mosaic PNGs. Written pixel-exact: `png_bin`=1 gives the full
     4088 x 4088 SCA, larger values block-average by that factor before the
     stretch. With `title`, a band above the SCA holds it (as --gray).
@@ -686,27 +643,6 @@ def _sca_png(layers, limits, png_path: str, *, png_bin: int = 1,
     im, _, _ = _with_title_band(np.flipud(rgb), title, 0.022 * rgb.shape[1],
                                 bg=(0, 0, 0), fill=(255, 255, 255))
     _write_pil_png(im, png_path)
-
-
-def _push_ds9(push, *args, file_outputs: bool, **kwargs) -> bool:
-    """Run a DS9 push (`_run_ds9` / `_run_ds9_mosaic`).
-
-    A missing pyds9, no running DS9, or no display all surface here as an
-    exception. When the user asked for file products (--save-png /
-    --save-fits) those are already on disk by the time we get here, so
-    the run is a success from the file point of view: log a WARNING and
-    return False. With no file outputs requested the exception propagates,
-    because the user asked for DS9 and got nothing.
-    """
-    try:
-        push(*args, **kwargs)
-    except Exception as e:  # pyds9 raises assorted types on XPA failure
-        if not file_outputs:
-            raise
-        print(f'[rgb] WARNING: DS9 push failed ({type(e).__name__}: {e}); '
-              'file outputs were written, continuing.', file=sys.stderr)
-        return False
-    return True
 
 
 ALL_SCAS = list(range(1, 19))
@@ -792,42 +728,6 @@ def _match_channel_skies(sca_layers, sky):
     return levels
 
 
-def _build_channel_mef(sca_layers, ref_hdrs, channel: str,
-                       out_path: str | None = None) -> bytes:
-    """Build a multi-extension FITS (one ImageHDU per SCA) for one RGB channel.
-
-    Every SCA extension carries its own SIP WCS in the header, so DS9's
-    `fits mosaicimage wcs` command stitches them into a single WCS-aligned
-    view. Returns the serialized MEF as bytes; also writes to disk if
-    `out_path` is provided.
-    """
-    hdul = fits.HDUList([fits.PrimaryHDU()])
-    for sca in sorted(sca_layers):
-        arr = sca_layers[sca].get(channel)
-        if arr is None:
-            continue
-        hdr = ref_hdrs[sca].copy()
-        hdr['EXTNAME'] = f'SCA{sca:02d}'
-        hdr['SCANUM'] = (sca, 'SCA number (1-18)')
-        hdr['CHANNEL'] = (channel, 'RGB channel')
-        hdul.append(fits.ImageHDU(data=arr.astype(np.float32),
-                                  header=hdr, name=f'SCA{sca:02d}'))
-    # Serialize once in memory; when we have a target path push the bytes out
-    # as a single sequential write (the "Bad file descriptor" seen on the RES
-    # S3 mounts comes from astropy's on-disk writeto dup()/close()-ing the fd
-    # mid-file, which completes the Mountpoint-S3 upload early — see
-    # roman_fits._write_hdulist). The same bytes feed the DS9 pipe.
-    if out_path is not None:
-        _write_hdulist(hdul, out_path, overwrite=True)
-        with open(out_path, 'rb') as f:
-            data = f.read()
-        print(f'[rgb] wrote {out_path} ({len(data)/1e6:.0f} MB, '
-              f'{len(hdul)-1} SCAs)', file=sys.stderr)
-    else:
-        data = _hdulist_bytes(hdul)
-    return data
-
-
 GRAY_STRETCH = 'asinh'  # module-level knob: 'asinh' | 'sqrt' | 'log' | ...
 MIDTONE = 0.1  # 'midtone' stretch: the input level that maps to 0.5
 
@@ -840,7 +740,7 @@ def _mtf(m, x):
 
 def _asinh_scale(arr, lo, hi, stretch=None):
     """Normalize `arr` to [0, 1], then apply `stretch`. Defaults to the
-    module-level GRAY_STRETCH (set by --gray-stretch): 'asinh' (DS9-like,
+    module-level GRAY_STRETCH (set by --gray-stretch): 'asinh' (FITS-viewer-like,
     Q=10), 'sqrt' (gamma=0.5), 'log' (log10(1+9x); most aggressive at
     the low end), 'midtone' (MTF with MIDTONE -> 0.5) or 'linear'."""
     x = (arr - lo) / max(hi - lo, 1e-12)
@@ -950,10 +850,9 @@ def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
     All three channels land on the same celestial grid (derived from blue's
     per-SCA WCS headers). Per channel, optionally:
       - write the stitched image as plain float32 FITS to
-        `fits_dir/stitched_{channel}.fits` (uncompressed — the DS9 MEFs
-        written by _run_ds9_mosaic are per-SCA tiles, not a single image);
-      - fold it into an RGB PNG (same asinh + per-channel limits as the DS9
-        push) saved to `png_path` via matplotlib, no DS9 needed. Only when
+        `fits_dir/stitched_{channel}.fits` (uncompressed, one image);
+      - fold it into an RGB PNG (same asinh + per-channel limits as the other
+        modes) saved to `png_path` via matplotlib. Only when
         `png_wcs` is set; the default PNG is the fixed focal-plane layout
         from `_focal_plane_png`, which needs no reprojection.
 
@@ -1056,7 +955,7 @@ def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
 
     if png_path is not None and rgb is not None:
         # Astropy WCS puts DEC increasing in array Y; flip vertically so
-        # the PNG is north-up like DS9's default.
+        # the PNG is north-up.
         print(f'[rgb] WCS grid PNG, bin={png_bin}', file=sys.stderr)
         if not title:
             _write_rgb_png(np.flipud(rgb), png_path)
@@ -1068,53 +967,14 @@ def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
         _write_pil_png(im, png_path)
 
 
-def _run_ds9_mosaic(sca_layers, limits, ref_hdrs, out_dir=None):
-    """Push a single WCS-stitched RGB mosaic into DS9.
-
-    Builds three MEFs (one per channel, each holding all 18 SCAs as
-    extensions with SIP WCS headers) and pipes each into DS9's
-    `fits mosaicimage wcs` command on the matching rgb channel of one
-    RGB frame. Every channel of the frame becomes a full-focal-plane
-    mosaic, and DS9 combines the three into a single color view.
-
-    Optionally also writes the three MEFs to `out_dir/mosaic_{rgb}.fits`
-    so downstream tools can inspect them.
-    """
-    d = _connect_ds9()
-    d.set('frame delete all')
-    d.set('frame new rgb')
-
-    for channel in ('red', 'green', 'blue'):
-        out_path = (os.path.join(out_dir, f'mosaic_{channel}.fits')
-                    if out_dir else None)
-        mef = _build_channel_mef(sca_layers, ref_hdrs, channel,
-                                 out_path=out_path)
-        print(f'[rgb] piping {channel} mosaic ({len(mef)/1e6:.0f} MB) into DS9',
-              file=sys.stderr)
-        d.set(f'rgb channel {channel}')
-        d.set('fits mosaicimage wcs', mef)
-        lo, hi = limits[channel]
-        d.set(f'scale limits {lo} {hi}')
-        d.set('scale asinh')
-
-    d.set('rgb channel red')
-    # Default alignment: image coords, not WCS. Roman commissioning WCS
-    # isn't calibrated yet, so image-aligned display matches the raw pixel
-    # frames we already aligned by FFT.
-    d.set('wcs align no')
-    d.set('zoom to fit')
-
-
 def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
-               save_png=None, save_fits=False, no_ds9=False, png_wcs=False,
+               save_png=None, save_fits=False, png_wcs=False,
                png_bin=4, png_dir=None, fits_layout='split', sky='keep'):
     """Stream all 18 SCAs for each of the three channels, align per-SCA
     (blue as pivot), then: write per-SCA aligned FITS, optionally stitch
     each channel into one full-focal-plane image (`save_fits` → plain FITS,
     `save_png` → RGB PNG in the fixed focal-plane layout, or on the common
-    WCS grid when `png_wcs`; block-averaged by `png_bin`), and push one WCS-stitched RGB frame into DS9
-    unless `no_ds9`. File products are written before the DS9 push, and a
-    DS9 failure after them is a warning, not an error.
+    WCS grid when `png_wcs`; block-averaged by `png_bin`).
 
     `save_png` is a path (relative ones go under `png_dir`, default
     `out_dir`) or `_AUTO_PNG` for `_rgb_png_name` of the channels' exposures
@@ -1170,10 +1030,6 @@ def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
                          title=save_png and _rgb_title(
                              cached, limits, sky_matched=bool(sky_levels)),
                          fits_layout=fits_layout, sky_levels=sky_levels)
-        if not no_ds9:
-            _push_ds9(_run_ds9_mosaic, sca_layers, limits, ref_hdrs,
-                      out_dir=out_dir,
-                      file_outputs=bool(save_png or save_fits))
         print(f'[rgb] done (mosaic cache).', file=sys.stderr)
         return
 
@@ -1253,9 +1109,6 @@ def run_mosaic(specs, out_dir, *, workers=8, from_cache=False,
                      png_path=save_png, channel_meta=channel_meta,
                      png_wcs=png_wcs, png_bin=png_bin, title=title,
                      fits_layout=fits_layout, sky_levels=sky_levels)
-    if not no_ds9:
-        _push_ds9(_run_ds9_mosaic, sca_layers, limits, ref_hdrs,
-                  out_dir=out_dir, file_outputs=bool(save_png or save_fits))
     print(f'[rgb] mosaic done. FITS in {out_dir}', file=sys.stderr)
 
 
@@ -1501,7 +1354,7 @@ def _gray_focal_plane_png(sca_data, lo, hi, png_path, *, decimate=1,
 
 def _gray_sca_png(arr, lo, hi, png_path, *, png_bin=1, title='', unit='',
                   tool='roman-color'):
-    """Grayscale single-SCA PNG: the SCA (row 0 at the bottom, as DS9 and
+    """Grayscale single-SCA PNG: the SCA (row 0 at the bottom, as FITS viewers and
     `_sca_png`) under a roman-phot style title band, colorbar beneath."""
     tile = (255 * np.flipud(_asinh_scale(_block_mean(arr, png_bin), lo, hi))
             + 0.5).astype(np.uint8)
@@ -2267,8 +2120,8 @@ def run_gray_stack(stack_dir, *, sca=None, out_dir=None, config=None,
 def _run_rgb_from_stacks(stack_dirs, args, *, png_bin):
     """RGB from three roman-fits --stack output dirs. Mirrors the streaming
     RGB branch of main(): same-SCA pixel-space alignment (blue is pivot),
-    then --sca writes aligned FITS + optional PNG + DS9, --mosaic calls
-    _stitch_channels / _run_ds9_mosaic. No reprojection, no --from-cache."""
+    then --sca writes aligned FITS + the PNG, --mosaic calls
+    _stitch_channels. No reprojection, no --from-cache."""
     scas = ALL_SCAS if args.mosaic else [args.sca]
     channels = ('blue', 'green', 'red')
 
@@ -2356,10 +2209,6 @@ def _run_rgb_from_stacks(stack_dirs, args, *, png_bin):
                          title=save_png and _rgb_title_stack(
                              limits, sky_matched=bool(sky_levels)),
                          fits_layout=args.fits_layout, sky_levels=sky_levels)
-        if not args.no_ds9:
-            _push_ds9(_run_ds9_mosaic, sca_layers, limits, ref_hdrs,
-                      out_dir=out_dir,
-                      file_outputs=bool(save_png or args.save_fits))
         print('[rgb] done (mosaic stacks).', file=sys.stderr)
         return
 
@@ -2395,12 +2244,8 @@ def _run_rgb_from_stacks(stack_dirs, args, *, png_bin):
         limits = _png_limits(layers)
         _sca_png(layers, limits, png_path, png_bin=png_bin,
                  title=_rgb_title_stack(limits, sca=sca))
-    pushed = False
-    if not args.no_ds9:
-        pushed = _push_ds9(_run_ds9, layers, blue,
-                           file_outputs=bool(png_path))
     print(f'[rgb] done (stacks). FITS written to {out_dir}'
-          f'{". RGB loaded in DS9" if pushed else ""}', file=sys.stderr)
+          '', file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -2664,9 +2509,8 @@ def main():
                     help='Build the full 18-SCA color mosaic. Streams every '
                          'SCA in each of the three filters, aligns each SCA '
                          'independently (blue as pivot), writes per-SCA '
-                         'aligned FITS, and loads one WCS-stitched RGB frame '
-                         'into DS9 (unless --no-ds9). Add --save-png and/or '
-                         '--save-fits for stitched file output.')
+                         'aligned FITS, and writes the RGB PNG (--save-png, '
+                         'the default) and/or stitched FITS (--save-fits).')
     ap.add_argument('--workers', type=int, default=None,
                     help='Concurrent SCA streams per filter (default 8; 4 '
                          'with --gray, which holds one full datamodel per '
@@ -2717,7 +2561,7 @@ def main():
                          'focal-plane layout; with --sca N one SCA. '
                          '--png-bin defaults to 1 here in both modes; '
                          '--save-png PATH sets the file name. PNG only: no '
-                         'FITS, no DS9. Mutually exclusive with '
+                         'FITS. Mutually exclusive with '
                          '--filters/--blue/--green/--red.')
     ap.add_argument('--gray-hi-pct', type=float, default=99.5,
                     metavar='P',
@@ -2770,8 +2614,7 @@ def main():
                              'rms, bkg + {gain:g} rms; the log prints both '
                              'and the bkg/rms). Applies to every RGB mode: '
                              '--sca, --mosaic (one set for all 18 SCAs), '
-                             '--from-cache, --*-stack, --*-mosaic, and the '
-                             'DS9 frames. Changes the title\'s channel '
+                             '--from-cache, --*-stack and --*-mosaic. Changes the title\'s channel '
                              'weights.'.format(gain=GAIN_SIGMA[ch]))
     ap.add_argument('--out-dir', default=None,
                     help='Output directory for aligned FITS and PNGs. '
@@ -2814,7 +2657,7 @@ def main():
                          '--png-bin); --sca N = the first exposure\'s SCA N '
                          'footprint at full resolution, gap-filled by the '
                          'other exposures. See --clip-to-scas. MAST filter '
-                         'args are ignored; no DS9.')
+                         'args are ignored.')
     ap.add_argument('--blue-mosaic', default=None, metavar='PATH',
                     help='(RGB) Blue channel from a roman-mosaic folder; '
                          'pass with --green-mosaic and --red-mosaic. The '
@@ -2823,7 +2666,7 @@ def main():
                          'correlated for a residual shift. Same --sca / '
                          '--png-bin / --clip-to-scas rules as --mosaic-dir; '
                          '--save-fits writes the three resampled channels. '
-                         'PNG only, no DS9.')
+                         'PNG only.')
     ap.add_argument('--green-mosaic', default=None, metavar='PATH',
                     help='(RGB) Green-channel roman-mosaic folder.')
     ap.add_argument('--red-mosaic', default=None, metavar='PATH',
@@ -2836,9 +2679,9 @@ def main():
                          'mosaic_footprint.csv (roman-mosaic writes it).')
     ap.add_argument('--save-png', nargs='?', const=_AUTO_PNG, default=None,
                     metavar='PATH',
-                    help='Write an RGB PNG using the same '
-                         'asinh stretch as the DS9 view. Works with or '
-                         'without DS9, in both --sca and --mosaic modes. '
+                    help='Write an RGB PNG (per-channel asinh stretch), in '
+                         'both --sca and --mosaic modes. The default output '
+                         'unless --save-fits is given. '
                          'PATH is absolute or relative to --out-dir; with '
                          'no PATH the name is built from the three channels '
                          '(visit fields, exposure, filters), e.g. '
@@ -2887,14 +2730,11 @@ def main():
                          'sky. keep = as calibrated. Default: match for '
                          '--gray, keep for RGB. The per-SCA aligned FITS '
                          'cache is always as calibrated; --save-fits and '
-                         'the DS9 frames carry the matched data. Not used '
+                         'the PNG carry the matched data. Not used '
                          'with --sca N or roman-mosaic folders.')
-    ap.add_argument('--no-ds9', action='store_true',
-                    help='Skip the DS9 push entirely (both modes). Not '
-                         'required just to get files: if DS9 is unavailable '
-                         'after --save-png / --save-fits were written, the '
-                         'run warns and exits cleanly anyway.')
     args = ap.parse_args()
+    if args.save_png is None and not args.save_fits:
+        args.save_png = _AUTO_PNG    # a file is the only output: default to the PNG
     sky_given = args.sky is not None
     global L2_DIR
     L2_DIR = args.l2_dir
@@ -3100,7 +2940,6 @@ def main():
             from_cache=args.from_cache,
             save_png=args.save_png,
             save_fits=args.save_fits,
-            no_ds9=args.no_ds9,
             png_wcs=args.png_wcs,
             png_bin=png_bin,
             png_dir=_png_dir(args.out_dir) if args.save_png else None,
@@ -3166,8 +3005,6 @@ def main():
                      title=_rgb_title({ch: lyr['path']
                                        for ch, lyr in layers.items()},
                                       limits, sca=sca))
-        if not args.no_ds9:
-            _push_ds9(_run_ds9, layers, blue, file_outputs=bool(png_path))
         print('[rgb] done (cache).', file=sys.stderr)
         return
 
@@ -3197,7 +3034,6 @@ def main():
         path = os.path.join(out_dir, cache_name(channel, lyr, sca))
         write_fits(path, lyr['aligned'], blue['hdr'])
 
-    # PNG before DS9, so a missing DS9 can't cost us the file.
     png_path = _resolve_png_path(
         args.save_png, png_dir,
         _rgb_png_name({ch: lyr['exps'] for ch, lyr in layers.items()},
@@ -3208,12 +3044,8 @@ def main():
                  title=_rgb_title({ch: lyr['exps']
                                    for ch, lyr in layers.items()},
                                   limits, sca=sca))
-    pushed = False
-    if not args.no_ds9:
-        pushed = _push_ds9(_run_ds9, layers, blue,
-                           file_outputs=bool(png_path))
     print(f'[rgb] done. FITS written to {out_dir}'
-          f'{". RGB loaded in DS9" if pushed else ""}', file=sys.stderr)
+          '', file=sys.stderr)
 
 
 if __name__ == '__main__':

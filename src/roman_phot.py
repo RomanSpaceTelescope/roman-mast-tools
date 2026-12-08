@@ -4906,7 +4906,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
             except Exception as exc:
                 print(f'[roman_phot] WARNING: zoo page not written: '
                       f'{type(exc).__name__}: {exc}', file=sys.stderr)
-        # Persist per-source stamps + a DS9-ready GRID image. Reused later by
+        # Persist per-source stamps + a FITS GRID image. Reused later by
         # roman-zoo-align to build aligned zoos across exposures without
         # re-streaming from MAST. Off by default (~300 MB/exposure);
         # roman-zoo-force can re-cut from MAST when needed.

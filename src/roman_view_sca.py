@@ -1,50 +1,47 @@
 #!/usr/bin/env python
-"""Stream a single Roman WFI SCA from MAST or S3 into DS9 or matplotlib with channel grid overlay.
+"""Stream a single Roman WFI SCA from MAST, S3 or a local file and show it with
+matplotlib (RA/Dec axes, DQ overlay, optional channel grid).
 
-Optionally runs aperture photometry and overlays detected sources with SNR-coloured apertures.
-
-DS9 must already be running before you call this script (for --display ds9).
+Optionally runs aperture photometry and overlays detected sources with SNR-colored
+apertures. --save-png writes the figure instead of opening a window (headless).
 
 Usage
 -----
-    # Via a MAST query (needs MAST_API_TOKEN). There is no --visit-id here;
+    # Via a MAST query (needs a MAST token: roman-mast --save-token). There is no --visit-id here;
     # pin the visit with the separate fields (at most 4 of them).
     # List matching exposures:
     roman-view-sca --program 1062 --pass 1 --observation 5 --visit 1 --list
 
-    # SCA 10 of exposure 1 in DS9:
+    # SCA 10 of exposure 1 in a matplotlib window:
     roman-view-sca --program 1062 --pass 1 --observation 5 --visit 1 --exposure 1 --sca 10
 
-    # Same in matplotlib, with a quick photometry table; keep the arrays in ./cache:
+    # Same as a PNG, with a quick photometry table; keep the arrays in ./cache:
     roman-view-sca --program 1062 --pass 1 --observation 5 --visit 1 --exposure 1 --sca 10 \\
-        --display mpl --phot --phot-out phot.csv --cache-dir ./cache
+        --phot --phot-out phot.csv --cache-dir ./cache --save-png sca10.png
 
     # A local ASDF file (folder + file name):
-    roman-view-sca --display mpl ./data r0106201001001005001_0001_wfi10_f158_cal.asdf
+    roman-view-sca ./data r0106201001001005001_0001_wfi10_f158_cal.asdf
 
     # Pre-launch simulated tutorial data on public S3 (no token needed):
-    python roman_view_sca.py \\
+    roman-view-sca \\
         s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \\
         r0003201001001001004_0001_wfi11_f106_cal.asdf
 
     # Anonymous S3 with matplotlib + photometry:
-    python roman_view_sca.py --display mpl --phot --phot-out phot.csv \\
+    roman-view-sca --phot --phot-out phot.csv \\
         s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \\
         r0003201001001001004_0001_wfi11_f106_cal.asdf
 
     # Channel dividers and section grid (both off by default):
-    roman-view-sca --display mpl --channels --grid ./data r0106201001001005001_0001_wfi10_f158_cal.asdf
-
-    # Connect to a named DS9 instance:
-    roman-view-sca --program 1062 --pass 1 --observation 5 --visit 1 --sca 10 --ds9 myds9
+    roman-view-sca --channels --grid ./data r0106201001001005001_0001_wfi10_f158_cal.asdf
 
     # Background subtraction only (no photometry) — shows model + residuals figure:
-    python roman_view_sca.py --display mpl --bkg \\
+    roman-view-sca --bkg \\
         s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \\
         r0003201001001001004_0001_wfi11_f106_cal.asdf
 
     # Background + photometry together (shares the same polynomial fit):
-    python roman_view_sca.py --display mpl --bkg --phot \\
+    roman-view-sca --bkg --phot \\
         s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \\
         r0003201001001001004_0001_wfi11_f106_cal.asdf
 """
@@ -276,208 +273,8 @@ def parse_filename(filename):
 # Region string builder
 # ---------------------------------------------------------------------------
 
-def make_channel_regions(data, detector, *, show_channels=False, show_gridlines=False):
-    """Return a DS9 region string (image coordinates, 1-indexed) for the
-    H4RG readout channel and section grid.
-
-    Parameters
-    ----------
-    data : ndarray (ny, nx)
-        The already-materialised science array.  Used only for shape.
-    detector : str
-        e.g. ``'WFI11'``.
-    show_channels : bool
-        Draw 32 thin channel dividers (128 px each) and channel numbers.
-    show_gridlines : bool
-        Draw 8-section major grid (512 px each) and section labels a–h / A–H.
-    """
-    ny, nx   = data.shape
-    ref_pix  = (4096 - nx) // 2   # 4 if reference pixels stripped, else 0
-    sca_num  = int(detector[-2:])
-    rotated  = _SCA_ROTATION[sca_num] == 180
-
-    rgns = ['# Region file format: DS9 version 4.1', 'image']
-
-    # 32 readout channel dividers — thin, dashed
-    if show_channels:
-        for j in range(1, 32):
-            x = 128 * j - ref_pix + 1          # 1-indexed pixel boundary
-            rgns.append(
-                f'line({x},1,{x},{ny})'
-                f' # color=white width=1 line=0 0 dash=1'
-            )
-
-    section_xs = [512 * j - ref_pix + 1 for j in range(1, 8)]
-
-    # Major section grid — thicker, solid
-    if show_gridlines:
-        for x in section_xs:
-            rgns.append(f'line({x},1,{x},{ny}) # color=white width=2 line=0 0')
-        for j in range(1, 8):
-            y = 512 * j - ref_pix + 1
-            rgns.append(f'line(1,{y},{nx},{y}) # color=white width=2 line=0 0')
-
-        # Section labels: a–h right of image, A–H above
-        for i, (rl, cl) in enumerate(zip('abcdefgh', 'ABCDEFGH')):
-            mid = 256 + i * 512 - ref_pix + 1
-            rgns.append(
-                f'text({nx + 60},{mid})'
-                f' # text={{{rl}}} color=black font="helvetica 10 bold roman"'
-            )
-            rgns.append(
-                f'text({mid},{ny + 60})'
-                f' # text={{{cl}}} color=black font="helvetica 10 bold roman"'
-            )
-
-    # Channel numbers 1–32 (or 32–1 for r=0 SCAs) near the top edge
-    if show_channels:
-        for i in range(32):
-            chan_num = i + 1 if rotated else 32 - i
-            x = 64 + i * 128 - ref_pix + 1
-            rgns.append(
-                f'text({x},{ny + 110})'
-                f' # text={{{chan_num}}} color=black font="helvetica 7 normal roman"'
-            )
-
-    return '\n'.join(rgns)
-
-
-
-
-def phot_to_region_str(sources, phot_table, sp):
-    """Generate a DS9 region string for aperture photometry results.
-
-    DAOStarFinder returns 0-based pixel coords (numpy convention, center of first
-    pixel = (0, 0)). DS9 'image' coordinates are FITS 1-based (center of first
-    pixel = (1, 1)), so we add 1.0 for correct alignment.
-
-    Returns a multi-line region string with aperture circles SNR-colour-coded
-    (no labels; see CSV for details).
-    """
-    rgns = ['# Region file format: DS9 version 4.1', 'image']
-
-    for i in range(len(sources)):
-        x = sources['x_centroid'][i] + 1.0   # numpy 0-based -> DS9 image (FITS) 1-based
-        y = sources['y_centroid'][i] + 1.0
-
-        # SNR-based colour
-        color = 'red'
-        if phot_table is not None and i < len(phot_table) and 'snr' in phot_table.colnames:
-            snr_val = phot_table['snr'][i]
-            if snr_val >= 50:
-                color = 'green'
-            elif snr_val >= 20:
-                color = 'cyan'
-            elif snr_val >= 10:
-                color = 'yellow'
-            elif snr_val >= 5:
-                color = 'magenta'
-
-        # Aperture circle (no text label)
-        rgns.append(
-            f'circle({x:.3f},{y:.3f},{sp.aperture_radius:.2f}) '
-            f'# color={color} width=2'
-        )
-
-        # Background annulus (dashed)
-        rgns.append(
-            f'annulus({x:.3f},{y:.3f},'
-            f'{sp.annulus_inner:.2f},{sp.annulus_outer:.2f}) '
-            f'# color={color} width=1 dash=1'
-        )
-
-    return '\n'.join(rgns)
-
-
 # ---------------------------------------------------------------------------
-# DS9 display
 # ---------------------------------------------------------------------------
-
-def display_in_ds9(data, regions, *, title='Roman WFI', wcs_header=None,
-                   dq=None, ds9_target=None, scale='zscale', cmap='viridis',
-                   sources=None, phot_table=None, sp=None, data_sub=None):
-    """Send a 2-D array to DS9 and apply the region overlay.
-
-    Parameters
-    ----------
-    data : ndarray (ny, nx), float32
-    regions : str
-        DS9 region string from ``make_channel_regions``.
-    title : str
-        Value written to the FITS OBJECT keyword (shown in DS9 title bar).
-    ds9_target : str, optional
-        XPA target name of a running DS9 instance.  None → default instance.
-    scale : str
-        DS9 scale algorithm (``'zscale'``, ``'log'``, ``'linear'``, …).
-    cmap : str
-        DS9 colour map name.
-    """
-    try:
-        import pyds9
-    except ImportError:
-        sys.exit(
-            'pyds9 is not installed in this environment.\n'
-            'Install with: pip install pyds9'
-        )
-
-    try:
-        d = pyds9.DS9(target=ds9_target) if ds9_target else pyds9.DS9()
-    except Exception as e:
-        sys.exit(
-            f'Could not connect to DS9: {e}\n'
-            'Make sure DS9 is running first:  ds9 &'
-        )
-
-    # Build header: include SIP WCS for RA/Dec display, but also keep NAXIS/CRPIX for region alignment
-    hdr = wcs_header.copy() if wcs_header is not None else fits.Header()
-    hdr['OBJECT'] = title
-    buf = io.BytesIO()
-    fits.PrimaryHDU(data=data, header=hdr).writeto(buf)
-    fits_bytes = buf.getvalue()
-
-    print(f'[view_sca_ds9] sending {len(fits_bytes)/1e6:.1f} MB to DS9', file=sys.stderr)
-    d.set('frame delete all')
-    d.set('frame new')
-    d.set('fits', fits_bytes)
-    d.set(f'scale {scale}')
-    d.set(f'cmap {cmap}')
-    d.set('zoom to fit')
-
-    if dq is not None:
-        dq_buf = io.BytesIO()
-        fits.PrimaryHDU(data=dq).writeto(dq_buf)
-        d.set('mask clear')
-        d.set('mask color red')
-        d.set('mask transparency 50')
-        d.set('mask mark nonzero')
-        d.set('fits mask', dq_buf.getvalue())
-
-    d.set('regions delete all')
-    d.set('regions', regions)
-
-    if sources is not None and len(sources) > 0 and sp is not None:
-        phot_regions = phot_to_region_str(sources, phot_table, sp)
-        # Append photometry regions to existing channel/grid regions
-        combined_regions = regions + '\n' + phot_regions
-        d.set('regions delete all')
-        d.set('regions', combined_regions)
-
-    if data_sub is not None:
-        buf2 = io.BytesIO()
-        hdr2 = wcs_header.copy() if wcs_header is not None else fits.Header()
-        hdr2['OBJECT'] = title + ' [bkg residuals]'
-        fits.PrimaryHDU(data=data_sub, header=hdr2).writeto(buf2)
-        d.set('frame new')
-        d.set('fits', buf2.getvalue())
-        d.set('scale zscale')
-        d.set('cmap bb')
-        d.set('zoom to fit')
-        print('[view_sca_ds9] residuals pushed to frame 2 (blink with frame 1)', file=sys.stderr)
-        d.set('frame first')
-
-    print('[view_sca_ds9] done — DS9 is open', file=sys.stderr)
-    return d
-
 
 # ---------------------------------------------------------------------------
 # Matplotlib display
@@ -670,6 +467,7 @@ def display_residuals_mpl(data_sub, detector, *, bkg_fit=None, bkg_level=0.0,
         flat = data_sub[sky_mask]
         if flat.size == 0:
             flat = data_sub[np.isfinite(data_sub)].ravel()
+        from astropy.stats import sigma_clipped_stats
         _, _, residual_rms = sigma_clipped_stats(flat, sigma=5.0)
 
     half = max(n_sigma * residual_rms, 1e-10)
@@ -738,7 +536,7 @@ def main():
     ap = argparse.ArgumentParser(
         description=(
             'Stream a single Roman WFI SCA from MAST (via roman_mast) or S3 and display it '
-            'in DS9 or matplotlib with H4RG channel/section grid overlay.'
+            'with matplotlib, with an optional H4RG channel/section grid overlay.'
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
@@ -783,18 +581,13 @@ def main():
                     help='Draw 32-channel thin dividers and channel numbers')
     ap.add_argument('--grid',     action='store_true',
                     help='Draw 8-section major grid and section labels')
-    ap.add_argument('--display', choices=['ds9', 'mpl'], default='ds9',
-                    help='Display backend (default: ds9)')
+    ap.add_argument('--save-png', default=None, metavar='PATH',
+                    help='Write the figure to PATH instead of opening a window '
+                         '(with --bkg the residuals figure goes to PATH_bkg.png)')
     ap.add_argument('--no-dq',        action='store_true',
                     help='Skip the bad-pixel mask overlay')
     ap.add_argument('--sip-degree', type=int, default=4, metavar='N',
-                    help='SIP polynomial degree for gwcs->FITS WCS (default: 4; ds9 only)')
-    ap.add_argument('--scale',   default='zscale',
-                    help='DS9 scale algorithm (default: zscale; ds9 only)')
-    ap.add_argument('--cmap',    default='viridis',
-                    help='DS9 colour map (default: viridis; ds9 only)')
-    ap.add_argument('--ds9',     default=None, metavar='TARGET',
-                    help='XPA target name of a running DS9 (default: any; ds9 only)')
+                    help='SIP polynomial degree for gwcs->FITS WCS (default: 4)')
 
     # Background subtraction options
     ap.add_argument('--bkg', action='store_true',
@@ -824,8 +617,6 @@ def main():
                     help='Inner annulus radius as multiple of FWHM (default: 6.0; photometry only)')
     ap.add_argument('--annulus-outer', type=float, default=8.0, metavar='N',
                     help='Outer annulus radius as multiple of FWHM (default: 8.0; photometry only)')
-    ap.add_argument('--bkg-poly-degree', type=int, default=3, metavar='N',
-                    help='2D polynomial background fitting degree (default: 3; --bkg and --phot)')
     ap.add_argument('--snr-threshold', type=float, default=5.0, metavar='N',
                     help='Minimum SNR to include a source in output (default: 5.0; photometry only)')
     ap.add_argument('--phot-out', default=None, metavar='PATH',
@@ -939,7 +730,6 @@ def main():
         bkg_fit, data_sub, _, bkg_level, bkg_rms = fit_background(
             data,
             dq=dq if dq_wanted else None,
-            poly_degree=args.bkg_poly_degree,
         )
 
     # Run photometry if requested (includes background fitting internally)
@@ -967,49 +757,39 @@ def main():
                 float(np.median(stats['bkg_rms'])) if stats.get('bkg_rms') is not None else None
             )
 
-    if args.display == 'mpl':
-        display_in_mpl(
-            data, detector,
+    save = args.save_png
+    if save:
+        import matplotlib
+        matplotlib.use('Agg')
+    display_in_mpl(
+        data, detector,
+        dq=dq if dq_wanted else None,
+        title=title,
+        wcs_header=wcs_hdr,
+        show_channels=args.channels,
+        show_gridlines=args.grid,
+        sources=sources,
+        phot_table=phot_table,
+        sp=sp,
+        stats=stats,
+        save_path=save,
+    )
+    if save:
+        print(f'[view_sca] wrote {save}', file=sys.stderr)
+    if args.bkg and data_sub is not None:
+        bkg_save = (os.path.splitext(save)[0] + '_bkg.png') if save else None
+        display_residuals_mpl(
+            data_sub, detector,
+            bkg_fit=bkg_fit,
+            bkg_level=bkg_level or 0.0,
+            residual_rms=bkg_rms,
             dq=dq if dq_wanted else None,
-            title=title,
             wcs_header=wcs_hdr,
-            show_channels=args.channels,
-            show_gridlines=args.grid,
-            sources=sources,
-            phot_table=phot_table,
-            sp=sp,
-            stats=stats,
+            n_sigma=args.bkg_scale,
+            save_path=bkg_save,
         )
-        if args.bkg and data_sub is not None:
-            display_residuals_mpl(
-                data_sub, detector,
-                bkg_fit=bkg_fit,
-                bkg_level=bkg_level or 0.0,
-                residual_rms=bkg_rms,
-                poly_degree=args.bkg_poly_degree,
-                dq=dq if dq_wanted else None,
-                wcs_header=wcs_hdr,
-                n_sigma=args.bkg_scale,
-            )
-    else:
-        regions = make_channel_regions(
-            data, detector,
-            show_channels=args.channels,
-            show_gridlines=args.grid,
-        )
-        display_in_ds9(
-            data, regions,
-            title=title,
-            wcs_header=wcs_hdr,
-            dq=dq if dq_wanted else None,
-            ds9_target=args.ds9,
-            scale=args.scale,
-            cmap=args.cmap,
-            sources=sources,
-            phot_table=phot_table,
-            sp=sp,
-            data_sub=data_sub if args.bkg else None,
-        )
+        if bkg_save:
+            print(f'[view_sca] wrote {bkg_save}', file=sys.stderr)
 
 
 if __name__ == '__main__':

@@ -8,7 +8,7 @@ every exposure's PNG. Blink or GIF the PNGs to hunt for variability.
 
 Output, under `--nexus-dir` (the roman-phot output_root):
 `{prog:05d}/analysis/zoos/fieldNN/png/{exp_label}_aligned_zoo.png`, plus
-`fieldNN/fits/{exp_label}_aligned_zoo.fits` with --save-fits (DS9 cube), and
+`fieldNN/fits/{exp_label}_aligned_zoo.fits` with --save-fits (FITS cube), and
 `analysis/zoos_forced/` with --forced. Pass --nexus-dir: the default is a
 path on one developer's machine.
 
@@ -607,7 +607,7 @@ def _write_aligned_fits(tiles, ref_cat, out_path, ncols):
         if t is not None and t.shape == (H, H):
             cube[k] = t
 
-    # Grid: match the PNG layout — brightest at top-left, origin=lower in DS9.
+    # Grid: match the PNG layout — brightest at top-left, origin=lower in a FITS viewer.
     nrows = int(np.ceil(n / ncols))
     grid = np.full((nrows * H, ncols * H), np.nan, np.float32)
     for k in range(n):
@@ -686,7 +686,7 @@ def _build_parser() -> argparse.ArgumentParser:
                    help='Leave anchors that roman-ext-vet flags (detector, '
                         'persistence, screened, transient) out of the reference set.')
     p.add_argument('--save-fits', action='store_true',
-                   help='Also write per-exposure aligned FITS (DS9 cube + '
+                   help='Also write per-exposure aligned FITS (FITS cube + '
                         'GRID image). Off by default; PNG is always written.')
     p.add_argument('--register', choices=('sca', 'tile', 'none'), default='sca',
                    help='Difference zoos: after reprojecting onto the earlier '

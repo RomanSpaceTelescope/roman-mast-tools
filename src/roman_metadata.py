@@ -207,8 +207,8 @@ def extract_row(af, sca_num: int, exposure: Exposure) -> dict:
 def extract_rows(af_dict: dict, exposure: Exposure) -> list:
     """Extract CSV rows from an in-memory `{sca: AsdfFile}` dict.
 
-    Companion to `roman_fits.to_fits_files` / `to_ds9` — those consume the
-    same af_dict, so callers who already streamed the exposure for FITS/DS9
+    Companion to `roman_fits.to_fits_files`, which consumes the
+    same af_dict, so callers who already streamed the exposure for FITS
     output can drop the metadata CSV for free without re-streaming.
     """
     rows: list = []
@@ -299,7 +299,7 @@ def write_metadata_csv(
 ) -> str:
     """One-shot: extract rows from an already-streamed exposure and write CSV.
 
-    Companion to `roman_fits.to_fits_files` / `to_ds9`. Both take the same
+    Companion to `roman_fits.to_fits_files`. Both take the same
     `af_dict`, so a single stream can feed all three outputs.
     """
     if output is None:

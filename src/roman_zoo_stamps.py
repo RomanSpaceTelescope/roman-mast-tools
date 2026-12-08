@@ -3,8 +3,8 @@
 For each exposure, roman-phot writes `{exp_label}_zoo_stamps.fits` — a small
 MEF that lets us:
 
-  * Blink extended-source zoos across exposures in DS9 (open the GRID HDU
-    from each exposure in tiled frames — same grid position = same object).
+  * Blink extended-source zoos across exposures in a FITS viewer (open the
+    GRID HDU from each exposure in tiled frames — same grid position = same object).
   * Rebuild aligned zoos offline without re-streaming from MAST.
 
 Layout
@@ -17,7 +17,7 @@ CATALOG   BinTable, one row per extended source (brightest first by mag_ab):
 STAMPS    3D image cube (N, H, H), native detector pixels. Same order as
           CATALOG rows. `H = 2*STAMPHW + 1`.
 GRID      2D image, native pixels, laid out ncols wide × ceil(N/ncols) tall,
-          brightest at top-left, in row-major order. This is what DS9 wants:
+          brightest at top-left, in row-major order. This is what a blink comparison wants:
           open the GRID HDU of exposure A and exposure B in matched frames,
           blink — tile (r,c) is the same source in both.
 """
@@ -156,7 +156,7 @@ def stretch_peak(v: np.ndarray) -> float:
 
 def _stretch_tile(v: np.ndarray) -> np.ndarray:
     """Per-tile asinh stretch matching make_extended_zoo_png. For the GRID
-    image so DS9 shows the same-looking mosaic as the PNG."""
+    image so a FITS viewer shows the same-looking mosaic as the PNG."""
     finite = np.isfinite(v)
     if not finite.any():
         return np.zeros_like(v, dtype=np.float32)
@@ -172,7 +172,7 @@ def _stretch_tile(v: np.ndarray) -> np.ndarray:
 
 def _build_grid(stamps: np.ndarray, ncols: int, stretch: bool = True) -> np.ndarray:
     """Lay stamps out in row-major order, ncols wide. Optionally per-tile
-    stretch so DS9 renders like the zoo PNG."""
+    stretch so a FITS viewer renders like the zoo PNG."""
     n = len(stamps)
     if n == 0:
         return np.zeros((1, 1), np.float32)
@@ -184,7 +184,7 @@ def _build_grid(stamps: np.ndarray, ncols: int, stretch: bool = True) -> np.ndar
         tile = stamps[k].astype(np.float32)
         if stretch:
             tile = _stretch_tile(tile)
-        # Row 0 (brightest) at the top so DS9 with origin=lower shows the
+        # Row 0 (brightest) at the top so a viewer with origin=lower shows the
         # same layout as the PNG (which also flips r).
         canvas[(nrows - 1 - r) * H:(nrows - r) * H, c * H:(c + 1) * H] = tile
     return canvas
