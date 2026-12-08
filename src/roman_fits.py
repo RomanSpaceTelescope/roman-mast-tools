@@ -309,7 +309,7 @@ def stream_materialized(exposure: Exposure, missions, *, scas=None,
     ----------
     max_workers : int
         Concurrent SCA fetches. Default 8 — empirically saturates the
-        per-connection bandwidth on the /home/mrizzo node without tripping
+        per-connection bandwidth on a cloud node without tripping
         S3 request throttling. Set to 1 to force sequential fetching if a
         machine is bandwidth-shared or you want deterministic ordering in
         logs.

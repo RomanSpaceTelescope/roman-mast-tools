@@ -36,7 +36,7 @@ from roman_zoo_stamps import read_zoo_stamps_fits
 import roman_cmdlog
 
 
-_DEFAULT_NEXUS = '/home/mrizzo/roman-mast-tools/s3-nexus'
+_DEFAULT_NEXUS = os.environ.get('ROMAN_PHOT_OUTPUT_ROOT')
 _MATCH_ARCSEC = 0.3      # crossmatch tolerance
 _FIELD_SPLIT_DEG = 0.35   # pointings farther apart than this go to separate fields
                           # (WFI FOV ~0.28° per side — no overlap beyond ~0.35°)
@@ -648,7 +648,7 @@ def _build_parser() -> argparse.ArgumentParser:
                    help='APT program ID (e.g. 1062).')
     p.add_argument('--nexus-dir', default=_DEFAULT_NEXUS,
                    help='roman-phot output_root: the folder holding {program:05d}/. '
-                        'Always pass it; the default is one developer\'s path.')
+                        'Default: $ROMAN_PHOT_OUTPUT_ROOT.')
     p.add_argument('--n-objects', type=int, default=400,
                    help='How many brightest reference sources to track (default 400).')
     p.add_argument('--ncols', type=int, default=None,
@@ -701,7 +701,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
 @roman_cmdlog.logged('roman-zoo-align')
 def main(argv=None):
-    args = _build_parser().parse_args(argv)
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    if not args.nexus_dir:
+        parser.error('give --nexus-dir (the roman-phot output root) or set '
+                     '$ROMAN_PHOT_OUTPUT_ROOT')
     prog_dir = _program_dir(args.program, args.nexus_dir)
     entries = _discover_stamp_files(prog_dir, forced=args.forced)
     if not entries:

@@ -3,9 +3,9 @@
 # then queue this script again to start INTERVAL later. Start it once, from
 # the repo root:
 #   sbatch --export=ALL,ROMAN_PHOT_ENV=/shared/roman/env.sh slurm/watch.sbatch --days 2 \
-#       --epsf-lib-add /home/mrizzo/roman-mast-tools/s3-nexus/analysis/epsf_lib -- --crowdphot auto --gaia
+#       --epsf-lib-add $ROMAN_PHOT_OUTPUT_ROOT/analysis/epsf_lib -- --crowdphot auto --gaia
 #   (do not add --no-stpsf: it drops the STPSF aperture correction, flux_aper ~17 % low;
-#    notes/ice_v4_scorecard_1043_2026-12-01.md §6)
+#    the commissioning notes)
 # Stop it:
 #   scancel --name=roman-phot-watch
 # Knobs (env): INTERVAL (default 3hours; any sbatch --begin=now+... offset),

@@ -1229,15 +1229,14 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument(
         "--base-path",
         type=Path,
-        default=Path("s3-nexus/"),
+        default=Path(os.environ.get("ROMAN_PHOT_OUTPUT_ROOT", ".")),
         help="Base path containing program subdirectories",
     )
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path(
-            "s3-nexus/analysis/backgrounds/wfi_bkg_vs_pitch.png"
-        ),
+        default=Path(os.environ.get("ROMAN_PHOT_OUTPUT_ROOT", "."))
+        / "analysis" / "backgrounds" / "wfi_bkg_vs_pitch.png",
         help="Output PNG path (the heatmaps go next to it, *_heatmaps.png)",
     )
     parser.add_argument(

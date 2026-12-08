@@ -9,7 +9,7 @@ The tools move two kinds of S3 traffic:
   Streaming reads data + dq + err: ~132 MB of a 210 MB cal file per SCA,
   ~2.4 GB per 18-SCA exposure (measured 2026-10-06).
 * **Outputs.** Whatever is written to an S3 bucket, usually through a
-  Mountpoint-S3 mount (``/mnt/roman-science-*``): tens to a few hundred MB
+  Mountpoint-S3 mount: tens to a few hundred MB
   per roman-phot exposure, GB for stacks and mosaics. Tools that read those
   outputs back (roman-catalog, roman-trend, roman-phot --stack-dir, ...)
   download them again.
@@ -35,9 +35,9 @@ Prices are us-east list prices (2026), for orientation only.
 
 Usage
 -----
-    roman-s3-check /mnt/roman-science-east-2/mrizzo/outputs
-    roman-s3-check s3://smdc-rom-com-ops/rrn-ops --exposures 5000
-    roman-s3-check /mnt/roman-science-east-2/mrizzo/outputs --sizes
+    roman-s3-check /path/to/s3-mount/outputs
+    roman-s3-check s3://my-bucket/prefix --exposures 5000
+    roman-s3-check /path/to/s3-mount/outputs --sizes
     roman-s3-check --mast-file r0104303001001001001_0001_wfi01_f062_cal.asdf
 """
 
@@ -575,7 +575,7 @@ def main(argv=None):
     procs = mount_s3_processes()
     print('\n== Output paths')
     if not args.paths:
-        print('  none given (pass the output folder, e.g. /mnt/roman-science-*/...)')
+        print('  none given (pass the output folder, e.g. an S3 mount point)')
     for path in args.paths:
         bucket, key, mount = bucket_for_path(path, mounts, procs)
         if args.bucket:

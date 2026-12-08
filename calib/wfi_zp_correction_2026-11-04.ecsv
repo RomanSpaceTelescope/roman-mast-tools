@@ -25,7 +25,7 @@
 # #   Standards are at the SCA centres: structure within an SCA is not corrected.
 # #   No ice or time dependence; valid only for the flat/photom files listed. Superseded once CRDS photom is fixed.
 # #
-# # Contact / details: roman-mast-tools notes/gain_from_flats_formalism_2026-11-04.md
+# # Contact / details: the commissioning notes
 # # ==============================================================================================================
 # datatype:
 # - {name: filter, datatype: string, description: WFI filter}

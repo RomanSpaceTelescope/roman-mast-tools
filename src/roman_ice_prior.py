@@ -40,7 +40,7 @@ import numpy as np
 
 import roman_ice
 
-DEFAULT_CODE = '/home/mrizzo/RST_commissioning/activities/car-190-rcs-spectro-trending'
+DEFAULT_CODE = None   # the car-190 ice-response code folder: pass code_dir or set $ICE_RESPONSE_DIR
 LED_UM = (0.60, 1.70)           # RCS LED bands 622-1658 nm (+ half a band)
 SIGMA_DEFAULT = (0.01, 0.10)    # prior on Re/Im of delta at a knot, inside / outside LED_UM
 SAMPLE_DEFAULT = 16             # superpixels sampled per SCA side (of 64)
@@ -54,6 +54,9 @@ def _log(msg):
 def load_public(h5, code_dir=None):
     """(IceResponseModel, ice_response_core) from the car-190 code folder."""
     code_dir = code_dir or os.environ.get('ICE_RESPONSE_DIR') or DEFAULT_CODE
+    if not code_dir:
+        raise RuntimeError('set $ICE_RESPONSE_DIR to the car-190 ice-response code folder '
+                           '(the one holding ice_response_core.py)')
     if code_dir not in sys.path:
         sys.path.insert(0, code_dir)
     import ice_response_core as core

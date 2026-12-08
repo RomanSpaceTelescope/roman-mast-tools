@@ -35,7 +35,7 @@ interpolated over (`--telluric`). data/model is fitted as a power law
 λ^p per arm: p = 0 means the efficiency law is right.
 
     # brightest star of a roman-psf-grating run, vs an IRTF K4 III spectrum
-    roman-grating-spec s3-nexus/01028/analysis/psf_grating_p17_sca01_side \\
+    roman-grating-spec $ROMAN_PHOT_OUTPUT_ROOT/01028/analysis/psf_grating_p17_sca01_side \\
         --irtf K4-III_HD207991
 
 The star's files are re-read (data + dq) from MAST or `--l2-dir`;

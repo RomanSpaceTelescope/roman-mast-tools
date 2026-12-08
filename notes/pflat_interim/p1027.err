@@ -1,9 +1,0 @@
-[roman_mast] Authenticating with MAST ...
-[roman_mast] Authenticating with MAST done in 0.5s
-[roman_mast] Kinds ['cal'] all belong to product_type='l2'; pinning server-side to avoid the 5000-row cap dropping matches.
-[roman_mast] Search criteria: {'program': 1027, 'detector': 'WFI01', 'product_type': 'l2'}
-[roman_mast] Product kinds requested: ['cal']
-[roman_mast] query_criteria (metadata search) ...
-[roman_mast] query_criteria (metadata search) done in 15.2s
-[roman_mast] query_criteria returned 0 rows
-[roman_mast] wrote 0 exposure(s) to notes/pflat_interim/p1027_wfi01.csv

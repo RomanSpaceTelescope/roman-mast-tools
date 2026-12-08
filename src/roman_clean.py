@@ -102,7 +102,7 @@ GW_MIN_SIZE = 16
 # of the two holds junk (+-300 to 6000 DN/s; (12, 4060) on SCAs 3, 6, ..., 18,
 # (4060, 12) on the others) about 4 px off the flagged box, so both are
 # masked, padded: [8:36] across, [4052:4088] along the far edge (1084 F129, all 18 SCAs;
-# notes/gw_corner_blocks_1084_f129_2026-12-01.md).
+# the commissioning notes).
 GW_CORNER_BOXES = ((4052, 4088, 8, 36), (8, 36, 4052, 4088))   # x0, x1, y0, y1
 GW_GHOST_SCA = 12
 GW_GHOST_COLS = (2646, 2668)   # same columns in every exposure, the box's rows

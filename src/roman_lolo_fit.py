@@ -1200,7 +1200,7 @@ class Params:
     # Re-centre each lamp-off exposure onto the lamp-on star positions with a
     # 4x ePSF from its isolated stars before the fit ('pixel' = pixel mode
     # only; 'both' = star mode too; 'none' = off, default: on pass 27 it
-    # did not change pixel CRNL, notes/lolo_recenter_2026-11-21.md).
+    # did not change pixel CRNL, the commissioning notes).
     # recenter_model: 'shift' (one dx, dy per exposure pair) or 'affine'.
     recenter: str = 'none'
     recenter_model: str = 'shift'

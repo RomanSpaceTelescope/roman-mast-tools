@@ -6,7 +6,7 @@ Filters without a file (GRISM, PRISM) get no L-flat.
 
 | Installed 2026-11-17 | |
 |---|---|
-| Source | `/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/experiments/lflat_1006_cp59/lflat/dumo_<filter>_both/` |
+| Source | `$ROMAN_PHOT_OUTPUT_ROOT/experiments/lflat_1006_cp59/lflat/dumo_<filter>_both/` |
 | Data | program 1006, CrowdPhot.jl #59, dumo photometry, "both" grid, all 18 SCAs, degree 4 |
 | Filters | F062 F087 F106 F129 F146 F158 F184 F213 |
 | Files | `lflat_F.json` (used), `_scas.csv` (for reference; `_model.png` in the source folder) |

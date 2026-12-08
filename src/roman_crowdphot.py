@@ -479,7 +479,7 @@ def refit_sca(data, err, dq, psf_arr, oversampling, *, detector, filter_name, st
     sum / oversampling**2 = 1) instead of the CRDS ePSF; same fit settings, bad-pixel
     mask and area map as run_sca. For SCAs whose PSF differs from the CRDS model
     (1055 EP2 was out of focus: F213 SCA 14 EE80 4.07 px; EP1-EP2 scatter 0.07 ->
-    0.02 mag, notes/m13_ep2_pipeline_2026-11-07.md).
+    0.02 mag, the commissioning notes).
 
     Returns (point_table, run) like run_sca.
     """
@@ -576,7 +576,7 @@ def run_psf_job(data, err, bad, psf_stamp, oversampling, *, sources=None, area='
 # mismatch, peaks on bright stars' spikes and halos, noise). cp_flag = the
 # first failing test, in this order ('' = passes all). Rows are flagged,
 # never dropped. Thresholds from 8 F213 exposures of a 1024 px box of 1055
-# WFI02 (M13, ~26k rows each) and 1043 WFI01 F062: notes/crowdphot_flags_2026-11-04.md.
+# WFI02 (M13, ~26k rows each) and 1043 WFI01 F062: the commissioning notes.
 FLAG_REASONS = ('no_flux', 'low_snr', 'bad_fit', 'near_bright', 'too_sharp')
 FLAG_DEFAULTS = dict(
     min_snr=10.0,          # snr_psf below this: 'low_snr'

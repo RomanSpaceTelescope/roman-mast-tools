@@ -19,7 +19,7 @@ by neighbours. Here (roman-phot --crowdphot, on by default):
 
 The result goes where the standard path's ePSF goes ({exp}_sca{NN}_epsf.fits,
 the ePSF mosaic, the epsf_* summary columns, epsf_source = 'crowdphot').
-Numbers (1008 F062 SCA 18, 384k sources): notes/crowdphot_upgrade_2026-11-08.md.
+Numbers (1008 F062 SCA 18, 384k sources): the commissioning notes.
 """
 import sys
 import time

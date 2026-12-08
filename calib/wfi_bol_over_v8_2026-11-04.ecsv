@@ -11,8 +11,8 @@
 #     / bol_over_v8}
 # meta: !!omap
 # - comments: [Roman WFI BOL/v8 throughput factors, 'v8 throughput matches EOL to 1-4 %: photom carries EOL throughput, so early-mission
-#       data read bright by ~BOL/EOL.', 'Source: s3-nexus/analysis/absflux/flatcorr/standards_bol_summary.csv (notes/work_absflux/plot_bol.py);',
-#     'details: notes/gain_from_flats_formalism_2026-11-04.md, notes/absflux_standards_plan_2026-11-03.md']
+#       data read bright by ~BOL/EOL.', 'Source: <output_root>/analysis/absflux/flatcorr/standards_bol_summary.csv;',
+#     'details: docs/lessons-learned.md (gain and absolute flux)']
 # schema: astropy-2.0
 filter bol eol v8_inband bol_over_v8
 F062 0.46 0.42 0.4092 1.1242

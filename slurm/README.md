@@ -313,13 +313,13 @@ What worked for 1054 (Oct 2026, `hpc-big-mem-st`, hpc6id.32xlarge nodes):
 #    inputs outside it are cut, so re-plan when plans are added
 #    (1054 p3 grid 111589 px wide, p3+p4+p5 112072 px).
 roman-mosaic --program 1054 --execution-plan 3,4,5 --group-by filter \
-    --write-grid roman-grids/1054_p3_p4_p5.json
+    --write-grid grids/1054_p3_p4_p5.json
 # 2. One task per filter.
 PARTITION=hpc-big-mem-st MEM=300G TIME=12:00:00 ROMAN_SCRATCH=/scratch/$USER \
 ROMAN_PHOT_ENV=~/env.sh slurm/submit_groups.sh roman-mosaic --program 1054 \
-    --execution-plan 3,4,5 --group-by filter --grid-from roman-grids/1054_p3_p4_p5.json \
+    --execution-plan 3,4,5 --group-by filter --grid-from grids/1054_p3_p4_p5.json \
     --max-mpix 13000 --sky overlap-gain --feather 100 \
-    --out-dir /mnt/roman-science-east-2/mrizzo/01054/mosaics/gapfilled
+    --out-dir $ROMAN_PHOT_OUTPUT_ROOT/01054/mosaics/gapfilled
 ```
 
 - **`--max-mpix`:** the default 1500 refuses these grids; inputs reach

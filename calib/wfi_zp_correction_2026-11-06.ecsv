@@ -22,7 +22,7 @@
 # #   Standards are at the SCA centres: structure within an SCA (e.g. F184/F213 centre-to-edge) is not corrected.
 # #   No ice or time dependence; valid only for the flat/photom files listed. Superseded once CRDS photom is fixed.
 # #
-# # Details: roman-mast-tools notes/absflux_standards_plan_2026-11-03.md, script notes/work_absflux/make_std_zp_table.py
+# # Details: the commissioning notes, its script
 # # ==============================================================================================================
 # datatype:
 # - {name: filter, datatype: string, description: WFI filter}

@@ -30,9 +30,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-# The SMDC photometry area as seen from RRN (read-only there). Expected to
-# move once processing settles; override with $ROMAN_PHOT_ROOT or PhotArchive(root).
-DEFAULT_ROOT = 's3://smdc-rom-com-ops/rrn-ops/mrizzo'
+# The roman-phot output root: $ROMAN_PHOT_ROOT or PhotArchive(root).
+DEFAULT_ROOT = None   # set $ROMAN_PHOT_ROOT or pass root= (a folder or an s3:// prefix)
 
 CACHE_DIR = Path.home() / '.cache' / 'roman_phot_browser'
 
@@ -114,7 +113,10 @@ FALLBACK_ZP_AB = 27.5
 
 
 def resolve_root(root=None):
-    return (root or os.environ.get('ROMAN_PHOT_ROOT') or DEFAULT_ROOT).rstrip('/')
+    root = root or os.environ.get('ROMAN_PHOT_ROOT') or DEFAULT_ROOT
+    if not root:
+        raise ValueError('pass root= or set $ROMAN_PHOT_ROOT to a roman-phot output root')
+    return root.rstrip('/')
 
 
 def open_root(root=None, **storage_options):

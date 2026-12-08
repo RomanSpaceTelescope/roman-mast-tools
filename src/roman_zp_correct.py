@@ -4,7 +4,7 @@ The CRDS flats are not normalised to 1 per SCA while photom already carries
 the per-SCA level, and photom is built on the end-of-life throughput: L2 data
 (and everything measured on them) read 0.05-0.3 mag faint, differently per
 filter and SCA. The correction table (``calib/wfi_zp_correction_*.ecsv``, one
-row per filter x SCA, column ``dmag``; notes/zp_correction_roman_phot_plan_2026-11-04.md)
+row per filter x SCA, column ``dmag``; the commissioning notes)
 fixes it: ``mag -> mag + dmag``, i.e. ``zp_ab -> zp_ab + dmag``. Fluxes stay
 as they are; tools that turn a flux into physical units through the summary's
 ``zp_ab`` (roman-catalog uJy, roman-catalog-force) follow.

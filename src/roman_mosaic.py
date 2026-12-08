@@ -505,7 +505,7 @@ def _photcal(inp) -> Optional[float]:
 # WFI flux-scale correction (issue #214)
 # ---------------------------------------------------------------------------
 #
-# calib/wfi_zp_correction_*.ecsv (notes/zp_correction_roman_phot_plan_2026-11-04.md):
+# calib/wfi_zp_correction_*.ecsv (the commissioning notes):
 # one row per filter x SCA. L2 MJy/sr images read too faint or too bright by
 # a per-SCA level (the CRDS flats aren't normalised to 1 per SCA while photom
 # carries the level too) and a per-filter throughput (photom = end-of-life).
@@ -3155,7 +3155,7 @@ Examples:
     p.add_argument('--ice-ref-time', default=None, metavar='UTC',
                    help='Epoch the zp table x L-flat describe (required with '
                         '--ice-correction; calib/lflat = program 1006, see '
-                        'notes/mosaic_1043_deep_ice_2026-11-28.md).')
+                        'the commissioning notes).')
     p.add_argument('--no-zp-correction', action='store_true',
                    help='Mosaic the L2 MJy/sr as they are (no flux-scale '
                         'correction).')

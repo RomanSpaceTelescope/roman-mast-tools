@@ -2,7 +2,7 @@
 """roman-ice-public: correct 1043 photometry with a public car-190 ice model release.
 
 The car-190 ice response model (RST_commissioning activities/car-190-rcs-spectro-
-trending; releases v1, v2, v3, ... on the rrn-ops mount) gives, per detector
+trending; releases v1, v2, v3, ... in $ICE_MODEL_RELEASE_ROOT) gives, per detector
 superpixel, the relative response S(d)/S(0) of the detector under an ice film of
 thickness d(t) against the same detector with no ice, at any time and wavelength,
 times a per-decon gray level. The L2 files are flat-fielded with a ground (no-ice)
@@ -47,8 +47,9 @@ import numpy as np
 
 import roman_cmdlog
 
-RELEASE_ROOT = ('/mnt/smdc-rom-com-ops/rrn-ops/activities/car-190-rcs-spectro-trending/'
-                'ice_response_model')
+# Where the car-190 ice-response model releases (v1/, v2/, ...) live, and the
+# CAR-94 interim flats: set these for your machine.
+RELEASE_ROOT = os.environ.get('ICE_MODEL_RELEASE_ROOT', 'ice_response_model')
 FLUX_COLS = ('flux', 'flux_aper', 'flux_psf', 'flux_aper_dumo', 'flux_psf_dumo')
 BORDER = 4                 # science pixel + 4 = detector pixel (4088 -> 4096 grid)
 LAM_STEP_NM = 2.0          # band grid for the model
@@ -78,7 +79,7 @@ class HybridModel:
     """Coating + optics of release A, ice thickness / validity / gray of release B
     ('A+B', e.g. 'v2+v3'). Both releases share the film code and optics (v2, v3: same
     n(lam), kappa, Snell, cos theta, 256 x 256 grid), so B's physical thickness goes
-    straight into A's relative_response. notes/ice_public_flight_qe_2026-11-03.md."""
+    straight into A's relative_response. the commissioning notes."""
 
     def __init__(self, a, core_a, b):
         self._ma, self._core, self._mb = a, core_a, b
@@ -470,7 +471,7 @@ def merge_factors(out_dir):
 # --------------------------------------------------------------------------- #
 # CAR-94 re-flat (routes R2a, R2b)
 # --------------------------------------------------------------------------- #
-CAR94_ROOT = '/mnt/roman-s3-romcom/activities/CAR-94-Science-Monitor'
+CAR94_ROOT = os.environ.get('CAR94_FLAT_ROOT', 'CAR-94-Science-Monitor')
 CAR94_PASSES = (11, 12, 13, 14, 16, 17)
 LED_FILTERS = ('F062', 'F087', 'F106', 'F129', 'F158', 'F184')        # LED1..LED6
 # LEDs whose flats stand for each filter (user, 2026-11-02): F146 = mean of LED4-6,
@@ -807,7 +808,8 @@ def main(argv=None):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
     c = sub.add_parser('check', help='releases on the mount and which have results')
-    c.add_argument('--results', default='s3-nexus/01043/analysis/ice_public',
+    c.add_argument('--results', default=os.path.join(os.environ.get('ROMAN_PHOT_OUTPUT_ROOT', '.'),
+                                                     '01043', 'analysis', 'ice_public'),
                    help='results root (<root>/<version>/factors/)')
     f = sub.add_parser('factors', help='ice response factor per detection')
     f.add_argument('catalog', help='catalog folder or *_detections table')
@@ -822,7 +824,7 @@ def main(argv=None):
     f.add_argument('--throughput-sca', type=int, help="this SCA's throughput for every star")
     f.add_argument('--qe', help='flight QE per superpixel (QE2a h5) in the band weight')
     f.add_argument('--throughput-npz', help='per filter x SCA throughputs (FILTER_SCA keys) '
-                   'instead of stpsf (notes/work_qe/build_tput.py)')
+                   'instead of stpsf (the commissioning notes)')
     f.add_argument('--qe-mode', choices=['shape', 'noS0'], default='shape',
                    help="shape: S(0) x QE/QE_median; noS0: QE/QE_median replaces S(0)")
     fs = sub.add_parser('flatstats', help='CAR-94 flat medians + model LED response')
