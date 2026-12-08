@@ -1,1 +1,0 @@
-Load the roman-mast-tools orientation skill to get full context on this repo's architecture, modules, streaming traps, MAST search limits, and working conventions (and check docs/ for the user-facing reference) before starting any task.
