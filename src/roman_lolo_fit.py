@@ -2556,7 +2556,9 @@ def plot_exposure_flux(path, result, rows):
                     color='k' if off else c, mfc='none' if off else c,
                     label=lab)
     ax.axhline(0, color='gray', ls=':', lw=1)
-    ax.set_xscale('log')
+    if any(np.isfinite(r['x_med']) and r['x_med'] > 0 and np.isfinite(r['ratio_m1'])
+           for r in rows):          # bins with too few stars are all NaN
+        ax.set_xscale('log')
     ax.set_xlabel('lamp-off exposure 1 star flux in aperture (DN/s)')
     ax.set_ylabel('flux / flux(off_1) − 1  (%)')
     ax.set_title('pedestal-subtracted aperture flux, per exposure', fontsize=10)
@@ -3218,8 +3220,8 @@ def main(argv=None):
     cmds = {'run': cmd_run, 'list': cmd_list, 'report': cmd_report}
     if not argv or argv[0] not in cmds:
         print(__doc__)
-        print('commands: list | run | report  (roman-lolo <command> -h)')
-        return 2
+        print('usage: roman-lolo {list,run,report} ...  (roman-lolo <command> -h)')
+        return 0 if argv[:1] in (['-h'], ['--help']) else 2
     import matplotlib
     matplotlib.use('Agg')
     return cmds[argv[0]](argv[1:])

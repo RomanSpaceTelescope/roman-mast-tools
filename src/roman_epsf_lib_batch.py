@@ -317,6 +317,10 @@ COMMANDS = {'plan': cmd_plan, 'run': cmd_run, 'report': cmd_report}
 @roman_cmdlog.logged('roman-epsf-lib-batch')
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] in (['-h'], ['--help']):
+        print(__doc__)
+        print(f'usage: roman-epsf-lib-batch {{{",".join(COMMANDS)}}} ...  (roman-epsf-lib-batch <command> -h)')
+        return 0
     if not argv or argv[0] not in COMMANDS:
         print(__doc__, file=sys.stderr)
         sys.exit(f'usage: roman-epsf-lib-batch {{{",".join(COMMANDS)}}} ...')

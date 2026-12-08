@@ -156,14 +156,27 @@ def load_config(quiet=False):
 
     Searches in order:
     1. Path specified by --config argument
-    2. ~/config.ini
-    3. ./config.ini (current directory)
-    4. Falls back to current directory if no config found
+    2. the ROMAN_PHOT_OUTPUT_ROOT environment variable
+    3. ~/config.ini
+    4. ./config.ini (current directory)
+    5. Falls back to current directory if no config found
 
     Returns
     -------
     str : Output root directory path
     """
+    env_root = os.environ.get('ROMAN_PHOT_OUTPUT_ROOT', '').strip()
+    if env_root:
+        env_root = os.path.expandvars(os.path.expanduser(env_root))
+        if _is_writable_root(env_root):
+            if not quiet:
+                print(f'[roman_phot] Using output_root from $ROMAN_PHOT_OUTPUT_ROOT: {env_root}',
+                      file=sys.stderr)
+            return env_root
+        if not quiet:
+            print(f'[roman_phot] $ROMAN_PHOT_OUTPUT_ROOT ({env_root}) is not writable; '
+                  f'trying config.ini', file=sys.stderr)
+
     config = configparser.ConfigParser()
 
     # Default search paths

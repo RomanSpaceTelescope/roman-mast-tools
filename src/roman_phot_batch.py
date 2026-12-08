@@ -843,6 +843,10 @@ COMMANDS = {'plan': cmd_plan, 'run': cmd_run, 'report': cmd_report,
 @roman_cmdlog.logged('roman-phot-batch')
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] in (['-h'], ['--help']):
+        print(__doc__)
+        print(f'usage: roman-phot-batch {{{",".join(COMMANDS)}}} ...  (roman-phot-batch <command> -h)')
+        return 0
     if not argv or argv[0] not in COMMANDS:
         print(__doc__, file=sys.stderr)
         sys.exit(f'usage: roman-phot-batch {{{",".join(COMMANDS)}}} ...')

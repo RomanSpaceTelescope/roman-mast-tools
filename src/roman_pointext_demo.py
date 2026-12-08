@@ -2524,8 +2524,8 @@ def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
                                       adaptive=locus and measure_fwhm,
                                       crowd_level=bkgd.get('crowd_level') if crowded else None)
 
-    # --- D1 (diagnostic, read-only) ---
-    if stars is not None:
+    # --- D1 (diagnostic, read-only; skipped when no bright star was found) ---
+    if stars is not None and len(stars):
         print("\n[D1] seed table columns:", list(stars.colnames))
         print(f"[D1] n_seeds = {len(stars)}")
         for _c in ('n_sat_pix', 'n_seed_pix', 'r_core', 'r_halo'):

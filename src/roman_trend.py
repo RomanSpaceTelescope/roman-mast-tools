@@ -675,7 +675,9 @@ def repeatability(df, *, floor_err=0.01, faint_err=(0.02, 0.2), zp_err=0.02, bin
             'filters': srt(pd.DataFrame(rows), ['filter']) if rows else pd.DataFrame(rows),
             'visits': srt(pd.DataFrame(vrows), ['filter', 'epoch_key']) if vrows
             else pd.DataFrame(vrows),
-            'mag': srt(pd.DataFrame(mrows), ['filter', 'mag']) if mrows else pd.DataFrame(mrows),
+            'mag': srt(pd.DataFrame(mrows), ['filter', 'mag']) if mrows else pd.DataFrame(
+                columns=['filter', 'mag_lo', 'mag_hi', 'mag', 'n_det', 'sigma_obs_mmag',
+                         'sigma_exp_mmag', 'bias_mmag', 'pull_sigma']),
             'exposures': srt(ex, ['filter', 'epoch_key', 'exposure'])}
 
 
