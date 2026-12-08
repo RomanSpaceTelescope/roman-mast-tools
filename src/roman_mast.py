@@ -13,8 +13,8 @@ Public surface
     DataResults                  → dataclass with results / products / filenames
                                     / exposures  (grouped per (visit_id, exp))
                                     + .select(key) / .stream(key) helpers
-                                    + .to_fits(key, ...) / .to_ds9(key, ...)
-                                      one-liners (see roman_fits.py)
+                                    + .to_fits(key, ...) one-liner
+                                      (see roman_fits.py)
     Exposure                     → one exposure: visit_id, exp #, filter, SCAs,
                                     filenames — the natural display unit
 
@@ -70,7 +70,6 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from astroquery.mast import MastMissions, Conf
-from requests.adapters import HTTPAdapter as _HTTPAdapter
 
 import roman_cmdlog
 
@@ -82,10 +81,9 @@ import roman_cmdlog
 # Toggle at runtime with roman_mast.VERBOSE = False (or --quiet on the CLI).
 VERBOSE = True
 
-# Temporary: MAST OPS is cleared before launch; point to the I&T instance instead.
-# Set this to 'https://mastint.stsci.edu' (or pass --server on the CLI) while
-# the production archive is unavailable.  Reset to None when OPS is live again.
-MAST_SERVER = None #'https://mastint.stsci.edu'
+# Optional MAST base URL override (or --server on the CLI). None = production
+# MAST, which is what everyone should use.
+MAST_SERVER = None
 
 def _log(msg):
     if VERBOSE:
@@ -219,16 +217,11 @@ def is_coadd_only(kind_names):
 # Auth
 # ---------------------------------------------------------------------------
 
-def get_token(token_file='mast_api_token.txt'):
-    """Return a MAST token from $MAST_API_TOKEN or *token_file* (or None)."""
-    token = os.getenv('MAST_API_TOKEN')
-    if token:
-        return token.strip() or None
-    try:
-        with open(token_file) as f:
-            return f.read().strip() or None
-    except FileNotFoundError:
-        return None
+# get_token / save_token live in roman_token (stdlib only) so the telemetry
+# tools share them; re-exported here for existing callers.
+from roman_token import (  # noqa: E402,F401
+    TOKEN_HELP, get_token, require_token, save_token, token_source,
+)
 
 
 def connect(token=None, server=None):
@@ -236,18 +229,14 @@ def connect(token=None, server=None):
 
     Parameters
     ----------
+    token : str, optional
+        MAST token. Default: found by `roman_token.get_token` ($MAST_API_TOKEN,
+        then ~/.mast_token, then ./mast_api_token.txt).
     server : str, optional
-        Override the MAST server URL, e.g. ``'https://mastint.stsci.edu'`` for
-        the I&T instance.  Falls back to the module-level ``MAST_SERVER`` variable,
-        then to the astroquery default (production).
+        MAST base URL override. Falls back to the module-level ``MAST_SERVER``,
+        then to the astroquery default (production MAST).
     """
-    if token is None:
-        token = get_token()
-    if not token:
-        raise RuntimeError(
-            "MAST token not found. Set MAST_API_TOKEN or place your token in "
-            "mast_api_token.txt (see https://auth.mast.stsci.edu/info)."
-        )
+    token = require_token(token)
     srv = server or MAST_SERVER
     if srv:
         Conf.server = srv
@@ -255,23 +244,8 @@ def connect(token=None, server=None):
     missions = MastMissions(mission='roman')
     if srv:
         missions._service_api_connection.MISSIONS_URL = srv + '/search/'
-        # TEMPORARY (remove when MAST OPS is live): the I&T auth server redirects
-        # whoami → http://auth.mastint.stsci.edu (port 80), which is unreachable
-        # from outside STScI.  Mount an adapter that silently upgrades those
-        # redirects to HTTPS.  To undo: delete this entire `if srv:` block and
-        # the _HttpsUpgradeAdapter class below.
-        missions._auth_obj.session.mount(
-            'http://auth.mastint.stsci.edu', _HttpsUpgradeAdapter()
-        )
     missions.login(token=token)
     return missions
-
-
-class _HttpsUpgradeAdapter(_HTTPAdapter):
-    # TEMPORARY — see comment in connect() above.
-    def send(self, request, **kwargs):
-        request.url = request.url.replace('http://', 'https://', 1)
-        return super().send(request, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -664,46 +638,6 @@ class DataResults:
             return to_fits_files(
                 af_dict, exp, out_dir=out_dir, compress=compress,
                 sip_degree=sip_degree, overwrite=overwrite,
-            )
-        finally:
-            close_streams(af_dict)
-
-    def to_ds9(self, key, *, sip_degree=4, dq_overlay=True,
-               with_catalog=True, catalog_radius_arcsec=0.4,
-               catalog_color='green', catalog_extended_color='yellow',
-               catalog_include_flagged=False, catalog_label_mode='full',
-               catalog_show_labels=False,
-               ds9_target=None, scas=None, show_progress=True):
-        """Stream one exposure and pipe it into DS9 as a WCS mosaic.
-
-        If ``with_catalog=True`` (default), the L4 per-SCA source catalog
-        (``cat_sca``) is downloaded for each SCA that has one on MAST and
-        drawn as fk5 circle regions on top of the mosaic. Silently skipped
-        for SCAs without a catalog.
-
-        Returns the pyds9.DS9 handle so callers can send further XPA commands.
-        """
-        from roman_fits import to_ds9, download_catalogs
-
-        exp = self.select(key)
-        af_dict = self.stream(exp, scas=scas, show_progress=show_progress)
-        try:
-            catalog_paths = None
-            if with_catalog:
-                catalog_paths = download_catalogs(
-                    exp, self.missions, scas=scas,
-                )
-            return to_ds9(
-                af_dict, exp, sip_degree=sip_degree,
-                dq_overlay=dq_overlay,
-                catalog_paths=catalog_paths,
-                catalog_radius_arcsec=catalog_radius_arcsec,
-                catalog_color=catalog_color,
-                catalog_extended_color=catalog_extended_color,
-                catalog_include_flagged=catalog_include_flagged,
-                catalog_label_mode=catalog_label_mode,
-                catalog_show_labels=catalog_show_labels,
-                ds9_target=ds9_target,
             )
         finally:
             close_streams(af_dict)
@@ -1489,9 +1423,9 @@ def list_data(
     token : str, optional
         Explicit MAST token override; only consulted when missions is None.
     server : str, optional
-        Override the MAST server URL (e.g. ``'https://mastint.stsci.edu'``).
+        MAST base URL override (default: production MAST).
         Only consulted when missions is None; also accepts the module-level
-        ``MAST_SERVER`` default.  Temporary until MAST OPS is repopulated.
+        ``MAST_SERVER`` default.
     enumerate_products : bool
         If False (default, FAST), skip the second MAST round-trip and derive
         filenames locally from the `fileSetName` column via Roman's naming
@@ -2675,9 +2609,8 @@ def add_list_data_args(parser):
     parser.add_argument('--no-color',        dest='color', action='store_const',
                         const='never', help='Alias for --color never')
     parser.add_argument('--server',          default=None,
-                        help="MAST server URL override, e.g. "
-                             "'https://mastint.stsci.edu' for the I&T instance. "
-                             "Temporary; also settable via roman_mast.MAST_SERVER.")
+                        help="MAST base URL override (default: production "
+                             "MAST). Rarely needed.")
     parser.add_argument('--l2-dir',          dest='l2_dir', action='append',
                         default=None, metavar='PATH',
                         help='Read local L2 _cal.asdf files instead of MAST: '
@@ -2798,6 +2731,35 @@ def _export_csv(res: DataResults, path: str, *, pitch_roll: bool = False) -> Non
     _log(f"wrote {res.n_exposures} exposure(s) to {path}")
 
 
+def _token_cli(save=False):
+    """roman-mast --save-token / --check-token. Returns the exit status."""
+    import getpass
+    if save:
+        print("Create a token at https://auth.mast.stsci.edu/token, "
+              "then paste it here.")
+        tok = getpass.getpass('MAST token (input hidden): ').strip()
+        if not tok:
+            print('No token entered; nothing saved.')
+            return 1
+        path = save_token(tok)
+        print(f"Saved to {path} (mode 600).")
+        if os.environ.get('MAST_API_TOKEN', '').strip():
+            print("Note: MAST_API_TOKEN is set in this shell and wins over the "
+                  "file; unset it to use the saved token.")
+    where = token_source()
+    if where is None:
+        print(TOKEN_HELP)
+        return 1
+    print(f"Token from {where}; logging in to MAST ...")
+    try:
+        connect()
+    except Exception as e:      # astroquery raises several types here
+        print(f"MAST login failed: {type(e).__name__}: {e}")
+        return 1
+    print("Token accepted.")
+    return 0
+
+
 @roman_cmdlog.logged('roman-mast')
 def _cli():
     import argparse
@@ -2845,6 +2807,13 @@ docs/reference/data-access.md.
                    help='Max width of the PI column (default 22).')
     p.add_argument('--title-width',     type=int, default=40,
                    help='Max width of the Program Title column (default 40).')
+    p.add_argument('--save-token',      action='store_true',
+                   help='Ask for your MAST token, save it to ~/.mast_token '
+                        '(readable only by you), check it, and exit. Every '
+                        'roman-* command then finds it on its own.')
+    p.add_argument('--check-token',     action='store_true',
+                   help='Say where the MAST token comes from, log in to MAST '
+                        'with it, and exit.')
     p.add_argument('--pitch-roll',      action='store_true',
                    help='Compute sun-relative pitch and off-normal roll for each '
                         'exposure (requires roman_opup_tools)')
@@ -2854,6 +2823,8 @@ docs/reference/data-access.md.
     if args.list_kinds:
         print_kinds()
         return
+    if args.save_token or args.check_token:
+        sys.exit(_token_cli(save=args.save_token))
 
     res = list_data_from_args(args)
 

@@ -9,8 +9,8 @@ over the exposure's start-to-end window. Epsilon and delta are the two tilt
 axes (image motion across the focal plane), zeta the roll about the
 boresight; zeta's NEA is ~10x the others.
 
-The EDB is read with `roman_telem.MASTEngDBQuery` (same token as MAST,
-`MAST_API_TOKEN`). The EDB samples FAC at 5 Hz, only while guiding (nothing
+The EDB is read with `roman_telem.MASTEngDBQuery` (same token as MAST
+searches; see roman_token). The EDB samples FAC at 5 Hz, only while guiding (nothing
 between visits), and also returns the last sample before the window, so the
 samples are trimmed to [start, end]. MAST's exposure start/end and the EDB
 ObsTime are both UTC: 1043's guide-star acquisition transients end ~12 s
@@ -83,7 +83,7 @@ def _utc(t):
 # EDB query + statistics
 # ---------------------------------------------------------------------------
 
-def query_fac(start, end, *, api_token=None, server='mast', verbose=False):
+def query_fac(start, end, *, api_token=None, verbose=False):
     """FAC samples between `start` and `end` (inclusive): a DataFrame indexed
     by ObsTime (naive UTC) with columns epsilon_mas, delta_mas, zeta_mas.
     Empty when the EDB has nothing there (no guiding) or every query failed
@@ -91,7 +91,7 @@ def query_fac(start, end, *, api_token=None, server='mast', verbose=False):
     import pandas as pd
     from roman_telem import MASTEngDBQuery
     t0, t1 = _utc(start), _utc(end)
-    q = MASTEngDBQuery(api_token=api_token, server=server)
+    q = MASTEngDBQuery(api_token=api_token)
     # The EDB takes whole seconds: widen, then trim (it also sends the last
     # sample before the window).
     wide = q.query_multiple_mnemonics(
@@ -123,7 +123,7 @@ def nea_stats(samples):
     return rec
 
 
-def exposure_nea(start, end, *, api_token=None, server='mast', quiet=False):
+def exposure_nea(start, end, *, api_token=None, quiet=False):
     """(stats, samples) for one exposure; (None, None) when it can't be
     computed (no times, no token, pandas missing, EDB error) - with a warning,
     so roman-phot carries on."""
@@ -132,7 +132,7 @@ def exposure_nea(start, end, *, api_token=None, server='mast', quiet=False):
             _log('WARNING: no exposure start/end time: NEA not computed')
         return None, None
     try:
-        samples = query_fac(start, end, api_token=api_token, server=server)
+        samples = query_fac(start, end, api_token=api_token)
     except Exception as exc:                   # noqa: BLE001 - optional product
         _log(f'WARNING: NEA not computed: {type(exc).__name__}: {exc}')
         return None, None
@@ -342,8 +342,7 @@ def query_mast_times(programs, workers=4):
         _log(f'MAST: program {prog}: {len(got)} exposures')
         return got
 
-    if not rm.get_token():
-        raise RuntimeError('no MAST token (set MAST_API_TOKEN)')
+    rm.require_token()
     verbose, rm.VERBOSE = rm.VERBOSE, False
     out = {}
     try:
@@ -364,7 +363,7 @@ def _has_nea(rows):
         k in rows[0] and rows[0][k] not in ('', 'nan') for k in NEA_COLUMNS[:3])
 
 
-def fill_exposure(label, folder, times, *, overwrite=False, plot=True, server='mast',
+def fill_exposure(label, folder, times, *, overwrite=False, plot=True,
                   quiet=False):
     """Add the NEA to one roman-phot exposure folder. Returns a status string:
     'filled', 'nan' (no telemetry: columns set to NaN), 'done' (already
@@ -383,7 +382,7 @@ def fill_exposure(label, folder, times, *, overwrite=False, plot=True, server='m
         start, end = meta.get('exp_start'), meta.get('exp_end')
     if not start or not end:
         return 'no_times'
-    stats, samples = exposure_nea(start, end, server=server, quiet=True)
+    stats, samples = exposure_nea(start, end, quiet=True)
     if stats is None:
         return 'error'
     arrays = sample_arrays(samples, start)
@@ -434,7 +433,7 @@ def run_fill(args):
         label, d = job
         try:
             return fill_exposure(label, d, times.get(label), overwrite=args.overwrite,
-                                 plot=not args.no_plot, server=args.server, quiet=args.quiet)
+                                 plot=not args.no_plot, quiet=args.quiet)
         except Exception as exc:               # noqa: BLE001 - one exposure, keep going
             _log(f'{label}: failed: {type(exc).__name__}: {exc}')
             return 'error'
@@ -965,8 +964,6 @@ def _build_parser():
                         'exp_end the exposure is skipped')
     f.add_argument('--workers', type=int, default=4,
                    help='threads for the EDB queries (default 4)')
-    f.add_argument('--server', default='mast', choices=['mast', 'int'],
-                   help='EDB server (default mast)')
     f.add_argument('-q', '--quiet', action='store_true')
     m = sub.add_parser('map', help='heat map of the NEA vs pitch and roll')
     m.add_argument('paths', nargs='+', metavar='PATH',

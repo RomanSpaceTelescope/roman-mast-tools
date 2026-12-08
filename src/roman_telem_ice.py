@@ -262,7 +262,6 @@ def fetch_pass_samples(
     *,
     querier=None,
     api_token: Optional[str] = None,
-    server: str = "mast",
     pad_seconds: float = 60.0,
     cache_dir: Optional[str] = None,
     max_workers: int = 4,
@@ -281,7 +280,7 @@ def fetch_pass_samples(
     """
     if querier is None:
         from roman_telem import MASTEngDBQuery
-        querier = MASTEngDBQuery(api_token=api_token, server=server)
+        querier = MASTEngDBQuery(api_token=api_token)
 
     if cache_dir:
         os.makedirs(cache_dir, exist_ok=True)
@@ -861,7 +860,6 @@ def run_ice_trend(
     *,
     program=DEFAULT_PROGRAMS,
     mnemonics: Sequence[str] = DEFAULT_PD_MNEMONICS,
-    server: str = "mast",
     api_token: Optional[str] = None,
     mast_token: Optional[str] = None,
     pad_seconds: float = 60.0,
@@ -896,7 +894,7 @@ def run_ice_trend(
     for prog in programs:
         passes += query_ice_passes(
             prog, start, end,
-            token=mast_token or os.environ.get("MAST_API_TOKEN"),
+            token=mast_token or api_token,
             verbose=verbose,
         )
     passes.sort(key=lambda p: p.start)
@@ -907,7 +905,7 @@ def run_ice_trend(
 
     samples = fetch_pass_samples(
         passes, mnemonics,
-        api_token=api_token, server=server,
+        api_token=api_token,
         pad_seconds=pad_seconds, cache_dir=cache_dir,
         max_retries=max_retries, retry_delay=retry_delay,
         verbose=verbose,

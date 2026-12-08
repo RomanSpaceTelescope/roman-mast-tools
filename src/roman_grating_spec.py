@@ -583,7 +583,7 @@ def main(argv=None):
     ap.add_argument('--l2-dir', default=None, help='Local *_cal.asdf instead of MAST')
     ap.add_argument('--cache', default=None, metavar='DIR',
                     help='Keep data/dq as .npy here (~130 MB per file) for reruns')
-    ap.add_argument('--server', default=None, help='MAST server (mast/int)')
+    ap.add_argument('--server', default=None, help='MAST base URL override (default production)')
     ap.add_argument('--width', type=int, default=4, help='Strip half width, px (default 4)')
     ap.add_argument('--bg-in', type=float, default=8, help='Side-strip inner offset, px (8)')
     ap.add_argument('--bg-out', type=float, default=12, help='Side-strip outer offset, px (12)')

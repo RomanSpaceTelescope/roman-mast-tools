@@ -43,17 +43,18 @@ import roman_cmdlog
 # MASTEngDBQuery (inlined from mast_eng_db_query.py)
 # ---------------------------------------------------------------------------
 
-class MASTEngDBQuery:
-    def __init__(self, api_token: Optional[str] = None, server: str = 'mast'):
-        if server == 'int':
-            self.base_url = "https://mastint.stsci.edu/edp/api/v0.1/mnemonics/spa/roman/data"
-            self.api_token = api_token or os.environ.get('MAST_API_TOKEN_INT')
-        else:
-            self.base_url = "https://mast.stsci.edu/edp/api/v0.1/mnemonics/spa/roman/data"
-            self.api_token = api_token or os.environ.get('MAST_API_TOKEN')
+EDB_URL = "https://mast.stsci.edu/edp/api/v0.1/mnemonics/spa/roman/data"
 
+
+class MASTEngDBQuery:
+    def __init__(self, api_token: Optional[str] = None):
+        from roman_token import TOKEN_HELP, get_token
+        self.base_url = EDB_URL
+        # Same token, same lookup order as the MAST search tools
+        # (--api-token, $MAST_API_TOKEN, ~/.mast_token; see roman_token).
+        self.api_token = get_token(api_token)
         if not self.api_token:
-            raise ValueError("API token must be provided or set in MAST_API_TOKEN environment variable")
+            raise ValueError(TOKEN_HELP)
 
     def _format_datetime(self, dt: Union[str, datetime]) -> str:
         if isinstance(dt, str):
@@ -826,7 +827,7 @@ def _read_mnemonics_file(path: str) -> List[str]:
 def query_telemetry(
     mnemonics=None, start_time=None, end_time=None, *,
     groups_config=None, selected_groups=None,
-    server="mast", api_token=None,
+    api_token=None,
     combine=True, max_retries=3, retry_delay=1.0, verbose=True,
 ):
     if start_time is None or end_time is None:
@@ -854,7 +855,7 @@ def query_telemetry(
         resolved, groups_config, verbose=verbose
     )
 
-    querier = MASTEngDBQuery(api_token=api_token, server=server)
+    querier = MASTEngDBQuery(api_token=api_token)
     raw_results = querier.query_multiple_mnemonics(
         raw_to_query, start_time, end_time,
         combine=False, max_retries=max_retries,
@@ -921,7 +922,7 @@ roman-telem rcs_pd --days 3 --output rcs_pd_3d.csv
 
 # Query specific mnemonics, explicit time range
 roman-telem -m WFI_MCE_SRCS_PD1_V WFI_MCE_SRCS_PD2_V \\
-            -s "2026-05-01" -e "2026-07-02" --server int \\
+            -s "2026-10-01" -e "2026-10-02" \\
             --output data.csv
 
 # One subplot per mnemonic, interactive
@@ -1033,11 +1034,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         "every pass of the program).")
 
     # Server / auth
-    p.add_argument("--server", choices=["mast", "int"], default="mast",
-                   help="Which MAST EDB server to query (default: mast).")
     p.add_argument("--api-token", default=None,
-                   help="MAST API token. Falls back to MAST_API_TOKEN or "
-                        "MAST_API_TOKEN_INT env vars.")
+                   help="MAST API token. Default: $MAST_API_TOKEN, else "
+                        "~/.mast_token (set it up once with "
+                        "`roman-mast --save-token`).")
 
 # Query behavior
     p.add_argument("--no-combine", action="store_true",
@@ -1086,8 +1086,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--program-filter", type=int, default=None, metavar="PROGRAM",
                    help="Restrict span overlay to a single APT program ID.")
     p.add_argument("--mast-token", default=None,
-                   help="MAST auth token for --program-spans (falls back to "
-                        "$MAST_API_TOKEN).")
+                   help="MAST token for --program-spans. Default: the same "
+                        "token as --api-token.")
     p.add_argument("--program-spans-kinds", default="all",
                    help="Product kinds to include for program-span overlays "
                         "(default: 'all' includes L1 uncals and darks). "
@@ -1292,7 +1292,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             start, args.end,
             program=args.ice_program,
             mnemonics=args.mnemonics or DEFAULT_PD_MNEMONICS,
-            server=args.server,
             api_token=args.api_token,
             mast_token=args.mast_token,
             pad_seconds=args.ice_pad_seconds,
@@ -1358,7 +1357,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # --- Query MAST EDB ---
     try:
-        querier = MASTEngDBQuery(api_token=args.api_token, server=args.server)
+        querier = MASTEngDBQuery(api_token=args.api_token)
     except ValueError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
@@ -1546,7 +1545,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     gap_minutes=args.program_gap_minutes,
                     program=args.program_filter,
                     kinds=kinds,
-                    token=args.mast_token or os.environ.get("MAST_API_TOKEN"),
+                    token=args.mast_token or args.api_token,
                     verbose=verbose,
                 )
             except Exception as e:

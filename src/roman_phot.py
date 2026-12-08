@@ -3738,7 +3738,7 @@ def phot_exposure_mast_stream(exposure, *, server=None, scas=None, phot_kwargs=N
 
     No arrays are held in (or pickled from) the main process, and SCA
     downloads overlap with other SCAs' compute. Workers authenticate once
-    via roman_mast.connect() (MAST_API_TOKEN / mast_api_token.txt). With
+    via roman_mast.connect() (token from roman_token.get_token). With
     `local` (the roman_mast.LocalMissions of --l2-dir) they read the local
     files instead; each task carries only its own file's path.
     """
@@ -5985,16 +5985,15 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
 def exposure_nea(exp_start, exp_end, *, server=None, quiet=False):
     """The exposure's guiding NEA (roman_nea) as {'stats', 'arrays',
     'duration_s'} for _run_phot_results, or None when it can't be had (no
-    token, no pandas, EDB down: a warning, the run goes on). `server` =
-    roman-phot's MAST server URL (mastint → the EDB's 'int')."""
+    token, no pandas, EDB down: a warning, the run goes on). `server` is
+    accepted for the caller's convenience; the EDB is always production MAST."""
     try:
         import roman_nea
     except Exception as exc:                   # noqa: BLE001 - optional product
         print(f'[roman_phot] WARNING: NEA not computed: {exc}', file=sys.stderr)
         return None
     stats, samples = roman_nea.exposure_nea(
-        exp_start, exp_end, server='int' if 'mastint' in str(server or '') else 'mast',
-        quiet=quiet)
+        exp_start, exp_end, quiet=quiet)
     if stats is None:
         return None
     return dict(stats=stats, arrays=roman_nea.sample_arrays(samples, exp_start),

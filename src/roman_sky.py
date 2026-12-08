@@ -672,9 +672,7 @@ def query_mast_pointings(programs, workers=4):
         _log(f'MAST: program {prog}: {len(got)} exposures in {time.monotonic() - t0:.1f} s')
         return got
 
-    if not rm.get_token():
-        raise RuntimeError('no MAST token (set MAST_API_TOKEN, see '
-                           'https://auth.mast.stsci.edu/info)')
+    rm.require_token()
     verbose, rm.VERBOSE = rm.VERBOSE, False
     try:
         with ThreadPoolExecutor(max(1, min(workers, len(programs)))) as ex:

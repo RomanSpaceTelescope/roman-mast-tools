@@ -1,20 +1,15 @@
-"""FITS + DS9 output layer for roman-mast-tools.
+"""FITS output layer for roman-mast-tools.
 
 Builds on the streaming primitives in `roman_mast`. All entry points here
 take a streamed `{sca: AsdfFile}` dict (i.e. what `DataResults.stream()`
 returns) plus the originating `Exposure`, so streaming stays decoupled from
-output — you can stream once and dispatch to disk *and* DS9, or reuse the
-same in-memory data for something else entirely.
+output — you can stream once and write FITS, metadata and catalogs, or reuse
+the same in-memory data for something else entirely.
 
 Public surface
 --------------
     to_fits_files(af_dict, exposure, out_dir=None, compress=False, ...)
         Write one FITS file per SCA, with SIP-approximated WCS headers.
-
-    to_ds9(af_dict, exposure, dq_overlay=True, catalog_paths=None, ...)
-        Pipe every SCA into a single DS9 WCS mosaic frame via XPA, optionally
-        with a DQ mask overlay and/or L4 catalog source overlays. No local
-        files touched (except the temp parquet cache for catalogs).
 
     download_catalogs(exposure, missions, out_dir=None, ...)
         Fetch the per-SCA L4 catalog (`cat_sca`) parquet files for an
@@ -36,16 +31,16 @@ Public surface
         paste them onto their shared sky grid (exact TAN WCS, optional
         block-average), and render a north-up quick-look PNG.
 
-Both are also exposed as convenience methods `DataResults.to_fits()` and
-`DataResults.to_ds9()` in `roman_mast`, which do the stream + output in
+`to_fits_files` is also exposed as the convenience method
+`DataResults.to_fits()` in `roman_mast`, which does the stream + output in
 one call.
 
 Notes on the SIP WCS
 --------------------
-Roman ships a gwcs object per SCA. DS9 / astropy consume FITS headers only,
+Roman ships a gwcs object per SCA. FITS viewers and astropy read headers only,
 so we approximate gwcs → FITS SIP via `wcs.to_fits_sip(degree=sip_degree)`.
 Default degree=4 is accurate to ~0.1 pixel across a Roman SCA, which is
-plenty for DS9 mosaicking and typical analysis.
+plenty for viewing and typical analysis.
 """
 
 from __future__ import annotations
@@ -179,64 +174,10 @@ class SequentialFitsWriter:
         self.close()
 
 
-# DQ bit flags sourced from roman_datamodels.dqflags.pixel — populated lazily
-# so import-time failure in the flags module (rare) doesn't break the rest
-# of roman_fits.
-def _dq_flag_map() -> dict:
-    """Return {flag_name: bit_value} from roman_datamodels.dqflags.pixel."""
-    from roman_datamodels.dqflags import pixel
-    return {f.name: int(f.value) for f in pixel if int(f.value) != 0}
-
-
-# Default palette for --dq-flags: the four bits worth calling out visually.
-# Order matters — first is drawn first (bottom of the stack).
-_DQ_DEFAULT_PALETTE = [
-    ('DO_NOT_USE',       'red'),
-    ('SATURATED',        'orange'),
-    ('JUMP_DET',         'green'),
-    ('GW_AFFECTED_DATA', 'cyan'),
-    ('HOT',              'magenta'),
-]
-
-
-def _parse_dq_flags_spec(spec: str) -> list:
-    """Parse a --dq-flags spec into [(name, bit, color), ...].
-
-    Accepted forms:
-        'FLAG,FLAG,FLAG'                 → uses colors from _DQ_DEFAULT_PALETTE
-        'FLAG:color,FLAG:color'          → explicit color per flag
-        'default'                        → the full _DQ_DEFAULT_PALETTE
-
-    Unknown flag names raise ValueError with the full valid list.
-    """
-    if spec is None or spec.strip().lower() == 'default':
-        entries = list(_DQ_DEFAULT_PALETTE)
-    else:
-        entries = []
-        default_colors = [c for _, c in _DQ_DEFAULT_PALETTE] + ['magenta', 'green', 'blue', 'white']
-        for i, token in enumerate([t.strip() for t in spec.split(',') if t.strip()]):
-            if ':' in token:
-                name, color = token.split(':', 1)
-                entries.append((name.strip(), color.strip()))
-            else:
-                color = default_colors[i] if i < len(default_colors) else 'white'
-                entries.append((token, color))
-
-    valid = _dq_flag_map()
-    out = []
-    for name, color in entries:
-        if name not in valid:
-            raise ValueError(
-                f"Unknown DQ flag {name!r}. Valid flags: {', '.join(sorted(valid))}"
-            )
-        out.append((name, valid[name], color))
-    return out
-
-
 # Which array attributes we pre-fetch off the datamodel. Kept to the two
 # arrays the current sinks actually consume:
-#   - `data` → FITS ImageHDU pixels, DS9 science mosaic, CSV data stats
-#   - `dq`   → DS9 mask overlay
+#   - `data` → FITS ImageHDU pixels, CSV data stats
+#   - `dq`   → FITS DQ extension, stacks
 # Add `err` / `var_poisson` / `var_rnoise` / `var_flat` here if a future
 # sink wants uncertainty maps — each one is another ~17-67 MB per SCA
 # (×18 SCAs), so we leave them out until something needs them.
@@ -546,7 +487,7 @@ def stack_exposures_same_sca(
     `.dq` replaced by 0 where the stack has a value, JUMP_DET where only
     jump-flagged values went in, else the bitwise OR of all contributors'
     DQ. SIP WCS header on the carrier is left intact (taken from the first
-    exposure) so downstream sinks (`to_fits_files`, `to_ds9`) consume it
+    exposure) so downstream sinks (`to_fits_files`, `to_imviz`) consume it
     unchanged.
     """
     exposures = list(exposures)
@@ -913,7 +854,6 @@ def to_fits_files_coadd(
         written += 1
 
     _log(f"Wrote {written} coadd FITS file(s) in {out_dir}/")
-    _log(f"  Open in DS9:  ds9 -mosaic {out_dir}/*.{ext}")
     return out_dir
 
 
@@ -956,7 +896,7 @@ def stitch_mosaic(
     """Reproject `tiles` onto one celestial WCS and coadd them into one image.
 
     Unlike the per-SCA / per-tile writers above, which keep every detector as
-    its own HDU and let DS9 do the stitching at display time, this produces a
+    its own HDU and let a viewer do the stitching at display time, this produces a
     single full-focal-plane array — what you want for a plain image on disk.
 
     Parameters
@@ -977,7 +917,7 @@ def stitch_mosaic(
         `mosaic` is float32 with NaN where no tile contributed.
     """
     # reproject is a declared dependency, but importing it pulls in a lot
-    # (dask, scipy) — keep it off the import path of the plain FITS/DS9 sinks.
+    # (dask, scipy) — keep it off the import path of the plain FITS sinks.
     from reproject import reproject_interp
     from reproject.mosaicking import reproject_and_coadd
 
@@ -1512,193 +1452,6 @@ def coadd_title(group, info: dict, tiles=None) -> str:
     return head + "\n" + line2
 
 
-def coadd_to_ds9(image, wcs, *, ds9_target: Optional[str] = None,
-                 ds9_frame: Optional[int] = None):
-    """Load one stitched coadd into DS9 (a single image, exact TAN WCS)."""
-    if pyds9 is None:
-        raise ImportError(
-            "pyds9 is required for --to ds9. Install with `pip install pyds9` "
-            "(and make sure DS9 itself is running: `ds9 &`).")
-    d = pyds9.DS9(target=ds9_target) if ds9_target else pyds9.DS9()
-    buf = io.BytesIO()
-    fits.PrimaryHDU(data=image, header=wcs.to_header()).writeto(buf)
-    if ds9_frame is not None:
-        d.set(f'frame {ds9_frame}')
-    else:
-        d.set('frame delete all')
-        d.set('frame new')
-    d.set('fits', buf.getvalue())
-    d.set('cmap gray')
-    d.set('scale asinh')
-    d.set('scale mode 99.5')
-    d.set('zoom to fit')
-    _log(f"Loaded stitched coadd ({image.shape[1]}x{image.shape[0]}) into DS9")
-    return d
-
-
-def to_ds9_coadd(
-    dm_dict: dict,
-    *,
-    sip_degree: int = 4,
-    dq_overlay: bool = True,
-    dq_flags: Optional[list] = None,
-    ds9_target: Optional[str] = None,
-    ds9_frame: Optional[int] = None,
-):
-    """Pipe coadd mosaic tiles into DS9 as a WCS mosaic via XPA.
-
-    Equivalent of `to_ds9` for coadd tiles — builds an in-memory MEF from
-    the streamed DataModels and ships it to DS9 with
-    ``fits mosaicimage wcs``. Nothing hits local disk.
-
-    Parameters
-    ----------
-    dm_dict : dict[str, DataModel]
-        Mapping filename → DataModel, as returned by `stream_coadd`.
-    sip_degree : int
-        SIP polynomial degree for gwcs → FITS. Default 4.
-    dq_overlay : bool
-        Send DQ as a mask overlay when available. Default True.
-    ds9_target : str, optional
-        DS9 XPA target name. Defaults to the first DS9 found.
-
-    Returns
-    -------
-    pyds9.DS9
-        The DS9 instance, loaded with the coadd mosaic.
-    """
-    if pyds9 is None:
-        raise ImportError(
-            "pyds9 is required for to_ds9_coadd. Install with `pip install pyds9` "
-            "(and make sure DS9 itself is running: `ds9 &`)."
-        )
-
-    try:
-        d = pyds9.DS9(target=ds9_target) if ds9_target else pyds9.DS9()
-    except Exception as e:
-        raise RuntimeError(
-            f"Failed to connect to DS9: {e}\n"
-            f"Make sure DS9 is running: ds9 &"
-        )
-
-    _log(f"Building in-memory coadd MEF for DS9 "
-         f"({len(dm_dict)} tile(s), sip_degree={sip_degree})")
-
-    data_hdulist = fits.HDUList([fits.PrimaryHDU()])
-    # Cache raw dq arrays keyed by tile index so we can render one mask
-    # layer per selected flag after dispatch (same pattern as to_ds9).
-    dq_cache: list = []  # list of (tile_index, dq_array, header_copy)
-    n_data = 0
-
-    for i, (filename, dm) in enumerate(dm_dict.items()):
-        if dm is None:
-            _log(f"  tile {i} ({filename}): no data, skipping")
-            continue
-
-        data = np.asarray(dm.data[...]).astype(np.float32)
-        hdr  = _build_coadd_header(dm, sip_degree)
-        stem = os.path.basename(filename).replace('.asdf', '')
-        extname = f'TILE{i:02d}'
-
-        data_hdulist.append(
-            fits.ImageHDU(data=data, header=hdr.copy(), name=extname)
-        )
-        n_data += 1
-
-        if dq_overlay:
-            try:
-                dq_cache.append((i, np.asarray(dm.dq[...]), hdr.copy()))
-            except (AttributeError, KeyError):
-                pass
-
-        _log(f"  tile {i} ({stem}): added to mosaic "
-             f"({data.shape[0]}x{data.shape[1]})")
-
-    if n_data == 0:
-        raise RuntimeError("No coadd data streamed; nothing to load into DS9.")
-
-    data_buf = io.BytesIO()
-    data_hdulist.writeto(data_buf)
-    data_bytes = data_buf.getvalue()
-
-    _log(f"Piping {len(data_bytes)/1e6:.0f} MB coadd MEF into DS9 as WCS mosaic")
-    if ds9_frame is not None:
-        d.set(f'frame {ds9_frame}')
-    else:
-        d.set('frame delete all')
-        d.set('frame new')
-    d.set('fits mosaicimage wcs', data_bytes)
-
-    if not dq_flags:
-        d.set('cmap viridis')
-        d.set('scale mode 99.5')
-
-    # --- DQ overlay(s) — multi-layer via repeated `fits mask mosaicimage wcs`.
-    n_dq = 0
-    dq_layers_loaded = []
-    if dq_overlay and dq_cache:
-        if dq_flags:
-            layers = list(dq_flags)
-        else:
-            layers = [('ANY_DQ', None, 'red')]
-
-        # DO_NOT_USE last → painted on top; other layers stay at 50% transparent.
-        layers = [l for l in layers if l[0] != 'DO_NOT_USE'] + \
-                 [l for l in layers if l[0] == 'DO_NOT_USE']
-
-        for li, (name, bit, color) in enumerate(layers):
-            mask_hdulist = fits.HDUList([fits.PrimaryHDU()])
-            per_layer_pix = 0
-            for tile_i, dq, hdr in dq_cache:
-                if bit is None:
-                    mask = (dq != 0).astype(np.uint8)
-                else:
-                    mask = ((dq & bit) != 0).astype(np.uint8)
-                per_layer_pix += int(mask.sum())
-                mhdr = hdr.copy()
-                mhdr['BUNIT']   = 'flag'
-                mhdr['CONTENT'] = ('DQ_MASK', f'{name} (bit={bit})')
-                mask_hdulist.append(
-                    fits.ImageHDU(data=mask, header=mhdr, name=f'DQ{tile_i:02d}')
-                )
-
-            mbuf = io.BytesIO()
-            mask_hdulist.writeto(mbuf)
-            mbytes = mbuf.getvalue()
-
-            transparency = 0 if name == 'DO_NOT_USE' else 50
-            _log(f"Piping DQ layer {name} ({color}, transp={transparency}, "
-                 f"{per_layer_pix:,} pixels) into DS9 as mask overlay")
-            if li == 0:
-                d.set('mask clear')
-            d.set(f'mask color {color}')
-            d.set(f'mask transparency {transparency}')
-            d.set('mask mark nonzero')
-            d.set('fits mask mosaicimage wcs', mbytes)
-            n_dq += 1
-            dq_layers_loaded.append(f"{name}={color}")
-
-    d.set('zoom to fit')
-
-    extras = []
-    if n_dq:
-        extras.append(f"DQ overlay [{', '.join(dq_layers_loaded)}]")
-    extras_str = f" + {' + '.join(extras)}" if extras else ""
-    _log(f"Loaded {n_data} coadd tile(s) into DS9{extras_str}")
-
-    return d
-
-
-# ---------------------------------------------------------------------------
-# Optional pyds9 — only needed for to_ds9()
-# ---------------------------------------------------------------------------
-
-try:
-    import pyds9
-except ImportError:  # pragma: no cover
-    pyds9 = None
-
-
 # ---------------------------------------------------------------------------
 # Shared header builder
 # ---------------------------------------------------------------------------
@@ -1721,7 +1474,7 @@ def _build_sca_header(dm, exposure: Exposure, scanum: int, sip_degree: int) -> f
     """Return a FITS header for one SCA — SIP WCS + standard Roman keywords.
 
     Header is written such that both the plain ImageHDU (disk mode) and the
-    mosaic-tile ImageHDU (DS9 mode) can use it verbatim; low-level keywords
+    mosaic-tile ImageHDU can use it verbatim; low-level keywords
     (SIMPLE/BITPIX/NAXIS*) are set by astropy from the data at HDU build time.
     """
     return _sca_header_from_sip(dm, exposure, scanum, None, sip_degree)
@@ -1848,17 +1601,16 @@ def to_fits_files(
         written += 1
 
     _log(f"Wrote {written} FITS file(s) in {out_dir}/")
-    _log(f"  Open in DS9:  ds9 -mosaic {out_dir}/sca_*.{ext}")
     return out_dir
 
 
 # ---------------------------------------------------------------------------
-# L4 catalog (cat_sca) download + DS9 region synthesis
+# L4 catalog (cat_sca) download
 # ---------------------------------------------------------------------------
 
 # `read_product` only handles .fits / .asdf; parquet has to go through
 # `download_file`, which writes to disk. We cache into a per-run temp dir
-# and clean up after the DS9 handoff.
+# and clean up afterwards.
 def _catalog_filename(exposure: Exposure, scanum: int) -> str:
     """Build the expected `_cat.parquet` filename for one SCA of an exposure.
 
@@ -1951,579 +1703,6 @@ _REGION_COLUMNS = (
 )
 
 
-def _format_label(mode: str, sca: int, label, mag, mag_err) -> str:
-    """Produce the DS9 `text={...}` payload for one source.
-
-    `mode` mirrors --catalog-label:
-        'none' → no text (returns '')
-        'id'   → 'SCA01.42'
-        'mag'  → '19.34'
-        'full' → 'SCA01.42  m=19.34±0.02'
-    Missing / NaN values render as '?' rather than 'nan' so a glance at DS9
-    tells you what was in the catalog vs. what was blanked.
-    """
-    if mode == 'none':
-        return ''
-    sid = f"SCA{sca:02d}.{int(label)}" if label is not None else f"SCA{sca:02d}"
-    if mode == 'id':
-        return sid
-    m = f"{mag:.2f}" if mag is not None and np.isfinite(mag) else '?'
-    if mode == 'mag':
-        return m
-    e = f"{mag_err:.2f}" if mag_err is not None and np.isfinite(mag_err) else '?'
-    return f"{sid}  m={m}±{e}"
-
-
-# One region file (fk5 coordinates) covers the whole mosaic — DS9 evaluates
-# each region against the currently displayed WCS, so we don't need per-SCA
-# region files.
-def _build_region_text(
-    catalog_paths: dict,
-    *,
-    radius_arcsec: float = 0.4,
-    color: str = 'green',
-    extended_color: Optional[str] = 'yellow',
-    width: int = 1,
-    max_per_sca: Optional[int] = None,
-    include_flagged: bool = False,
-    label_mode: str = 'full',
-) -> str:
-    """Assemble a DS9 region string from a set of per-SCA catalog parquets.
-
-    One `circle` per detected source, in fk5 sky coordinates. The mosaic
-    WCS handles the projection, so a single region block works across all
-    SCA tiles.
-
-    Each region carries per-source metadata as DS9 comment properties so
-    clicking a circle in DS9 shows the source ID / magnitude:
-        text={SCA01.42  m=19.34±0.02}   — label shown next to the circle
-        tag={SCA01} tag={extended}      — grouping tags (toggle per-SCA / per-class)
-
-    Parameters
-    ----------
-    color : str
-        Default region color; also used for stars (is_extended=False).
-    extended_color : str, optional
-        Color for `is_extended=True` sources. Set None to disable and use
-        `color` for everything.
-    max_per_sca : int, optional
-        Cap on regions per SCA — keeps DS9 responsive for very rich fields.
-        None (default) draws every source.
-    include_flagged : bool
-        By default we drop sources with a non-zero warning_flags value
-        (saturation, edge, contamination, ...). Flip to True to show
-        everything.
-    label_mode : {'none', 'id', 'mag', 'full'}
-        What to write into each region's DS9 label. 'none' = no text
-        (fastest to render), 'id' = 'SCA01.42', 'mag' = '19.34',
-        'full' = 'SCA01.42  m=19.34±0.02'. Default 'id'.
-    """
-    import pyarrow.parquet as pq
-
-    lines = ['# DS9 region file — roman-mast-tools L4 sources',
-             'global color=%s width=%d font="helvetica 10 normal"' % (color, width),
-             'fk5']
-
-    total = 0
-    for scanum in sorted(catalog_paths):
-        path = catalog_paths[scanum]
-        if path is None:
-            continue
-        try:
-            tbl = pq.read_table(path, columns=list(_REGION_COLUMNS))
-        except Exception as e:
-            _log(f"  SCA {scanum:02d}: could not read catalog {path}: "
-                 f"{type(e).__name__}: {e}")
-            continue
-
-        # to_numpy() on nullable columns returns object arrays; that's fine
-        # here — we only index element-wise, no vectorized arithmetic.
-        labels    = tbl.column('label').to_numpy()
-        ras       = tbl.column('ra').to_numpy()
-        decs      = tbl.column('dec').to_numpy()
-        flags     = tbl.column('warning_flags').to_numpy()
-        mags      = tbl.column('kron_abmag').to_numpy()
-        mag_errs  = tbl.column('kron_abmag_err').to_numpy()
-        extended  = tbl.column('is_extended').to_numpy()
-
-        # Drop rows with masked / non-finite sky coords — the L4 pipeline
-        # can emit sources whose centroid failed to converge.
-        good = np.isfinite(ras.astype(float)) & np.isfinite(decs.astype(float))
-        if not include_flagged:
-            good &= (flags == 0)
-
-        idx = np.where(good)[0]
-        if max_per_sca is not None and len(idx) > max_per_sca:
-            idx = idx[:max_per_sca]
-
-        for i in idx:
-            props = [f'tag={{SCA{scanum:02d}}}']
-
-            # extended → different color + a class tag so users can toggle
-            # 'show galaxies only' via DS9's region-group filter.
-            is_ext = bool(extended[i]) if extended[i] is not None else False
-            if is_ext:
-                props.append('tag={extended}')
-                if extended_color:
-                    props.append(f'color={extended_color}')
-            else:
-                props.append('tag={point}')
-
-            text = _format_label(label_mode, scanum, labels[i], mags[i], mag_errs[i])
-            if text:
-                # DS9 text is single-braced; escape any stray '}' just in case.
-                safe = text.replace('}', ')')
-                props.append(f'text={{{safe}}}')
-
-            lines.append(
-                f'circle({ras[i]:.7f},{decs[i]:.7f},{radius_arcsec:.2f}") # '
-                + ' '.join(props)
-            )
-        total += len(idx)
-
-    _log(f"L4 catalog overlay: built {total} source regions "
-         f"(label_mode={label_mode})")
-    return '\n'.join(lines) + '\n'
-
-
-# ---------------------------------------------------------------------------
-# to_ds9 — pipe an in-memory MEF via XPA
-# ---------------------------------------------------------------------------
-
-def to_ds9(
-    af_dict: dict,
-    exposure: Exposure,
-    *,
-    sip_degree: int = 4,
-    dq_overlay: bool = True,
-    dq_flags: Optional[list] = None,
-    catalog_paths: Optional[dict] = None,
-    catalog_radius_arcsec: float = 0.4,
-    catalog_color: str = 'green',
-    catalog_extended_color: Optional[str] = 'yellow',
-    catalog_include_flagged: bool = False,
-    catalog_label_mode: str = 'full',
-    catalog_show_labels: bool = False,
-    ds9_target: Optional[str] = None,
-    ds9_frame: Optional[int] = None,
-):
-    """Stream every SCA into a single DS9 WCS mosaic frame via XPA.
-
-    Nothing hits the local disk. Two in-memory MEFs are built (one for the
-    science data, one for a per-pixel bad-pixel mask) and shipped to DS9 with
-    ``fits mosaicimage wcs`` — the same command DS9 uses for on-disk mosaics,
-    just fed from a byte buffer.
-
-    Parameters
-    ----------
-    af_dict, exposure
-        As in `to_fits_files`.
-    sip_degree : int
-        SIP polynomial degree for the gwcs → FITS approximation. Default 4.
-    dq_overlay : bool
-        If True (default), send a DQ mask overlay on top of the data frame.
-        By default every pixel with any DQ bit set (dq != 0) is highlighted
-        in red. Use dq_flags to render specific bits as separate layers.
-        Silently skipped for products without a DQ array.
-    catalog_paths : dict, optional
-        ``{sca: path_to_cat_sca.parquet or None}`` — typically what
-        `download_catalogs()` returns. When provided, DS9 draws one circle
-        per source in fk5 coordinates on top of the mosaic. None values
-        (SCAs with no catalog on MAST) are silently skipped.
-    catalog_radius_arcsec : float
-        Circle radius for source overlays. Default 0.4" — big enough to
-        spot in a wide zoom, small enough not to obscure the source itself.
-    catalog_color : str
-        DS9 color name for point-like sources (default 'green').
-    catalog_extended_color : str, optional
-        Color for sources flagged is_extended=True. Default 'yellow' — gives
-        a stars vs. galaxies split at a glance. None disables the split and
-        uses `catalog_color` for everything.
-    catalog_include_flagged : bool
-        If False (default), sources with non-zero `warning_flags` are dropped.
-    catalog_label_mode : {'none', 'id', 'mag', 'full'}
-        DS9 label attached to each region. 'full' → 'SCA01.42  m=19.34±0.02'
-        (default), 'id' → 'SCA01.42', 'mag' → '19.34', 'none' → no label
-        (fastest for very rich fields).
-    catalog_show_labels : bool
-        If False (default), send `regions showtext no` to DS9 after loading —
-        labels stay in the region metadata (visible when you click a source,
-        and preserved in the saved .reg file) but don't paint on the image.
-        Flip to True for always-on labels.
-    ds9_target : str, optional
-        Name of an existing DS9 XPA target. If None, connects to the default
-        DS9 instance (starting one if pyds9 does that on your setup).
-    ds9_frame : int, optional
-        DS9 frame number to load into. If provided, selects (creating if needed)
-        that frame without touching other frames — useful for blinking between
-        exposures loaded in successive calls. If None (default), deletes all
-        frames and creates a fresh one.
-
-    Returns
-    -------
-    pyds9.DS9
-        The DS9 instance, with the exposure loaded and zoomed-to-fit.
-    """
-    if pyds9 is None:
-        raise ImportError(
-            "pyds9 is required for to_ds9. Install with `pip install pyds9` "
-            "(and make sure DS9 itself is running: `ds9 &`)."
-        )
-
-    try:
-        d = pyds9.DS9(target=ds9_target) if ds9_target else pyds9.DS9()
-    except Exception as e:
-        raise RuntimeError(
-            f"Failed to connect to DS9: {e}\n"
-            f"Make sure DS9 is running: ds9 &"
-        )
-
-    _log(f"Building in-memory MEFs for DS9 (visit={exposure.visit_id} "
-         f"exp={exposure.exposure}, sip_degree={sip_degree})")
-
-    data_hdulist = fits.HDUList([fits.PrimaryHDU()])
-
-    # Cache per-SCA (dq array, header) so we can build one mask MEF per
-    # selected DQ flag after the science mosaic is dispatched.
-    dq_cache: dict = {}
-
-    n_data = 0
-
-    for scanum in sorted(af_dict):
-        af = af_dict[scanum]
-        if af is None:
-            _log(f"  SCA {scanum:02d}: no data, skipping")
-            continue
-
-        dm = _open_dm(af)
-        data = np.asarray(dm.data[...]).astype(np.float32)
-        hdr  = _build_sca_header(dm, exposure, scanum, sip_degree)
-
-        data_hdulist.append(
-            fits.ImageHDU(data=data, header=hdr.copy(), name=f'SCA{scanum:02d}')
-        )
-        n_data += 1
-
-        if dq_overlay:
-            try:
-                dq_cache[scanum] = (np.asarray(dm.dq[...]), hdr.copy())
-            except AttributeError:
-                pass  # L1 uncal has no DQ layer yet — fine.
-
-        _log(f"  SCA {scanum:02d}: added to mosaic ({data.shape[0]}x{data.shape[1]})")
-
-    if n_data == 0:
-        raise RuntimeError("No SCA data streamed; nothing to load into DS9.")
-
-    # --- Science mosaic ---------------------------------------------------
-    data_buf = io.BytesIO()
-    data_hdulist.writeto(data_buf)
-    data_bytes = data_buf.getvalue()
-
-    _log(f"Piping {len(data_bytes)/1e6:.0f} MB data MEF into DS9 as WCS mosaic")
-    if ds9_frame is not None:
-        d.set(f'frame {ds9_frame}')
-    else:
-        d.set('frame delete all')
-        d.set('frame new')
-    d.set('fits mosaicimage wcs', data_bytes)
-
-    if not dq_flags:
-        d.set('cmap viridis')
-        d.set('scale mode 99.5')
-
-    # --- DQ overlay(s) ----------------------------------------------------
-    # Two modes:
-    #   • dq_flags = [(name, bit, color), ...]  → one mask layer per flag,
-    #     each with its own color. `mask clear` runs before the first layer;
-    #     subsequent `fits mask mosaicimage wcs` calls stack additional
-    #     overlays on top rather than replacing.
-    #   • dq_flags None → single-layer default: DO_NOT_USE (or all bits
-    #     red.
-    n_dq = 0
-    dq_layers_loaded = []
-    if dq_overlay and dq_cache:
-        if dq_flags:
-            layers = list(dq_flags)  # already (name, bit, color) tuples
-        else:
-            layers = [('ANY_DQ', None, 'red')]  # bit=None ⇒ dq != 0
-
-        # DS9 stacks masks in load order — the LAST mask loaded paints on
-        # top. Reorder so DO_NOT_USE is loaded last (visually on top with
-        # 0% transparency, fully occluding lower layers where it sets a
-        # pixel). Other layers stay at 50% so the science image shows through.
-        layers = [l for l in layers if l[0] != 'DO_NOT_USE'] + \
-                 [l for l in layers if l[0] == 'DO_NOT_USE']
-
-        for i, (name, bit, color) in enumerate(layers):
-            mask_hdulist = fits.HDUList([fits.PrimaryHDU()])
-            per_layer_pix = 0
-            for scanum in sorted(dq_cache):
-                dq, hdr = dq_cache[scanum]
-                if bit is None:
-                    mask = (dq != 0).astype(np.uint8)
-                else:
-                    mask = ((dq & bit) != 0).astype(np.uint8)
-                per_layer_pix += int(mask.sum())
-                mhdr = hdr.copy()
-                mhdr['BUNIT']   = 'flag'
-                mhdr['CONTENT'] = ('DQ_MASK', f'{name} (bit={bit})')
-                mask_hdulist.append(
-                    fits.ImageHDU(data=mask, header=mhdr, name=f'DQ{scanum:02d}')
-                )
-
-            mbuf = io.BytesIO()
-            mask_hdulist.writeto(mbuf)
-            mbytes = mbuf.getvalue()
-
-            transparency = 0 if name == 'DO_NOT_USE' else 50
-            _log(f"Piping DQ layer {name} ({color}, transp={transparency}, "
-                 f"{per_layer_pix:,} pixels) into DS9 as mask overlay")
-            if i == 0:
-                d.set('mask clear')
-            d.set(f'mask color {color}')
-            d.set(f'mask transparency {transparency}')
-            d.set('mask mark nonzero')
-            d.set('fits mask mosaicimage wcs', mbytes)
-            n_dq += 1
-            dq_layers_loaded.append(f"{name}={color}")
-
-    # --- L4 catalog source overlay ---------------------------------------
-    # DS9 evaluates fk5 regions against the mosaic's WCS, so one region
-    # block spans every SCA. `regions` via XPA takes the region text on
-    # stdin — same as loading a .reg file.
-    n_cat = 0
-    if catalog_paths:
-        region_text = _build_region_text(
-            catalog_paths,
-            radius_arcsec=catalog_radius_arcsec,
-            color=catalog_color,
-            extended_color=catalog_extended_color,
-            include_flagged=catalog_include_flagged,
-            label_mode=catalog_label_mode,
-        )
-        # Count SCAs with any usable catalog — for the log line below.
-        n_cat = sum(1 for p in catalog_paths.values() if p is not None)
-        try:
-            # 'regions -format ds9' reads a full region file; we send it
-            # by pipe (the second positional arg to pyds9.DS9.set).
-            d.set('regions -format ds9', region_text)
-            # Hide the text=… labels by default so 900+ mag readouts don't
-            # obscure the image. The labels stay in the region metadata,
-            # so clicking a source pops them in DS9's region-info dialog.
-            if not catalog_show_labels:
-                d.set('regions showtext no')
-        except Exception as e:
-            _log(f"WARNING: could not load catalog regions into DS9: "
-                 f"{type(e).__name__}: {e}")
-            n_cat = 0
-
-    d.set('zoom to fit')
-
-    extras = []
-    if n_dq:
-        extras.append(f"DQ overlay [{', '.join(dq_layers_loaded)}]")
-    if n_cat:
-        extras.append(f"L4 catalog ({n_cat} SCAs)")
-    extras_str = f" + {' + '.join(extras)}" if extras else ""
-    _log(f"Loaded {n_data} SCAs into DS9{extras_str}  "
-         f"(visit {exposure.visit_id} / exposure {exposure.exposure})")
-
-    return d
-
-# # ---------------------------------------------------------------------------
-# # to_imviz — load every SCA into an in-notebook Jdaviz/Imviz viewer
-# # ---------------------------------------------------------------------------
-
-# def to_imviz(
-#     dm_dict: dict,
-#     exposure: Exposure,
-#     *,
-#     sip_degree: int = 4,
-#     dq_overlay: bool = True,
-#     catalog_paths: Optional[dict] = None,
-#     catalog_radius_arcsec: float = 0.4,
-#     catalog_include_flagged: bool = False,
-#     catalog_marker_color: str = 'green',
-#     catalog_extended_marker_color: Optional[str] = 'yellow',
-#     wcs_link: bool = True,
-#     imviz=None,
-# ):
-#     """Load every SCA of one exposure into an Imviz viewer.
-
-#     Mirrors `to_ds9` but targets Jdaviz/Imviz so it runs headless — the
-#     viewer is an ipywidget that renders in a Jupyter cell (works great
-#     inside VS Code's Remote-SSH notebook UI; no X server needed).
-
-#     Parameters
-#     ----------
-#     dm_dict : dict[int, DataModel]
-#         The `{sca: DataModel}` produced by `stream_materialized`.
-#     exposure : Exposure
-#         Originating exposure (used for header keywords + logging).
-#     sip_degree : int
-#         SIP degree for the gwcs → FITS WCS approximation (default 4,
-#         same default as to_ds9 / to_fits_files).
-#     dq_overlay : bool
-#         If True, load each SCA's DQ mask as a companion data layer so
-#         you can blink between science and DQ or set DQ as a boolean
-#         mask via the Plot Options plugin.
-#     catalog_paths : dict[int, str], optional
-#         `{sca: parquet_path}` from `download_catalogs()`. If given,
-#         catalog sources are pushed as Imviz markers, colored by
-#         is_extended just like the DS9 regions.
-#     wcs_link : bool
-#         If True (default), link all loaded layers by WCS so pan/zoom
-#         is synchronized across SCAs. Set False for pixel-linked mode.
-#     imviz : jdaviz.Imviz, optional
-#         Reuse an existing Imviz instance (e.g., to layer a second
-#         exposure on top). If None, a fresh one is created.
-
-#     Returns
-#     -------
-#     jdaviz.Imviz
-#         The Imviz instance. Call ``.show()`` in a notebook cell to display.
-#     """
-#     from jdaviz import Imviz
-#     from astropy.nddata import NDData
-#     from astropy.wcs import WCS
-
-#     if imviz is None:
-#         imviz = Imviz()
-
-#     tag = f"v{exposure.visit_id}_exp{exposure.exposure:02d}"
-#     n_data = n_dq = 0
-
-#     for scanum in sorted(dm_dict):
-#         dm = dm_dict[scanum]
-#         if dm is None:
-#             _log(f"  SCA {scanum:02d}: no data, skipping")
-#             continue
-
-#         # Same SIP header the FITS/DS9 sinks use → identical WCS.
-#         hdr = _build_sca_header(dm, exposure, scanum, sip_degree)
-#         wcs = WCS(hdr, relax=True)
-
-#         # Science layer
-#         sci = NDData(
-#             data=np.asarray(dm.data[...]).astype(np.float32),
-#             wcs=wcs,
-#             meta=dict(hdr),
-#         )
-#         sci_label = f"{tag}_SCA{scanum:02d}"
-#         imviz.load_data(sci, data_label=sci_label)
-#         n_data += 1
-
-#         # DQ layer (optional). Boolean-cast so the Plot Options plugin
-#         # treats non-zero DQ bits as "bad" for masking overlays.
-#         if dq_overlay:
-#             dq = getattr(dm, 'dq', None)
-#             if dq is not None:
-#                 dq_arr = np.asarray(dq[...]).astype(np.uint32)
-#                 dq_nd = NDData(data=dq_arr, wcs=wcs)
-#                 imviz.load_data(dq_nd, data_label=f"{sci_label}_DQ")
-#                 n_dq += 1
-
-#     # Link everything by WCS so pan/zoom across SCAs is coherent — same
-#     # spirit as DS9's 'mosaic wcs'. Newer jdaviz uses the Orientation
-#     # plugin; older versions expose link_data(). Try both.
-#     if wcs_link and n_data > 1:
-#         try:
-#             orient = imviz.plugins['Orientation']
-#             orient.link_type = 'WCS'
-#         except (KeyError, AttributeError):
-#             try:
-#                 imviz.link_data(link_type='wcs', wcs_fallback_scheme='pixels')
-#             except Exception as e:
-#                 _log(f"WCS linking failed ({e}); falling back to pixel linking")
-
-#     # Catalog markers (optional).
-#     n_cat = 0
-#     if catalog_paths:
-#         n_cat = _push_catalog_markers_to_imviz(
-#             imviz, catalog_paths,
-#             radius_arcsec=catalog_radius_arcsec,
-#             include_flagged=catalog_include_flagged,
-#             point_color=catalog_marker_color,
-#             extended_color=catalog_extended_marker_color,
-#         )
-
-#     extras = []
-#     if n_dq:
-#         extras.append(f"DQ overlay ({n_dq} SCAs)")
-#     if n_cat:
-#         extras.append(f"L4 catalog ({n_cat} sources)")
-#     extras_str = f" + {' + '.join(extras)}" if extras else ""
-#     _log(f"Loaded {n_data} SCAs into Imviz{extras_str}  "
-#          f"(visit {exposure.visit_id} / exposure {exposure.exposure})")
-#     _log("Call `.show()` on the returned Imviz to render in a notebook cell.")
-
-#     return imviz
-
-
-# def _push_catalog_markers_to_imviz(
-#     imviz, catalog_paths, *,
-#     radius_arcsec, include_flagged, point_color, extended_color,
-# ):
-#     """Push L4 cat_sca parquet sources as Imviz markers.
-
-#     Reuses the same column set + flag policy as the DS9 region builder
-#     so users see the same catalog under both viewers.
-#     """
-#     import pyarrow.parquet as pq
-#     from astropy.table import Table
-#     import astropy.units as u
-
-#     viewer = imviz.default_viewer
-
-#     total = 0
-#     for scanum, path in sorted(catalog_paths.items()):
-#         if not path:
-#             continue
-#         tbl = pq.read_table(path, columns=list(_REGION_COLUMNS)).to_pandas()
-#         if not include_flagged:
-#             tbl = tbl[tbl['warning_flags'] == 0]
-#         if len(tbl) == 0:
-#             continue
-
-#         # Split point vs. extended so we can color them differently, matching
-#         # to_ds9's --catalog-extended-color behavior.
-#         is_ext = tbl['is_extended'].astype(bool).values
-#         groups = [('point', ~is_ext, point_color)]
-#         if extended_color:
-#             groups.append(('extended', is_ext, extended_color))
-#         else:
-#             groups[0] = ('all', np.ones(len(tbl), dtype=bool), point_color)
-
-#         for kind, mask, color in groups:
-#             sub = tbl[mask]
-#             if len(sub) == 0:
-#                 continue
-#             markers = Table({
-#                 'sky_centroid': _skycoords(sub['ra'].values, sub['dec'].values),
-#                 'label': [f"SCA{scanum:02d}.{lbl}" for lbl in sub['label']],
-#                 'kron_abmag': sub['kron_abmag'].values,
-#             })
-#             table_name = f"cat_SCA{scanum:02d}_{kind}"
-#             # Newer jdaviz: viewer.marker = {...}; then load_catalog / add_markers.
-#             viewer.marker = {'color': color, 'alpha': 0.8,
-#                              'markersize': max(3, radius_arcsec * 10),
-#                              'fill': False}
-#             viewer.add_markers(markers, use_skycoord=True,
-#                                marker_name=table_name)
-#             total += len(sub)
-
-#     _log(f"Imviz catalog overlay: pushed {total} source markers")
-#     return total
-
-
-# def _skycoords(ra, dec):
-#     from astropy.coordinates import SkyCoord
-#     import astropy.units as u
-#     return SkyCoord(ra=ra, dec=dec, unit=(u.deg, u.deg))
-
-
-# ---------------------------------------------------------------------------
 # to_imviz — load every SCA into an in-notebook Jdaviz/Imviz viewer
 #
 # Targets jdaviz >= 5.0 (uses `App(configuration='imviz')` and the Orientation
@@ -2547,7 +1726,7 @@ def to_imviz(
 ):
     """Load every SCA of one exposure into a jdaviz Imviz-configured App.
 
-    Mirrors `to_ds9` but targets Jdaviz so it runs headless — the viewer is
+    Loads into Jdaviz so it runs headless — the viewer is
     an ipywidget that renders in a Jupyter cell (works great inside VS
     Code's Remote-SSH notebook UI; no X server needed).
 
@@ -2565,7 +1744,7 @@ def to_imviz(
         `{sca: parquet_path}` from `download_catalogs()`. Sources are
         pushed as Imviz markers, colored by is_extended.
     catalog_radius_arcsec : float
-        Marker radius in arcsec (default 0.4, matches to_ds9).
+        Marker radius in arcsec (default 0.4).
     catalog_include_flagged : bool
         If True, keep sources with non-zero warning_flags. Default drops them.
     catalog_marker_color, catalog_extended_marker_color : str
@@ -2604,7 +1783,7 @@ def to_imviz(
             _log(f"  SCA {scanum:02d}: no data, skipping")
             continue
 
-        # Same SIP header the FITS / DS9 sinks use → identical WCS.
+        # Same SIP header the FITS sink uses → identical WCS.
         hdr = _build_sca_header(dm, exposure, scanum, sip_degree)
         wcs = WCS(hdr, relax=True)
 
@@ -2629,7 +1808,7 @@ def to_imviz(
                 n_dq += 1
 
     # Align all layers by WCS so pan/zoom across SCAs is coherent — same
-    # spirit as DS9's 'mosaic wcs'.
+    # spirit as a WCS-linked mosaic.
     if wcs_link and n_data > 1:
         try:
             app.plugins['Orientation'].align_by = 'WCS'
@@ -2666,8 +1845,7 @@ def _push_catalog_markers_to_imviz(
 ):
     """Push L4 cat_sca parquet sources as Imviz markers.
 
-    Uses the same column set + flag policy as the DS9 region builder
-    (via _REGION_COLUMNS) so users see the same catalog under both viewers.
+    Uses the _REGION_COLUMNS column set and its warning-flag policy.
     """
     import pyarrow.parquet as pq
     from astropy.table import Table
@@ -2688,8 +1866,7 @@ def _push_catalog_markers_to_imviz(
         if len(tbl) == 0:
             continue
 
-        # Split point vs. extended so we can color them differently, matching
-        # to_ds9's --catalog-extended-color behavior.
+        # Split point vs. extended so we can color them differently.
         is_ext = tbl['is_extended'].astype(bool).values
         if extended_color:
             groups = [('point',    ~is_ext, point_color),
@@ -2963,7 +2140,7 @@ def _check_group_homogeneity(members, label, *, allow_mixed_filter,
 
 def _run_coadd(args, res, selection):
     """--coadd output: per-tile FITS, or one stitched image per visit coadd
-    (FITS + PNG, PNG only, or DS9)."""
+    (FITS + PNG, or PNG only)."""
     if not selection:
         print("No coadd tiles match — nothing to stream. "
               "Check --list for groups and skycell names.")
@@ -2986,12 +2163,6 @@ def _run_coadd(args, res, selection):
     # Each tile stream holds 100-300 MB while it decodes; 8 at once (the
     # per-SCA default) does not fit next to a stitched canvas in ~4 GB.
     workers = max(1, min(args.workers, 4))
-    if args.to == 'ds9' and len(selection) > 1:
-        _log(f"--to ds9 shows one visit coadd per run; using the first of "
-             f"{len(selection)} ({selection[0][0].label}). Pick others with "
-             f"--groups.")
-        selection = selection[:1]
-
     root = os.path.join(args.out_dir or '.', 'coadd')
     for g, tiles in selection:
         fns = files[g.label]
@@ -3040,9 +2211,6 @@ def _run_coadd(args, res, selection):
         if args.to in ('mosaic', 'png'):
             write_coadd_png(image, wcs, stem + '.png',
                             title=coadd_title(g, info, sel_tiles))
-        if args.to == 'ds9':
-            coadd_to_ds9(image, wcs, ds9_target=args.ds9_target,
-                         ds9_frame=args.ds9_frame)
         del image
 
 
@@ -3057,7 +2225,7 @@ def _cli():
     )
 
     p = argparse.ArgumentParser(
-        description="Stream Roman WFI SCAs into FITS files or DS9 (WCS mosaic).",
+        description="Stream Roman WFI SCAs into FITS files.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""\
 Selection works in two steps: the standard --program / --pass / --detector /
@@ -3068,9 +2236,6 @@ Every run drops one folder per exposure under --out-dir (default cwd):
 
     <out-dir>/v{visit_id}_exp{NN}/
         metadata_{visit_id}_exp{NN}.csv    (unless --no-metadata)
-        catalog/                            (ds9 mode, unless --no-catalog)
-            r..._wfi{NN}_..._cat.parquet    (one per SCA that has a catalog)
-            catalog_{visit_id}_exp{NN}.reg  (DS9 regions from all catalogs)
         sca_{NN}.fits                       (fits mode)
 
 Examples:
@@ -3089,17 +2254,13 @@ Examples:
   # Co-add the two repeats SCA by SCA (same pointing)
   roman-fits --visit-id 0106201001001005001 --exposures 1-2 --stack --out-dir /tmp/wfi
 
-  # Stream to DS9 (needs `ds9 &` running and pyds9 installed); catalog
-  # parquets + .reg land in <cwd>/v..._exp01/catalog/
-  roman-fits --visit-id 0106201001001005001 --exposures 1 --to ds9
-
   # Only some SCAs
-  python roman_fits.py --program 1039 --execution-plan 2 --pass 4 --observation 7 --sca-only \\
+  roman-fits --program 1039 --execution-plan 2 --pass 4 --observation 7 --sca-only \\
       --exposures 1 --scas 1-6 --to fits
 
 L3 visit coadds (--coadd): MAST cuts each visit + filter into ~100 skycell
 tiles (5000x5000 px at 0.055"/px, MJy/sr). --list shows one row per visit +
-filter; --groups / --skycells / --near pick tiles. --to mosaic|png|ds9
+filter; --groups / --skycells / --near pick tiles. --to mosaic|png
 stitch the tiles into one image (exact, no resampling; --bin auto keeps it
 under 8192 px). --to fits writes one FITS per tile, as on MAST.
 
@@ -3108,13 +2269,13 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
         r..._{filter}_bin{N}.fits / .png          (--to mosaic; png only: --to png)
 
   # What L3 coadds exist for program 1043 pass 1?
-  python roman_fits.py --program 1043 --pass 1 --coadd --list
+  roman-fits --program 1043 --pass 1 --coadd --list
 
   # Whole visit coadd of group 1 as a quick-look PNG + stitched FITS
-  python roman_fits.py --program 1043 --pass 1 --coadd --groups 1 --to mosaic
+  roman-fits --program 1043 --pass 1 --coadd --groups 1 --to mosaic
 
   # Full resolution around one position (tiles covering a 2' radius)
-  python roman_fits.py --program 1043 --pass 1 --coadd --groups 1 \\
+  roman-fits --program 1043 --pass 1 --coadd --groups 1 \\
       --near 294.30 46.10 --radius 2 --bin 1 --to mosaic
 """,
     )
@@ -3132,88 +2293,29 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
     p.add_argument('--scas', default=None,
                    help="Restrict to a subset of SCAs, e.g. '4' or '1-6' or "
                         "'1,3,5'. Default: every SCA the exposure has.")
-    p.add_argument('--to', choices=['fits', 'ds9', 'mosaic', 'png'],
+    p.add_argument('--to', choices=['fits', 'mosaic', 'png'],
                    default='fits',
-                   help="Output mode. 'fits' writes per-SCA FITS files; "
-                        "'ds9' streams into a running DS9 as a WCS mosaic. "
+                   help="Output mode. 'fits' writes per-SCA FITS files. "
                         "With --coadd: 'fits' = one FITS per skycell tile, "
                         "'mosaic' = the selected tiles stitched into one FITS "
                         "+ quick-look PNG per visit coadd, 'png' = the PNG "
-                        "only, 'ds9' = the stitched image in DS9. "
+                        "only. "
                         "Default: fits.")
     p.add_argument('--out-dir', default=None,
                    help="Root directory for all per-exposure exports. Each "
                         "exposure gets a subfolder v{visit_id}_exp{NN}/ under "
-                        "this root, containing the metadata CSV, the catalog/ "
-                        "subfolder (ds9 mode), and — in fits mode — the per-SCA "
+                        "this root, containing the metadata CSV and the per-SCA "
                         "FITS files. Default: cwd.")
     p.add_argument('--compress', action='store_true',
                    help='RICE_1 tile-compressed .fits.fz (fits mode only)')
     p.add_argument('--sip-degree', type=int, default=4,
                    help='SIP polynomial degree for gwcs → FITS (default 4)')
-    p.add_argument('--no-dq-overlay', action='store_true',
-                   help='Skip the DQ (bad-pixel) mask overlay in ds9 mode')
-    p.add_argument('--dq-flags', default=None,
-                   help=("Render multiple DQ bit masks as separate colored layers "
-                         "in DS9. Examples: 'default' (DO_NOT_USE=red, "
-                         "SATURATED=orange, JUMP_DET=green, GW_AFFECTED_DATA=cyan, HOT=magenta); "
-                         "'DO_NOT_USE,SATURATED' (default palette colors); "
-                         "'DO_NOT_USE:red,HOT:magenta' (explicit colors). "
-                         "Valid flag names: "
-                         "DO_NOT_USE(bit 0), SATURATED(1), JUMP_DET(2), DROPOUT(3), "
-                         "GW_AFFECTED_DATA(4), PERSISTENCE(5), AD_FLOOR(6), OUTLIER(7), "
-                         "UNRELIABLE_ERROR(8), NON_SCIENCE(9), DEAD(10), HOT(11), "
-                         "WARM(12), LOW_QE(13), TELEGRAPH(15), NONLINEAR(16), "
-                         "BAD_REF_PIXEL(17), NO_FLAT_FIELD(18), NO_GAIN_VALUE(19), "
-                         "NO_LIN_CORR(20), NO_SAT_CHECK(21), UNRELIABLE_BIAS(22), "
-                         "UNRELIABLE_DARK(23), UNRELIABLE_SLOPE(24), UNRELIABLE_FLAT(25), "
-                         "UNRELIABLE_RESET(28), OTHER_BAD_PIXEL(30), REFERENCE_PIXEL(31)."))
-    p.add_argument('--no-catalog', action='store_true',
-                   help='Skip the L4 per-SCA catalog (cat_sca) source overlay '
-                        'in ds9 mode. By default, if a catalog exists on MAST '
-                        "for each SCA it's downloaded and drawn as regions.")
-    p.add_argument('--catalog-radius', type=float, default=0.4,
-                   help='DS9 region radius (arcsec) for catalog sources '
-                        '(default 0.4)')
-    p.add_argument('--catalog-color', default='green',
-                   help='DS9 color for point-like catalog sources '
-                        '(is_extended=False). Default green.')
-    p.add_argument('--catalog-extended-color', default='yellow',
-                   help='DS9 color for extended catalog sources '
-                        '(is_extended=True). Set to "same" to use '
-                        '--catalog-color for everything. Default yellow.')
-    p.add_argument('--catalog-label', choices=['none', 'id', 'mag', 'full'],
-                   default='full',
-                   help="What to store in each region's text= field. 'none' = "
-                        "empty, 'id' = SCA{NN}.{label}, 'mag' = Kron AB mag, "
-                        "'full' = 'SCA{NN}.{label}  m={mag}±{err}' (default). "
-                        "By default DS9 renders these only when a region is "
-                        "selected — use --catalog-show-labels for always-on.")
-    p.add_argument('--catalog-show-labels', action='store_true',
-                   help='Always render region labels in DS9. Default: labels '
-                        'stay in region metadata but hidden until a source '
-                        'is clicked (via "regions showtext no").')
-    p.add_argument('--catalog-include-flagged', action='store_true',
-                   help='Include sources with non-zero warning_flags. Default '
-                        'drops them (saturation / edge / contamination).')
-    p.add_argument('--catalog-dir', default=None,
-                   help='Override the per-exposure catalog folder location. '
-                        'Default: <exposure folder>/catalog/. One file per '
-                        'SCA (native MAST parquet), plus the combined .reg '
-                        'file DS9 loads.')
-    p.add_argument('--ds9-target', default=None,
-                   help='DS9 XPA target name (ds9 mode). Default: first DS9 found.')
-    p.add_argument('--ds9-frame', type=int, default=None,
-                   help='DS9 frame number to load into (ds9 mode). Selects or '
-                        'creates that frame without touching others — run once '
-                        'per frame to set up a blink sequence. Default: delete '
-                        'all frames and create a new one.')
     p.add_argument('--workers', type=int, default=8,
                    help='Concurrent SCA streams (default 8). Set to 1 for '
                         'the old sequential path.')
     p.add_argument('--no-metadata', action='store_true',
                    help='Skip the per-exposure metadata CSV (written by default '
-                        'alongside FITS/DS9 output, since we already streamed '
+                        'alongside the FITS output, since we already streamed '
                         'the data).')
     p.add_argument('--metadata-dir', default=None,
                    help='Override the per-exposure metadata CSV location. '
@@ -3250,7 +2352,7 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
                    help="--coadd: radius in arcmin for --near (default 0: "
                         "just the tile(s) containing the position).")
     p.add_argument('--bin', default='auto',
-                   help="--coadd --to mosaic/png/ds9: block-average factor "
+                   help="--coadd --to mosaic/png: block-average factor "
                         "(1 = native 0.055\"/px). 'auto' (default) keeps the "
                         "stitched image under 8192 px on its long side.")
     p.add_argument('--max-tiles', type=int, default=200,
@@ -3389,15 +2491,6 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
     args = p.parse_args()
     if args.clean and not args.stack:
         p.error('--clean works on stacks here (--stack); roman-clean apply cleans single SCAs')
-
-    # Parse --dq-flags into (name, bit, color) tuples up front so any bad
-    # flag name errors before we hit the network.
-    dq_flags_parsed = None
-    if getattr(args, 'dq_flags', None):
-        try:
-            dq_flags_parsed = _parse_dq_flags_spec(args.dq_flags)
-        except ValueError as e:
-            p.error(str(e))
 
     if getattr(args, 'l2_dir', None) and (
             getattr(args, 'coadd', False) or getattr(args, 'kinds', None)):
@@ -3550,13 +2643,6 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
             root = _phot_output_root(quiet=False)
             use_program_layout = True
 
-        if args.to == 'ds9' and len(groups) > 1:
-            raise SystemExit(
-                '[roman_fits] ERROR: --group-by with multiple groups is not '
-                'supported for --to ds9 (would need N DS9 frames); use '
-                '--to fits.'
-            )
-
         _log(f"--stack: {len(all_exps)} exposure(s) → {len(groups)} group(s)"
              + (f" by {','.join(group_by)}" if group_by else ""))
 
@@ -3567,12 +2653,6 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
                                    args.stack_destripe_window)
         from roman_clean import cleaner_from_args
         clean = cleaner_from_args(args)
-        if args.to == 'ds9' and any(reproject.values()):
-            raise SystemExit(
-                '[roman_fits] ERROR: reprojected stacks are FITS-only; use '
-                '--to fits (or --stack-reproject never).'
-            )
-
         for _k, label, exps in groups:
             if len(exps) < 2:
                 _log(f"WARNING: group {label!r} has only {len(exps)} exposure(s); "
@@ -3627,32 +2707,22 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
             if clean is not None:
                 clean.write_csv(exp_dir)
             try:
-                if args.to == 'fits':
-                    # Same member cards as a reprojected stack, so
-                    # readers (roman-color titles) know what went in.
-                    members = [('NCOMBINE', len(exps), 'Exposures in the stack'),
-                               ('STKMETH', 'same-sca', 'roman-fits --stack method'),
-                               ('STKWGHT', args.stack_weight, 'Stack weighting'),
-                               ('STKDSTRP', (destripe or {}).get('window', 0),
-                                'Row destripe window (rows); 0 = off')]
-                    members += [(f'STK{j:03d}', f'{e.visit_id}_{e.exposure:04d}', '')
-                                for j, e in enumerate(exps[:999], start=1)]
-                    to_fits_files(
-                        stacked, first,
-                        out_dir=exp_dir,
-                        compress=args.compress,
-                        sip_degree=args.sip_degree,
-                        extra_header=members,
-                    )
-                else:  # ds9 (only reachable when len(groups) == 1)
-                    to_ds9(
-                        stacked, first,
-                        sip_degree=args.sip_degree,
-                        dq_overlay=not args.no_dq_overlay,
-                        dq_flags=dq_flags_parsed,
-                        ds9_target=args.ds9_target,
-                        ds9_frame=args.ds9_frame,
-                    )
+                # Same member cards as a reprojected stack, so
+                # readers (roman-color titles) know what went in.
+                members = [('NCOMBINE', len(exps), 'Exposures in the stack'),
+                           ('STKMETH', 'same-sca', 'roman-fits --stack method'),
+                           ('STKWGHT', args.stack_weight, 'Stack weighting'),
+                           ('STKDSTRP', (destripe or {}).get('window', 0),
+                            'Row destripe window (rows); 0 = off')]
+                members += [(f'STK{j:03d}', f'{e.visit_id}_{e.exposure:04d}', '')
+                            for j, e in enumerate(exps[:999], start=1)]
+                to_fits_files(
+                    stacked, first,
+                    out_dir=exp_dir,
+                    compress=args.compress,
+                    sip_degree=args.sip_degree,
+                    extra_header=members,
+                )
             finally:
                 close_streams(stacked)
         return
@@ -3663,7 +2733,7 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
 
     if write_metadata:
         # Import lazily so a missing roman_metadata (or its deps) doesn't
-        # kill FITS/DS9 output for users who don't want the CSV anyway.
+        # kill FITS output for users who don't want the CSV anyway.
         from roman_metadata import write_metadata_csv
 
     for idx in indices:
@@ -3672,12 +2742,9 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
         # One folder per exposure holds every export for that exposure. Layout:
         #   <exp_dir>/
         #       metadata_{visit}_exp{NN}.csv     (unless --no-metadata)
-        #       catalog/                          (ds9 mode, unless --no-catalog)
-        #           r..._wfi{NN}_..._cat.parquet
-        #           catalog_{visit}_exp{NN}.reg
         #       sca_{NN}.fits                     (fits mode)
         # --out-dir sets the root; each exposure gets its own v..._exp.. folder
-        # under it. --metadata-dir / --catalog-dir override the sink location
+        # under it. --metadata-dir overrides the sink location
         # if a user wants to route them elsewhere (they don't get the per-
         # exposure subfolder in that case — the escape hatch is meant to be
         # simple).
@@ -3687,9 +2754,8 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
         )
         os.makedirs(exp_dir, exist_ok=True)
 
-        # `out_dir` is the argument to `to_fits_files` — for fits mode it's
-        # exp_dir directly (SCAs land at the top of the exposure folder).
-        out_dir = exp_dir if args.to == 'fits' else None
+        # SCAs land at the top of the exposure folder.
+        out_dir = exp_dir
 
         # Where to write the metadata CSV.
         if write_metadata:
@@ -3714,69 +2780,12 @@ under 8192 px). --to fits writes one FITS per tile, as on MAST.
                     _log(f"WARNING: metadata CSV failed for exp "
                          f"{exp.visit_id}/{exp.exposure:02d}: {e}")
 
-            if args.to == 'fits':
-                to_fits_files(
-                    dm_dict, exp,
-                    out_dir=out_dir,
-                    compress=args.compress,
-                    sip_degree=args.sip_degree,
-                )
-            else:  # ds9
-                # Download L4 catalogs (parquet — can't stream, has to hit
-                # disk). Skipped whole-cloth when --no-catalog is set so we
-                # don't pay for the HTTP GETs users don't want. Otherwise
-                # we save them into --catalog-dir (default cwd) — same
-                # spirit as the metadata CSV: we're already fetching, so
-                # keep the file for offline reuse.
-                catalog_paths = None
-                if not args.no_catalog:
-                    cat_dir = (args.catalog_dir if args.catalog_dir is not None
-                               else os.path.join(exp_dir, 'catalog'))
-                    os.makedirs(cat_dir, exist_ok=True)
-                    catalog_paths = download_catalogs(
-                        exp, res.missions, scas=scas,
-                        out_dir=cat_dir, max_workers=args.workers,
-                    )
-                    # Drop the assembled DS9 region file alongside so users
-                    # can reload it without re-running the whole pipeline.
-                # 'same' → single-color mode (opt out of the point/extended split).
-                ext_color = (None if args.catalog_extended_color == 'same'
-                             else args.catalog_extended_color)
-                if any(p is not None for p in catalog_paths.values()):
-                    reg_path = os.path.join(
-                        cat_dir,
-                        f'catalog_{exp.visit_id}_exp{exp.exposure:02d}.reg',
-                    )
-                    try:
-                        reg_text = _build_region_text(
-                            catalog_paths,
-                            radius_arcsec=args.catalog_radius,
-                            color=args.catalog_color,
-                            extended_color=ext_color,
-                            include_flagged=args.catalog_include_flagged,
-                            label_mode=args.catalog_label,
-                        )
-                        with open(reg_path, 'w') as fh:
-                            fh.write(reg_text)
-                        _log(f"Wrote DS9 region file → {reg_path}")
-                    except Exception as e:
-                        _log(f"WARNING: could not write region file "
-                             f"{reg_path}: {type(e).__name__}: {e}")
-                to_ds9(
-                    dm_dict, exp,
-                    sip_degree=args.sip_degree,
-                    dq_overlay=not args.no_dq_overlay,
-                    dq_flags=dq_flags_parsed,
-                    catalog_paths=catalog_paths,
-                    catalog_radius_arcsec=args.catalog_radius,
-                    catalog_color=args.catalog_color,
-                    catalog_extended_color=ext_color,
-                    catalog_include_flagged=args.catalog_include_flagged,
-                    catalog_label_mode=args.catalog_label,
-                    catalog_show_labels=args.catalog_show_labels,
-                    ds9_target=args.ds9_target,
-                    ds9_frame=args.ds9_frame,
-                )
+            to_fits_files(
+                dm_dict, exp,
+                out_dir=out_dir,
+                compress=args.compress,
+                sip_degree=args.sip_degree,
+            )
         finally:
             close_streams(dm_dict)
 
