@@ -154,8 +154,6 @@ SCAs):
 | same, F062 left out | 2169 / 46 | n 1.87, 156 nm | 448 / 401 | 5.01 / 5.01 |
 | same, two-layer coating | 3398 / 52 | 1.38 / 270 nm on 1.97 / 151 nm | 144 / 100 | 5.59 / 5.71 |
 
-<p align="center"><img src="../img/ice_fit_1043.jpg" width="760" alt="1043 EP3 ice model fit: change per filter vs time, change vs wavelength, coating reflectance"></p>
-
 - **Ice was already there at pass 1, and it is growing by ~5 nm per day.**
   Without ice at the start, no realistic one-layer coating gives the
   pattern: the fit runs to a negative rate and χ² is 3× worse than with d0
@@ -186,8 +184,6 @@ SCAs):
 
 `--cell 1024` fits every 1024-px cell (rate and d0 each; 57–85 stars per cell,
 filter and epoch, median 73):
-
-<p align="center"><img src="../img/ice_rate_cells_1043.jpg" width="600" alt="1043 ice growth rate per 1024-px cell, SCAs 1 and 10"></p>
 
 - SCA 1: 4.5–6.3 nm/day across the detector, a gradient from the
   low-x / high-y corner (fastest) to the high-x / low-y corner (slowest),
@@ -415,9 +411,9 @@ roman-seds 01043 --stars 01043/analysis/trend_ep3_ep4_dumo/01043_aper_dumo_star_
 roman-ice 01043/analysis/trend_ep3_ep4_dumo/01043_aper_dumo_trend_color.csv \
     --ice-prior ice_response_model_v1.h5 --ice-sed measured \
     --ice-seds 01043/analysis/seds/01043_seds.npz --ice-sys-pct auto
-# stars vs the RCS LED ratios (car-190 digests, on rrn-ops)
+# stars vs the RCS LED ratios (a folder of RCS trending digests)
 roman-ice-rcs 01043/analysis/trend_ep3_ep4_dumo/01043_aper_dumo_trend.csv \
-    /mnt/smdc-rom-com-ops/rrn-ops/activities/car-190-rcs-spectro-trending/rcs_trend_v4/digests/digests_v4_10_17_26
+    /data/rcs_digests
 ```
 
 Coverage is the limit: XP stops at G ≈ 17.65 and 2MASS at J ≈ 16–17. In

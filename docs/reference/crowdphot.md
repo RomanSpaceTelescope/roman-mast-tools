@@ -73,7 +73,7 @@ for Julia plus the packages. These steps follow the CrowdPhot README.
 
 | Environment variable | What it means |
 | --- | --- |
-| `ROMAN_JULIA` | Path to the `julia` launcher, tried first (set in `~/env.sh` to `~/.juliaup/bin/julia`); else `~/.juliaup/bin/julia`, then `PATH` |
+| `ROMAN_JULIA` | Path to the `julia` launcher, tried first (e.g. `~/.juliaup/bin/julia`); else `~/.juliaup/bin/julia`, then `PATH` |
 | `ROMAN_CROWDPHOT_PROJECT` | Use another Julia project than `julia/crowdphot` (e.g. one with a newer CrowdPhot) |
 | `JULIA_DEPOT_PATH` | Where Julia keeps packages and compiled code (default `~/.julia`); set it the same way for the install and the runs |
 | `CRDS_PATH` | Reference-file cache (default `~/crds_cache`) |
@@ -225,8 +225,7 @@ What the flags can't do: in a crowded field no single-exposure flag
 separates good from bad detections well (good rows still have 12 %
 of detections off by more than 0.1 mag). For a clean CMD, select on the
 repeatability across exposures in roman-catalog's catalog (`{f}_nobs`,
-`{f}_chi2nu` relative to the median at the magnitude). See
-`notes/cmd_1055_sca02_2026-11-04_quality.md`.
+`{f}_chi2nu` relative to the median at the magnitude).
 
 **Older outputs:** `roman-crowdphot-flag PATH ...` adds (or recomputes)
 `cp_chisq_rel`, `cp_bright_q` and `cp_flag` in `*_point_sources.csv` files
@@ -279,7 +278,7 @@ uses the CRDS ePSF.
 
 Cost: about 2 min extra per crowded SCA. 1008 F062 SCA 18 (384k sources):
 seed EE80 2.25 px / EE90 4.5 px, rebuilt EE80 2.0 px / EE90 3.9 px, FWHM
-1.3 px. Notes: `notes/crowdphot_upgrade_2026-11-08.md`.
+1.3 px.
 
 ## How it works
 

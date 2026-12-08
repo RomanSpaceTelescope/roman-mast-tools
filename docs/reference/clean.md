@@ -69,8 +69,8 @@ Why these rules:
   (12, 4060) on SCAs 3, 6, …, 18), about 4 px off the flagged box, and
   `--edge-trim 7` stops short of it. Before this step each one went into
   mosaics as a bright patch (1084 F129). Both are masked with padding; the
-  dithers fill them. `CleanConfig(gw_corners=False)` turns it off.
-  notes/gw_corner_blocks_1084_f129_2026-12-01.md.
+  dithers fill them. `CleanConfig(gw_corners=False)` turns it off. See
+  also [lessons-learned.md](../lessons-learned.md) on guide-window pixels.
 
 ## Saturated stars (`--clean-steps desaturate`)
 

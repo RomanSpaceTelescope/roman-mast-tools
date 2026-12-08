@@ -81,7 +81,8 @@ epochs comparable.
 
 **Trend vs the first pass** (`01043_trend.csv`, `01043_trend.png`):
 
-<p align="center"><img src="../img/trend_1043.jpg" width="560" alt="1043 trend per filter"></p>
+<p align="center"><img src="../img/trend_synthetic.png" width="560" alt="roman-trend plot of synthetic data with an injected 1 %/day loss"></p>
+<p align="center"><em>What the trend plot looks like: roman-trend on synthetic data from the test suite, with an injected 1 %/day loss (not 1043).</em></p>
 
 | filter | P2 (+0.8 d) | P3 (+1.5 d) | P4 (+5.2 d) |
 |---|---|---|---|
@@ -118,8 +119,6 @@ at P4:
 | F158 | +0.22 ± 0.06 % | +0.24 ± 0.06 % | +0.19 ± 0.06 % | −0.02 ± 0.02 |
 | F184 | −1.03 ± 0.04 % | −1.01 ± 0.04 % | −1.08 ± 0.04 % | −0.04 ± 0.02 |
 | F213 | −0.94 ± 0.04 % | −0.98 ± 0.04 % | −1.05 ± 0.05 % | −0.03 ± 0.02 |
-
-<p align="center"><img src="../img/trend_color_1043.jpg" width="560" alt="1043 change by magnitude and colour group, pass 4"></p>
 
 - The F184 and F213 losses are grey: red stars fade at most ~0.1 % more
   than blue ones across 2.5 mag of colour (2σ).
@@ -337,8 +336,7 @@ photom 0080, dark 0627).
   with `--mem=100G`, and only queue the trend after it finishes:
 
   ```bash
-  source ~/env.sh; export MAST_API_TOKEN="$(cat mast_api_token.txt)"
-  P=/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/01043; O=$P/catalog_ep3_ep4_p3
+  P=$ROMAN_PHOT_OUTPUT_ROOT/01043; O=$P/catalog_ep3_ep4_p3
   CAT=$(sbatch --parsable --mem=100G --cpus-per-task=8 slurm/run_tool.sbatch \
       roman-catalog $P --select EP3 --select EP4 --exclude "EP4 O1" --max-sources 0 --out-dir $O)
   sbatch --dependency=afterok:$CAT slurm/run_tool.sbatch \

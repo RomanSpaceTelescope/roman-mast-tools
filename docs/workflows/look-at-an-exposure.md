@@ -6,7 +6,8 @@ data. Every command and number here is from a run on 2026-10-01 in an
 [roman-color.md](../reference/roman-color.md).
 
 ```bash
-export MAST_API_TOKEN=$(cat ~/.mast_token)     # see the README for getting a token
+roman-mast --save-token      # once: prompts for your MAST token, saves ~/.mast_token
+roman-mast --check-token     # logs in to check it
 ```
 
 ## 1. What is on MAST?
@@ -53,7 +54,6 @@ This took 23 s for 2 SCAs:
 ```
 [roman_mast]   SCA 01: wrote /data/wfi/v0106201001001005001_exp01/sca_01.fits  (4088x4088, 67 MB)
 [roman_mast]   SCA 10: wrote /data/wfi/v0106201001001005001_exp01/sca_10.fits  (4088x4088, 67 MB)
-[roman_mast]   Open in DS9:  ds9 -mosaic /data/wfi/v0106201001001005001_exp01/sca_*.fits
 ✓ Wrote /data/wfi/v0106201001001005001_exp01/metadata_0106201001001005001_exp01.csv
 ```
 
@@ -61,27 +61,19 @@ This took 23 s for 2 SCAs:
   smaller).
 - The images are in DN/s. The metadata CSV next to them has
   `meta.photometry.conversion_megajanskys` for MJy/sr.
+- Open the FITS in any FITS viewer. Each file has a SIP WCS.
 
-With DS9 running (`ds9 &`), stream straight into it instead:
-
-```bash
-roman-fits --visit-id 0106201001001005001 --exposures 1 --to ds9 --dq-flags default
-```
-
-This gives all 18 SCAs as one WCS mosaic, the MAST L4 catalog as green
-(point) and yellow (extended) circles, and DQ bits as coloured layers.
-
-## 3. A picture without DS9
+## 3. A picture
 
 ```bash
 # Full-resolution grayscale PNG of one SCA (23 s, 4088 x 4846 px, 15 MB)
 roman-color --sca 10 --program 1062 --pass 1 \
-    --gray observation=5,visit=1,exposure=1 --no-ds9 --out-dir /data/color
+    --gray observation=5,visit=1,exposure=1 --out-dir /data/color
 
-# Colour: F062 / F129 / F158 at the same pointing (78 s, three FITS + PNG)
+# Color: F062 / F129 / F158 at the same pointing (78 s, three FITS + PNG)
 roman-color --sca 10 --program 1062 --pass 1 --visit 1 --exposure 1 \
     --blue observation=1 --green observation=3 --red observation=5 \
-    --no-ds9 --save-png --png-bin 4 --out-dir /data/color/rgb
+    --save-png --png-bin 4 --out-dir /data/color/rgb
 ```
 
 The grayscale PNG has a title block: visit, exposure, filter, exposure time
@@ -90,7 +82,7 @@ The grayscale PNG has a title block: visit, exposure, filter, exposure time
 diffraction spikes, many galaxies, a faint horizontal banding pattern, and a
 glow in the top-left corner of SCA 10.
 
-For the colour image, the logged pixel shifts between filters were (0, 0):
+For the color image, the logged pixel shifts between filters were (0, 0):
 exposures at the same pointing land on the same pixels. Different pointings
 (visit 1 vs 2, pass 1 vs 2) will **not** align, because roman-color aligns
 in pixel space.
@@ -113,11 +105,12 @@ This took 29 s and wrote 4 rows × 166 columns: `meta.exposure.start_time`
 
 ```bash
 roman-view-sca --program 1062 --pass 1 --observation 5 --visit 1 \
-    --exposure 1 --sca 10 --display mpl --channels --grid
+    --exposure 1 --sca 10 --channels --grid
 ```
 
 This opens a matplotlib window with RA/Dec, pixel, value and DQ under the
-cursor, and the 32 readout channels and 8 sections drawn.
+cursor, and the 32 readout channels and 8 sections drawn. Add
+`--save-png sca10.png` to write the figure to a file.
 
 Add `--phot --phot-out sca10.csv` for a quick DAOStarFinder list (3390
 detections, 415 at SNR ≥ 5, 31 s). Add `--cache-dir ./cache` so the next run
@@ -126,7 +119,7 @@ skips the download. Use `roman-phot` for real photometry.
 No token? The pre-launch simulated tutorial set is still public:
 
 ```bash
-roman-view-sca --display mpl s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \
+roman-view-sca s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \
     r0003201001001001004_0001_wfi11_f106_cal.asdf
 ```
 
@@ -157,4 +150,3 @@ gives lazy files whose MAST URLs expire after about 60 s, and
   MAST ignores the visit ID then; drop `--detector` and use `--scas`.
 - `'MastMissionsClass' object has no attribute 'read_product'`: the wrong
   astroquery is installed; see [INSTALL.md](../../INSTALL.md).
-- A hang with no output: check you are not pointing at `mastint` (`--server`).

@@ -231,7 +231,7 @@ The centre from the saturated core is off by up to several px on bright
 stars (the core is lopsided), and a strip ±1–2 px wide then misses the
 streak. Measured where the 12 spikes cross: 1055 F087 (1,450 saturated
 px) 0.87 px (by hand 0.85 ± 0.15; the grating arms cross 1.03 px off, so
-the streaks start at the PSF centre); 8 brightest Gaia stars in s3-nexus
+the streaks start at the PSF center); 8 brightest Gaia stars in the output tree
 (G 2.7–5.0): shifts 0.1–6.5 px, line scatter 0.12–1.3 px; 1083 F213
 (G 4.7): A arms from ±5 px off the strip to centred.
 

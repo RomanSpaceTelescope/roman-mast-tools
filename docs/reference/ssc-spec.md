@@ -1,9 +1,7 @@
 # roman-ssc-spec: SSC prism spectra
 
 Reads the per-exposure `*_spec.asdf` files from the SSC prism pipeline (for
-example `com-dev/CAR-192.1/r0104201001001001001_0001_spec.asdf`). See
-[notes/ssc_spec_reader_2026-11-13.md](../../notes/ssc_spec_reader_2026-11-13.md)
-for the file layout and the things we found.
+example `com-dev/CAR-192.1/r0104201001001001001_0001_spec.asdf`).
 
 ## Usage
 
@@ -55,5 +53,4 @@ for the file layout and the things we found.
 
 `extract_masked(rec)` re-extracts one spectrum from the 2-D cutout using only
 unmasked pixels (profile-weighted, 5 sigma clipping), then borrows the SSC
-response smoothly to calibrate. Method and caveats:
-[notes/ssc_spec_ice_visualisation_2026-11-14.md](../../notes/ssc_spec_ice_visualisation_2026-11-14.md).
+response smoothly to calibrate.

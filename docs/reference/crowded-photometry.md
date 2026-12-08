@@ -20,7 +20,7 @@ change roman-phot's outputs.
 
 ```bash
 # one SCA: residual images, neighbour-subtracted refit, rebuilt ePSF (~2.5 min, 1.6 GB)
-MAST_API_TOKEN=$(cat ~/.mast_token) roman-crowd-check \
+roman-crowd-check \
     $ROOT/01008/exposures/0100801001001005003_0002_f158 --sca 7
 
 # + 2000 artificial stars through roman-phot's SCA pipeline (~+3 min, ~1.7 GB more;

@@ -6,7 +6,7 @@ then panned and zoomed in a web browser. Real program 1084 (F158), run on
 [stacks-and-mosaics.md](../reference/stacks-and-mosaics.md).
 
 ```bash
-export MAST_API_TOKEN=$(cat ~/.mast_token)
+roman-mast --check-token     # set it up once with roman-mast --save-token
 ```
 
 ```
@@ -56,7 +56,8 @@ prog01084_filter_F158_dither02_n01: 4365x4365 px, 4 input SCAs (0 left out), cov
 - `--sky match` (default) puts every input SCA's sky on the group median
   (0.1466 MJy/sr here), so SCA-shaped steps don't show.
 
-<p align="center"><img src="../img/mosaic_1084_f158.jpg" width="420" alt="1084 F158 mosaic, 3 exposures"></p>
+<p align="center"><img src="../img/mosaic_synthetic.png" width="420" alt="roman-mosaic of synthetic data"></p>
+<p align="center"><em>What a roman-mosaic PNG looks like, made from synthetic data from the test suite (not 1084).</em></p>
 
 What is in `prog01084_filter_F158_dither01_n03/`:
 
@@ -153,11 +154,11 @@ so write the grid once and give it to every filter:
 
 ```bash
 roman-mosaic --program 1083 --execution-plan 3 --group-by filter --groups 1-3 \
-    --write-grid ~/roman-grids/1083_p3_grid.json
+    --write-grid grids/1083_p3_grid.json
 ```
 
 ```
-grid: 55301x57824 px (3198 Mpx) → /home/mrizzo/roman-grids/1083_p3_grid.json
+grid: 55301x57824 px (3198 Mpx) → grids/1083_p3_grid.json
   filter_F213_n24: inputs reach 3101 Mpx (56 GB of scratch at most)
   filter_F062_n24: inputs reach 3101 Mpx (56 GB of scratch at most)
   filter_F106_n24: inputs reach 3101 Mpx (56 GB of scratch at most)
@@ -188,7 +189,7 @@ calibrated. On an 8′ crop of 1083 F106 (first test it this way, 2 min):
 
 ```bash
 roman-mosaic --program 1083 --execution-plan 3 --group-by filter --groups 3 \
-    --grid-from ~/roman-grids/1083_p3_grid.json --near 83.148 -5.7588 --radius 8 \
+    --grid-from grids/1083_p3_grid.json --near 83.148 -5.7588 --radius 8 \
     --sky overlap --out-dir /data/tests/ov
 ```
 
@@ -198,11 +199,9 @@ sky overlap: 60/60 pair(s) used; pair differences rms 0.0222 → 0.00146 MJy/sr;
 filter_F106_n24: done in 2.1 min, 23 input SCA(s)
 ```
 
-<p align="center"><img src="../img/mosaic_1083_sky_overlap.jpg" width="720" alt="1083 F106 crop: --sky keep, overlap, overlap-gain; top linear, bottom high-pass"></p>
-
-The bottom row is a high-pass filter of each mosaic (each pixel minus the
-median of its surroundings), which shows any edge. With `keep` every SCA
-outline is there. With `overlap` they are gone, and the nebula looks the
+Compared side by side, with a high-pass filter of each mosaic (each pixel
+minus the median of its surroundings) to show any edge: with `keep` every
+SCA outline is there. With `overlap` they are gone, and the nebula looks the
 same.
 
 Check that the offsets are a detector property, not noise. One SCA should
@@ -246,9 +245,9 @@ bright emission the detectors differ by a factor, not a constant. So:
 cd /path/to/roman-mast-tools
 PARTITION=hpc-big-mem-st MEM=300G ROMAN_SCRATCH=/scratch/$USER \
   slurm/submit_groups.sh roman-mosaic --program 1083 --execution-plan 3 \
-    --group-by filter --groups 1-3 --grid-from ~/roman-grids/1083_p3_grid.json \
+    --group-by filter --groups 1-3 --grid-from grids/1083_p3_grid.json \
     --max-mpix 3500 --sky overlap-gain --feather 100 --tiles sci --compress \
-    --out-dir /mnt/roman-science-east-2/mrizzo/01083/mosaics
+    --out-dir $ROMAN_PHOT_OUTPUT_ROOT/01083/mosaics
 ```
 
 ```
@@ -281,7 +280,7 @@ the previous mosaic.
 ### 5.5 One RGB pyramid
 
 ```bash
-O=/mnt/roman-science-east-2/mrizzo
+O=$ROMAN_PHOT_OUTPUT_ROOT
 # blue, green, red: shortest wavelength first
 roman-zoom --rgb $O/01054/mosaics/filter_F062_n84 $O/01054/mosaics/filter_F184_n84 \
     $O/01054/mosaics/filter_F213_n84

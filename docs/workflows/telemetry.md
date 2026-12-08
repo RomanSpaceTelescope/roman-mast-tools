@@ -6,8 +6,8 @@ was re-run on 2026-10-07. Reference:
 [telemetry.md](../reference/telemetry.md).
 
 ```bash
-export MAST_API_TOKEN=$(cat ~/.mast_token)                   # the same token as for science data
-export ROMAN_TELEM_GROUPS=/path/to/roman-mast-tools/tlm_groups.yaml
+roman-mast --check-token      # the same token as for science data (roman-mast --save-token once)
+export ROMAN_TELEM_GROUPS=/path/to/roman-mast-tools/config/tlm_groups.yaml
 ```
 
 ## 1. What groups exist?
@@ -69,10 +69,11 @@ python -m roman_telem_plot pd_WFI_MCE_SRCS_PD1_V.csv --output pd1.png
 
 ## 4. Commissioning activities on the plot
 
-With a CAR summary extracted from the as-run CAST spreadsheet:
+With a CAR summary extracted from the as-run CAST spreadsheet (the
+repository has one in `config/car_summary.csv`):
 
 ```bash
-python extract_car_info.py RST_Commissioning_CAST_AS_RUN.xlsx car_summary.csv --year 2026
+python src/extract_car_info.py RST_Commissioning_CAST_AS_RUN.xlsx car_summary.csv --year 2026
 roman-telem temp_fps -s 2026-09-16 -e 2026-09-20 --car-csv car_summary.csv --plot-output fps_cars.png
 ```
 

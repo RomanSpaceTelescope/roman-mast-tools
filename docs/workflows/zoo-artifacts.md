@@ -151,7 +151,8 @@ not stable from one exposure to the next. The labels are listed in
 ## 3. `roman-zoo-align`: the same objects in the same tiles, and differences
 
 ```bash
-# --nexus-dir is the roman-phot output_root (the folder holding 01062/)
+# --nexus-dir is the roman-phot output root (the folder holding 01062/);
+# it defaults to $ROMAN_PHOT_OUTPUT_ROOT
 roman-zoo-align --program 1062 --nexus-dir /data/phot --list
 roman-zoo-align --program 1062 --nexus-dir /data/phot --n-objects 60
 ```
@@ -238,8 +239,8 @@ Reference: [program-tools.md](../reference/program-tools.md#roman-zoo-label-mark
   files took 49 s, about 5 s of MAST URL wait plus the download each. On a
   full program, 100 targets spread over the focal plane can mean 100+
   files.
-- `roman-zoo-align` must get `--nexus-dir`; its default is one developer's
-  home folder.
+- `roman-zoo-align --nexus-dir` defaults to `$ROMAN_PHOT_OUTPUT_ROOT`;
+  pass it when that is not set.
 - The forced-zoo column headers show `observation.visit.exposure` but not
   the pass, so pass 1 and pass 2 columns look the same. They are in time
   order.

@@ -1,9 +1,9 @@
-# `roman-color`: colour composites and grayscale PNGs
+# `roman-color`: color composites and grayscale PNGs
 
 `roman-color` makes pictures of WFI data:
 
 - **RGB**: three exposures in three filters, one SCA (`--sca N`) or the
-  whole focal plane (`--mosaic`). Shown in DS9 and/or saved as a PNG.
+  whole focal plane (`--mosaic`). Saved as a PNG and/or FITS.
 - **Gray**: one exposure in one filter (`--gray`), as a full-resolution
   PNG with the same title block as the `roman-phot` image mosaics.
 
@@ -67,11 +67,11 @@ pin the visit (alignment is in pixel space; see below):
 # SCA 10, pass 1, visit 1, exposure 1: F062 (obs 1) / F129 (obs 3) / F158 (obs 5)
 roman-color --sca 10 --program 1062 --pass 1 --visit 1 --exposure 1 \
     --blue observation=1 --green observation=3 --red observation=5 \
-    --no-ds9 --save-png --png-bin 4 --out-dir /data/color
+    --save-png --png-bin 4 --out-dir /data/color
 
 # The same by filter name
 roman-color --sca 10 --program 1062 --pass 1 --visit 1 --exposure 1 \
-    --filters F062,F129,F158 --no-ds9 --save-png
+    --filters F062,F129,F158 --save-png
 
 # Co-add exposures 1 and 2 of each filter (same SCA) first
 roman-color --sca 10 --program 1062 --pass 1 --visit 1 --exposure 1-2 \
@@ -103,23 +103,19 @@ pixels.
    `roman-fits --stack`, or the `roman-mosaic` route below.
 4. The three aligned layers are written as FITS, all with blue's WCS (see
    [Output files](#output-files)).
-5. `--save-png` writes the PNG (with the title described below).
-6. Unless `--no-ds9`: a new DS9 RGB frame, one channel at a time, with the
-   same limits and an asinh scale, aligned on the image (not the WCS).
-   Needs `pyds9` and a running `ds9 &`. If DS9 is unavailable after a PNG
-   was written, the run warns and exits cleanly; with no file output asked
-   for, it fails.
+5. The PNG is written (with the title described below). With neither
+   `--save-png` nor `--save-fits` a PNG is written by default.
 
 ## RGB of the whole focal plane (`--mosaic`)
 
 ```bash
-# Focal plane PNG, no DS9 (1043 EP3 pass 1, exposure 4)
+# Focal plane PNG (1043 EP3 pass 1, exposure 4)
 roman-color --mosaic --program 1043 --execution-plan 3 --pass 1 --exposure 4 \
-    --filters F062,F129,F213 --no-ds9 --save-png
+    --filters F062,F129,F213 --save-png
 
-# Also stitched FITS on one north-up WCS, as a single 3-extension file
+# Stitched FITS on one north-up WCS, as a single 3-extension file (add --save-png for the PNG too)
 roman-color --mosaic --program 1043 --execution-plan 3 --pass 1 --exposure 4 \
-    --filters F062,F129,F213 --no-ds9 --save-fits --fits-layout mef
+    --filters F062,F129,F213 --save-fits --fits-layout mef
 ```
 
 - All 18 SCAs of each filter are streamed (`--workers` at a time, default 8)
@@ -139,9 +135,6 @@ roman-color --mosaic --program 1043 --execution-plan 3 --pass 1 --exposure 4 \
   `stitched_rgb.fits` with `RED`, `GREEN`, `BLUE` extensions on the shared
   WCS, which Pixel Clarity (the VS Code FITS viewer) opens as an RGB
   composite; `both` writes both. The MEF is written one channel at a time.
-- **DS9** gets one RGB frame: three 18-extension files
-  (`mosaic_{red,green,blue}.fits`, also written to the output folder) loaded
-  with `fits mosaicimage wcs`, so DS9 places the SCAs by their WCS.
 
 ## Re-rendering from the cache (`--from-cache`)
 
@@ -154,11 +147,11 @@ them) or the same `--out-dir`.
 # Re-render from the aligned FITS already in --out-dir (no streaming)
 roman-color --sca 10 --program 1062 --pass 1 --visit 1 --exposure 1 \
     --blue observation=1 --green observation=3 --red observation=5 \
-    --out-dir /data/color --from-cache --no-ds9 --save-png
+    --out-dir /data/color --from-cache --save-png
 
 # The whole focal plane from its 54 cached FITS
 roman-color --mosaic --from-cache --program 1043 --execution-plan 3 --pass 1 \
-    --exposure 4 --filters F062,F129,F213 --no-ds9 --save-png
+    --exposure 4 --filters F062,F129,F213 --save-png
 ```
 
 With `--sca` it looks for `{channel}_obs{OO}_exp{NN}_{FILTER}_sca{NN}.fits`
@@ -186,7 +179,7 @@ pixel of all SCAs. The log prints each channel's numbers, e.g.
 | `auto` | keep the automatic value for that side |
 
 They work in every RGB mode (`--sca`, `--mosaic` with one set for all SCAs,
-`--from-cache`, stacks, mosaic folders) and in DS9, and the log shows the
+`--from-cache`, stacks, mosaic folders), and the log shows the
 change, e.g. `limits=[1.206, 4.279] -> [1.25, 2.5] (--red-limits)`. LO must
 be below HI; a value that is not a number or `auto` is refused, and so are
 these flags with `--gray` / `--mosaic-dir` (use the `--gray-*` flags there).
@@ -194,11 +187,11 @@ these flags with `--gray` / `--mosaic-dir` (use the `--gray-*` flags there).
 ```bash
 # First run: the log shows bkg, rms and the automatic limits per channel
 roman-color --sca 7 --program 1043 --execution-plan 3 --pass 1 --exposure 4 \
-    --filters F062,F129,F213 --no-ds9 --save-png
+    --filters F062,F129,F213 --save-png
 
 # Rerun from the cache with hand-set limits ("auto" keeps that side)
 roman-color --sca 7 --program 1043 --execution-plan 3 --pass 1 --exposure 4 \
-    --filters F062,F129,F213 --no-ds9 --save-png --from-cache \
+    --filters F062,F129,F213 --save-png --from-cache \
     --blue-limits -0.05 0.6 --green-limits auto 0.7 --red-limits 1.25 2.5
 ```
 
@@ -211,7 +204,7 @@ are absolute, so the same numbers won't suit another filter or sky level.
 a given MJy/sr shows up in that colour.
 
 **Changing the gains.** The gains and the low cut are constants at the top
-of `roman_color.py`, shared by DS9 and the PNGs:
+of `roman_color.py`:
 
 ```python
 GAIN_SIGMA = {'blue': 30.0, 'green': 25.0, 'red': 20.0, 'gray': 25.0}
@@ -240,8 +233,8 @@ per SCA.
   With `--sca N` there is nothing to match (a note is printed). It is
   refused with roman-mosaic folders, whose sky was set by roman-mosaic.
 - The aligned per-SCA FITS are always written as calibrated, so
-  `--from-cache` can be run with either setting. `--save-fits` and the DS9
-  frames get the matched data; stitched FITS then carry `MOSSKY = 'match'`
+  `--from-cache` can be run with either setting. `--save-fits` gets the
+  matched data; stitched FITS then carry `MOSSKY = 'match'`
   and `SKYLEVEL` (the common level), as roman-mosaic does.
 - The RGB title says `SCA skies matched`; the gray colorbar says
   `MJy/sr  (SCA sky offsets removed, sky = …)`.
@@ -258,7 +251,7 @@ offsets (−16 % to +11 %) were the same in all 12 exposures to within
 ```bash
 # One SCA, full resolution (4088 x 4846 px PNG with the title block; 23 s)
 roman-color --sca 10 --program 1062 --pass 1 \
-    --gray observation=5,visit=1,exposure=1 --no-ds9 --out-dir /data/color
+    --gray observation=5,visit=1,exposure=1 --out-dir /data/color
 
 # The whole exposure in the WFI focal-plane layout. Full resolution is a
 # ~27600 x 17500 px PNG (~270 MB); --png-bin 4 makes it 16x smaller
@@ -274,7 +267,7 @@ roman-color --gray F213 --exposure 1 --program 1043 --execution-plan 3 \
 roman-color --gray F184 --mosaic --stack-dir stacks/v0108402001001001001_stack02 --png-bin 4
 ```
 
-- Always writes a PNG (no `--save-png` needed); no FITS, no DS9.
+- Always writes a PNG (no `--save-png` needed); no FITS.
   `--png-bin` defaults to 1 for `--sca` and `--mosaic` alike.
 - SCAs are streamed 4 at a time by default (`--workers`), each kept only as
   its image; the full focal plane peaked around 3 GB on 2026-10-01.
@@ -295,7 +288,8 @@ the curve; sqrt and log lift the faint end. The limits depend on the source:
 
 If the white level ends up below the black one, it falls back to bkg + 25 rms.
 The summary is looked up under
-`<output_root>/<program>/exposures/<exp_label>/` (from `config.ini`).
+`<output_root>/<program>/exposures/<exp_label>/` (the roman-phot output
+root; see [Output files](#output-files)).
 
 **Stack titles.** With `--stack-dir` the title lists the stacked exposures
 (`Exp: 0001,0002  F184  2×294.1s`), how they were combined (`same-SCA, no
@@ -308,7 +302,7 @@ WFI sits off the telescope axis.
 
 ## From roman-mosaic folders (`--mosaic-dir`, `--*-mosaic`)
 
-No MAST, PNG only, no DS9. The folders are `roman-mosaic` outputs
+No MAST, PNG only. The folders are `roman-mosaic` outputs
 (`<label>/` with `tiles/`; see
 [stacks-and-mosaics.md](stacks-and-mosaics.md#roman-mosaic-gap-filled-sky-mosaics)).
 
@@ -360,12 +354,12 @@ They replace the layer specs and can't be combined with `--from-cache`.
 The stacks are aligned to blue in pixel space as above, so all three must
 be on the same pixel grid (same pointing, or reprojected onto the same
 reference). `--sca N` writes `{channel}_stack_{filter}_sca{NN}.fits` plus
-the PNG; `--mosaic` writes the PNG, `--save-fits` and DS9 as for streamed
+the PNG; `--mosaic` writes the PNG and `--save-fits` as for streamed
 mosaics (no per-SCA FITS).
 
 ```bash
 # SCA 7, two exposures stacked per filter with roman-fits beforehand
-roman-color --sca 7 --no-ds9 --save-png \
+roman-color --sca 7 --save-png \
     --blue-stack stacks/F062 --green-stack stacks/F129 --red-stack stacks/F213
 ```
 
@@ -455,9 +449,9 @@ folder the default name would go in.
 | `--mosaic-dir` | the mosaic folder |
 | `--*-mosaic` | the blue mosaic's parent folder |
 
-`output_root` comes from `[paths] output_root` in `config.ini` (`--config`,
-else `~/config.ini`, else `./config.ini`), as for `roman-phot`; without
-one, the current folder. `<PPPPP>` is only there when the program was given
+`output_root` is the `roman-phot` output root: `$ROMAN_PHOT_OUTPUT_ROOT`,
+else `[paths] output_root` in `config.ini` (`--config`, else
+`~/config.ini`, else `./config.ini`); without either, the current folder. `<PPPPP>` is only there when the program was given
 (`--program` or `program=`). In the RGB folder name, a part is only written
 when the three specs share it, and a filter picked by `observation=` shows
 as `UNK`.
@@ -469,7 +463,6 @@ as `UNK`.
 | `{blue,green,red}_obs{OO}_exp{NN}_{FILTER}_sca{SS}.fits` | RGB from MAST: aligned layers in MJy/sr, all with the blue layer's WCS (54 with `--mosaic`) |
 | `{blue,green,red}_stack_{FILTER}_sca{SS}.fits` | `--*-stack --sca N` |
 | `*_rgb_sca{NN}.png`, `*_rgb_mosaic.png`, `*_gray_*.png` | the PNG (see names above) |
-| `mosaic_{red,green,blue}.fits` | `--mosaic` with DS9: 18-extension files pushed to DS9 |
 | `stitched_{red,green,blue}.fits` / `stitched_rgb.fits` | `--mosaic --save-fits` (`--fits-layout`) |
 | `{channel}_{label}_bin{N}.fits` | `--*-mosaic --save-fits` |
 
@@ -496,14 +489,13 @@ as `UNK`.
 | `--mosaic-dir PATH` | Gray PNG of a `roman-mosaic` folder |
 | `--blue-mosaic`, `--green-mosaic`, `--red-mosaic PATH` | RGB from three `roman-mosaic` folders |
 | `--clip-to-scas` | (mosaic folders) Keep only the first exposure's SCA outlines |
-| `--save-png [PATH]` | Write the RGB PNG (default name, or PATH). Gray and mosaic-folder modes always write one; PATH names it. |
+| `--save-png [PATH]` | Write the RGB PNG (default name, or PATH). Written anyway when `--save-fits` is not given. Gray and mosaic-folder modes always write one; PATH names it. |
 | `--png-bin N` | Average N × N pixels per PNG pixel; 1 = full resolution. Default 1 with `--sca` and `--gray`, 4 with RGB `--mosaic`, under 8192 px for mosaic folders |
 | `--png-wcs` | (`--mosaic`) PNG on a north-up sky grid instead of the focal-plane layout |
 | `--save-fits` | (`--mosaic`, `--*-mosaic`) Stitched / resampled FITS per channel |
 | `--fits-layout split\|mef\|both` | (`--save-fits`) One file per channel, one 3-extension file, or both |
-| `--no-ds9` | No DS9; PNG/FITS only |
 | `--workers N` | SCAs streamed (and aligned) at once per filter: default 8, 4 with `--gray` |
-| `--out-dir PATH`, `--config PATH` | Output folder / `config.ini` with `output_root` |
+| `--out-dir PATH`, `--config PATH` | Output folder / `config.ini` with `output_root` (`$ROMAN_PHOT_OUTPUT_ROOT` wins over it) |
 
 ## Things to know
 
@@ -535,4 +527,3 @@ as `UNK`.
 - **Without a roman-phot summary, `--gray` ignores the `--gray-*` limit
   flags** (MAST source only; see the stretch table).
 - **Pitch/roll** appear in titles only when `roman_opup_tools` is installed.
-- **DS9** needs `pyds9` (not a declared dependency) and a running `ds9 &`.

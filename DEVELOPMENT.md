@@ -5,12 +5,15 @@ and [docs/](docs/README.md).
 
 ## Setup
 
+From the repository root:
+
 ```bash
-pip install -e .[dev,profile]
+pip install -e ".[dev,profile]"
+pip install crds                  # calibrated zeropoints
 ```
 
-Editable installs pick up edits at once. After adding a top-level module
-or a console script:
+The Python modules live in `src/`. Editable installs pick up edits at
+once. After adding a module or a console script:
 
 1. Add it to `py-modules` and/or `[project.scripts]` in `pyproject.toml`.
 2. Run `pip install -e .` again.
@@ -23,8 +26,8 @@ To run a branch checked out somewhere else (e.g. a git worktree) with an
 existing environment, put that checkout first on the path:
 
 ```bash
-PYTHONPATH=$PWD python -c "import roman_phot; print(roman_phot.__file__)"   # check
-PYTHONPATH=$PWD roman-phot ...                                              # console scripts too
+PYTHONPATH=$PWD/src python -c "import roman_phot; print(roman_phot.__file__)"   # check
+PYTHONPATH=$PWD/src roman-phot ...                                              # console scripts too
 ```
 
 ## Where things are
@@ -52,11 +55,10 @@ Without a MAST token, the pre-launch **simulated** tutorial set is still on
 public S3 (checked 2026-10-01):
 
 ```bash
-python cache_sca.py s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \
-    r0003201001001001004_0001_wfi11_f106_cal.asdf             # -> ./cache/
-roman-view-sca --display mpl ./cache r0003201001001001004_0001_wfi11_f106_cal.asdf --phot
-bash download_all_scas.sh                                     # all 18 SCAs (~3.4 GB)
-roman-phot --uri-file tutorial_exposure_uris.txt              # S3 URI list, no token
+roman-view-sca --cache-dir ./cache \
+    s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \
+    r0003201001001001004_0001_wfi11_f106_cal.asdf --phot      # one SCA, cached in ./cache
+roman-phot --uri-file examples/tutorial_exposure_uris.txt     # S3 URI list, no token
 ```
 
 `roman-view-sca` treats any `uri` that doesn't start with `s3://` as a local
@@ -64,13 +66,21 @@ folder.
 
 ## Testing
 
-There is no automated test suite in the repository. Changes are checked on
-real data:
+The tests are in `tests/` and run offline:
+
+```bash
+python -m pytest
+```
+
+`tests/test_workflow_*.py` run the 9 README workflows end to end on
+synthetic L2 data made by `tests/synthetic.py`, so they need no MAST token
+and no network. Run them before every change. Changes to measurements are
+also checked on real data:
 
 - **Photometry and classification.** Compare catalogs and `summary.csv`
-  against `master` on the same exposure and SCAs. The notebooks in
-  `notebooks/` (e.g. `bright_stars_extended_sources.ipynb`,
-  `star_galaxy_separation.ipynb`) are the reference for expected behaviour.
+  against `master` on the same exposure and SCAs. The tutorial notebooks
+  in `notebooks/` (`tutorial_1_pipeline_stages.ipynb`,
+  `tutorial_2_morphology_classification.ipynb`) show the expected behavior.
 - **Program tools.** Use an exposure set with a good WCS (1062 EP1,
   2026-09-29) and look at the PNGs.
 - **Memory.** On machines with ≤ 8 GB use `roman-phot --workers 1–2` and few

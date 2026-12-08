@@ -100,7 +100,7 @@ as moved.
 | Weight (`ivar`) | 1 / err² per pixel | One weight per input SCA: 1 / median err² over clean pixels |
 | Pixels no exposure could fill | Interpolated from neighbours (Gaussian kernel), unless `--no-stack-interpolate` | NaN, DQ = DO_NOT_USE |
 | FITS extensions | Image only | Image + `ERR`, `DQ`, `NEXP` |
-| Output | FITS or DS9 (one group) | FITS only |
+| Output | FITS | FITS |
 
 The reprojected stack maps pixels with each file's exact gwcs, not the FITS
 SIP header (which is off by up to 0.05 px inside an SCA). Resampling is
@@ -156,13 +156,13 @@ measured pairs were within 0.15 px (PR #42).
 | `--stack-dumo` | Stack (and drizzle) data + dumo, the uniform-weight ramp fit: each input SCA gets its L2 `dumo` added on its own detector grid before resampling (JUMP_DET pixels as roman-phot's `*_dumo` columns, `roman_dumo` clip). Reprojected stacks only; folder name ends in `_dumo` so it never overwrites the data stack; header `STKDUMO`. Saturated-core pixels read lower than in data (1055 F213: brightest 0.1 % of pixels −8.6 %) |
 | `--stack-oversample N`, `--stack-pixfrac F`, `--stack-box X0 X1 Y0 Y1` | Drizzle onto a finer grid, see [below](#drizzle-onto-a-finer-grid---stack-oversample) |
 | `--scas SPEC` | Reprojected: which **output** SCAs to make; every input SCA that overlaps them is streamed |
-| `--to fits\|ds9`, `--compress`, `--sip-degree`, `--workers N` | As for plain `roman-fits` ([data-access.md](data-access.md)). Reprojected stacks stream at most 3 SCAs at once |
+| `--to fits`, `--compress`, `--sip-degree`, `--workers N` | As for plain `roman-fits` ([data-access.md](data-access.md)). Reprojected stacks stream at most 3 SCAs at once |
 
 ### Outputs
 
 Without `--out-dir`, a stack goes where `roman-phot` puts exposures:
 `<output_root>/<PPPPP>/exposures/<stack folder>/`, with `output_root` from
-`config.ini` (see [roman-phot.md](roman-phot.md#where-the-outputs-go)).
+`$ROMAN_PHOT_OUTPUT_ROOT` or `config.ini` (see [roman-phot.md](roman-phot.md#where-the-outputs-go)).
 With `--out-dir DIR` it goes to `DIR/<stack folder>/`.
 
 The folder is `v{visit_id}_stack{NN}` (no `--group-by`) or
@@ -222,7 +222,6 @@ runs photometry on a stack and uses ERR/DQ when they are there.
 - When an exposure moves less than 100 px and there is no padding, only the
   same-numbered SCA can overlap (chip gaps are ≥ 340 px), so the other 17
   files are not opened (1055 SCA 2, 12 exposures: 207 s instead of 686 s).
-- `--to ds9` works only for same-SCA stacks of a single group.
 
 ---
 
@@ -332,10 +331,9 @@ roman-mosaic --program 1084 --filter F158 --destripe
 # A north-up crop around one position (only the SCAs that reach it are streamed)
 roman-mosaic --program 1084 --pass 2 --filter F158 --exposures 1,4 \
     --near 264.35 73.184 --radius 4 --north-up --out-dir /tmp/mosaics
-
-# The full-resolution tiles as one WCS mosaic in DS9
-ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
 ```
+
+The full-resolution tiles (`tiles/*.fits`) open in any FITS viewer.
 
 ### How it is built
 
@@ -393,7 +391,7 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
 | `--flat-correction PATH` | L-flat applied to every input SCA. **Default: `calib/lflat/lflat_<FILTER>.json` for each group's filter** (1006 dumo "both" fits, all 8 imaging filters; none for GRISM/PRISM). PATH = one JSON / `merge` folder, or a folder of `lflat_<FILTER>.json`; see [lflat.md](lflat.md) |
 | `--no-flat-correction` | No L-flat (back to per-SCA zp correction k[filter, SCA]) |
 | `--zp-correction PATH`, `--no-zp-correction` | WFI flux-scale correction table (default: the newest `calib/wfi_zp_correction_*.ecsv`, on), or none, see [below](#flux-scale-correction---zp-correction) |
-| `--ice-correction VERSION`, `--ice-ref-time UTC` | Off by default. Each input × P(t_ref)/P(t_exp) of the car-190 public ice model (e.g. `v4`; flat F_nu, 32×32 cells per SCA): the zp table × L-flat describe the ice at t_ref (calib/lflat = 1006, use `2026-11-10T00:00:00`), this moves every exposure to that epoch. Needs the zp correction. See notes/mosaic_1043_deep_ice_2026-11-28.md |
+| `--ice-correction VERSION`, `--ice-ref-time UTC` | Off by default. Each input × P(t_ref)/P(t_exp) of the car-190 public ice model (e.g. `v4`; flat F_nu, 32×32 cells per SCA): the zp table × L-flat describe the ice at t_ref (calib/lflat = 1006, use `2026-11-10T00:00:00`), this moves every exposure to that epoch. Needs the zp correction |
 | `--no-register`, `--max-shift PX` | Trust the WCS; largest correction accepted (default 50) |
 | `--strict-registration` | Leave out an SCA whose own registration fit is rejected, instead of using the correction of its exposure's other SCAs (default) |
 | `--tile-size PX` | Full-resolution FITS tiles (default 4096; 0 = no tiles, binned products only) |
@@ -504,7 +502,7 @@ least one WD). The two non-WD standards, held out, read Roman/CALSPEC
 It replaces the `2026-11-04` model table (k = CRDS flat median / BOL-over-v8
 throughput, kept as column `k_model`), which left the filters' absolute
 levels −5…+8 % off; the two differ by 0–80 mmag per filter (median) and
-22–45 mmag rms per SCA. Script: `notes/work_absflux/make_std_zp_table.py`.
+22–45 mmag rms per SCA.
 
 ```bash
 # Default: the newest table in calib/
@@ -608,8 +606,6 @@ What to look at:
 | `keep` | 0.0222 | — | every SCA outline visible |
 | `overlap` | 0.0222 → 0.0015 | 0.021 | no outlines |
 | `overlap-gain --feather 100` | 0.0108 → 0.0013 | 0.011, gains rms 0.037 | no outlines |
-
-<p align="center"><img src="../img/mosaic_1083_sky_overlap.jpg" width="720" alt="1083 F106 crop: --sky keep, overlap, overlap-gain; top linear, bottom high-pass"></p>
 
 - **The offsets are real:** one SCA gets about the same offset in each of
   its exposures (scatter 0.003–0.008 MJy/sr, while SCAs differ by about
@@ -829,12 +825,9 @@ The Roman layer is, in this order:
 
 The tooltip of the Roman controls says which one the page uses.
 
-![Roman layer in the Aladin panel, blinked against DSS2, and the right-click popup](../img/zoom_aladin_roman_layer.jpg)
-
-*Synthetic SCA made from Gaia DR3 stars on COSMOS (TAN-SIP WCS), opened
-from disk. Stars in the Roman layer land within 0.13″ of their Gaia
-positions (15 stars; one layer pixel is 0.22″). Details:
-notes/roman_zoom_gaia_ned_aladin_layer_2026-11-16.md.*
+Checked on a synthetic SCA made from Gaia DR3 stars on COSMOS (TAN-SIP
+WCS), opened from disk: stars in the Roman layer land within 0.13″ of their
+Gaia positions (15 stars; one layer pixel is 0.22″).
 
 ### Results (1084 pass 2 F158, 12 exposures, 28323 × 18070 px; PR #105)
 
@@ -998,7 +991,7 @@ What is in a HiPS folder:
 | File | What it is |
 | --- | --- |
 | `properties` | Metadata Aladin reads: order, tile size and formats, frame, initial position and field of view, `hips_pixel_cut` (the preview limits, used for the FITS tiles too), plus `roman_*` keys (program, filter, mosaic, exposures, units, sky mode) |
-| `Norder{k}/Dir{D}/Npix{N}.fits` | Float32 tile, 512 × 512, in the mosaic's units (MJy/sr), NaN where there is no data. The header has the tile's HPX WCS (DS9 and astropy read it), `BUNIT`, `FILTER`, `PROGRAM` |
+| `Norder{k}/Dir{D}/Npix{N}.fits` | Float32 tile, 512 × 512, in the mosaic's units (MJy/sr), NaN where there is no data. The header has the tile's HPX WCS (FITS viewers and astropy read it), `BUNIT`, `FILTER`, `PROGRAM` |
 | `Norder{k}/Dir{D}/Npix{N}.png` (or `.jpg`) | The same tile, 8-bit, stretched like roman-mosaic's PNG; transparent (PNG) or black (JPEG) where there is no data |
 | `Moc.fits` | Coverage map (which tiles have data), MOC 1.1 |
 | `index.html` | Aladin Lite page: the HiPS over 2MASS, layers menu to switch survey or format |

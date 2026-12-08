@@ -6,11 +6,20 @@ container with 2 workers. Reference: [roman-phot.md](../reference/roman-phot.md)
 
 ## 1. Say where outputs go
 
+```bash
+export ROMAN_PHOT_OUTPUT_ROOT=/data/phot
+```
+
+Or set it in a config file (`~/config.ini`, `./config.ini`, or
+`--config FILE`; see `config/config.ini.example`):
+
 ```ini
-# ~/config.ini (or ./config.ini, or --config FILE)
 [paths]
 output_root = /data/phot
 ```
+
+`$ROMAN_PHOT_OUTPUT_ROOT` wins over the config file. With neither, outputs
+go to the current folder.
 
 Each exposure lands in `/data/phot/<PPPPP>/exposures/<exp_label>/`. The
 program-level tools later write next to it.

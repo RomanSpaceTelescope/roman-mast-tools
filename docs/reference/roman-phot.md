@@ -51,11 +51,11 @@ gave catalogs identical to the MAST run (3589 sources) in 85 s instead of
 
 ## Where the outputs go
 
-The output root is `[paths] output_root` from `--config FILE`, else
-`~/config.ini`, else `./config.ini`, else the current folder
-(see `config.ini.example`). `roman-phot` itself does not read
-`$ROMAN_PHOT_OUTPUT_ROOT` (`roman-phot-batch` does). Each exposure gets its
-own folder:
+The output root is `$ROMAN_PHOT_OUTPUT_ROOT`, else `[paths] output_root`
+from `--config FILE`, else `~/config.ini`, else `./config.ini`, else the
+current folder (see `config/config.ini.example`). `roman-color`,
+`roman-sky` and `roman-zoo-trainer` find it the same way. Each exposure
+gets its own folder:
 
 ```
 <output_root>/<PPPPP>/exposures/<exp_label>/        exp_label = {visit_id}_{NNNN}_{filter}
@@ -212,7 +212,7 @@ does not redraw the zodi or rbt maps.
    file name). Against 6 CALSPEC standards it takes the per-SCA rms from
    71–85 to 22–42 mmag and the per-filter Roman/CALSPEC level from
    1.07–1.16 to 0.95–1.08 (the table's header lists what it does not
-   correct; notes/zp_correction_roman_phot_plan_2026-11-04.md). CrowdPhot
+   correct). CrowdPhot
    SCAs get it too. It is **not** applied to `--mosaic-dir` tiles (a tile
    mixes SCAs: the correction belongs in the images, × k per input SCA,
    before mosaicking), to GRISM/PRISM, or to SCAs on the 27.5 fallback.
@@ -812,8 +812,7 @@ So:
 SCAs whose summary says romancal ≥ 1.2.0 and CRDS ≥ `roman_0102` are left
 uncorrected (status `new_cal`; a correction applied to them earlier is taken out,
 status `removed`). Summaries from before 2026-12-01 have no such columns and count
-as old data: fill them with `scripts/zp_backfill_cal_columns.py LISTING.csv DIR...`
-from a MAST listing first.
+as old data.
 
 ```bash
 roman-zp-correct /data/phot --dry-run --report zp.csv          # what would change, per SCA
@@ -967,9 +966,8 @@ roman-rbt --filter F158 --csv pointings.csv                        # columns ra,
 ```
 
 `roman-background` (measured / zodipy and measured / rbt vs pitch and
-roll, [program-tools.md](program-tools.md#roman-background-wfi-sky-background-vs-pitch-and-roll)),
-`plot_bkg_vs_zodi.py --model rbt` and `plot_filter_summary.py` plot
-these columns across many exposures ([internals.md](internals.md#other-scripts-in-the-repo)).
+roll, [program-tools.md](program-tools.md#roman-background-wfi-sky-background-vs-pitch-and-roll))
+plots these columns across many exposures.
 
 ## Grism and prism exposures
 
@@ -998,6 +996,6 @@ with imaging filters there only at the ~15 % level.
 
 ## Sharing and browsing outputs
 
-Outputs synced to the Roman Research Nexus S3 bucket
-(`s3://smdc-rom-com-ops/rrn-ops/<user>/`) can be searched and previewed with
+Outputs synced to an S3 bucket (for example on the Roman Research Nexus)
+can be searched and previewed with
 [`notebooks/phot_products/explore_phot_products.ipynb`](../../notebooks/phot_products/README.md).

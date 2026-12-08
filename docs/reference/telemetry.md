@@ -2,7 +2,7 @@
 
 `roman-telem` pulls Roman telemetry mnemonics from the MAST Engineering
 Database (EDB), saves them, and plots trends. Groups of mnemonics are named
-in a YAML file (`tlm_groups.yaml`). Two extras sit on top:
+in a YAML file (`config/tlm_groups.yaml`). Two extras sit on top:
 
 - shaded **CAR activity bands** on the plots;
 - `--ice-monitor`, the RCS photodiode trend over the ice-monitor programs
@@ -12,8 +12,10 @@ The guiding noise-equivalent angle (FAC telemetry, in `roman-phot` and
 `roman-nea`) is [at the end](#guiding-noise-equivalent-angle-nea-roman-phot-and-roman-nea).
 
 Walk-through on real data: [workflows/telemetry.md](../workflows/telemetry.md).
-The EDB needs the same `MAST_API_TOKEN` as the science data
-(`MAST_API_TOKEN_INT` for `--server int`).
+The EDB needs the same MAST token as the science data, found the same way
+(`--api-token`, `$MAST_API_TOKEN`, `~/.mast_token`; see
+[data-access.md](data-access.md#before-you-start-a-mast-token)). Set it up
+once with `roman-mast --save-token`.
 
 ---
 
@@ -25,16 +27,17 @@ roman-telem -m WFI_MCE_SRCS_PD1_V WFI_MCE_SRCS_PD2_V \
     -s 2026-09-29 -e 2026-09-30 -o pd.csv --plot-output pd.png
 
 # Group names as positional arguments (looked up in $ROMAN_TELEM_GROUPS, else
-# ./tlm_groups.yaml); default time range is the last day; shows the plot
-export ROMAN_TELEM_GROUPS=/path/to/roman-mast-tools/tlm_groups.yaml
+# ./tlm_groups.yaml, else the repository's config/tlm_groups.yaml); default
+# time range is the last day; shows the plot
+export ROMAN_TELEM_GROUPS=/path/to/roman-mast-tools/config/tlm_groups.yaml
 roman-telem rcs_pd
 roman-telem bank1_leds bank2_leds --days 7 --plot-output leds.png
 
 # The groups in a YAML file (default file if --plot-groups is left out)
-roman-telem --plot-groups tlm_groups.yaml --list-groups
+roman-telem --plot-groups config/tlm_groups.yaml --list-groups
 
 # Some groups from a YAML file
-roman-telem --plot-groups tlm_groups.yaml --select-groups temp_fps,temp_mpa_area \
+roman-telem --plot-groups config/tlm_groups.yaml --select-groups temp_fps,temp_mpa_area \
     -s 2026-09-28 -e 2026-09-30 --plot-output fps.png
 
 # One panel per mnemonic, shown on screen
@@ -56,7 +59,7 @@ the list is de-duplicated.
 
 | Option | What it means |
 | --- | --- |
-| `GROUP ...`, `--plot GROUP ...` | Group names from the default groups file (`$ROMAN_TELEM_GROUPS`, else `./tlm_groups.yaml`). Also turns on `--show` |
+| `GROUP ...`, `--plot GROUP ...` | Group names from the default groups file (`$ROMAN_TELEM_GROUPS`, else `./tlm_groups.yaml`, else `config/tlm_groups.yaml`). Also turns on `--show` |
 | `-m NAME ...` | Mnemonics |
 | `--mnemonics-file PATH` | Mnemonics from a text file |
 | `--plot-groups FILE.yaml` | Groups file. `--select-groups g1,g2` picks some, `--list-groups` lists them; both use the default groups file when `--plot-groups` is not given |
@@ -69,7 +72,7 @@ the list is de-duplicated.
 | `--gap-break-minutes N` | Don't join points across gaps longer than this (default 30, or `gap_break_minutes:` in the YAML; 0 = never break) |
 | `--car-csv PATH` | CAR bands (see below) |
 | `--program-spans`, `--program-filter N`, `--program-gap-minutes` (30), `--program-spans-kinds` (`all`), `--mast-token` | Shade the time spans of Roman exposures (from the science MAST) instead of CARs. Without `--program-filter` this asks MAST for every exposure, which is slow |
-| `--server mast\|int`, `--api-token` | EDB host (`int` is the internal test server) and token |
+| `--api-token` | MAST token (otherwise `$MAST_API_TOKEN`, then `~/.mast_token`) |
 | `--max-retries` (3), `--retry-delay` (1 s, growing linearly), `-q/--quiet` | Robustness / quiet |
 | `--ice-*` | The ice monitor, [below](#roman-telem---ice-monitor-rcs-photodiode-stability) |
 
@@ -117,7 +120,7 @@ CSV has the `WFI_MCU_B_ANALOG_*` columns). `includes:` is expanded for the
 query and, on the command line, for the plot too. In Python, pass the
 included groups themselves to `plot_telemetry`.
 
-`tlm_groups.yaml` ships 35 groups:
+`config/tlm_groups.yaml` ships 35 groups:
 
 - RCS photodiodes and LED banks (`rcs_pd`, `bank1_leds`, `bank2_leds`);
 - temperatures by area (`temp_acm`, `temp_ob`, `temp_aperture`, ...) and
@@ -125,35 +128,34 @@ included groups themselves to `plot_telemetry`.
 - MCE/MCU-B temperature sensors (control, monitor, board, MPA area) and the
   alias `temp_fps` that combines them.
 
-`wfi_mce_srcs.yaml` is a second groups file with every RCS source-electronics
+`config/wfi_mce_srcs.yaml` is a second groups file with every RCS source-electronics
 (SRCS) mnemonic: photodiode voltage, current, bias, gain and integration
-settings, and the LED banks (9 groups). `telemfiles/ACS_Attitude.txt` is a
+settings, and the LED banks (9 groups). `config/ACS_Attitude.txt` is a
 list of attitude-control mnemonics for `--mnemonics-file`.
 
 ### Python
 
 ```python
-import os
 import pandas as pd
 from roman_telem import MASTEngDBQuery, query_telemetry
 from roman_telem_plot import plot_telemetry
 
 # One mnemonic, long format: ObsTime, EUValue, mnemonic
-q = MASTEngDBQuery(api_token=os.environ['MAST_API_TOKEN'])
+q = MASTEngDBQuery()        # finds the token as the CLI does; or api_token='...'
 pd1 = q.query_mnemonic('WFI_MCE_SRCS_PD1_V',
                        start_time='2026-09-29T16:00', end_time='2026-09-29T17:00')
 
 # Groups from the YAML, as a wide table indexed by ObsTime...
-wide = query_telemetry(groups_config='tlm_groups.yaml', selected_groups=['rcs_pd'],
+wide = query_telemetry(groups_config='config/tlm_groups.yaml', selected_groups=['rcs_pd'],
                        start_time='2026-09-29T16:00', end_time='2026-09-29T17:00')
 
 # ...or as {mnemonic: long DataFrame}, which is what the plotter wants
-per = query_telemetry(groups_config='tlm_groups.yaml',
+per = query_telemetry(groups_config='config/tlm_groups.yaml',
                       selected_groups=['rcs_pd', 'bank2_leds'],
                       start_time='2026-09-29T16:00', end_time='2026-09-29T17:00',
                       combine=False)
 df = pd.concat(per.values(), ignore_index=True)
-plot_telemetry(df, groups_config='tlm_groups.yaml',
+plot_telemetry(df, groups_config='config/tlm_groups.yaml',
                selected_groups=['rcs_pd', 'bank2_leds'],
                output='rcs.png', show=False)
 ```
@@ -173,7 +175,7 @@ pickle, so Parquet and HDF5 files don't load, although `--help` lists them.
 ```bash
 roman-telem -m WFI_MCE_SRCS_PD1_V -s 2026-09-29 -e 2026-09-30 -o pd.csv --no-combine
 python -m roman_telem_plot pd_WFI_MCE_SRCS_PD1_V.csv --output pd1.png
-python -m roman_telem_plot pd_WFI_MCE_SRCS_PD1_V.csv --plot-groups tlm_groups.yaml \
+python -m roman_telem_plot pd_WFI_MCE_SRCS_PD1_V.csv --plot-groups config/tlm_groups.yaml \
     --select-groups rcs_pd --suptitle "RCS photodiodes" --output rcs.png --dpi 200
 ```
 
@@ -200,7 +202,7 @@ photodiode jump with what the observatory was doing.
 2. Extract the CARs (needs `openpyxl`):
 
    ```bash
-   python extract_car_info.py RST_Commissioning_CAST_AS_RUN.xlsx car_summary.csv --year 2026
+   python src/extract_car_info.py RST_Commissioning_CAST_AS_RUN.xlsx car_summary.csv --year 2026
    ```
 
    This writes `CAR_Number, CAR_Name, APT_Program, Start_Time_UTC,
@@ -215,9 +217,8 @@ photodiode jump with what the observatory was doing.
        --car-csv car_summary.csv --plot-output fps_cars.png
    ```
 
-   Without `--car-csv`, `roman-telem` looks for `car_summary.csv` next to
-   `roman_telem.py` (works for an editable install; the file is not in the
-   repository). CARs are drawn only when plotting, and take precedence over
+   Without `--car-csv`, `roman-telem` uses the repository's
+   `config/car_summary.csv` (works for an editable install). CARs are drawn only when plotting, and take precedence over
    `--program-spans`.
 
 Reading the plot:
@@ -240,7 +241,7 @@ from roman_telem_plot import plot_telemetry
 spans = load_car_spans('car_summary.csv',
                        start_window=pd.Timestamp('2026-09-16'),
                        end_window=pd.Timestamp('2026-09-20'))
-plot_telemetry(df, groups_config='tlm_groups.yaml', selected_groups=['temp_mpa_ctrl'],
+plot_telemetry(df, groups_config='config/tlm_groups.yaml', selected_groups=['temp_mpa_ctrl'],
                program_spans=spans, output='fps_cars.png', show=False)
 ```
 
@@ -251,9 +252,9 @@ are skipped.
 
 | Problem | What to do |
 | --- | --- |
-| No CAR bands | Check that the CSV exists (`--car-csv`, or `car_summary.csv` next to `roman_telem.py`) and that its times overlap `-s/-e`. CARs only appear with `--plot-output` or `--show` |
+| No CAR bands | Check that the CSV exists (`--car-csv`, or `config/car_summary.csv`) and that its times overlap `-s/-e`. CARs only appear with `--plot-output` or `--show` |
 | Labels crowded or missing | Shorten the time range or plot fewer panels; at most 20 tiers of call-outs are drawn |
-| Bands at the wrong time | The CSV times are UTC from the CAST day of year and as-run time; check `--year` in `extract_car_info.py` |
+| Bands at the wrong time | The CSV times are UTC from the CAST day of year and as-run time; check `--year` in `src/extract_car_info.py` |
 | `--program-spans` very slow | Add `--program-filter N`; it is ignored anyway when a CAR file is found |
 
 ---
@@ -378,7 +379,7 @@ control errors over the exposure, from start to end time:
 | `WFIF_FAC_ZETA` | ζ (zeta) | roll about the boresight (about 10× larger than ε and δ) |
 
 The EDB stores them in radians; the tools give milliarcseconds. The query
-goes through `roman_telem.MASTEngDBQuery` with the same `MAST_API_TOKEN`.
+goes through `roman_telem.MASTEngDBQuery` with the same MAST token.
 
 ### In `roman-phot`
 

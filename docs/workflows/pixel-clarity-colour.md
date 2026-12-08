@@ -24,7 +24,7 @@ pixels as they are, with no resampling. HiPS are always on one grid
 (HEALPix), so Pixel Clarity doesn't need this.
 
 ```bash
-cd <repo root>; source ~/env.sh; export MAST_API_TOKEN="$(cat mast_api_token.txt)"
+roman-mast --check-token     # set it up once with roman-mast --save-token
 # one grid for every filter of the selection
 roman-mosaic --program 1054 --execution-plan 3 --group-by filter --write-grid grid.json
 # each filter on it; roman-mosaic writes <label>/<label>_hips/ (FITS + PNG) too
@@ -61,7 +61,7 @@ Use Pixel Clarity's colour export. You get a JSON file like
 ## 4a. Full-resolution browser pyramid: `roman-zoom --color-json`
 
 ```bash
-O=<output root from config.ini>
+O=$ROMAN_PHOT_OUTPUT_ROOT     # or the output_root in your config.ini
 # the folder holding the mosaics: each channel is found by its folder name
 roman-zoom --color-json mosaic_color.json $O/01054/mosaics --format html,tiff
 # or the mosaic folders (or their _hips folders) one by one, any number

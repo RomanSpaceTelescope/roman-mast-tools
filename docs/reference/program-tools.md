@@ -915,9 +915,8 @@ the source spectrum, and 1043's stars are red (F062 − F213 1.1–3.0 AB):
 #### Stars vs the RCS LEDs (`roman-ice-rcs`)
 
 `roman-ice-rcs TREND.csv DIGESTS` sets the per-SCA star change next to the
-car-190 RCS LED flux ratios (`time_series_SCA<n>.ecsv` from
-`make_sca_digests.py`, on rrn-ops under
-`activities/car-190-rcs-spectro-trending/rcs_trend_v4/digests/digests_v4_<date>/`).
+car-190 RCS LED flux ratios (a folder of `time_series_SCA<n>.ecsv` digests
+from the RCS trending's `make_sca_digests.py`).
 Each LED series is re-referenced to the trend's reference epoch and read at
 the trend epochs (linear in time; epochs more than `--max-gap-h` 12 h from
 an RCS epoch are left out). LED1–6 (624, 853, 1039, 1270, 1481, 1670 nm) go
@@ -1141,7 +1140,7 @@ roman-sky /data/phot --positions v1           # skip the source tables (faster, 
 
 | Option | Default | What it means |
 | --- | --- | --- |
-| `ROOT` | `output_root` from `config.ini` | The `roman-phot` output root, holding one folder per program |
+| `ROOT` | `$ROMAN_PHOT_OUTPUT_ROOT`, else `output_root` from `config.ini` | The `roman-phot` output root, holding one folder per program |
 | `--programs` | all | Programs to include, e.g. `1043,1062` |
 | `--bin-deg` | 2.0 | An exposure joins a field when it is within this many degrees of the field's first exposure |
 | `--positions` | `sources` | `sources`: centre and range from each exposure's source table (V1 without one). `v1`: the V1 pointing only |
@@ -1190,8 +1189,6 @@ In PR #73, 4060 MAST exposures from 20 programs mapped in 1.8 s.
 
 ## `roman-background`: WFI sky background vs pitch and roll
 
-(Was `plot_wfi_background.py`; that file still runs it, same options.)
-
 Reads the background maps `roman-phot` wrote for every exposure of the given
 programs (`*_mosaic_data.npz`, plus pitch/roll from `*_metadata.csv` and the
 MJy/sr sky and predictions from `*_summary.csv`) and plots the background vs
@@ -1209,7 +1206,7 @@ outputs exist, nothing is written. So after new data come in, just run the
 same command again.
 
 ```bash
-cd /path/above/s3-nexus
+export ROMAN_PHOT_OUTPUT_ROOT=/data/phot          # or pass --base-path
 roman-background                                   # default programs, reads only what is new
 roman-background --programs all                    # every program folder under --base-path
 roman-background --dry-run                         # what is new / changed / removed; reads nothing
@@ -1220,8 +1217,8 @@ roman-background --replot --linear-y               # redraw without new data
 | Option | Default | What it means |
 | --- | --- | --- |
 | `--programs` | 01020 01022 01043 01062 01087 01086 01084 | Program folders under `--base-path`; `all` = every folder whose name is a number |
-| `--base-path` | `s3-nexus/` | The `roman-phot` output root |
-| `--output` | `s3-nexus/analysis/backgrounds/wfi_bkg_vs_pitch.png` | Scatter figure; the heatmaps go next to it (`*_heatmaps.png`) |
+| `--base-path` | `$ROMAN_PHOT_OUTPUT_ROOT`, else the current folder | The `roman-phot` output root |
+| `--output` | `<base path>/analysis/backgrounds/wfi_bkg_vs_pitch.png` | Scatter figure; the heatmaps go next to it (`*_heatmaps.png`) |
 | `--data` | `--output` with `.csv` | The per-SCA rows the figures are drawn from |
 | `--cache` | `<data name>_cache.parquet` next to the CSV | Every exposure read so far (all of them, not just the plotted ones), with each one's file sizes and times |
 | `--refresh` | | Ignore the cache and read everything again |
@@ -1247,9 +1244,8 @@ roman-background --replot --linear-y               # redraw without new data
   of their files changes; they show as `unreadable`.
 - Programs left out of `--programs` stay in the cache, so adding them back
   later doesn't re-read them.
-- The cache records the base path; another `--base-path` (or a cache from
-  `plot_wfi_background.py` before this change) means everything is read once
-  again.
+- The cache records the base path; another `--base-path` means everything
+  is read once again.
 - "Nothing new" also needs the same programs, output paths and
   `--linear-y` as last time; otherwise the figures are redrawn from the cache.
 - Plot code changes don't count as new data: use `--replot`.
@@ -1683,15 +1679,16 @@ between passes. The small offset left over is then measured by
 cross-correlation and removed.
 
 ```bash
-# --nexus-dir is the roman-phot output_root (the folder that holds 01062/)
+# --nexus-dir is the roman-phot output root (the folder that holds 01062/);
+# it defaults to $ROMAN_PHOT_OUTPUT_ROOT
 roman-zoo-align --program 1062 --nexus-dir /data/phot --list         # exposures and fields
 roman-zoo-align --program 1062 --nexus-dir /data/phot                # aligned + difference zoos
 roman-zoo-align --program 1062 --nexus-dir /data/phot --forced       # from roman-zoo-force (see its caveat)
 roman-zoo-align --program 1062 --nexus-dir /data/phot --drop-artifacts --n-objects 200
 ```
 
-**Always pass `--nexus-dir`.** Its default is a path on one developer's
-machine (`/home/mrizzo/roman-mast-tools/s3-nexus`).
+**`--nexus-dir` defaults to `$ROMAN_PHOT_OUTPUT_ROOT`.** Pass it when
+that is not set.
 
 **The input stamps are off by default.** `roman-phot` writes
 `{exp_label}_zoo_stamps.fits` (~300 MB per exposure) only with
@@ -1715,13 +1712,13 @@ Outputs (`analysis/zoos/` or `analysis/zoos_forced/`):
 ```
 fieldNN/png/{exp_label}_aligned_zoo.png
 fieldNN/diff/{filter}_{later}_minus_{earliest}.png       same-filter repeats
-fieldNN/fits/{exp_label}_aligned_zoo.fits                with --save-fits (DS9 cube + GRID image)
+fieldNN/fits/{exp_label}_aligned_zoo.fits                with --save-fits (FITS cube + GRID image)
 ```
 
 | Option | Default | What it means |
 | --- | --- | --- |
 | `--program` | required | APT program, e.g. 1062 |
-| `--nexus-dir` | one developer's path | The `roman-phot` output root |
+| `--nexus-dir` | `$ROMAN_PHOT_OUTPUT_ROOT` | The `roman-phot` output root |
 | `--n-objects` | 400 | Brightest reference sources to track |
 | `--tile` | 64 | Output tile size, px |
 | `--match-arcsec` | 0.3 | Cross-match radius |
@@ -2009,7 +2006,7 @@ one is.
 
 | Option | Default | What it means |
 | --- | --- | --- |
-| `roots` | `config.ini` output_root | Output roots, program folders or single `*_zoo.html` pages |
+| `roots` | the `roman-phot` output root | Output roots, program folders or single `*_zoo.html` pages |
 | `--program P` | random | Program to start on |
 | `--store DIR` | `calib/zoo` | Labels + model folder |
 | `--labels PATH` | | Extra label CSVs/folders to learn from (repeatable) |
@@ -2054,9 +2051,6 @@ streaks).
   this truth, the 8 shape numbers limit the model, not the number of
   labels: edges, masks and spikes aren't among the features.
 
-![simulated labeller](../../notes/figures/zoo_trainer_sim_active_vs_random_2026-11-21.png)
-
-Log: [notes/zoo_trainer_2026-11-21.md](../../notes/zoo_trainer_2026-11-21.md).
 
 ## `roman-phot-batch`: many exposures on SLURM
 
@@ -2090,7 +2084,7 @@ roman-phot-batch report --output-root $ROMAN_PHOT_OUTPUT_ROOT/01062 --out-dir ru
 | Option | Default | What it means |
 | --- | --- | --- |
 | `--manifest` | required | Manifest to write (`.jsonl`) |
-| `--output-root` | from `config.ini` | Where `roman-phot` writes |
+| `--output-root` | `$ROMAN_PHOT_OUTPUT_ROOT`, else `config.ini` | Where `roman-phot` writes |
 | `--chunk` | 1 (`submit.sh`: 8) | Exposures per array task; aim for 10–60 min tasks |
 | `--days N`, `--start-date DATE` | | Only exposures from the last N days / on or after DATE |
 | `--exposures SPEC` | | Exposure numbers to keep (MAST mode), e.g. `1-4` |
@@ -2152,8 +2146,9 @@ last, so a killed task leaves the exposure to be planned again). With
 1043 EP3 + EP4 (357 exposures, 6426 SCA files): median 112 stars per SCA, ~15–50 s per exposure with 6 threads; an array of 40 at a time took ~25 min.
 
 ```bash
-N=$(roman-cog s3-nexus/01043 --select 0104303 0104304 --dumo --count | tail -1)
-sbatch --array=0-$((N-1))%40 slurm/run_tool.sbatch roman-cog s3-nexus/01043 --select 0104303 0104304 --dumo --slurm-array
-roman-cog s3-nexus/01043 --merge
-roman-trend s3-nexus/01043/catalog_ice --flux aper_dumo --cog-correct ...
+P=$ROMAN_PHOT_OUTPUT_ROOT/01043
+N=$(roman-cog $P --select 0104303 0104304 --dumo --count | tail -1)
+sbatch --array=0-$((N-1))%40 slurm/run_tool.sbatch roman-cog $P --select 0104303 0104304 --dumo --slurm-array
+roman-cog $P --merge
+roman-trend $P/catalog_ice --flux aper_dumo --cog-correct ...
 ```

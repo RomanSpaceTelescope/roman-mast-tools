@@ -147,7 +147,6 @@ roman-lolo   list $L2                                       # lamp-on/off sets (
   save fails with `'wfi_acm_z_defocus_size' is a required property`, then `'bam' is a required property`. romancal's
   migration adds them only for old datamodel tags. `calibrate_file` now adds them to the ramp first
   (`_fill_missing_keys`; the same values romancal's migration uses; `bam` stays `"?"`; `keys_added` in the task info).
-  Notes: `notes/romancal_1.2.0_upgrade_2026-11-12.md`.
 - **Memory and time per task are guesses** (32 GB, 2 h). A 6-resultant ramp
   needed ~3.5 GB without refpix. Run `--limit 1` first and size from
   `peak_rss_gb` in `l1_summary.csv`; then set `MEM=` and `TIME=`.
@@ -347,12 +346,6 @@ sbatch slurm/run_tool.sbatch roman-lolo report lolo
 walks through one set on one SCA with the same functions: images of
 lamp-off, lamp-on, Δ and the pedestal map, roman-lolo's two diagnostic
 plots, pixel vs star response, all lamp levels, and an injection test.
-[`notebooks/lolo_pass34_exploration.ipynb`](../../notebooks/lolo_pass34_exploration.ipynb)
-does pass 34 (one SCA and pointing from local L2: `LOLO_L2_DIR`, `LOLO_SCA`,
-`LOLO_POINTING`, optional `LOLO_RUN_DIR` = a `roman-lolo run --out-dir`):
-residual stamp mosaics of stars and galaxies, the shift / blur of every
-exposure (common mode), one α per star, α of galaxy pixels, and per-level α
-of every SCA and pointing.
 
 ### Does it work?
 
@@ -404,8 +397,7 @@ detection. **These numbers test the tool, not the detector.**
     and the star α by −0.00002; per level, by −0.001 to +0.0009.
 
 - Pass 34 (archive romancal L2, F106, SCAs 2, 3, 10, 15, 3 pointings,
-  LED counts 60–3000, 2026-11-18, issue #229;
-  [notes](../../notes/lolo_pass34_2026-11-18.md)):
+  LED counts 60–3000, 2026-11-18, issue #229):
   - Joint star α 0.9945–1.0014 (errors 0.0002–0.0003) over the 12
     (SCA, pointing) units; the same SCA at different pointings differs
     by up to 0.004. Joint pixel α 0.9981–1.0025.
@@ -606,8 +598,7 @@ roman-cmdlog --full                            # every output, code version, hos
 ### Things to know
 
 - **Not logged** (no logging hook in this version): `roman-l1-batch`,
-  `roman-zoom`, `roman-s3-check`, `python -m roman_telem_plot` and
-  `plot_prism_bkg_vs_pitch.py`.
+  `roman-zoom`, `roman-s3-check` and `python -m roman_telem_plot`.
 - Calling tool functions directly from Python or a notebook is not logged;
   calling a tool's `main([...])` is.
 - Files written by non-Python programs are not seen.
@@ -749,7 +740,7 @@ A scanned record (`source = scan`) has no run id, so its `record_id` is
 ## `roman-s3-check`: S3 traffic costs
 
 On AWS, what S3 traffic costs depends on the network path, not on the
-program that sends it. Mountpoint-S3 mounts (`/mnt/roman-science-*`),
+program that sends it. Mountpoint-S3 mounts,
 boto3, s3fs and the AWS CLI all talk to the same S3 endpoints. The subnet's
 route table decides the path:
 
@@ -783,9 +774,9 @@ Mountpoint mount and that bucket's region, and the subnet's route table and
 S3 endpoints.
 
 ```bash
-roman-s3-check /mnt/roman-science-east-2/mrizzo/outputs            # inputs + this bucket
-roman-s3-check /mnt/roman-science-east-2/mrizzo/outputs --sizes    # + bytes per folder/type
-roman-s3-check s3://smdc-rom-com-ops/rrn-ops --exposures 5000      # scale the estimate
+roman-s3-check /data/s3-outputs                    # inputs + this bucket (a Mountpoint-S3 mount)
+roman-s3-check /data/s3-outputs --sizes            # + bytes per folder/type
+roman-s3-check s3://my-bucket/outputs --exposures 5000      # scale the estimate
 roman-s3-check --mast-file r0104303001001001001_0001_wfi01_f062_cal.asdf   # re-probe MAST's bucket
 ```
 
@@ -796,7 +787,7 @@ roman-s3-check --mast-file r0104303001001001001_0001_wfi01_f062_cal.asdf   # re-
 | `--exposures N` | Scale the per-exposure estimate to N exposures (default 1000) |
 | `--out-gb-per-exposure GB` | Output written per exposure (default: measured by `--sizes`, else 0.1) |
 | `--sizes` | Walk each PATH and report bytes by folder and file type, and per roman-phot exposure folder (LIST requests only, no downloads) |
-| `--mast-file NAME` | Re-measure MAST's data bucket and region from this file's pre-signed URL (needs `MAST_API_TOKEN`) |
+| `--mast-file NAME` | Re-measure MAST's data bucket and region from this file's pre-signed URL (needs a MAST token) |
 
 The usual fix is an S3 **gateway endpoint** on the subnet's route table. It
 is free, needs no code change, and covers every client, MAST's pre-signed

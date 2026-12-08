@@ -1,14 +1,15 @@
 # Installation
 
-roman-mast-tools is a pip-installable package (`pyproject.toml`). Installing
-it puts the command-line tools (`roman-mast`, `roman-fits`, `roman-phot`,
+roman-mast-tools is a pip-installable package (`pyproject.toml`). The
+Python modules live in `src/`. Installing it from the repository root puts
+the command-line tools (`roman-mast`, `roman-fits`, `roman-phot`,
 `roman-telem`, …) on your `PATH` and their modules on `sys.path`.
 
 ## Requirements
 
 - Python 3.10 or newer (3.11 and 3.12 are in use).
 - `git` on your `PATH`: pip clones the astroquery fork (below).
-- A MAST API token with Roman access (see the [README](README.md#mast-token)).
+- A MAST API token with Roman access (see [docs/reference/data-access.md](docs/reference/data-access.md#before-you-start-a-mast-token)).
 
 ## venv + pip (recommended)
 
@@ -18,12 +19,14 @@ cd roman-mast-tools
 python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
-pip install -e .                 # editable: code changes take effect at once
+pip install -e ".[dev]"          # editable, with jupyter and pytest
+pip install crds                 # calibrated zeropoints (see Optional packages)
 
-# optional extras
-pip install -e .[dev]            # jupyter, pytest
-pip install -e .[profile]        # py-spy, snakeviz (roman-phot --profile)
+# optional extra
+pip install -e ".[profile]"      # py-spy, snakeviz (roman-phot --profile)
 ```
+
+`pip install -e .` without `[dev]` installs the tools only.
 
 ## conda / mamba
 
@@ -63,8 +66,7 @@ skipped, usually with a warning.
 | --- | --- | --- |
 | `crds` | `pip install crds`; set `CRDS_SERVER_URL=https://roman-crds.stsci.edu` and `CRDS_PATH=<cache dir>` | `roman-phot` uses `zp_ab` = 27.5 on every SCA: **fluxes and magnitudes are not calibrated** |
 | `stpsf` + data | `pip install stpsf`; set `STPSF_PATH` to the data files | No STPSF aperture correction (factor 1.0) |
-| `pyds9` + SAOImage DS9 | `pip install pyds9`, DS9 from its website | No DS9 display; use `--to fits`, `--no-ds9`, PNGs |
-| `pyarrow` | `pip install pyarrow` | No MAST L4 catalog overlay in `roman-fits --to ds9`; no Parquet output in `roman-telem` |
+| `pyarrow` | `pip install pyarrow` | No Parquet output in `roman-telem` |
 | `tables` | `pip install tables` | No HDF5 output in `roman-telem` |
 | `openpyxl` | `pip install openpyxl` | `extract_car_info.py` can't read the CAST spreadsheet |
 | `roman_opup_tools` | from its repository | No sun pitch/roll (`roman-mast --pitch-roll`, mosaic titles) |
@@ -96,20 +98,22 @@ except ImportError:
 print('OK')
 EOF
 
-export MAST_API_TOKEN=$(cat ~/.mast_token)
+roman-mast --save-token      # once: prompts for the token, saves ~/.mast_token
+roman-mast --check-token     # logs in to MAST to check it
 roman-mast --visit-id 0106201001001005001     # 2 exposures, F158, ~5 s
 ```
 
 ## Notebooks
 
 ```bash
-pip install -e .[dev]
+pip install -e ".[dev]"
 python -m ipykernel install --user --name roman-mast-tools --display-name "Python (roman-mast-tools)"
 jupyter lab notebooks/
 ```
 
-Start with `notebooks/comm_streaming_example.ipynb`; it reads the token from
-`MAST_API_TOKEN` (set it before starting Jupyter) or `mast_api_token.txt`.
+Start with `notebooks/comm_streaming_example.ipynb`. It finds the token the
+same way as the tools: `$MAST_API_TOKEN` (set it before starting Jupyter),
+then `~/.mast_token` from `roman-mast --save-token`.
 For the others see [docs/reference/internals.md](docs/reference/internals.md#notebooks-notebooks).
 
 ## After pulling changes
@@ -122,9 +126,8 @@ console script was added (`py-modules` / `[project.scripts]` in
 
 | Symptom | Cause |
 | --- | --- |
-| `MAST token not found` | `MAST_API_TOKEN` not set in this shell (or no `mast_api_token.txt` here) |
+| `MAST token not found` | No token saved yet: run `roman-mast --save-token` (or set `MAST_API_TOKEN`) |
 | `'MastMissionsClass' object has no attribute 'read_product'` | Released astroquery; reinstall the fork (above) |
 | `ModuleNotFoundError: No module named 'pandas'` from `roman-telem` | Install from before 2026-10 that didn't list pandas; `pip install -e .` again |
-| A query hangs with no output | Pointing at `mastint` (`--server`); it is internal to STScI |
 | `401 Only authorized users can make search API calls` though the log says the token was accepted | A MAST-side outage (seen 2026-10-01, cleared within hours); retry later |
 | `command not found: roman-zoo-align` (or another new tool) | Run `pip install -e .` again |
