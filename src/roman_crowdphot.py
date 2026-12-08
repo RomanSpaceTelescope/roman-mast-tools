@@ -31,7 +31,7 @@ from contextlib import contextmanager
 
 import numpy as np
 
-PROJECT_DIR = Path(__file__).resolve().parent / 'julia' / 'crowdphot'
+PROJECT_DIR = Path(__file__).resolve().parent.parent / 'julia' / 'crowdphot'   # repo root
 RUNNER = 'run_crowdphot.jl'
 CRDS_SERVER_DEFAULT = 'https://roman-crds.stsci.edu'
 CRDS_PATH_DEFAULT = os.path.join('~', 'crds_cache')

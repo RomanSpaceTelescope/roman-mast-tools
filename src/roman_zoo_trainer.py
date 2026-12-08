@@ -53,7 +53,7 @@ import numpy as np
 import roman_cmdlog
 import roman_zoo_label as zl
 
-STORE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'calib', 'zoo')
+STORE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'calib', 'zoo')   # repo root
 LABELS_NAME = 'zoo_labels.csv'       # *zoo_labels*.csv: roman-phot --zoo-labels DIR finds it
 MODEL_NAME = 'class_model.json'      # roman-phot's default --class-model
 HISTORY_NAME = 'history.csv'

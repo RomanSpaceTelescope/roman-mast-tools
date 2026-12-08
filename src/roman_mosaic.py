@@ -513,7 +513,7 @@ def _photcal(inp) -> Optional[float]:
 # dmag to its zp_ab, so a star measured on the mosaic and on the L2 SCA agree.
 # The default table is the newest by name, as in roman-phot.
 
-ZP_CALIB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'calib')
+ZP_CALIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'calib')   # repo root
 ZP_TABLE_GLOB = 'wfi_zp_correction_*.ecsv'
 
 

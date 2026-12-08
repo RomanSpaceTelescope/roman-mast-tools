@@ -254,7 +254,7 @@ def _git(code_dir, *args):
 
 
 def code_info():
-    code_dir = os.path.dirname(os.path.abspath(__file__))
+    code_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # repo root (modules live in src/)
     info = {'path': code_dir}
     try:                    # the code's own version, not an older install's metadata
         with open(os.path.join(code_dir, 'pyproject.toml')) as f:

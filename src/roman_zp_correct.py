@@ -47,7 +47,7 @@ from collections import Counter
 
 import roman_cmdlog
 
-CALIB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'calib')
+CALIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'calib')   # repo root
 TABLE_GLOB = 'wfi_zp_correction_*.ecsv'
 DMAG_COL = 'zp_correction_dmag'
 TABLE_COL = 'zp_correction_table'

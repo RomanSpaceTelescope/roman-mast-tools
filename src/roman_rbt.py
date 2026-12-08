@@ -213,7 +213,7 @@ def calendar_day(obstime):
     return int(np.floor((t.utc - jan1).jd))
 
 
-EFFAREA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'calib',
+EFFAREA_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'calib',
                             'wfi_effective_area_0090.npz')
 
 

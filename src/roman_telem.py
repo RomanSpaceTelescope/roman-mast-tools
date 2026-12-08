@@ -1226,13 +1226,18 @@ def _collect_mnemonics_from_args(args: argparse.Namespace,
 
 
 def _resolve_default_groups_file() -> Optional[str]:
-    """Return the default groups YAML path ($ROMAN_TELEM_GROUPS or tlm_groups.yaml in cwd)."""
+    """Return the default groups YAML path: $ROMAN_TELEM_GROUPS, else
+    tlm_groups.yaml in the cwd, else the repo's config/tlm_groups.yaml."""
     env = os.environ.get("ROMAN_TELEM_GROUPS")
     if env and os.path.isfile(env):
         return env
     local = os.path.join(os.getcwd(), "tlm_groups.yaml")
     if os.path.isfile(local):
         return local
+    repo = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "config", "tlm_groups.yaml")
+    if os.path.isfile(repo):
+        return repo
     return None
 
 
@@ -1505,8 +1510,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         # Try CAR CSV first (repo-local by default, or via --car-csv)
         default_car_csv = os.path.join(
-            os.path.dirname(__file__),
-            "car_summary.csv"
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "config", "car_summary.csv"
         )
         car_csv_path = args.car_csv or default_car_csv
 
