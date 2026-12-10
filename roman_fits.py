@@ -498,8 +498,16 @@ def stack_dq_classes(dq, data):
 
     `bad`: a STACK_BAD_BITS bit or non-finite data (zero weight).
     `jump`: a STACK_JUMP_BITS bit and not bad (STACK_JUMP_WEIGHT).
+
+    The two 16x16 guide-window corner blocks (`roman_clean.GW_CORNER_BOXES`,
+    padded to detector [8:36]) are always bad on a full 4088² SCA: DQ flags
+    them only GW_AFFECTED_DATA, and one per SCA holds junk ±300–6000 DN/s
+    about 4 px off the flag (notes/gw_corner_blocks_1084_f129_2026-12-01.md).
     """
     bad = ~np.isfinite(data)
+    if bad.shape == (4088, 4088):
+        from roman_clean import gw_corner_mask
+        bad |= gw_corner_mask(bad.shape)
     if dq is None:
         return bad, np.zeros_like(bad)
     dq = np.asarray(dq).astype(np.uint32, copy=False)

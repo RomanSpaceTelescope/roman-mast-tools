@@ -1,0 +1,69 @@
+\section{Commissioning Key Programs}
+
+\begin{table}[htbp]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\caption{Summary of commissioning datasets by category.}
+\label{tab:datasets}
+\begin{tabular}{llllll}
+\hline\hline
+% ===== BEGIN CLAUDE DRAFT (2026-12-06): all durations replaced by execution spans from the MAST status page (old values in end-of-line comments); footnote mark added =====
+\cA{\textbf{Category}} & \cB{\textbf{Dataset}} & \cC{\textbf{Target/field}} & \cD{\textbf{PIDs}} & \textbf{Duration}$^a$ & \cF{\textbf{Elements}} \\
+% ===== END CLAUDE DRAFT =====
+\hline
+\cA{Image mosaics} & \cB{HLTDS observing strategy} & \cC{Euclid Deep Field South} & \cD{1062} & 11.7 h & \cF{F062, F106, F129, F158, F184, PRISM} \\  % CLAUDE: duration 11 h -> 11.7 h (execution span)
+ & \cB{Galactic Center region imaging} & \cC{Galactic Center and Bulge} & \cD{1054} & 17.7 h & \cF{F062, F106, F129, F158, F184, F213} \\  % CLAUDE: duration 13.9 h -> 17.7 h (execution span)
+ & \cB{Multi-filter tiling of the Orion Nebula and Trapezium} & \cC{Orion Nebula} & \cD{1083} & 11.4 h & \cF{F062, F106, F146, F158, F213} \\  % CLAUDE: duration 10.7 h -> 11.4 h (execution span)
+ & \cB{HLWAS tiling strategy} & \cC{312.0, $-19.8$} & \cD{1086} & 5.4 h & \cF{F106} \\  % CLAUDE: duration 4.5 h -> 5.4 h (execution span)
+ & \cB{Kepler field tiling snapshots in F146} & \cC{Kepler field} & \cD{1087} & 31.7 h & \cF{F146} \\  % CLAUDE: duration 17.2 h -> 31.7 h (execution span)
+ & \cB{WFI First Look observations} & \cC{Gum 31; Abell 3128; NGC 1316} & \cD{1059, 1060, 1061} & 29.2 h & \cF{all filters, GRISM} \\  % CLAUDE: duration 28.5 h -> 29.2 h (execution span)  % CLAUDE: 8-filter list -> ``all filters''
+ & \cB{RAPID Processing Test} & \cC{COSMOS Field} & \cD{1049} & 1.6 h & \cF{F062, F158} \\  % CLAUDE: duration -- -> 1.6 h (execution span)
+ & \cB{NGC 1433 and SN 2026ahvu} & \cC{NGC 1433} & \cD{1089} & 9.3 h & \cF{F062, F087, F106, F129, F158, F184, F213, PRISM} \\  % CLAUDE: duration 8.6 h -> 9.3 h (execution span)
+ & \cB{NGC 300} & \cC{NGC 300} & \cD{1089} & 2.2 h & \cF{F062, F158, F184} \\  % CLAUDE: duration checked, unchanged (execution span)
+\hline
+\cA{High-cadence time series} & \cB{GBTDS time series} & \cC{Galactic Bulge} & \cD{1054} & 10.7 h & \cF{F087, F146, F213} \\  % CLAUDE: duration 8.4 h -> 10.7 h (execution span)
+ & \cB{Ecliptic-plane moving-object study} & \cC{Ecliptic plane} & \cD{1083} & 10.3 h & \cF{F106, F146, F158} \\  % CLAUDE: duration checked, unchanged (execution span)
+ & \cB{M13 time series} & \cC{M13} & \cD{1055} & 38.3 h & \cF{all filters} \\  % CLAUDE: duration 36.4 h -> 38.3 h (execution span)  % CLAUDE: 8-filter list -> ``all filters''
+ & \cB{Crowded field time series in the LMC} & \cC{LMC} & \cD{1018} & 6.9 h & \cF{F146} \\  % CLAUDE: duration 4.3 h -> 6.9 h (execution span)
+% ===== BEGIN CLAUDE DRAFT (2026-12-05): new rows from MAST "Commissioning Program Data Status" (2026-12-05 04:00 UTC) =====
+ & \cB{Crowded field time series in the LMC, full run (Nov 29--30)} & \cC{LMC} & \cD{1018} & 21.2 h & \cF{F146} \\  % CLAUDE: filled from MAST (2026-12-06)
+ & \cB{Crowded field guiding} & \cC{Galactic plane (177.6, $-62.0$)} & \cD{1019} & 1.8 h & \cF{F106, F158, F184, GRISM, PRISM} \\  % CLAUDE: filled from MAST (2026-12-06)  % CLAUDE: filled from MAST (2026-12-06)
+% ===== END CLAUDE DRAFT =====
+\hline
+\cA{Deep imaging and spectroscopy} & \cB{Ice characterization imaging and spectroscopy} & \cC{Kepler Field/NGC 6811 (imaging), Euclid Deep Field North (spec.)} & \cD{1042, 1043} & 30.0 h & \cF{all filters, PRISM} \\  % CLAUDE: duration 22.7 h -> 30.0 h (execution span)  % CLAUDE: 8-filter list -> ``all filters''
+ & \cB{Deep imaging and spectroscopy in the focus and alignment field} & \cC{PFAC deep field} & \cD{1084, 1088} & 45.1 h & \cF{F087, F106, F129, F158, F184, GRISM, PRISM} \\  % CLAUDE: duration 36.0 h -> 45.1 h (execution span)
+\hline
+% ===== BEGIN CLAUDE DRAFT (2026-12-05): new category, WSM calibration (status page) =====
+\cA{Spectroscopic (WSM) calibration} & \cB{Grism and prism guiding checkouts} & \cC{(269.0, $+65.3$), near NEP} & \cD{1033, 1034} & 3.1 h & \cF{F146, GRISM, PRISM} \\  % CLAUDE: filled from MAST (2026-12-06)  % CLAUDE: filled from MAST (2026-12-06)
+ & \cB{Edge/trace mapping, PSF and relative flux} & \cC{--} & \cD{1012, 1015} & 9.5 h & \cF{GRISM, PRISM} \\
+ & \cB{Dispersion solutions} & \cC{Emission-line sources (e.g., SMC-SMP-20)} & \cD{1014, 1016, 1017} & 52.9 h & \cF{F158, GRISM, PRISM} \\
+ & \cB{Absolute flux and spectrophotometric stability} & \cC{Standard star (205.0, $+70.5$)} & \cD{1013} & 12.1 h & \cF{F158, GRISM} \\  % CLAUDE: filled from MAST (2026-12-06)  % CLAUDE: filled from MAST (2026-12-06)
+ & \cB{Spectroscopy persistence} & \cC{(272.6, $+65.4$), near NEP} & \cD{1048} & 2.3 h & \cF{GRISM} \\  % CLAUDE: filled from MAST (2026-12-06)  % CLAUDE: filled from MAST (2026-12-06)
+ & \cB{Prism with very bright stars} & \cC{Bright-star field (159.5, $-13.0$)} & \cD{1085} & 2.8 h & \cF{F129, PRISM} \\  % CLAUDE: filled from MAST (2026-12-06)  % CLAUDE: filled from MAST (2026-12-06)
+\hline
+% ===== END CLAUDE DRAFT =====
+\cA{Photometric and astrometric performance} & \cB{Standard stars} & \cC{Standard-star fields} & \cD{1009, 1052, 1093} & 65.3 h & \cF{all filters} \\  % CLAUDE: duration 52.7 h -> 65.3 h (execution span)  % CLAUDE: 8-filter list -> ``all filters''
+ & \cB{Photometric and astrometric performance} & \cC{LMC} & \cD{1006} & 24.3 h & \cF{all filters} \\  % CLAUDE: duration 14.7 h -> 24.3 h (execution span)  % CLAUDE: 8-filter list -> ``all filters''
+% ===== BEGIN CLAUDE DRAFT (2026-12-05): new rows (status page) =====
+ & \cB{Bandpass uniformity} & \cC{Kepler field} & \cD{1007} & 13.6 h & \cF{all filters} \\  % CLAUDE: filled from MAST (2026-12-06)  % CLAUDE: filled from MAST (2026-12-06)
+ & \cB{Photometric stability} & \cC{LMC} & \cD{1008} & 4.2 h & \cF{all filters} \\  % CLAUDE: filled from MAST (2026-12-06)  % CLAUDE: filled from MAST (2026-12-06)
+\hline
+\cA{Detector characterization} & \cB{WFI Science Monitor (darks and RCS flats)} & \cC{internal} & \cD{1027} & 27.4 h & \cF{DARK} \\  % CLAUDE: filled from MAST (2026-12-06)
+ & \cB{Non-linearity and saturation} & \cC{internal} & \cD{1011} & 25.0 h & \cF{DARK} \\  % CLAUDE: filled from MAST (2026-12-06)
+ & \cB{Count-rate non-linearity (LOLO and direct)} & \cC{Star fields (e.g., NGC 6819)} & \cD{1024, 1025} & 69.4 h & \cF{F106, DARK} \\  % CLAUDE: filled from MAST (2026-12-06)
+ & \cB{Long and spectroscopic darks} & \cC{internal} & \cD{1010} & 7.6 h & \cF{DARK} \\  % CLAUDE: filled from MAST (2026-12-06)
+\hline
+\cA{Backgrounds and stray light} & \cB{Zodiacal and thermal backgrounds} & \cC{Multiple pointings} & \cD{1020} & 33.5 h & \cF{F062, F087, F106, F129, F158, F184, F213} \\  % CLAUDE: filled from MAST (2026-12-06)  % CLAUDE: filled from MAST (2026-12-06)
+ & \cB{Stray light from sky} & \cC{Multiple pointings} & \cD{1022} & 15.9 h & \cF{all filters, GRISM, PRISM} \\  % CLAUDE: filled from MAST (2026-12-06)  % CLAUDE: filled from MAST (2026-12-06)
+ & \cB{Ghosts and scattered light} & \cC{Multiple pointings} & \cD{1023} & 22.1 h & \cF{all filters} \\  % CLAUDE: filled from MAST (2026-12-06)  % CLAUDE: filled from MAST (2026-12-06)
+% ===== END CLAUDE DRAFT =====
+\hline
+\cA{The first image of the sky} & \cB{WFI defocused imaging before ACM deployment} & \cC{PFAC deep field} & \cD{1035} & 0.4 h & \cF{F158} \\  % CLAUDE: duration checked, unchanged (execution span)
+\hline\hline
+\end{tabular}
+% ===== BEGIN CLAUDE DRAFT (2026-12-05, rev. 2026-12-06): table note =====
+\par\smallskip
+{\scriptsize $^a$ Sum over executions of the time from first exposure start to last exposure end, from the MAST commissioning program data status page (2026-12-05); this includes overheads and any interleaved activities. ``--'' means not listed there.}
+% ===== END CLAUDE DRAFT =====
+\end{table}

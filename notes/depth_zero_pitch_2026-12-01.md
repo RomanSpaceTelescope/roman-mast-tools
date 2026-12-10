@@ -54,3 +54,11 @@ Every exposure since 2026-11-15 was reduced with `--no-stpsf` (watch manifests `
 So `depth_ap` is the depth of the flux *inside* the 2.5×FWHM aperture, and `depth_psf` is on the same scale (via `psf_flux_scale`).
 That note measures flux_aper ~17 % low → total-flux depths are ~0.2 mag brighter (shallower) than all tables above.
 1 h total-flux, approx.: F087–F158 aperture ≈ 26.4, PSF ≈ 27.3–27.5 AB. Exact per-filter values need the STPSF EE at 2.5×FWHM (the reruns of the watch, job 69792 on, will have it).
+
+## Versus the pre-flight goal: 27.5 AB, 5σ, 1 h, ~1.5 µm (2026-12-02)
+No new runs; arithmetic on the tables above. Total-flux = table − 0.2 mag (missing aperture correction).
+- F158 PSF, 1 h, total flux: ≈ 27.3–27.5 (notes estimate); per program: 1020 26.51+1.33−0.2 = 27.6, 1043 25.06+2.14−0.2 = 27.0.
+- F146 (wide, centred ~1.46 µm): aperture 1 h 27.4–27.8 → ≈ 27.2–27.6 total; PSF ≈ +0.7–1 mag deeper → ≈ 28+.
+- Durations are wall clock (with overheads), so true per-hour-of-exposure depth is somewhat deeper than quoted.
+Verdict: at the goal for PSF photometry in F158, at or above it in F146; aperture photometry in F158 (~26.4) is ~1 mag short, as expected for a non-optimal estimator.
+Open: rerun with STPSF aperture correction (job 69792 on) and effective exposure time to pin this to ±0.1 mag.

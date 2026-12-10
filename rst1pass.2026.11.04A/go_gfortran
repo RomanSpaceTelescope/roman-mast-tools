@@ -1,0 +1,1 @@
+gfortran rst1pass.F -o rst1pass.e 02.ASDF_TOOLS/asdf_uncompress_lz4_f90.f90 02.ASDF_TOOLS/asdf_uncompress_lz4_c.c 02.ASDF_TOOLS/readasdf_r4.f

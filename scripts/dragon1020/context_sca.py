@@ -35,39 +35,51 @@ else:
     full, inset = np.dstack(chans), np.dstack(cut)
     np.save(cache, full.astype(np.float16)); np.save(f"{out}/context_inset.npy", inset.astype(np.float16))
 
+# Black point at the sky (2026-12-05). The cache holds sqrt((a-LO)/(HI-LO)); invert to DN/s
+# (pixels below LO stay at LO), measure the sky per band (sigma-clipped median of the binned
+# frame), and re-stretch from that sky, so the background is black and colour-neutral.
+from astropy.stats import sigma_clipped_stats
+dn = lambda v: LO + (HI - LO) * v ** 2
+SKY = [sigma_clipped_stats(dn(full[..., i]), sigma=3)[1] for i in range(3)]
+print("sky DN/s (F158, F129, F106):", ["%.3f" % s for s in SKY])
+if "--old-stretch" not in sys.argv:
+    re = lambda a, s: np.sqrt(np.clip((a - s) / (HI - s), 0, 1))
+    full = np.dstack([re(dn(full[..., i]), SKY[i]) for i in range(3)])
+    inset = np.dstack([re(dn(inset[..., i]), SKY[i]) for i in range(3)])
+
 LIGHT = "--dark" not in sys.argv          # default: white page for print
 FG, BG = ("k", "w") if LIGHT else ("w", "k")
 fig = plt.figure(figsize=(15, 7.2), dpi=300); fig.patch.set_facecolor(BG)
-axF = fig.add_axes([0.015, 0.06, 0.465, 0.86]); axI = fig.add_axes([0.52, 0.06, 0.465, 0.86])
-axF.imshow(full, origin="lower", interpolation="lanczos")
-axI.imshow(inset, origin="lower", interpolation="nearest")
-for ax in (axF, axI):
-    ax.set_xticks([]); ax.set_yticks([])
-    for s in ax.spines.values(): s.set_color(FG); s.set_lw(1.0)
+axF = fig.add_axes([0.06, 0.08, 0.42, 0.84]); axI = fig.add_axes([0.54, 0.08, 0.42, 0.84])
 x1, x2, y1, y2 = CUT
-bx, by, bw, bh = (x1 - 1) / B, (y1 - 1) / B, (x2 - x1 + 1) / B, (y2 - y1 + 1) / B
-axF.add_patch(Rectangle((bx - .5, by - .5), bw, bh, fill=False, ec="w", lw=1.5))
-m = inset.shape[0]
-for ya, yb in ((by + bh, m - 1), (by, 0)):
-    fig.add_artist(ConnectionPatch((bx + bw - .5, ya - .5), (-.5, yb), "data", "data",
-                                   axesA=axF, axesB=axI, color=FG, lw=0.8))
-n = full.shape[0]; L = 60 / 0.11 / B
-axF.plot([n - 25 - L, n - 25], [n - 30, n - 30], color="w", lw=2)
-axF.text(n - 25 - L / 2, n - 40, "1′", color="w", ha="center", va="top", fontsize=12)
+EF = (0.5, (N // B) * B + 0.5, 0.5, (N // B) * B + 0.5)       # detector pixels, 1-based
+EI = (x1 - 0.5, x2 + 0.5, y1 - 0.5, y2 + 0.5)
+axF.imshow(full, origin="lower", interpolation="lanczos", extent=EF)
+axI.imshow(inset, origin="lower", interpolation="nearest", extent=EI)
+axF.set_xticks([1, 1024, 2048, 3072, 4088]); axF.set_yticks([1, 1024, 2048, 3072, 4088])
+axI.set_xticks([801, 901, 1001, 1101, 1201, 1301]); axI.set_yticks([1, 101, 201, 301, 401, 501])
+for ax in (axF, axI):
+    ax.tick_params(colors=FG, labelsize=10, direction="out", length=4)
+    ax.set_xlabel("detector x [pix]", color=FG, fontsize=11)
+    for s_ in ax.spines.values(): s_.set_color(FG); s_.set_lw(1.0)
+axF.set_ylabel("detector y [pix]", color=FG, fontsize=11)
+axF.add_patch(Rectangle((x1 - .5, y1 - .5), x2 - x1 + 1, y2 - y1 + 1, fill=False, ec="w", lw=1.5))
+for ya, yb in ((y2 + .5, y2 + .5), (y1 - .5, y1 - .5)):
+    # mid-grey: visible on the white page and on the dark image (black vanished on the data)
+    fig.add_artist(ConnectionPatch((x2 + .5, ya), (x1 - .5, yb), "data", "data",
+                                   axesA=axF, axesB=axI, color="0.6", lw=1.0, zorder=20))
+L = 60 / 0.11
+axF.plot([4088 - 100 - L, 4088 - 100], [4088 - 120, 4088 - 120], color="w", lw=2)
+axF.text(4088 - 100 - L / 2, 4088 - 160, "1′", color="w", ha="center", va="top", fontsize=12)
 L = 10 / 0.11
-axI.plot([m - 25 - L, m - 25], [22, 22], color="w", lw=2)
-axI.text(m - 25 - L / 2, 30, '10"', color="w", ha="center", fontsize=12)
-axF.text(15, n - 15, "WFI06 (full detector, 7.5′)", color="w", va="top", fontsize=13)
-axI.text(10, m - 12, "Scattered-light plume (55″)", color="w", va="top", fontsize=13)
-NOTITLE = "--no-title" in sys.argv
+axI.plot([x2 - 25 - L, x2 - 25], [22, 22], color="w", lw=2)
+axI.text(x2 - 25 - L / 2, 30, '10"', color="w", ha="center", fontsize=12)
+axF.text(60, 4088 - 60, "WFI06 (full detector, 7.5′)", color="w", va="top", fontsize=13)
+axI.text(x1 + 10, y2 - 12, "Scattered-light plume (55″)", color="w", va="top", fontsize=13)
+NOTITLE = "--title" not in sys.argv   # 2026-12-05: no title by default
 if not NOTITLE: fig.text(0.5, 0.975, "Roman WFI  ·  PID 1020  ·  pass 2, observations 3–5, exposure 4", color=FG,
          ha="center", va="top", fontsize=14)
-LEG = (("F106", "#1f4fbf"), ("F129", "#1a7f1a"), ("F158", "#b21f1f")) if LIGHT else \
-      (("F106", "#6fa8ff"), ("F129", "#7dff7d"), ("F158", "#ff6f6f"))
-fig.text(0.015, 0.02, "RGB:", color=FG, fontsize=13)
-for i, (b, col) in enumerate(LEG[::-1]):
-    fig.text(0.05 + 0.07 * i, 0.02, ("R " if i == 0 else "G " if i == 1 else "B ") + b, color=col, fontsize=13, fontweight="bold")
-tag = ("" if LIGHT else "_dark") + ("_notitle" if NOTITLE else "")
+tag = ("" if LIGHT else "_dark") + ("" if NOTITLE else "_title")
 for ext in ("png", "pdf"):
     fig.savefig(f"{out}/dragons_breath_context_sca06{tag}.{ext}", facecolor=BG,
                 **({"bbox_inches": "tight", "pad_inches": 0.05} if NOTITLE else {})); print("wrote", out)

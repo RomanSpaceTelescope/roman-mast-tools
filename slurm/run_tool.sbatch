@@ -71,7 +71,9 @@ echo "[$(date -u +%FT%TZ)] job ${SLURM_JOB_ID} on $(hostname): ${SLURM_CPUS_PER_
 echo "[$(date -u +%FT%TZ)] running: $TOOL $*"
 
 if [[ -n "$PARTITION" ]]; then
-    exec srun --partition="$PARTITION" "$TOOL" "$@"
+    # one task: with --exclusive (or --ntasks unset on a big node) srun would start
+    # one copy per --cpus-per-task block, all writing the same outputs (2026-12-06)
+    exec srun --partition="$PARTITION" --ntasks=1 --cpus-per-task="${SLURM_CPUS_PER_TASK:-1}" "$TOOL" "$@"
 else
     exec "$TOOL" "$@"
 fi

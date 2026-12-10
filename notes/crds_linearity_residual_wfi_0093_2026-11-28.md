@@ -253,6 +253,19 @@ New (in-flight, 0074):
 
 ![1027 new](figures/lin1027_0093lin/lin_resid_example_sca01.png)
 
+Standalone version (2026-12-02; plain-text labels, no LaTeX, footnote defines the terms; run on the login node, it only reads 1 small npz):
+
+```bash
+python scripts/lin1027/plot_resid_example_standalone.py s3-nexus/01027/lin_resid_0093lin \
+    notes/figures/lin1027_0093lin/lin_resid_example_sca01_standalone.png 1 \
+    "PID 1027 RCS LED 6 flat, in-flight linearity (CRDS 0093, forced)"
+```
+
+"Diffs 3-18" = the reference count rate: the mean rate over read differences 3 to 18 of the 19-read ramp (differences 1-2 are left out
+because of the first-read effect). Every point is 100 x (rate of that difference / reference - 1).
+
+![1027 new standalone](figures/lin1027_0093lin/lin_resid_example_sca01_standalone.png)
+
 Old (ground, 0072):
 
 ![1027 old](figures/lin1027/lin_resid_example_sca01.png)
@@ -305,3 +318,204 @@ _runs/lin1025/tasks.csv notes/figures/lin1025/lin1025_before_after.png` (mem-med
   now on data that neither fit used. **The new file over-corrects at low charge by ≈ 0.3 %.** (Below 10³ DN both are positive: first-read effect.)
 - **For LOLO:** star pedestals sit in that 10²–2×10³ DN range. The −1.8 %/4.4 dex CRNL shift with the new file is at least partly this
   over-correction, so the new file is not a better basis for CRNL. Next: put the 1025 ε(Q) below 2×10³ DN into a size estimate of the LOLO bias.
+
+### Standalone figure: no-title version and all 18 SCAs (2026-12-02)
+
+```bash
+L="PID 1027 RCS LED 6 flat, in-flight linearity (CRDS 0093, forced)"; S=s3-nexus/01027/lin_resid_0093lin; O=notes/figures/lin1027_0093lin
+NOTITLE=1 python scripts/lin1027/plot_resid_example_standalone.py $S $O/lin_resid_example_sca01_standalone_notitle.png 1 "$L"
+python scripts/lin1027/plot_resid_example_standalone.py $S $O/standalone_all/lin_resid_example.png all "$L"            # -> _sca01.._sca18
+NOTITLE=1 python scripts/lin1027/plot_resid_example_standalone.py $S $O/standalone_all_notitle/lin_resid_example.png all "$L"
+```
+
+Each SCA uses its own CRDS linearity file (named in the title) and its own typical superpixel.
+
+![no title](figures/lin1027_0093lin/lin_resid_example_sca01_standalone_notitle.png)
+
+### All 18 SCAs in one figure (2026-12-02)
+
+```bash
+python scripts/lin1027/plot_resid_allsca_grid.py $S $O/lin_resid_allsca_grid.png "$L"            # NOTITLE=1 -> _notitle.png
+```
+
+Per SCA: median over superpixels of the raw (red) and corrected (blue, central 95 % band) count-rate change. Raw curvature is
++3…+4.5 % at 1e3 DN to −1.3…−2.6 % at the end; corrected max |median| over differences 3-18 is 0.13–0.30 % (SCA 17 best, SCA 1 worst).
+SCA 17 and 18 have no first-difference over-correction; the other 16 show +0.4…+0.8 %.
+
+![all SCAs](figures/lin1027_0093lin/lin_resid_allsca_grid.png)
+
+All 18 SCAs on one panel (thin = one SCA, thick = median of SCAs, inset = corrected zoomed; `NOTITLE=1` for `_notitle.png`):
+
+```bash
+python scripts/lin1027/plot_resid_allsca_overlay.py $S $O/lin_resid_allsca_overlay.png "$L"
+```
+
+![overlay](figures/lin1027_0093lin/lin_resid_allsca_overlay.png)
+
+## PID 1011 LED 2, full DN range, all SCAs on one figure (2026-12-02)
+
+Why: the 1027 LED 6 ramp only reaches 1.3-1.7e4 DN. 1011 reaches ~6e4 DN (near full well). The 1011 exposure used so far
+(visit 001 obs 001 exp 1) is **LED 1** (`meta.rcs`: led '1', counts 1500). MAST inventory of 1011 (WFI01, `MastMissions`, columns
+`led, counts, exposure_time`): LED 1 and LED 2 each at counts 1500/1575/1650, 91.7 s, 100 rows each; LED 2 = obs 007-012.
+Chosen: **obs 007 exp 1** (`r0101101001001007001`, LED 2, counts 1500), the LED 2 twin of obs 001.
+
+```bash
+cd ~/roman-mast-tools; source ~/env.sh; export MAST_API_TOKEN="$(cat mast_api_token.txt)"
+# _runs/lin1011_led2_0093lin/run.sbatch = _runs/lin1011_0093lin/run.sbatch with vid=0101101001001007001 and *_led2_0093lin output dirs
+#   SBATCH: --partition=mem-med --cpus-per-task=2 --mem=40G --time=02:00:00, one array task per SCA
+#   CRDS_CONTEXT=roman_0093.pmap, roman-l1-batch calibrate --save-diffs --no-prefetch --override linearity=<in-flight 2023-08-01 file>
+sbatch --array=1-18 _runs/lin1011_led2_0093lin/run.sbatch      # job 72999
+# outputs: s3-nexus/01011/l2_diffs_led2_0093lin/, s3-nexus/01011/lin_resid_led2_0093lin/sca??.npz
+```
+
+`scripts/lin1027/plot_resid_allsca_overlay.py` now sets its axis limits from the data (works for 1027 and 1011), reads the number of
+read differences from the npz, and has `STACK=1`: raw on top, corrected residual in its own panel below (shared x). Needed because over
+0-6e4 DN the raw curves fill the panel and the inset hides them. Test on the LED 1 run (`s3-nexus/01011/lin_resid_0093lin`): raw +12 % ->
+-30 %; corrected = a regular ±0.25 % wave common to all SCAs out to 6e4 DN (peaks ~9k, 25k, 42k DN; troughs ~16k, 34k, 48k DN).
+
+```bash
+L="PID 1011 RCS LED 2 flat, v001 o007 e1, in-flight linearity (CRDS 0093, forced)"; S=s3-nexus/01011/lin_resid_led2_0093lin; O=notes/figures/lin1011_led2_0093lin
+mkdir -p $O
+STACK=1 python scripts/lin1027/plot_resid_allsca_overlay.py $S $O/lin_resid_allsca_overlay_stack.png "$L"     # NOTITLE=1 -> _notitle
+python scripts/lin1027/plot_resid_allsca_overlay.py $S $O/lin_resid_allsca_overlay.png "$L"
+```
+
+Flow:
+
+```mermaid
+flowchart LR
+  A[MAST: 1011 LED 2 L1<br/>obs 007 exp 1, 18 SCAs] --> B[roman-l1-batch calibrate<br/>--save-diffs, in-flight linearity forced<br/>SLURM job 72999]
+  B --> C[superpix_resid.py<br/>128x128 superpixels -> sca??.npz]
+  C --> D[plot_resid_allsca_overlay.py<br/>STACK=1 / inset, NOTITLE=1]
+```
+
+Results: job 72999, **18/18 COMPLETED**; all SCAs reach 6.0-6.5e4 DN (median over superpixels).
+
+- Raw: +11…+15 % at 5e3 DN, then a slow fall, a knee at ~4e4 DN, and −12 % (median) to −33 % (worst SCA) at the end. Same shape as LED 1.
+- After correction: the same **±0.25-0.3 % wave as LED 1**, at the same charges (peaks ~9k, 25k, 42k DN; troughs ~17k, 34k, 49k DN),
+  common to all SCAs. So it depends on charge only, not on LED: the in-flight file leaves a periodic residual (period ≈ 17k DN) everywhere.
+- Max |median ε| over differences 3-28: 0.30-0.47 % on 16 SCAs. SCA 8 (5.5 %) and SCA 13 (1.8 %) are larger only in the last
+  difference, where most superpixels are already saturated (the plot drops differences with < 80 % valid superpixels).
+- First difference: −0.1…−0.2 % on most SCAs; SCA 18 −2.0 % (the outlier blue line at < 7e3 DN), SCA 17 +0.26 %.
+
+Stacked (money plot):
+
+![1011 LED 2 stack](figures/lin1011_led2_0093lin/lin_resid_allsca_overlay_stack.png)
+
+Also `lin_resid_allsca_overlay.png` (one panel + inset) and `_notitle` versions of both, in `figures/lin1011_led2_0093lin/`.
+
+### 2026-12-03: no grey band; 95 % band of all superpixels pooled over all SCAs
+
+- Grey band (read differences 1-2) removed from `plot_resid_allsca_overlay.py`; the footnote says those differences are left out of the
+  reference mean. Overlay figures regenerated (1011 LED 2: four files; 1027: `lin_resid_allsca_overlay{,_notitle}.png`).
+  The stacked lower panel also gets its grid back (lost in an earlier edit).
+- New `BAND=1`: no per-SCA lines. Every good superpixel (good_frac ≥ 0.5) of every SCA, 18 × 1024 = **18432 curves**, is interpolated
+  onto one signal grid (60 points); the shaded band = 2.5-97.5 percentile, the thick line = median, raw and corrected. A grid point is shown
+  where ≥ 50 % of superpixels reach it, so the curves run to 6.1e4 DN (the per-SCA-median lines stopped at the shortest SCA, 5.5e4).
+
+```mermaid
+flowchart LR
+  A[sca01..18.npz<br/>32x32 superpixels each] --> B[keep good_frac >= 0.5<br/>rate change per read difference]
+  B --> C[interpolate each superpixel<br/>onto a common DN grid]
+  C --> D[pool 18432 curves:<br/>median + 2.5/97.5 percentile]
+  D --> E[STACK=1: raw on top,<br/>corrected residual below]
+```
+
+```bash
+L="PID 1011 RCS LED 2 flat, v001 o007 e1, in-flight linearity (CRDS 0093, forced)"; S=s3-nexus/01011/lin_resid_led2_0093lin; O=notes/figures/lin1011_led2_0093lin
+BAND=1 STACK=1 python scripts/lin1027/plot_resid_allsca_overlay.py $S $O/lin_resid_allsca_band_stack.png "$L"   # + NOTITLE=1 -> _notitle
+# 1027 LED 6 (to 1.5e4 DN): $O2/lin_resid_allsca_band{,_stack}{,_notitle}.png, same flags
+```
+
+Result (1011 LED 2): 95 % of all superpixels stay within **−0.4 … +0.5 %** after correction from 7e3 to 6.1e4 DN, around the
+same ±0.3 % wave; the band is narrowest at 2-3e4 DN (±0.15 % around the median) and widens above 4.5e4 DN. Below 7e3 DN the lower edge
+drops to < −0.6 %: that is SCA 18's first read difference (−2 %). Raw: 95 % band from +10…+15 % at 5e3 DN to −16…−34 % at 6.1e4 DN.
+
+![1011 LED 2 pooled band](figures/lin1011_led2_0093lin/lin_resid_allsca_band_stack.png)
+
+1027 LED 6 (1.3e3-1.4e4 DN), same pooled band: after correction 95 % of superpixels within −0.35 … +0.3 % above 2e3 DN, band only
+±0.12 % wide around the median wave (dip −0.2 % at 3.5e3, peak +0.18 % at 8.5e3 DN); first difference +0.1 … +0.65 %.
+
+![1027 pooled band](figures/lin1027_0093lin/lin_resid_allsca_band_stack.png)
+
+2026-12-03: `NOTITLE=1` now also drops the footnote in `plot_resid_allsca_overlay.py`; all `lin_resid_allsca_*_notitle.png` regenerated.
+
+2026-12-03: labels and legend entries in `plot_resid_allsca_overlay.py` start with a capital letter; all its figures regenerated.
+
+### 2026-12-03: paper version (one column of a two-column journal)
+
+`PAPER=1` in `plot_resid_allsca_overlay.py`: 3.4 × 4.6 in (single-column width; insert at 100 % = `\columnwidth`), every text element
+9 pt serif, short labels ("Count-rate change (%)", "Residual (%)", "Accumulated signal (thousand DN)", legend "Raw/Corrected, median / 95 % range"),
+no footnote, thinner lines, PNG at 300 dpi + vector PDF.
+
+```bash
+PAPER=1 NOTITLE=1 BAND=1 STACK=1 python scripts/lin1027/plot_resid_allsca_overlay.py s3-nexus/01011/lin_resid_led2_0093lin \
+    notes/figures/lin1011_led2_0093lin/lin_resid_allsca_band_stack_paper.png x
+```
+
+Suggested caption: count-rate change of each read difference relative to the mean rate of differences 3-28, PID 1011 RCS LED 2 flat,
+all 18 SCAs (18432 superpixels of 128 × 128 px). Lines: median; bands: 2.5-97.5 percentile. Top: raw and in-flight-linearity-corrected;
+bottom: corrected residual on a zoomed scale.
+
+![paper](figures/lin1011_led2_0093lin/lin_resid_allsca_band_stack_paper.png)
+
+Double-column version (2026-12-03): `WIDE=1` with `PAPER=1 STACK=1` puts the panels side by side, labelled (a) raw and corrected,
+(b) after linearity correction; 7.1 × 2.9 in (full page width, `\textwidth`), 9 pt text, PNG 300 dpi + PDF.
+
+```bash
+PAPER=1 WIDE=1 NOTITLE=1 BAND=1 STACK=1 python scripts/lin1027/plot_resid_allsca_overlay.py s3-nexus/01011/lin_resid_led2_0093lin \
+    notes/figures/lin1011_led2_0093lin/lin_resid_allsca_band_paper_wide.png x
+```
+
+![paper wide](figures/lin1011_led2_0093lin/lin_resid_allsca_band_paper_wide.png)
+
+Font size is now `FS=<pt>` (default 9; PAPER only). The figure is made at its printed size (7.1 in), so FS is the true point size on the
+page. Wide version remade at 7 pt (`FS=7 PAPER=1 WIDE=1 NOTITLE=1 BAND=1 STACK=1 ...`, same output file).
+
+Wide paper version: panel text reduced to "(a)" and "(b)" only (2026-12-03).
+
+**What the reference rate is (all these figures):** per superpixel, the reference is the *mean* count rate over read differences
+3..N (3-28 for 1011, 3-18 for 1027), raw and corrected separately (`superpix_resid.py` lines 53-54: `eps = r / nanmean(r[2:]) - 1`).
+Nothing is fitted to the first few reads. Differences 1-2 are excluded because of the first-read effect. A consequence: the raw curve
+crosses zero where the instantaneous rate equals the whole-ramp average (~4.4e4 DN for 1011), so its +12 % / −28 % values are relative
+to that average, not to the true (zero-charge) rate. Relative to the early rate the raw loss would be larger. The only early-rate fit is
+the dashed straight line in panel (a) of the one-SCA example figure (mean of differences 3-5).
+
+**Early-rate reference (`REF=early`, 2026-12-03):** reference = mean rate of read differences 3-5 (≈ 7-12e3 DN for 1011), per superpixel,
+raw and corrected separately. Same figure otherwise:
+
+```bash
+REF=early FS=7 PAPER=1 WIDE=1 NOTITLE=1 BAND=1 STACK=1 python scripts/lin1027/plot_resid_allsca_overlay.py s3-nexus/01011/lin_resid_led2_0093lin \
+    notes/figures/lin1011_led2_0093lin/lin_resid_allsca_band_paper_wide_earlyref.png x
+```
+
+- Raw (median): +3 % at 5e3 DN (differences 1-2), 0 at ~1.1e4, −5 % at 4e4, **−35 %** at 6.1e4 DN (95 % band to −42 %).
+  Against the whole-ramp mean it read +12 % → −28 %; the shape is the same, only the zero point moves.
+- Corrected: the same ±0.3 % wave, same phase. The band is a little wider at high signal (up to +0.6 % at 6e4 DN): three differences
+  make a noisier reference than 26, and any error in the early rate shows up as a tilt.
+
+![early ref](figures/lin1011_led2_0093lin/lin_resid_allsca_band_paper_wide_earlyref.png)
+
+**Mixed reference (`REF=mixed`, recommended for the paper):** panel (a) raw and corrected vs. the early rate (differences 3-5),
+panel (b) corrected residual vs. the whole-ramp mean (differences 3-28, as in `eps_corr`).
+
+```bash
+REF=mixed FS=7 PAPER=1 WIDE=1 NOTITLE=1 BAND=1 STACK=1 python scripts/lin1027/plot_resid_allsca_overlay.py s3-nexus/01011/lin_resid_led2_0093lin \
+    notes/figures/lin1011_led2_0093lin/lin_resid_allsca_band_paper_wide_mixedref.png x
+```
+
+Caption must say: (a) relative to the mean rate of read differences 3-5; (b) relative to the mean rate of differences 3-28.
+
+![mixed ref](figures/lin1011_led2_0093lin/lin_resid_allsca_band_paper_wide_mixedref.png)
+
+**Why the raw curve is above 0 at the start with the early-rate reference** (1011 LED 2, median over SCAs of the per-superpixel median):
+
+| read difference | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| signal (thousand DN) | 4.1 | 6.8 | 9.5 | 12.2 | 14.9 | 17.6 | 20.3 | 23.0 |
+| raw rate vs. mean of 3-5 (%) | +3.14 | +1.57 | +0.54 | −0.06 | −0.49 | −0.89 | −1.37 | −1.90 |
+
+The reference is the average of differences 3-5 (9.5-14.9e3 DN), so it is ~0 there by construction. The raw rate falls all along the
+ramp, fastest at low signal, so differences 1-2 (taken before the reference window) are higher. "Early" here means 1e4 DN, not zero
+signal: the detector has already lost a few % of its rate by then. The step from difference 1 to 2 (1.6 %) is bigger than from 2 to 3
+(1.0 %); part of difference 1 may be the first-read effect. A true zero-signal reference would need extrapolating the rate to Q = 0.

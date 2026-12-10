@@ -172,6 +172,24 @@ def needs_correction(l2_cal):
     return not (ver >= NEW_CAL_VERSION and ctx >= NEW_CRDS_CONTEXT)
 
 
+# The repo's L-flats (calib/lflat, program 1006) are not applied on top of
+# L2s from romancal >= 1.2.0 with CRDS context >= roman_0104 (user decision
+# 2026-12-03: trust romancal's own flats for those).
+NEW_LFLAT_CRDS_CONTEXT = 104
+
+
+def needs_lflat(l2_cal):
+    """False when the L2 was made by romancal >= 1.2.0 with CRDS context >=
+    roman_0104 (`l2_cal` as needs_correction); True otherwise, also when
+    unknown."""
+    if not l2_cal:
+        return True
+    ver, ctx = _version_tuple(l2_cal[0]), _context_number(l2_cal[1])
+    if ver is None or ctx is None:
+        return True
+    return not (ver >= NEW_CAL_VERSION and ctx >= NEW_LFLAT_CRDS_CONTEXT)
+
+
 def lookup(spec, filter_name, detector, zp_ab=None, l2_cal=None):
     """(dmag, table name) to add to this SCA's zp_ab; (0.0, '') when the
     correction is off, the filter/SCA isn't in the table, zp_ab is

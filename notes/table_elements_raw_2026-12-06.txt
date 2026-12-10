@@ -1,0 +1,36 @@
+  a.partition(kth, axis=axis, kind=kind, order=order)
+INFO: MAST API token accepted, welcome Maxime Rizzo [astroquery.mast.auth]
+1018 861 ELEM {np.str_('F146'): 861} TITLE {np.str_('CAR 166: Crowded Field Time Series'): 861} TYPE {np.str_('WFI_IMAGE'): 861} RA/Dec med 80.5 -69.5 dRA/dDec rng 57.77 0.14
+1019 48 ELEM {np.str_('F184'): 6, np.str_('F158'): 3, np.str_('PRISM'): 18, np.str_('F106'): 3, np.str_('GRISM'): 18} TITLE {np.str_('CAR-167: Crowded Field Guiding'): 48} TYPE {np.str_('WFI_IMAGE'): 12, np.str_('WFI_SPECTRAL'): 36} RA/Dec med 177.58 -61.95 dRA/dDec rng 0.78 0.19
+1048 9 ELEM {np.str_('GRISM'): 9} TITLE {np.str_('WFI_IMAGING'): 6, np.str_('CAR-197 Spectroscopy Persistence'): 3} TYPE {np.str_('WFI_SPECTRAL'): 9} RA/Dec med 272.58 65.41 dRA/dDec rng 3.3 2.11
+1007 544 ELEM {np.str_('F213'): 68, np.str_('F062'): 68, np.str_('F106'): 68, np.str_('F129'): 68, np.str_('F158'): 68, np.str_('F184'): 68, np.str_('F146'): 68, np.str_('F087'): 68} TITLE {np.str_('WFI Bandpass Uniformity'): 544} TYPE {np.str_('WFI_IMAGE'): 544} RA/Dec med 294.24 46.32 dRA/dDec rng 0.72 0.13
+1008 160 ELEM {np.str_('F213'): 20, np.str_('F062'): 20, np.str_('F106'): 20, np.str_('F129'): 20, np.str_('F158'): 20, np.str_('F184'): 20, np.str_('F146'): 20, np.str_('F087'): 20} TITLE {np.str_('CAR-140: WFI Photometric Stability'): 160} TYPE {np.str_('WFI_IMAGE'): 160} RA/Dec med 80.57 -69.43 dRA/dDec rng 0.99 0.84
+  print(p, len(r), 'ELEM', dict(el), 'TITLE', dict(tg.most_common(2)), 'TYPE', ty, 'RA/Dec med', round(float(np.median(r['ra'])),2), round(float(np.median(r['dec'])),2), 'dRA/dDec rng', round(float(np.ptp(r['ra'])),2), round(float(np.ptp(r['dec'])),2), flush=True)
+Traceback (most recent call last):
+  File "/home/mrizzo/roman-mast-tools/scripts/table_elements/query.py", line 13, in <module>
+    print(p, len(r), 'ELEM', dict(el), 'TITLE', dict(tg.most_common(2)), 'TYPE', ty, 'RA/Dec med', round(float(np.median(r['ra'])),2), round(float(np.median(r['dec'])),2), 'dRA/dDec rng', round(float(np.ptp(r['ra'])),2), round(float(np.ptp(r['dec'])),2), flush=True)
+                                                                                                                                                                                                        ^^^^^^^^^^^^^^^
+  File "/home/mrizzo/.conda/envs/roman-mast-tools/lib/python3.12/site-packages/numpy/_core/fromnumeric.py", line 3044, in ptp
+    return _methods._ptp(a, axis=axis, out=out, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/mrizzo/.conda/envs/roman-mast-tools/lib/python3.12/site-packages/numpy/_core/_methods.py", line 236, in _ptp
+    umr_maximum(a, axis, None, out, keepdims),
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+ValueError: zero-size array to reduction operation maximum which has no identity
+1027 889 ELEM {'DARK': 889} TITLE {'CAR-094 WFI Science Monitor': 640, 'WFI_IMAGING': 249} TYPE {'WFI_FLAT': 660, 'WFI_IM_DARK': 229} RADEC 137.99 -3.46
+1011 700 ELEM {'DARK': 700} TITLE {'CAR-143: Nonlinearity and Saturation': 420, 'WFI_IMAGING': 280} TYPE {'WFI_FLAT': 600, 'WFI_IM_DARK': 100} RADEC 270.59 -63.92
+1024 38 ELEM {'F106': 38} TITLE {'CAR-172: Count-rate dependent nonlinearity (Lamp-on-Lamp-off)': 38} TYPE {'WFI_LOLO': 31, 'WFI_IMAGE': 7} RADEC 68.37 -61.52
+1025 797 ELEM {'DARK': 797} TITLE {'WFI_IMAGING': 462, 'CAR-173: Count-rate dependent nonlinearity (Direct)': 335} TYPE {'WFI_FLAT': 797} RADEC 270.59 36.26
+1010 96 ELEM {'DARK': 96} TITLE {'WFI_IMAGING': 96} TYPE {'WFI_IM_DARK': 56, 'WFI_SP_DARK': 40} RADEC 280.49 -23.25
+1020 420 ELEM {'F062': 60, 'F087': 60, 'F106': 60, 'F129': 60} TITLE {'CAR-168: Backgrounds': 420} TYPE {'WFI_IMAGE': 420} RADEC 247.93 -3.75
+1022 496 ELEM {'PRISM': 97, 'F062': 56, 'GRISM': 53, 'F158': 53} TITLE {'WFI_IMAGING': 427, 'CAR-170: Straylight From Sky': 69} TYPE {'WFI_IMAGE': 346, 'WFI_SPECTRAL': 150} RADEC 207.32 39.51
+1023 388 ELEM {'F146': 292, 'F158': 24, 'F213': 12, 'F062': 12} TITLE {'CAR171 - Ghosts and Scattered light': 388} TYPE {'WFI_IMAGE': 388} RADEC 69.35 -59.47
+1033 49 ELEM {'GRISM': 25, 'PRISM': 13, 'F146': 11} TITLE {'CAR-087 WSM GRISM Checkout': 49} TYPE {'WFI_SPECTRAL': 38, 'WFI_IMAGE': 11} RADEC 268.99 65.26
+1034 20 ELEM {'PRISM': 17, 'F146': 3} TITLE {'CAR-088 WSM PRISM Checkout': 17, 'WFI_IMAGING': 3} TYPE {'WFI_SPECTRAL': 17, 'WFI_IMAGE': 3} RADEC 268.98 65.25
+1012 EMPTY
+1015 EMPTY
+1014 325 ELEM {'GRISM': 324, 'F158': 1} TITLE {'CAR-146: Dispersion Solution (GRISM)': 325} TYPE {'WFI_SPECTRAL': 324, 'WFI_IMAGE': 1} RADEC 14.41 -70.38
+1016 22 ELEM {'PRISM': 21, 'F158': 1} TITLE {'CAR-148: Absolute flux and spectrophotometric stability (PRISM)': 22} TYPE {'WFI_SPECTRAL': 21, 'WFI_IMAGE': 1} RADEC 204.89 70.21
+1017 104 ELEM {'PRISM': 104} TITLE {'CAR-149: Dispersion Solution (PRISM)': 104} TYPE {'WFI_SPECTRAL': 104} RADEC 14.32 -70.38
+1013 10 ELEM {'GRISM': 8, 'F158': 2} TITLE {'CAR-145: Absolute flux and spectrophotometric stability (GRISM)': 10} TYPE {'WFI_SPECTRAL': 8, 'WFI_IMAGE': 2} RADEC 205.03 70.72
+1085 62 ELEM {'PRISM': 36, 'DARK': 20, 'F129': 6} TITLE {'CAR opportunity: prism with very bright stars': 62} TYPE {'WFI_SPECTRAL': 36, 'WFI_IM_DARK': 20, 'WFI_IMAGE': 6} RADEC 159.5 -12.95

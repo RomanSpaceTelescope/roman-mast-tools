@@ -80,3 +80,44 @@ The canvas and inset are cached as `.npy` in `fig/`. Re-running the script only 
 
 **Print version (2026-11-28):** white page by default (black text, frame and connectors; legend in dark red/green/blue), 300 dpi PNG plus vector PDF: `fig/dragons_breath_context_sca06.{png,pdf}`. `--dark` gives the old black-page version (`..._dark.{png,pdf}`). The image panels are unchanged, and labels on top of the data stay white.
 `--no-title` drops the title and crops the page tight (`..._notitle.{png,pdf}`), for a caption-only figure.
+
+### 2026-12-05 revision: black sky + detector-pixel ticks
+
+**Why the background was grey.** The stretch was `sqrt(clip((I − 1)/(25 − 1)))` with a fixed black point of 1 DN/s. But the sky on WFI06 is ≈1.4–1.5 DN/s (sigma-clipped median of the 4×4-binned frame):
+
+| band | sky [DN/s] | old sky level on 0–1 display scale |
+|---|---|---|
+| F158 (R) | 1.501 | 0.144 |
+| F129 (G) | 1.459 | 0.138 |
+| F106 (B) | 1.413 | 0.131 |
+
+So the sky sat about 14 % up the sqrt curve (≈36/255) and looked dark grey, slightly reddish because F158 has the most sky. **Fix:** the black point for each band is now its own measured sky: `sqrt(clip((I − sky_b)/(25 − sky_b)))`. The sky is black and neutral, and the plume colours are unchanged. `--old-stretch` brings back the old look.
+
+```mermaid
+flowchart LR
+  A[cached stretched .npy] --> B[invert: I = 1 + 24 v²]
+  B --> C[sky_b = sigma-clipped median, per band]
+  C --> D[re-stretch from sky_b to 25 DN/s, sqrt]
+  D --> E[imshow with detector-pixel extent<br/>ticks 1..4088 / 801..1301, 1..501]
+```
+
+**Ticks.** Both panels are drawn in 1-based detector pixels (F129 frame): the full SCA has ticks at 1, 1024, 2048, 3072, 4088; the inset at x = 801…1301 and y = 1…501 in 100 px steps. The zoom box and connectors are in the same coordinates. Connectors are mid-grey (black ones vanished on the dark image).
+
+Command (login node, redraw from cache, seconds):
+```bash
+source ~/env.sh
+F=/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/01020/analysis/dragons_breath
+for o in "" --no-title --dark; do python -I scripts/dragon1020/context_sca.py $F/l2 $F/fig 4 $o; done
+```
+
+Legend line ("RGB: R F158 G F129 B F106") removed (2026-12-05); give the colour mapping in the caption. Axes moved down to use the freed space.
+
+Title removed by default (2026-12-05); the page is cropped tight. `--title` brings it back (`..._title.{png,pdf}`).
+
+**Which exposure (for captions):** PID 1020, pass 2, segment 1, observations 003/004/005, visit 001, exposure 0004, detector WFI06. One 306.8 s exposure per filter, all on 2026-09-15:
+
+| colour | filter | file | start (UTC) |
+|---|---|---|---|
+| B | F106 | r0102001002001003001_0004_wfi06_f106_cal.asdf | 09:22:08.7 |
+| G | F129 | r0102001002001004001_0004_wfi06_f129_cal.asdf | 09:44:06.4 |
+| R | F158 | r0102001002001005001_0004_wfi06_f158_cal.asdf | 10:06:13.5 |

@@ -46,6 +46,7 @@ One line per module; details in `docs/reference/module-notes.md` (same groups an
 - `roman_color.py` — `roman-color`: RGB / grayscale of one SCA, the focal plane, stacks or mosaics.
 - `roman_clean.py` — `--clean` / `roman-clean`: display-only bad-pixel masking and saturated-core fill.
 - `roman_logo.py` — the Roman patch on PNGs.
+- `roman_fpa_figure.py` — standard paper layout for 18-SCA images (WFI labels, RA/Dec axes, scale bar, compass); use it for every new 18-detector figure.
 
 **roman-phot and its parts** (`roman-phot.md`, `epsf-library.md`, `crowdphot.md`, `crowded-photometry.md`)
 - `roman_phot.py`, `roman_photometry.py`, `roman_pointext_demo.py`, `photometry.py` — per-exposure driver; per-SCA pipeline; point/extended classification (Fixes A–H); legacy pipeline.
@@ -93,6 +94,7 @@ One line per module; details in `docs/reference/module-notes.md` (same groups an
 ## Dev workflow
 
 - The roman-phot watch cycles (`_runs/watch-*.out`) run the working tree: an uncommitted edit can stop all automatic reduction silently. If new data isn't reduced, look there first (notes/ice_1043_ep4_p6_p7_2026-11-06.md).
+- Watchdog restricted to PID 1043 since 2026-12-09 (job 84230): notes/watch_1043_only_2026-12-09.md.
 - Empty `_runs/<stamp>/` folders = cycle died in the MAST search or product-list check (empty-fallback crash; product-list POST had no timeout and hung): notes/watch_empty_query_crash_2026-11-11.md, then notes/watch_empty_query_crash_2026-11-12_followup.md (timeout was on the wrong call).
 - Watch planning (2026-11-12): window searches go program-first (6 parallel); MAST's product list is off by default (1.4 s/row, drops ~7 % of rows at random): notes/watch_fast_planning_proposal_2026-11-12.md.
 - The CAR-201 modulated bundle (`rges-pit/ice_model/*_modulated.npz`) holds the colleague's fitted a_j/φ_j; basis = sin² bumps between LED wavelengths; replication in notes/stellar_modfit_2026-11-10.md.
@@ -122,15 +124,28 @@ One line per module; details in `docs/reference/module-notes.md` (same groups an
 - Compact RCS PD trend figure (since 2026-10-01, 10-06 step = CAR-177 MCE A→B swap + sRCS-B charge-up; side-B plot starts at pass 71): notes/rcs_ice_monitor_compact_2026-11-26.md.
 - 1084 F158 transient search: real difference images are full of spikes, trails, footprint-edge lines and ghost rings that fakes never show; cut by stamp shape + same-epoch crowding, and the ± sign null fails for multi-epoch events; the top 'SN-like' candidates were all warm detector pixels (same dithers repeat each plan, so they hit the same sky): trace to the L2 pixel before believing one; per-exposure veto + bright-star distance leave 4 promising of 1542; one-band SN fits cannot type them (sncosmo/eazy installed in env; SALT3 needs z ≥ 0.62 for F158): notes/sn1084_transient_search_2026-11-26.md §5, §7.6, §8, §9.
 - 1084 external RT26 list (15): single-L2 F129/F158/F184 test → 11 real (3 labelled BOGUS); our veto `pk_ok` + top-pixel 50 % rules dropped the brightest real ones: notes/sn1084_transient_search_2026-11-26.md §13.
+- 1084 overlap with other datasets (≥2-filter area 1.68 deg², 6.9° from NEP; PS1/Legacy/SPHEREx/TESS full, SDSS west only, no HST/JWST/Euclid DR1; Roman 1035/1036/1037/1088 overlap; big MAST CAOM box queries hang, tile them): notes/overlap_1084_datasets_2026-12-09.md.
 - 1084 filter overlap/gaps and greedy next-pointing ranking (F106 then F087 give the biggest gain): notes/coverage_1084_next_pointings_2026-11-26.md.
 - PID 1011 persistence focal-plane maps of the excess at 600 s (A·t^-B fits by tpal): notes/persistence_1011_fpa_maps_2026-11-27.md.
 - CRDS classical linearity residual, all 18 SCAs to 6.5e4 DN (PID 1011 RCS flats, 30 reads): raw −14…−22 % → ≤ 0.7 % (median superpixel), a ±0.3 % ripple (period ≈ 17k DN) common to all SCAs; SCA 5 worst: notes/crds_linearity_residual_wfi_2026-11-27.md.
 - roman_0093 CRDS context: new in-flight linearity files exist but CRDS never selects them for flight data (USEAFTER 2023-08-01 < ground 2026-09-01); `roman-l1-batch calibrate --override linearity=FILE` forces them; better ramps > 2e3 DN (1011/1025/1027), +1–2.5 % gain at low Q shifts LOLO CRNL by −1.8 %/4.4 dex; DARK-filter data need `--no-prefetch` under 0093: notes/crds_linearity_residual_wfi_0093_2026-11-28.md.
-- PID 1055 EP1 WFI09 filter ghosts of a G=6.3 star: 4 orders on a line, +135 px and +60 px radius per order; order 1 = 2-6e-4 of the star (Δm 8.1-9.3) in all filters, orders 2-4 only in F146; no model fits (STPSF lossless test fails); blobs near the core are detector features: notes/ghost_1055_ep1_wfi09_2026-11-28.md.
+- Standalone linearity-residual figures (no LaTeX; one SCA, 3x6 grid, or all SCAs on one panel, `STACK=1` for full 0-6e4 DN): `scripts/lin1027/plot_resid_{example_standalone,allsca_grid,allsca_overlay}.py`; 1011 LED 1 = obs 001, LED 2 = obs 007-012: same note, 2026-12-02 sections.
+- PID 1055 EP1 WFI09 filter ghosts of a G=6.3 star: 4 orders on a line, +135 px and +60 px radius per order; order 1 = 1.4-3.8e-4 of the star (Δm 8.6-9.6) in all filters (star flux from Gaia transfer, 2026-12-04: star 0.25-0.5 mag brighter than wing scaling), orders 2-4 only in F146; no model fits (STPSF lossless test fails); blobs near the core are detector features: notes/ghost_1055_ep1_wfi09_2026-11-28.md.
 - PID 1020 WFI06 dragon's-breath RGB composite; user cut-out sections are numpy [rows,cols], not DS9 [x,y]: notes/dragons_breath_1020_composite_2026-11-27.md.
 - L2 corner blocks: every SCA has 16x16 GW_AFFECTED_DATA boxes at det (4060,12)/(12,4060), no DO_NOT_USE, one is junk and ~4 px off the flag; roman-mosaic/--clean keep them = bright patches in mosaics: notes/gw_corner_blocks_1084_f129_2026-12-01.md.
 - 1024 pass 27 L1 rows on MAST have no product_type: `roman-asdf --product-type any --kinds uncal --enumerate-products` (plain `--kinds uncal` finds 0).
 - WFI zp correction is skipped per SCA for romancal ≥ 1.2.0 + CRDS ≥ roman_0102 (MAST reprocessing from 2026-11-30; also roman-zp-correct and roman-mosaic; L-flat not yet consistent): notes/zp_correction_post1128_refcheck_2026-12-01.md.
+- CRDS roman_0102 (romancal 1.2.0) vs roman_0077 on 1043 (11-15 vs 11-30, same stars): stars 0.18–0.40 mag fainter raw, 0.07–0.25 after our old zp correction; PHOTMJSR explains only 0.08–0.14 (smooth), rest is per-SCA (flats); don't trend across the switch: notes/crds_conversion_change_1043_2026-12-03.md.
+- romancal MosaicPipeline (drizzle 0.055″) on 1084 skycell 261p72x37y67, as-is vs our corrected L2: notes/romancal_skycell_1084_2026-12-09.md.
+- 1084 full mosaics, old recipe (destripe+selfcal, sky match) without --clean, all 405 exposures (array 83992): notes/mosaic_1084_noclean_rerun_2026-12-09.md.
+- 1084 integration-time (depth) maps per filter + all-filter sum from mosaic tile NEXP (F158 mixes 294/601 s): notes/exptime_map_1084_2026-12-10.md.
+- 1084 mosaics clipped by the Oct-17 grid (later visits 10/13 outside); fresh grid roman-grids/p01084_20261210.json is 7.2 Gpx: notes/grid_1084_refresh_2026-12-10.md.
+- 1084 deep 1 deg² mosaic handoff (cutout, `--box`, artifact diagnosis, next steps): notes/handoff_1084_deep_mosaic_2026-12-10.md.
+- 1043 full roman-phot rerun with no zp table / no L-flat in 01043/reproc_nozp_noflat_20261207 (job 79501): notes/reproc_1043_nozp_2026-12-07.md.
+- roman-mosaic/roman_stack skip the L-flat per SCA for romancal ≥ 1.2.0 + CRDS ≥ roman_0104 (`needs_lflat`, 2026-12-03): notes/gc_pointing_1054_2026-12-03.md.
+- PID 1054 GC EP2 3-colour mosaic paper figure (Pixel Clarity JSON → matplotlib, WFI labels, N/E, scale bar): notes/gc1054_rgb_figure_2026-12-04.md.
+- WFI04 noodle figure (1027 RCS flat, L1→L2 with roman_0093): notes/noodle_wfi04_1027_figure_2026-12-04.md.
+- FPS temperature over a typical 70 s exposure (1007, 2026-11-14, roman-telem temp_fps): MPA ctrl 0.5 mK p2p (p95 1.3), SCEA 0 (1 step); at sensor resolution: notes/fps_temp_stability_exposure_2026-12-04.md.
 - After adding/removing a top-level `.py` module used as a script or import target, update `py-modules` in `pyproject.toml`, then run `pip install -e .` to pick up the change (editable installs don't auto-discover new modules).
 
 ## Pull request descriptions

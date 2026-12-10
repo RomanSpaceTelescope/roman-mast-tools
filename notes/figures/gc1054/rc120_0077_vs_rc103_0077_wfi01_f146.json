@@ -1,0 +1,28 @@
+{
+ "filter": "F146",
+ "sca": 1,
+ "photmjsr_0104": 0.23896534740924835,
+ "photmjsr_0077": 0.23896534740924835,
+ "photmjsr_ratio": 1.0,
+ "zp_dmag": 0.24146,
+ "k": 0.8006007636141869,
+ "lflat": "lflat_F146.json",
+ "lflat_median": 0.9967400431632996,
+ "n_bright_px": 1156106,
+ "A_over_B_median": 0.9999110913415419,
+ "A_over_B_block_rms": 0.0014984199858766086,
+ "A_over_C_median": 1.25278718574965,
+ "A_over_C_block_rms": 0.0050384754922236695,
+ "calver": [
+  "1.2.0",
+  "1.0.3"
+ ],
+ "crds": [
+  "roman_0077.pmap",
+  "roman_0077.pmap"
+ ],
+ "flat_ref": [
+  "crds://roman_wfi_flat_0261.asdf",
+  "crds://roman_wfi_flat_0261.asdf"
+ ]
+}

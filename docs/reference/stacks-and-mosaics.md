@@ -111,9 +111,9 @@ Poisson noise and pull interpolated peaks down, hence one weight per SCA.
 
 | Class | DQ bits | In the stack |
 | --- | --- | --- |
-| Bad | DO_NOT_USE, DEAD, HOT, WARM, DROPOUT, NON_SCIENCE, NONLINEAR, BAD_REF_PIXEL, NO_FLAT_FIELD, NO_GAIN_VALUE, NO_LIN_CORR, UNRELIABLE_SLOPE, UNRELIABLE_FLAT, REFERENCE_PIXEL, or a non-finite value | Weight 0; other exposures fill the pixel |
+| Bad | DO_NOT_USE, DEAD, HOT, WARM, DROPOUT, NON_SCIENCE, NONLINEAR, BAD_REF_PIXEL, NO_FLAT_FIELD, NO_GAIN_VALUE, NO_LIN_CORR, UNRELIABLE_SLOPE, UNRELIABLE_FLAT, REFERENCE_PIXEL, a non-finite value, or one of the two guide-window corner blocks (detector x 4052–4087 × y 8–35 and x 8–35 × y 4052–4087, always, since 2026-12-09) | Weight 0; other exposures fill the pixel |
 | Jump | JUMP_DET | Used only where no unflagged exposure covers the spot (weight × 1e-10). Where every exposure has it, the flagged values are averaged |
-| Clean | everything else: GW_AFFECTED_DATA, PERSISTENCE, LOW_QE, OTHER_BAD_PIXEL, SATURATED without DO_NOT_USE, ... | Normal pixel |
+| Clean | everything else: GW_AFFECTED_DATA (outside the corner blocks), PERSISTENCE, LOW_QE, OTHER_BAD_PIXEL, SATURATED without DO_NOT_USE, ... | Normal pixel |
 
 Why the jump class: nearly every bright star has its core flagged JUMP_DET
 in **every** exposure (22 of the 32 brightest peaks on 1031 SCA 1). Masking
@@ -382,10 +382,14 @@ ds9 -mosaic wcs /tmp/mosaics/prog01084_filter_F158_dither01_n04/tiles/*.fits
 | `--group-by FIELDS`, `--dither-radius`, `--dither-max-roll`, `--groups`, `--allow-mixed-filter` | Grouping (default `dither`), see [above](#groups-which-exposures-go-together) |
 | `--list`, `--groups-json PATH`, `--max-rows N` | Show the groups and stop |
 | `--pixel-scale ARCSEC` | Output pixel (default 0.11). Coarser scales point-sample the inputs: fine for a look, not for photometry |
+| `--kernel interp\|drizzle` | How inputs land on the grid. `interp` (default): bilinear. `drizzle`: square-kernel drizzle (romancal's C code), for finer-than-native grids from sub-pixel dithers, e.g. `--pixel-scale 0.055`. Sky offsets, patterns, flats and registration are the same either way |
+| `--pixfrac F` | `--kernel drizzle`: input-pixel shrink factor (default 0.7). Smaller = sharper, noisier, needs more dithers |
 | `--north-up` | North-up, east-left grid |
 | `--near RA DEC`, `--radius ARCMIN` | Crop to a box around a position (default half-width: half an SCA) |
+| `--near RA DEC --box WIDTH HEIGHT` | Crop to a WIDTH × HEIGHT arcmin rectangle centred on RA, DEC, along the grid axes (replaces `--radius`; works with `--grid-from` and `--write-grid`) |
 | `--weight ivar\|uniform` | One 1/median err² weight per input SCA (default), or plain mean |
 | `--sky match\|keep\|overlap\|overlap-gain` | Common sky level (default), as calibrated, one offset per SCA fitted on the overlaps, or an offset and a gain per SCA ([below](#sky-levels-on-structured-backgrounds---sky-overlap)) |
+| `--sky-solve-only`, `--sky-offsets CSV\|DIR` | Two-pass `--sky overlap` without its scratch: pass 1 solves the offsets only, pass 2 applies them with `--sky keep` (also with `--split-stage`), see [below](#two-pass-sky---sky-solve-only---sky-offsets) |
 | `--feather PX` | Taper each input SCA's weight from 0 at its (trimmed) edge to full at PX px in (default 0 = off) |
 | `--destripe`, `--destripe-window ROWS` | Row destriping, see [below](#row-destriping---stack-destripe---destripe) |
 | `--clean`, `--clean-steps`, `--clean-psf`, `--clean-mask` | Mask bad pixels and fill saturated star cores first, for display: [clean.md](clean.md) |
@@ -519,6 +523,8 @@ Input SCAs from romancal ≥ 1.2.0 with CRDS ≥ `roman_0102` (header `CALVER` /
 like roman-phot. Caveat: the default L-flat (`calib/lflat`, built on corrected
 1006 data) still carries the per-SCA level, so for those inputs use
 `--no-flat-correction` until a flat from 1.2.0 data exists.
+
+The L-flat is skipped in the same way, per input SCA, for romancal ≥ 1.2.0 with CRDS ≥ `roman_0104`, even when `--flat-correction` is given: those L2 already carry romancal's own flats. The log says `L-flat not applied` for each such SCA.
 
 - **With an L-flat**, what happens depends on the magnitudes it was fitted on
   (`mag_zp_correction.applied` in its JSON, written by `roman-lflat fit`):
@@ -1324,3 +1330,25 @@ the > 3σ tail is one-sided and grows with depth (high 0.5 % → 2.3 %, low
 ≈ 0.2–0.7 %), `median_z` drifts to −0.15 (sources in the annulus), and the
 most-masked quarter of the tiles is 1.20× vs 1.09× for the least. Not yet
 confirmed with a half-mosaic difference (sky cancels) or a stricter mask.
+
+
+### Two-pass sky (`--sky-solve-only`, `--sky-offsets`)
+
+`--sky overlap` keeps every resampled input on scratch (8 bytes per input
+pixel) until the solve, so that it can add the offsets in at the end without
+reading the data twice. On 1084 F158 a 20′ crop already needed 342 GB, and
+S3 scratch lost a file. The solve itself uses only 8 × 8-px block values,
+which are small. So split it:
+
+```bash
+# pass 1: solve only, no mosaic, almost no scratch → mosaic_inputs.csv with sky_offset, sky_gain
+roman-mosaic ... --sky overlap --sky-anchor plane --sky-solve-only --out-dir solve/
+# pass 2: same inputs and options, each input becomes gain·data − offset before resampling
+roman-mosaic ... --sky keep --sky-offsets solve/ --out-dir mosaic/
+```
+
+Pass 2 gives the same sum as the one-job apply step (W·(g·A − o·B)), and it
+works with `--split-stage`. Both passes must use the same grid, inputs and
+input options (selfcal patterns, L-flat, zp table, edge trim). An input that
+pass 1 did not have keeps its calibrated level, with a log line. The cost is
+reading the inputs twice.
