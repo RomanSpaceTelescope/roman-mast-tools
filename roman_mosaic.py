@@ -3566,6 +3566,12 @@ Examples:
                         "gain. Both keep every input on the scratch disk "
                         f"({_OVERLAP_BYTES_PER_PX} bytes/px) and need one "
                         "job (no --split).")
+    p.add_argument('--saturated-as-jump', action='store_true',
+                   help="Give SATURATED (DQ 2) pixels the JUMP_DET tie-break "
+                        "weight instead of full weight: cosmic rays romancal "
+                        "flagged SATURATED lose to any other exposure (what "
+                        "--clean did as a side effect), star cores saturated "
+                        "everywhere keep a value. No extra streaming.")
     p.add_argument('--dumo', action='store_true',
                    help="Use data + dumo (uniform-weight ramp fit) for every "
                         "input instead of data; dumo = 0 on SATURATED pixels, "
@@ -4090,6 +4096,9 @@ Examples:
             failed.append(name)
             continue
         run = make_mosaic
+        if args.saturated_as_jump:
+            import roman_fits
+            roman_fits.SATURATED_AS_JUMP = True
         if args.dumo:
             import roman_stack
             roman_stack.DEFAULT_DUMO = dict(jumps='clip')
