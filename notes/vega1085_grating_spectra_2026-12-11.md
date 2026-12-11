@@ -51,7 +51,11 @@ field distortion [figures/vega1085/money_field_distortion_tmpl.png](figures/vega
    the streaks measure each SCA's filter edges. They reproduce the STPSF per-SCA pattern (a ≈ 35–45 Å
    saw-tooth repeating over SCAs 1–9 and 10–18; 90 Å at 2 µm) to an rms of 3–7 Å (F062/F087, F146 blue).
    That is ≈ 0.05–0.1 % of λ, from single 41 s exposures of Vega. Absolute offsets from STPSF: +1…+7 Å.
-10. **Next steps:** a grating-efficiency curve per SCA; computing k per SCA from the WCS in `roman-psf-grating`. (§7)
+10. **Cross-dispersion extraction** (§10): the streak widens toward the red more than STPSF predicts. Data FWHM
+    2.1 → 2.9 px in F146 A; STPSF's profile is 10–20 % too narrow outside F087 A. The fixed-P extraction under-reads the
+    F146 red end by ≈ 15–20 %. The flat ±12 px shelf is background at the blue end and real light at the red end.
+    Depending on the extraction method, slopes change by up to ±0.5 in the power-law index and contrasts by ≈ ±20 %.
+11. **Next steps:** a grating-efficiency curve per SCA; computing k per SCA from the WCS in `roman-psf-grating`. (§7)
 
 ## 1. The data
 
@@ -448,6 +452,177 @@ maps: measured Δλ per SCA (A and B combined, each feature's offset from the mo
 - No residual pattern above ≈ 5 Å in the good edges; the largest single residuals (F087 blue SCA 7 +12, F087 red SCA 14 +12 Å)
   are at the 2–3σ level of the per-SCA scatter.
 
+## 10. Cross-dispersion extraction: does the trace width matter? (matched filters vs STPSF)
+
+**Question.** The extraction (§2) uses one fixed cross-streak profile P(d) per exposure and arm (the in-band
+median, |d| ≤ 4 px) at every wavelength. If the streak widens toward the red, a fixed P misses light there.
+
+**Step 1: measure it** (`scripts/vega1085/trace_width.py`, [trace_width_vs_lambda.png](figures/vega1085/trace_width_vs_lambda.png)).
+Compared with a ±8 px box sum, the fixed-P amplitude drifts across the band: F087 A −1 %, F087 B −4 %, F062 B −9 %,
+F146 B −13 %, F146 A −25 % from the blue to the red end. Geometry on one exposure:
+[extraction_geometry_0108503019001001001_f146_A1.png](figures/vega1085/extraction_geometry_0108503019001001001_f146_A1.png)
+(`scripts/vega1085/geometry_plot.py OUT FIGDIR KEY ARM`). At 1.95 µm the profile keeps the same core but has wings out to
+±8–10 px, which also reach the 8–12 px side bands used by the simple background.
+
+**Step 2: compare five extractions**, all on the saved raw strips (no re-read):
+
+| method | cross-streak shape | background |
+|---|---|---|
+| old | fixed in-band P, \|d\| ≤ 4 | tmpl |
+| box | none: Σ \|d\| ≤ 10 (÷ data fraction within 10 of 12 px) | line through 14–20 px |
+| mf_data | measured P(λ), 0.02 µm bins (F146 0.04), median of 72 traces, 3-bin running median | a + b·d fitted with a·P over ±20 px |
+| mf_scale | one mid-band data P stretched ∝ λ | same |
+| mf_stpsf | STPSF monochromatic PSF projected across the arm, pixel + bilinear blur, mean of WFI01/09/17 | same |
+
+STPSF: `scripts/vega1085/stpsf_lsf.py`, `sbatch scripts/vega1085/stpsf_lsf.sbatch` (array 0–8 = F062/F087/F146 × WFI01/09/17,
+mem-lg, 4 CPU, 16 GB; job 89804, a few minutes per task), stpsf 2.3.1, oversample 4, 64 px field, OVERDIST.
+Comparison: `source ~/env.sh; srun -p mem-lg -c 4 --mem 32G -t 120 --export=ALL python scripts/vega1085/matched_extract.py OUT notes/figures/vega1085`
+→ `OUT/matched/` (per-method traces, η, C; summary.json), figures
+[matched_profiles.png](figures/vega1085/matched_profiles.png), [matched_methods.png](figures/vega1085/matched_methods.png),
+[matched_spectra.png](figures/vega1085/matched_spectra.png), [money_matched_eta.png](figures/vega1085/money_matched_eta.png).
+
+```mermaid
+flowchart LR
+    V[raw strips ±20 px] --> P1[data P&#40;λ&#41;: median per λ bin]
+    S[STPSF mono PSFs] --> P2[projected across the arm<br/>⊛ pixel ⊛ bilinear]
+    P1 --> M[a·P + b0 + b1·d per radius]
+    P2 --> M
+    V --> B[box ±10 px, bg 14–20]
+    M --> O[flux in ±12 px ÷ STPSF frac12 → total]
+    B --> O
+    O --> R[spectra, η&#40;λ&#41;, contrast per method]
+```
+
+**What the profiles show** (matched_profiles.png):
+- The **core** is close to STPSF in F087 A (FWHM 1.9–2.0 px vs 2.1). Elsewhere the data's core is wider than STPSF's and
+  widens faster toward the red. F146 A: FWHM 2.1 → 2.9 px (data) vs 2.05 → 2.4 px (STPSF). F087 B: 2.25–2.7 vs 2.1.
+- The data also have a **flat shelf** at ≈ 1 % of the peak out to ±12 px; STPSF's wings are ≈ 10× lower.
+  STPSF puts 96–99 % of the light within ±12 px (frac12); that changes by ≤ 0.2 % between WFI01/09/17.
+- **Shelf test** (mean light at 6–12 px, as a fraction of the in-band core; background = line through 14–20 px):
+  F087 A 2.6 % just blue of the band vs 4.7 % in band and −0.7 % just red of it. F146 A 4.0 % / 4.8 % (blue end), 7 % of the
+  local core at the red end vs 0.1 % beyond it. F062 B 17 % blue of the band (the glow). **So at the blue end the shelf is
+  mostly background (the glow along the arm near the star). At the red end it is mostly real streak light.**
+
+**Results** (summary.json):
+
+| | p (data/model ∝ λ^p): old / box / mf_data / mf_scale / mf_stpsf | total contrast per arm: old / box / mf_data / mf_scale / mf_stpsf |
+|---|---|---|
+| F062 B | +0.80 / +0.85 / +0.79 / +1.30 / +0.80 | 3.8 / 8.5 / 4.9 / 4.7 / 3.7 e-6 |
+| F087 A | −0.39 / −0.63 / −0.75 / +0.18 / −0.26 | 6.9 / 8.5 / 8.5 / 8.6 / 7.6 e-6 |
+| F087 B | −0.54 / +0.34 / +0.42 / +0.05 / −0.40 | 1.33 / 1.68 / 1.65 / 1.67 / 1.31 e-6 |
+| F146 A | −0.25 / +0.42 / +0.30 / +0.48 / +0.06 | 12.2 / — / 13.1 / 10.6 / 12.8 e-6 |
+| F146 B | −0.35 / −0.18 / −0.03 / +0.21 / −0.11 | 2.2 / 5.3 / 2.9 / 2.7 / 2.0 e-6 |
+
+(old = light inside its own P, no aperture correction; the others are aperture-corrected to the total with STPSF frac12.
+F062 A: saturated, no contrast. Point-to-point noise of the normalised spectra: matched filters ≈ old, box 1.5–2.5× noisier.)
+
+- **Wavelength trend** (matched_methods.png, each ÷ box): in F146 A the old fixed P and the STPSF filter fall 15–20 % below
+  the box at the red end; the data-P filter follows the box to ≈ ±5 %. In F087 the methods differ by ≤ 5–10 %, mostly at the band ends.
+- **The box is not a good reference** where the background is structured: F062 B and F146 B box contrasts are 2× the others
+  (the line through 14–20 px misses the glow).
+- **The STPSF profile is too narrow** for the data (core FWHM 10–20 % too small in B and in F146), so the STPSF matched filter
+  under-reads, more toward the red. STPSF is a good *shape* proxy only for F087 A.
+- **The data-P filter counts the shelf**, which is partly background at the blue end. That inflates the blue end a little and
+  makes the in-band slope look shallower than it is.
+- **Bottom line:** the extraction choice moves the in-band slope by up to ±0.5 in the power-law index and the contrast by
+  about ±20 % (F087 A 6.9–8.6e-6, F087 B 1.3–1.7e-6, F146 A 1.06–1.31e-5, F146 B 2.0–2.9e-6 per arm). That is the
+  systematic error of §6 and §8. The old fixed P under-reads the red end of F146 by ≈ 15–20 %.
+- **Better estimator (not done yet):** matched filter with the data's core (|d| ≤ 5) + a background model that includes
+  the glow (the tmpl out-of-band glow templates) instead of a line. The shelf would then be split into glow (removed) and
+  wings (kept), with STPSF giving only the far-wing aperture correction.
+
+## 11. The fixes from §10 and §7, rerun (2026-12-11, later)
+
+**What was implemented** (`scripts/vega1085/matched_extract.py`, new method `mf_glow` + weighting):
+1. **§10 "better estimator"**: a matched filter with the data's **core only** (P_λ for |d| ≤ 5, renormalised) and a
+   background a + b·d + c1·B1(d) + c2·B2(d). B1 and B2 are **this trace's own glow templates**: the median strip at
+   λ = blue edge −0.13…−0.02 µm and red edge +0.03…+0.18 µm (the same windows as `tmpl`), minus a line through |d| ≥ 16 px.
+   In a second pass the glow and the line are subtracted from every strip, the profile is rebuilt from the cleaned strips
+   (P_clean), and light within ±12 px = core amplitude ÷ f5(λ), where f5 = the fraction of P_clean within ±5 px.
+   STPSF still gives only the far-wing correction (÷ frac12).
+2. **§7 per-trace weight**: the spectra (and p) now use a weighted median over the 72 traces, with
+   weight = 1/σ², σ = the point-to-point noise of each normalised trace. The plain median is kept as `p_unweighted`.
+
+```mermaid
+flowchart LR
+    V[raw strip ±20 px, one trace] --> G[glow templates B1, B2<br/>out-of-band windows of the same trace]
+    V --> F[per radius: a·P_core + c1·B1 + c2·B2 + b0 + b1·d]
+    G --> F
+    F --> C[cleaned strip = v − glow − line]
+    C --> P[P_clean&#40;λ&#41;, median of 72 traces → f5&#40;λ&#41;]
+    F --> A[core amplitude a]
+    A --> O[a ÷ f5 = light within ±12 px ÷ STPSF frac12 = total]
+    P --> O
+    O --> W[weighted median over traces → spectra, p, contrast]
+```
+
+**Command** (same as §10, rerun; previous outputs kept in `OUT/matched_v1_before_glow/` and `notes/figures/vega1085/matched_v1/`):
+`source ~/env.sh; srun -p mem-lg -c 4 --mem 32G -t 120 --export=ALL python scripts/vega1085/matched_extract.py /mnt/smdc-rom-com-ops/rrn-ops/mrizzo/01085/analysis/vega_grating notes/figures/vega1085`
+(a few minutes). The figures [matched_methods.png](figures/vega1085/matched_methods.png),
+[matched_profiles.png](figures/vega1085/matched_profiles.png) (purple = profile with the glow removed),
+[matched_spectra.png](figures/vega1085/matched_spectra.png) and [money_matched_eta.png](figures/vega1085/money_matched_eta.png) now include `mf_glow`.
+
+**Results** (summary.json; p is weighted, the unweighted p differs by ≤ 0.1 except F062 A):
+
+| | p: old / mf_data / mf_stpsf / **mf_glow** | contrast per arm: old / mf_data / mf_stpsf / **mf_glow** | f5 range |
+|---|---|---|---|
+| F062 B | +0.74 / +0.78 / +0.78 / **+0.79** | 3.8 / 4.9 / 3.7 / **4.7** e-6 | 0.82–0.95 |
+| F087 A | −0.38 / −0.75 / −0.25 / **−0.60** | 6.9 / 8.5 / 7.6 / **8.1** e-6 | 0.91–0.98 |
+| F087 B | −0.53 / +0.41 / −0.42 / **+0.12** | 1.33 / 1.65 / 1.31 / **1.59** e-6 | 0.87–0.97 |
+| F146 A | −0.24 / +0.30 / +0.05 / **+0.24** | 12.2 / 13.1 / 12.8 / **12.8** e-6 | 0.92–1.05 |
+| F146 B | −0.33 / −0.03 / −0.11 / **−0.16** | 2.2 / 2.9 / 2.0 / **2.6** e-6 | 0.88–0.98 |
+
+- **As expected, mf_glow sits between mf_data (counts the whole shelf) and mf_stpsf (too narrow).** Removing the glow takes
+  3–10 % off the mf_data contrast: F087 A −5 %, F087 B −4 %, F146 A −2 %, F146 B −8 %, F062 B −4 %.
+- In the methods figure the blue-end excess of mf_data (F087 A +5 % at 0.76 µm) and its red-end rise in F087 B shrink by about half
+  with mf_glow. In F146 A, mf_glow follows the box/mf_data to ≈ ±5 % at the red end, so the 15–20 % red under-read of
+  `old` is still fixed.
+- Noise: same as the other matched filters (F087 A 0.021 per point, F146 B 0.070). The weighting barely moves p (≤ 0.1),
+  so the few low-S/N traces from §7 did not bias the plain median much.
+- **Caveat:** at the red end of F146 A the cleaned profile goes slightly negative at |d| ≈ 11–12 px (f5 up to 1.05). The red glow
+  template there is partly real streak wing, so the glow fit over-subtracts by a few %. F146 A contrast is uncertain by about ±3 %.
+- **Updated systematic error** (spread of mf_glow, mf_data and mf_stpsf; box and old dropped): contrast ±10 % (was ±20 %),
+  p ±0.3–0.4 (was ±0.5). **mf_glow is the recommended estimator** for §6/§8 from now on.
+
+### 11b. Money plots re-made with `mf_glow`
+
+`source ~/env.sh; srun -p mem-lg -c 2 --mem 8G -t 20 --export=ALL python scripts/vega1085/money_glow.py /mnt/smdc-rom-com-ops/rrn-ops/mrizzo/01085/analysis/vega_grating notes/figures/vega1085`
+(reads `OUT/matched/matched_*.npz`, takes under a minute; the old versions are kept in `figures/vega1085/matched_v1/` and `money_vega_grating_tmpl.png`).
+
+- [money_vega_grating_mfglow.png](figures/vega1085/money_vega_grating_mfglow.png): 72 traces coloured by SCA, weighted median vs CALSPEC.
+  The grey band in data/model = spread of the data-P, STPSF and mf_glow extractions. It is narrow in band (≤ 3 %) and opens only at the band ends.
+  F062 A's ratio panel is empty: the streak is saturated, so its in-band normalisation is meaningless.
+- [money_matched_eta.png](figures/vega1085/money_matched_eta.png): η(λ) per arm, mf_glow bold, shaded = extraction systematic,
+  old fixed-P extraction dotted (it falls 15–30 % low at the red ends of F146 and of B).
+- [money_grating_contrast_mfglow.png](figures/vega1085/money_grating_contrast_mfglow.png) (new): in-band contrast per SCA. Medians:
+  F062 B 4.7e-6, F087 A 8.1e-6, F087 B 1.6e-6, F146 A 1.28e-5, F146 B 2.6e-6 per arm.
+  **The SCA-to-SCA pattern is larger than the extraction systematic in feature A:** SCA 1 is −40 % (F087) / −45 % (F146), and SCA 17 is +50 % / +65 %.
+  Both filters show the same pattern, so it is the grating efficiency changing with field position (the §7 follow-up), not noise.
+  Feature B is flatter (±15 %), apart from SCAs 17/18 in F146 and F062.
+
+### 11c. Is the efficiency ∝ λ⁻²? Power-law fit per arm
+
+`source ~/env.sh; srun -p mem-lg -c 2 --mem 8G -t 20 --export=ALL python scripts/vega1085/eta_powerlaw.py OUT notes/figures/vega1085`
+→ [money_eta_powerlaw.png](figures/vega1085/money_eta_powerlaw.png), `OUT/matched/eta_powerlaw.json`.
+η = mf_glow efficiency per arm (36 traces each), in band ±0.02 µm from the edges, fit log η = q log λ + const.
+
+| arm | q, F062 / F087 / F146 alone | one power law, all filters | **common q + one scale per filter** | scale vs F146: F062 / F087 |
+|---|---|---|---|---|
+| A1 | — / −2.58 / −1.80 | −0.87 (rms 0.126 dex) | **−1.81** (rms 0.042) | — / 0.35 |
+| A2 | — / −2.60 / −1.70 | −0.79 (0.126) | **−1.71** (0.044) | — / 0.35 |
+| B1 | −1.23 / −1.94 / −2.10 | −1.07 (0.140) | **−2.06** (0.043) | 0.41 / 0.28 |
+| B2 | −1.24 / −1.93 / −2.15 | −1.08 (0.139) | **−2.09** (0.034) | 0.40 / 0.28 |
+
+- **Yes, close to λ⁻², but only after the filters get their own scale factor.** Feature B is −2.06/−2.09. Feature A is −1.7/−1.8
+  (driven by F146; F087 alone is −2.6). One power law through all filters gives a shallow q ≈ −0.8…−1.1 and 3× worse rms,
+  because **F087 sits 0.28–0.35× and F062 0.40× below F146** at the same λ (visible as the steps between filters in the plot).
+- So the streak efficiency is not one smooth function of λ: it changes by a factor 2.5–3.5 between filter elements.
+  The grating-like structure (or its illumination) depends on the filter in the beam, and within one filter it falls ≈ λ⁻².
+  An error in the η normalisation (T_SCA) could not do this: it would also bend the in-band shape.
+- Also re-made: [money_grating_contrast_mfglow.png](figures/vega1085/money_grating_contrast_mfglow.png) now has the same 6-panel layout as
+  `money_grating_contrast.png` (`scripts/vega1085/money_contrast_glow.py OUT FIGDIR`). `contrast.py` (tmpl) and
+  `money_glow.py` now set the y-range from the data (5–95 % of the traces / the panel's own maximum), so the F146 and F062 spectra are no longer clipped.
+
 ## 7. Things to know / follow-ups
 
 - F062 A is saturated. Getting the blue half back would need the
@@ -455,7 +630,8 @@ maps: measured Δλ per SCA (A and B combined, each feature's offset from the mo
 - F146 B is faint (Vega's flux is low at 1.6–2 µm, and the efficiency falls). Single traces
   are noisy, and its red edge is found in 12/36 exposures (after the angle fit). The blue edge is enough for k.
 - The trace scatter for F146 in `summary_*.json` is large because a few traces
-  have tiny in-band medians. The median is robust, but a per-trace weight would be better.
+  have tiny in-band medians. Done in §11: weighted median (1/σ²) in `matched_extract.py`; it moves p by ≤ 0.1.
+- §10 core + glow-template estimator: done in §11 (`mf_glow`). Contrast systematic now ±10 %.
 - A per-SCA efficiency curve, ratio(λ) per SCA from `traces_*.npz`, is the next step:
   does the grating efficiency depend on field position?
 - Fold θ_A, θ_B and the per-SCA scale into `roman-psf-grating` (k per SCA from the WCS

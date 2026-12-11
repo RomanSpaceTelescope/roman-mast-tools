@@ -1,0 +1,31 @@
+{
+ "sky_sigma_base": 0.0022437103986740112,
+ "sky_sigma_outlier": 0.0022434231966733933,
+ "sky_median_base": 0.14168213307857513,
+ "sky_median_outlier": 0.14168228209018707,
+ "n_artifacts_base_minus_outlier_gt10sig": 676,
+ "n_artifact_px": 8983,
+ "n_px_outlier_brighter_gt10sig": 4106,
+ "n_stars": 1807,
+ "ratio_median_all": 1.0000001196626327,
+ "ratio_median_bright20pct": 1.0000000096562942,
+ "ratio_scatter_bright": 1.5155951454488557e-07,
+ "ratio_min_bright": 0.876721931888527,
+ "outliers_json": {
+  "n_outlier_px": 136480,
+  "per_pass": [
+   78515,
+   12514,
+   45451
+  ],
+  "frac": 0.00024114377659487833,
+  "snr": [
+   5.0,
+   4.0
+  ],
+  "scale": [
+   1.2,
+   0.7
+  ]
+ }
+}

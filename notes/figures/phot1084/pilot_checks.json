@@ -1,0 +1,14 @@
+{
+ "n_growth": 15,
+ "ee3_over_ee25": 0.46406704902291224,
+ "ee3_over_ee10": 0.5497860668157011,
+ "apcorr_used": 1.2306788678170302,
+ "ee3_stpsf": 0.8125596580477515,
+ "r3_ratio_to_rp": 0.8591053081515816,
+ "psf_minus_aper_bright_median": -0.06569012992353507,
+ "gaia_matched": 7,
+ "gaia_sep_med_mas": 75.75438181722906,
+ "gaia_mag_psf_minus_rp_at_GRP0.8": NaN,
+ "gaia_mag_aper_minus_rp_at_GRP0.8": NaN,
+ "seam_pairs_within_2px": 0
+}

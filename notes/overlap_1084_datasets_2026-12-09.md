@@ -103,6 +103,6 @@ Sections 1–4 had no SLURM job: they ran on the login node.
 
 ## 6. Not yet checked (next)
 
-- Look at what Roman programs 1035/1036/1037/1088 overlap: depth and timing relative to 1084 (useful for the transient search and for deeper stacks).
+- (Done 2026-12-11: [roman_epochs_1084_2026-12-11.md](roman_epochs_1084_2026-12-11.md).) Look at what Roman programs 1035/1036/1037/1088 overlap: depth and timing relative to 1084 (useful for the transient search and for deeper stacks).
 - ZTF (IRSA meta query timed out), GALEX (MAST Catalogs query was malformed), LoTSS DR2/3, VLASS, UNIONS.
 - Redshift and mass of PSZ1 G103.50+31.36. NED (job 84993) resolves it at (264.1904, +72.5537), 0.024° from our earlier position, but has **no redshift** and only 5 references. There is no PSZ2 counterpart under the name we tried. VizieR (CDS and the CfA mirror) returned 404 for the PSZ1/PSZ2 catalogs, so read the Planck PSZ1 table directly (ESA PLA) instead. Also check whether any Roman filter beyond F158 reaches the cluster.
