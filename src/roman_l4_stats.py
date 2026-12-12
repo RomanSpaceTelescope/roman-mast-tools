@@ -24,7 +24,12 @@ Per filter (and per SCA, cell on the SCA, color bin, flag) it measures:
 - flags: the L4 flags (DQ bits over the segment, PSF-fit bits, DO_NOT_USE at
   the centroid) and roman-phot's own (saturated star, near a bright star,
   extrapolated PSF fit), each with its share of the stars and its offsets;
-- depth: the magnitude where each catalog's median SNR drops to 10 and 5.
+- depth: the magnitude where each catalog's median SNR drops to 10 and 5;
+- pixel area: romancal turns MJy/sr into nJy with the WCS pixel-area map,
+  roman-phot with the SCA's nominal pixel area. The ratio at every star comes
+  from a cubic sky -> pixel fit to the exposure's own point sources (as
+  roman-lflat does); the `_pam` offsets put roman-phot on L4's convention
+  (`--no-pam` skips it).
 
 By default the WFI flux-scale correction that roman-phot adds to its zp_ab
 (`zp_correction_dmag` in the summary) is taken off its magnitudes, so both
@@ -146,7 +151,41 @@ def _read(path, cols):
     return pd.read_csv(path, usecols=use, low_memory=False)
 
 
-def load_exposure(exp_dir, *, keep_zp_correction=False):
+def pixel_area_ratio(ph, summary_path, degree=3, tol=0.15):
+    """Pixel area / the SCA's nominal area at every row of ph (one exposure),
+    from a cubic sky -> pixel fit to its own point sources (roman_lflat's
+    method; nominal area = the summary's pixel_area_sr, or derived from zp_ab).
+    romancal's source catalog turns MJy/sr into nJy with the WCS pixel-area
+    map; roman-phot uses the nominal area. NaN where the fit fails."""
+    import roman_lflat
+    out = np.full(len(ph), np.nan)
+    if not os.path.exists(summary_path):
+        return out
+    nominal = {k: v.get('pixel_area_sr', np.nan)
+               for k, v in roman_lflat.summary_info(summary_path).items()}
+    sca_all = ph['sca'].to_numpy()
+    for sca in np.unique(sca_all):
+        rows = np.flatnonzero(sca_all == sca)
+        nom = nominal.get(int(sca), np.nan)
+        if not np.isfinite(nom):
+            continue
+        fit = ph.iloc[rows]
+        pt = (fit['kind'] == 'point').to_numpy()
+        ast = roman_lflat.fit_astrometry(*(fit[c].to_numpy(float)[pt]
+                                           for c in ('x', 'y', 'ra', 'dec')), degree=degree)
+        if ast is None:
+            continue
+        x, y = fit['x'].to_numpy(float), fit['y'].to_numpy(float)
+        ok = np.isfinite(x) & np.isfinite(y)
+        r = np.full(len(rows), np.nan)
+        r[ok] = roman_lflat.pixel_area(ast[0], ast[1], degree, x[ok], y[ok]) \
+            * roman_lflat.ARCSEC ** 2 / nom
+        r[~(np.abs(r - 1) < tol)] = np.nan
+        out[rows] = r
+    return out
+
+
+def load_exposure(exp_dir, *, keep_zp_correction=False, pam=True):
     """(phot rows, L4 rows) of one roman-phot exposure folder with the L4
     merge, as two DataFrames, or None when the folder has no {exp}_l4.csv.
 
@@ -217,13 +256,14 @@ def load_exposure(exp_dir, *, keep_zp_correction=False):
     for c in ('l4_warning_flags', 'l4_psf_flags', 'l4_image_flags'):
         ph[c] = pd.to_numeric(ph[c], errors='coerce').fillna(-1).astype(np.int64)
     ph['l4_class'] = ph['l4_class'].fillna('').astype(str)
+    ph['pam'] = pixel_area_ratio(ph, sp) if pam else np.nan
     for k, v in meta.items():
         ph[k] = v
         l4[k] = v
     return ph, l4
 
 
-def load(paths, *, keep_zp_correction=False, quiet=False):
+def load(paths, *, keep_zp_correction=False, pam=True, quiet=False):
     """All exposure folders under paths -> (phot, l4) DataFrames."""
     import pandas as pd
     from roman_catalog import _exposure_dirs
@@ -232,7 +272,7 @@ def load(paths, *, keep_zp_correction=False, quiet=False):
         raise SystemExit(f'[roman_l4_stats] no exposure folders under {paths}')
     ph, l4, skipped = [], [], []
     for d in dirs:
-        r = load_exposure(d, keep_zp_correction=keep_zp_correction)
+        r = load_exposure(d, keep_zp_correction=keep_zp_correction, pam=pam)
         if r is None:
             skipped.append(os.path.basename(d))
             continue
@@ -266,6 +306,12 @@ def add_derived(ph, *, max_sharpness=1.2):
     for k, (c, _) in MEASURES.items():
         ph[f'd_{k}'] = ph[c] - ph['mag']
     ph['d_aper_aper'] = ph['l4_mag_aper'] - ph['mag_aper']
+    # the same offsets with roman-phot put on L4's pixel-area convention
+    # (point-source flux x pixel area / nominal area)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        ph['pam_dmag'] = -2.5 * np.log10(ph['pam'])
+    for meas in ('psf', 'aper', 'kron', 'aper_aper'):
+        ph[f'd_{meas}_pam'] = ph[f'd_{meas}'] - ph['pam_dmag']
     cosd = np.cos(np.radians(ph['dec'].to_numpy(float)))
     ph['dra_mas'] = ((ph['l4_ra'] - ph['ra'] + 180) % 360 - 180) * cosd * 3.6e6
     ph['ddec_mas'] = (ph['l4_dec'] - ph['dec']) * 3.6e6
@@ -437,12 +483,17 @@ def class_table(ph, l4, snr_min):
     return rows
 
 
-def _offset_stats(g, prefix=''):
+def _offset_stats(g, prefix='', pam=False):
     out = {}
     for meas in ('psf', 'aper', 'kron', 'aper_aper'):
         d = g[f'd_{meas}']
         out[f'{prefix}d{meas}_median'] = _med(d)
         out[f'{prefix}d{meas}_rsigma'] = _rsig(d)
+    if pam:
+        for meas in ('psf', 'aper'):
+            d = g[f'd_{meas}_pam']
+            out[f'{prefix}d{meas}_pam_median'] = _med(d)
+            out[f'{prefix}d{meas}_pam_rsigma'] = _rsig(d)
     return out
 
 
@@ -462,7 +513,7 @@ def sca_table(ph, l4, snr_min):
                          l4_point_in_phot=float(pt4['matched'].mean()) if len(pt4) else np.nan,
                          l4_point_hi_in_phot=(float(pt4.loc[pt4.snr_aper > snr_min, 'matched'].mean())
                                               if (pt4.snr_aper > snr_min).any() else np.nan),
-                         n_hi=len(hi), **_offset_stats(hi),
+                         n_hi=len(hi), **_offset_stats(hi, pam=True),
                          dra_mas=_med(hi['dra_mas']), ddec_mas=_med(hi['ddec_mas']),
                          dra_rsigma_mas=_rsig(hi['dra_mas']), ddec_rsigma_mas=_rsig(hi['ddec_mas']),
                          dx_pix=_med(hi['dx_pix']), dy_pix=_med(hi['dy_pix']),
@@ -480,8 +531,8 @@ def cell_table(ph, snr_min, cell=1024, min_n=10):
         if len(g) < min_n:
             continue
         rows.append(dict(filter=f, sca=int(sca), x0=int(cx * cell), y0=int(cy * cell), n=len(g),
-                         **_offset_stats(g), dra_mas=_med(g['dra_mas']),
-                         ddec_mas=_med(g['ddec_mas'])))
+                         **_offset_stats(g, pam=True), pam_dmag=_med(g['pam_dmag']),
+                         dra_mas=_med(g['dra_mas']), ddec_mas=_med(g['ddec_mas'])))
     return rows
 
 
@@ -668,7 +719,20 @@ def depth(mag, err, step=0.25):
     return res
 
 
-def summary_table(ph, l4, snr_min, slopes, floors, color_filters):
+def cell_spread(cell_rows, f, col):
+    """Robust spread (mmag) of the per-cell median offsets of one filter
+    (all SCAs and cells, each cell relative to its SCA's median)."""
+    v = [(r['sca'], r[col]) for r in cell_rows if r['filter'] == f and np.isfinite(r[col])]
+    if len(v) < 3:
+        return np.nan
+    sca = np.array([a for a, _ in v])
+    d = np.array([b for _, b in v])
+    for s in np.unique(sca):
+        d[sca == s] -= np.median(d[sca == s])
+    return float(np.std(d) * 1e3)
+
+
+def summary_table(ph, l4, snr_min, slopes, floors, color_filters, cell_rows=()):
     rows = []
     for f in sorted(set(ph['filter']), key=filter_wavelength):
         g, h = ph[ph['filter'] == f], l4[l4['filter'] == f]
@@ -696,7 +760,13 @@ def summary_table(ph, l4, snr_min, slopes, floors, color_filters):
                                       if (pt4.snr_aper > snr_min).any() else np.nan),
                  l4_sharp_in_phot=(float(h.loc[h.l4_kind == 'point_sharp', 'matched'].mean())
                                    if (h.l4_kind == 'point_sharp').any() else np.nan),
-                 n_hi=len(hi), **_offset_stats(hi),
+                 n_hi=len(hi), **_offset_stats(hi, pam=True),
+                 pam_min=float(np.nanmin(g['pam'])) if np.isfinite(g['pam']).any() else np.nan,
+                 pam_max=float(np.nanmax(g['pam'])) if np.isfinite(g['pam']).any() else np.nan,
+                 cell_rms_dpsf_mmag=cell_spread(cell_rows, f, 'dpsf_median'),
+                 cell_rms_daper_mmag=cell_spread(cell_rows, f, 'daper_median'),
+                 cell_rms_dpsf_pam_mmag=cell_spread(cell_rows, f, 'dpsf_pam_median'),
+                 cell_rms_daper_pam_mmag=cell_spread(cell_rows, f, 'daper_pam_median'),
                  dra_mas=_med(hi['dra_mas']), ddec_mas=_med(hi['ddec_mas']),
                  dra_rsigma_mas=_rsig(hi['dra_mas']), ddec_rsigma_mas=_rsig(hi['ddec_mas']),
                  dx_pix=_med(hi['dx_pix']), dy_pix=_med(hi['dy_pix']),
@@ -737,7 +807,7 @@ MATCH_COLUMNS = ('exp_label', 'filter', 'sca', 'kind', 'x', 'y', 'ra', 'dec', 'm
                  'l4_label', 'l4_sep_mas', 'l4_mag_psf', 'l4_mag_psf_err', 'l4_mag_aper',
                  'l4_mag_aper_err', 'l4_mag_kron', 'l4_warning_flags', 'l4_psf_flags',
                  'l4_image_flags', 'l4_sharpness', 'l4_psf_gof', 'd_psf', 'd_aper', 'd_kron',
-                 'd_aper_aper', 'dra_mas', 'ddec_mas', 'dx_pix', 'dy_pix', 'clean',
+                 'd_aper_aper', 'pam', 'pam_dmag', 'd_psf_pam', 'd_aper_pam', 'dra_mas', 'ddec_mas', 'dx_pix', 'dy_pix', 'clean',
                  'zp_correction_dmag')
 
 
@@ -764,6 +834,17 @@ def report_md(summary, path, snr_min, color_filters, keep_zp):
         lines.append(f"| {r['filter']} | {r['n_hi']} | " + ' | '.join(
             f"{_fmt(r[f'd{m}_median'])} ± {_fmt(r[f'd{m}_rsigma'])}"
             for m in ('psf', 'aper', 'kron', 'aper_aper')) + ' |')
+    lines += ['', "Pixel area: L4 fluxes use the WCS pixel-area map, roman-phot the SCA's nominal "
+              'pixel area. Offsets with roman-phot put on the pixel-area map (`_pam`), and the '
+              'spread of the per-cell median offsets within an SCA (mmag) before → after:', '',
+              '| filter | pixel area / nominal | psf (PAM) | aper (PAM) | cell spread psf | '
+              'cell spread aper |', '| --- ' * 6 + '|']
+    for r in S:
+        lines.append(f"| {r['filter']} | {_fmt(r['pam_min'])}–{_fmt(r['pam_max'])} | "
+                     f"{_fmt(r['dpsf_pam_median'])} ± {_fmt(r['dpsf_pam_rsigma'])} | "
+                     f"{_fmt(r['daper_pam_median'])} ± {_fmt(r['daper_pam_rsigma'])} | "
+                     f"{_fmt(r['cell_rms_dpsf_mmag'], 1)} → {_fmt(r['cell_rms_dpsf_pam_mmag'], 1)} | "
+                     f"{_fmt(r['cell_rms_daper_mmag'], 1)} → {_fmt(r['cell_rms_daper_pam_mmag'], 1)} |")
     lines += ['', 'Detection (per SCA file) and matched fractions:', '',
               '| filter | phot point | phot sat. | L4 point | L4 sharp | L4 ext | phot stars in L4 '
               f'(SNR>{snr_min:g}) | … as L4 point | L4 point in phot (SNR>{snr_min:g}) | '
@@ -887,7 +968,7 @@ def _plot_filter(f, ph, l4, mag_rows, comp_rows, color_rows, sca_rows, cell_rows
     hi = ph[(ph['filter'] == f) & ph['clean'] & (ph['snr_phot'] > snr_min)]
     if len(hi):
         nb = int(np.ceil(4088 / cell))
-        for k, meas in enumerate(('psf', 'aper')):
+        for k, (meas, lab_) in enumerate((('aper', 'L4 aper'), ('aper_pam', 'after PAM'))):
             grid = np.full((nb, nb), np.nan)
             cx = (hi['x'] // cell).clip(0, nb - 1).astype(int)
             cy = (hi['y'] // cell).clip(0, nb - 1).astype(int)
@@ -897,14 +978,15 @@ def _plot_filter(f, ph, l4, mag_rows, comp_rows, color_rows, sca_rows, cell_rows
             ext = [k * (nb + 0.5), k * (nb + 0.5) + nb, 0, nb]
             im = ax.imshow(grid * 1e3, origin='lower', extent=ext, cmap='coolwarm',
                            vmin=-20, vmax=20)
-            ax.text(k * (nb + 0.5) + nb / 2, nb + 0.1, f'L4 {meas}', ha='center', va='bottom',
+            ax.text(k * (nb + 0.5) + nb / 2, nb + 0.1, lab_, ha='center', va='bottom',
                     fontsize=8)
         ax.set_xlim(0, 2 * nb + 0.5)
         ax.set_ylim(0, nb + 0.6)
-        fig.colorbar(im, ax=ax, shrink=0.7, label='− filter median (mmag)')
+        fig.colorbar(im, ax=ax, shrink=0.6, pad=0.02, label='mmag')
     ax.set_xticks([])
     ax.set_yticks([])
-    ax.set_title(f'On the SCA ({cell} px cells, SCAs pooled)')
+    ax.set_title(f'Aperture offset on the SCA − median\n({cell} px cells, SCAs pooled)',
+                 fontsize=10)
     # 6. astrometry
     ax = axes[1, 1]
     if len(M):
@@ -1013,11 +1095,11 @@ def _plot_overview(summary, path, snr_min):
 
 
 def run(paths, out_dir, *, snr_min=50.0, mag_step=0.5, cell=1024, color='auto',
-        keep_zp_correction=False, max_sharpness=1.2, plots=True, quiet=False):
+        keep_zp_correction=False, max_sharpness=1.2, pam=True, plots=True, quiet=False):
     """Everything above; returns the summary rows."""
     import pandas as pd
     os.makedirs(out_dir, exist_ok=True)
-    ph, l4 = load(paths, keep_zp_correction=keep_zp_correction, quiet=quiet)
+    ph, l4 = load(paths, keep_zp_correction=keep_zp_correction, pam=pam, quiet=quiet)
     add_derived(ph, max_sharpness=max_sharpness)
     add_l4_derived(l4, max_sharpness=max_sharpness)
     cf = attach_color(ph, color)
@@ -1031,7 +1113,7 @@ def run(paths, out_dir, *, snr_min=50.0, mag_step=0.5, cell=1024, color='auto',
     rp = repeat_pairs(ph)
     rep_rows = repeat_table(rp, mag_step)
     floors = repeat_floor(rp)
-    summary = summary_table(ph, l4, snr_min, slopes, floors, cf)
+    summary = summary_table(ph, l4, snr_min, slopes, floors, cf, cell_rows)
     for name, rows in (('summary', summary), ('mag', mag_rows), ('completeness', comp_rows),
                        ('classes', class_rows), ('sca', sca_rows), ('cells', cell_rows),
                        ('color', color_rows), ('flags', flag_rows), ('repeat', rep_rows)):
@@ -1087,6 +1169,9 @@ def add_args(p):
     p.add_argument('--max-sharpness', type=float, default=1.2,
                    help='L4 point sources sharper than this are counted as hot pixels / '
                         'cosmic rays (default 1.2, as roman-l4 convert)')
+    p.add_argument('--no-pam', action='store_true',
+                   help="Skip the pixel-area check (the *_pam columns: roman-phot put on L4's "
+                        'pixel-area-map convention)')
     p.add_argument('--no-plots', action='store_true')
     p.add_argument('--quiet', action='store_true')
 
@@ -1095,7 +1180,8 @@ def cli(args):
     out = args.out_dir or default_out_dir(args.paths)
     run(args.paths, out, snr_min=args.snr_min, mag_step=args.mag_bin, cell=args.cell,
         color=args.color, keep_zp_correction=args.keep_zp_correction,
-        max_sharpness=args.max_sharpness, plots=not args.no_plots, quiet=args.quiet)
+        max_sharpness=args.max_sharpness, pam=not args.no_pam, plots=not args.no_plots,
+        quiet=args.quiet)
 
 
 @roman_cmdlog.logged('roman-l4-stats')

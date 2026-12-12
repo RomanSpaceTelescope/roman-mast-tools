@@ -11,17 +11,27 @@ import roman_l4_stats as S
 VISIT = '0104306001001002001'
 
 
+def _sky(x, y, ra0=294.4, dec0=46.4, scale=0.11):
+    """Inverse gnomonic projection of a 0.11\"/px tangent-plane grid."""
+    xi = np.radians((x - 2044) * scale / 3600)
+    eta = np.radians((y - 2044) * scale / 3600)
+    r0, d0 = np.radians(ra0), np.radians(dec0)
+    den = np.cos(d0) - eta * np.sin(d0)
+    ra = r0 + np.arctan2(xi, den)
+    dec = np.arctan2(np.sin(d0) + eta * np.cos(d0), np.hypot(xi, den))
+    return np.degrees(ra), np.degrees(dec)
+
+
 def _write_exposure(root, exp, filt, rng, *, n=400, dpsf=0.05, daper=-0.01, zp_dmag=0.02,
-                    n_l4_only=50, sat=10):
+                    n_l4_only=50, sat=10, area_scale=1.0):
     lab = f'{VISIT}_{exp:04d}_{filt}'
     d = os.path.join(root, 'exposures', lab)
     os.makedirs(d)
     m = np.linspace(17.0, 24.0, n)                  # true magnitudes
     err = 0.002 + 0.02 * 10 ** (0.4 * (m - 22))     # quoted error, both catalogs
     pos = np.random.default_rng(7)                  # same stars in every exposure
-    ra = 294.4 + pos.uniform(0, 0.05, n)
-    dec = 46.4 + pos.uniform(0, 0.05, n)
     x, y = pos.uniform(0, 4088, n), pos.uniform(0, 4088, n)
+    ra, dec = _sky(x, y)                            # 0.11"/px on the tangent plane
     noise = lambda: rng.normal(0, 1, n) * err   # noqa: E731
     phot = m + noise()
     kind_sat = np.arange(n) < sat                   # brightest: roman-phot bright stars
@@ -54,7 +64,8 @@ def _write_exposure(root, exp, filt, rng, *, n=400, dpsf=0.05, daper=-0.01, zp_d
                            phot_table=np.r_[np.where(kind_sat, 'bright_star', 'point'),
                                             np.full(k, '')]))
     l4.to_csv(os.path.join(d, f'{lab}_l4.csv'), index=False)
-    pd.DataFrame(dict(sca=[1], zp_correction_dmag=[zp_dmag])).to_csv(
+    nominal = (0.11 / 206264.806) ** 2 / area_scale
+    pd.DataFrame(dict(sca=[1], zp_correction_dmag=[zp_dmag], pixel_area_sr=[nominal])).to_csv(
         os.path.join(d, f'{lab}_summary.csv'), index=False)
     return d
 
@@ -78,6 +89,8 @@ def test_offsets_completeness_and_repeat(program, tmp_path):
     assert r['daper_median'] == pytest.approx(-0.01, abs=0.003)
     assert r['dkron_median'] == pytest.approx(0.10, abs=0.003)
     assert r['dra_mas'] == pytest.approx(1.0, abs=0.05)
+    assert r['pam_min'] == pytest.approx(1.0, abs=1e-3) and r['pam_max'] == pytest.approx(1.0, abs=1e-3)
+    assert r['dpsf_pam_median'] == pytest.approx(r['dpsf_median'], abs=1e-3)
     assert r['ddec_mas'] == pytest.approx(0.0, abs=0.05)
     assert r['dx_pix'] == pytest.approx(0.01, abs=1e-6)
     assert r['err_ratio_aper'] == pytest.approx(1.2, abs=1e-6)
@@ -96,6 +109,16 @@ def test_offsets_completeness_and_repeat(program, tmp_path):
     assert int(sat.n.iloc[0]) == 20           # 10 per exposure
     # saturated stars are not in the clean sample
     assert r['n_hi'] < 2 * 390
+
+
+def test_pixel_area(tmp_path):
+    rng = np.random.default_rng(2)
+    for exp in (2, 3):
+        _write_exposure(str(tmp_path), exp, 'f062', rng, area_scale=1.01)
+    r = S.run([str(tmp_path)], str(tmp_path / 'o'), color='none', plots=False, quiet=True)[0]
+    assert r['pam_min'] == pytest.approx(1.01, abs=2e-3)
+    # roman-phot on the pixel-area convention: 1 % more flux -> offset 2.5 log10(1.01) higher
+    assert r['dpsf_pam_median'] - r['dpsf_median'] == pytest.approx(2.5 * np.log10(1.01), abs=1e-3)
 
 
 def test_keep_zp_correction(program, tmp_path):

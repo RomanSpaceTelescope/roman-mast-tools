@@ -322,6 +322,7 @@ What it measures, per filter:
 | Do positions agree? | L4 − roman-phot on the sky (mas) and on the detector (px), vs magnitude and per SCA |
 | Are the quoted errors right? | L4 / roman-phot error ratio; and from back-to-back exposures of one visit (same SCA, same stars for every measure), each catalog's real single-exposure scatter vs its quoted error (pull σ), and the bright-star floor (stars with roman-phot error < 10 mmag) |
 | What do the flags do? | Each L4 bit (`image_flags` = L2 DQ OR-ed over the segment, by name; `psf_flags` = photutils PSF-fit bits; `warning_flags`) and each roman-phot flag (saturated bright star, `bs_flag`, `psf_fit_flag`): share of the matched stars and their offsets |
+| Same flux convention? | romancal turns MJy/sr into nJy with the WCS pixel-area map, roman-phot with the SCA's nominal pixel area (its `--no-pam` has no effect). The ratio at each star comes from a cubic sky → pixel fit to the exposure's own point sources (as `roman-lflat`); the `_pam` offsets put roman-phot on L4's convention, and the summary gives the spread of the per-cell offsets within an SCA before and after (`--no-pam` skips it) |
 | How deep is each? | AB magnitude where the median SNR of point sources falls to 10 and 5 (extrapolated at −0.4 dex/mag past a catalog's faintest bin, as roman-catalog-plots does) |
 
 The summary numbers (per SCA, cell, color, flag-free) use **clean stars**
@@ -347,11 +348,12 @@ exposures of the same field in the input.
 | `--color` | `auto` | `auto`, `F062-F213`, or `none` |
 | `--keep-zp-correction` | off | leave the WFI zp correction on roman-phot's magnitudes |
 | `--max-sharpness` | 1.2 | L4 point sources sharper than this are hot pixels / cosmic rays |
+| `--no-pam` | off | skip the pixel-area check (`_pam` columns) |
 | `--no-plots` | off | CSVs and the markdown report only |
 
 | File | Contents |
 | --- | --- |
-| `l4_stats_summary.csv` | one row per filter: counts per SCA file, matched fractions, offsets (`d{psf,aper,kron,aper_aper}_median/_rsigma`), astrometry, error ratios, depth (`depth10_*`, `depth5_*`, `*_extrap`), color slopes, repeatability floors and pulls |
+| `l4_stats_summary.csv` | one row per filter: counts per SCA file, matched fractions, offsets (`d{psf,aper,kron,aper_aper}_median/_rsigma`), astrometry, error ratios, depth (`depth10_*`, `depth5_*`, `*_extrap`), pixel-area range and `_pam` offsets, spread of the cell offsets before / after (`cell_rms_*`), color slopes, repeatability floors and pulls |
 | `l4_stats_report.md` | the same as markdown tables |
 | `l4_stats_mag.csv` | filter × measure × magnitude bin: offset, robust σ, expected σ, both errors and their ratio, sky offsets |
 | `l4_stats_completeness.csv` | filter × direction × magnitude bin: matched fraction |
@@ -361,7 +363,7 @@ exposures of the same field in the input.
 | `l4_stats_flags.csv` | filter × flag: share of matched stars, median magnitude, offsets |
 | `l4_stats_repeat.csv` | filter × measure (`phot`, `phot_aper`, `l4_psf`, `l4_aper`) × magnitude bin: single-exposure σ, quoted error, pull σ |
 | `l4_stats_matches.csv` | every matched star (one row per detection) with both measurements, for your own cuts |
-| `l4_stats_{filter}.png` | eight panels: offset vs magnitude, completeness, offset vs color, per SCA, map on the SCA, astrometry vs magnitude, repeatability vs quoted error, flags |
+| `l4_stats_{filter}.png` | eight panels: offset vs magnitude, completeness, offset vs color, per SCA, aperture offset map on the SCA before / after the pixel-area map, astrometry vs magnitude, repeatability vs quoted error, flags |
 | `l4_stats_overview.png` | offsets, matched fractions, repeatability floors and depth across filters |
 
 A worked example on 1043 with the numbers is in
