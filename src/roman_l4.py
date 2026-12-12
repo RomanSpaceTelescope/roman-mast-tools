@@ -43,6 +43,14 @@ roman-phot row it matched, and l4_* per-SCA columns in the summary:
 
     roman-l4 merge /data/phot/01043                 # older roman-phot outputs
 
+`stats` (roman_l4_stats.py) reads those merged folders and measures how the
+two catalogs differ, per filter: completeness both ways and class agreement
+vs magnitude, star offsets (PSF / aperture / Kron) vs magnitude, color, SCA
+and position on the SCA, astrometric offsets, error ratios, repeatability of
+back-to-back exposures against the quoted errors, flag effects and depth:
+
+    roman-l4 stats /data/phot/01043                 # -> analysis/l4_stats/
+
 Rows with a non-zero `warning_flags` or (stars, `--star-flux psf`)
 `psf_flags` are kept, with NaN fluxes (roman-catalog still matches them,
 roman-trend skips them); `--keep-flagged` keeps their fluxes.
@@ -1260,6 +1268,14 @@ def main(argv=None):
     g.add_argument('--server', default=None, help='MAST server URL (default production)')
     g.add_argument('--workers', type=int, default=8, help='Concurrent downloads (default 8)')
     g.add_argument('--quiet', action='store_true')
+
+    import roman_l4_stats
+    st = sub.add_parser('stats', help='Systematic L4 vs roman-phot statistics from roman-phot '
+                                      'folders with the L4 merge (per filter, magnitude, color, '
+                                      'SCA, cell, flag; astrometry, errors, repeatability, depth)',
+                        description=roman_l4_stats.__doc__,
+                        formatter_class=argparse.RawDescriptionHelpFormatter)
+    roman_l4_stats.add_args(st)
     args = ap.parse_args(argv)
 
     if args.cmd == 'fetch':
@@ -1268,6 +1284,10 @@ def main(argv=None):
         return _fetch(args, ap)
     if args.cmd == 'merge':
         return _merge_cli(args)
+    if args.cmd == 'stats':
+        import roman_l4_stats
+        roman_l4_stats.cli(args)
+        return 0
     if args.cmd == 'convert':
         prog = os.path.normpath(args.program_dir)
         groups = convert(os.path.join(prog, 'l2'), args.out_dir or os.path.join(prog, 'l4'),
