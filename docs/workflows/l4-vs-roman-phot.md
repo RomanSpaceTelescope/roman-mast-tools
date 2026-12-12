@@ -127,6 +127,36 @@ Astrometry, errors, repeatability (same stars in both catalogs):
   SATURATED in the segment (2–5 %) moves both PSF and aperture offsets by
   −2 % in F062–F106 and ≤ 0.7 % in the red filters.
 
+## 4. A second epoch: 1043 EP3 P1 (2026-09-28)
+
+The same SCAs, exposure 2 of each filter (no repeatability: one exposure
+per visit), same CRDS context and romancal version:
+
+```bash
+roman-phot --program 1043 --execution-plan 3 --pass 1 --exposures 2 --scas 1,10,15 --no-zoo --no-rbt --workers 4
+roman-l4 stats /data/phot/01043/exposures/0104303* --out-dir /data/phot/01043/analysis/l4_stats_ep3
+```
+
+| filter | L4 PSF, EP3 P1 | L4 PSF, EP6 P1 | L4 aperture, EP3 P1 | L4 aperture, EP6 P1 |
+| --- | --- | --- | --- | --- |
+| F062 | +0.064 | +0.029 | −0.006 | −0.006 |
+| F087 | +0.072 | +0.044 | −0.003 | −0.003 |
+| F106 | +0.092 | +0.061 | +0.001 | −0.000 |
+| F129 | +0.102 | +0.078 | +0.001 | +0.000 |
+| F146 | +0.107 | +0.082 | +0.002 | +0.002 |
+| F158 | +0.128 | +0.099 | +0.003 | +0.002 |
+| F184 | +0.136 | +0.121 | +0.008 | +0.007 |
+| F213 | +0.139 | +0.116 | +0.009 | +0.008 |
+
+- The **aperture** offsets are the same at both epochs to ≤ 1.2 mmag:
+  the L4 aperture photometry tracks roman-phot over 10 weeks.
+- The **L4 PSF** offset changed by 1.5–3.5 % between the two epochs
+  (most in the blue), so L4's PSF fluxes are not a stable measure of a
+  star's brightness from epoch to epoch (as found for EP3–EP4 in
+  [program-tools.md](../reference/program-tools.md#real-example-1043-ep3--ep4-2026-10-27)).
+- Pixel-area check, cell spread within an SCA (aperture): 6.0–9.4 →
+  1.9–6.7 mmag (F062 keeps the most).
+
 `l4_stats_{filter}.png` shows all of this per filter;
 `l4_stats_matches.csv` has every matched star with both measurements for
 other cuts.
