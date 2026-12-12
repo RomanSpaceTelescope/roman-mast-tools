@@ -17,6 +17,7 @@ tool on master.
 | [zoo-artifacts.md](workflows/zoo-artifacts.md) | decide which extended sources are real (ext-vet → zoo-force → zoo-align), and label them for roman-phot (zoo-label) |
 | [epsf-1059.md](workflows/epsf-1059.md) | choose ePSF-library build options on 1059 (stars per zone, oversampling, `--zone-smooth`), compare with earlier ePSFs on held-out stars, look at every star |
 | [trending.md](workflows/trending.md) | measure repeatability and throughput trends in a revisited field (1043) |
+| [l4-vs-roman-phot.md](workflows/l4-vs-roman-phot.md) | how MAST's own (L4) source catalogs differ from roman-phot's: completeness, offsets, pixel area, astrometry, errors, flags (`roman-l4 stats`, 1043) |
 | [ice.md](workflows/ice.md) | from L2 to an ice growth rate per SCA and cell: data + dumo photometry, trend, thin-film ice model (1043) |
 | [mosaics.md](workflows/mosaics.md) | put dithered exposures on one sky grid and pan around it in a browser (1084) |
 | [pixel-clarity-colour.md](workflows/pixel-clarity-colour.md) | set colors by eye in Pixel Clarity, export the JSON, and make the full-resolution browser zoom and color HiPS with them (any number of filters) |
@@ -38,7 +39,7 @@ tool on master.
 | [halo.md](reference/halo.md) | `roman-halo` (remove saturated-star halos down to the background) |
 | [clean.md](reference/clean.md) | `--clean` / `roman-clean` (mask bad pixels and fill saturated star cores for display) |
 | [grating-spec.md](reference/grating-spec.md) | `roman-grating-spec` (clean grating spectrum of one bright star vs a stellar template) |
-| [program-tools.md](reference/program-tools.md) | `roman-catalog`, `roman-l4`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-stars`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-zoo-trainer`, `roman-phot-batch` |
+| [program-tools.md](reference/program-tools.md) | `roman-catalog`, `roman-l4` (incl. `stats`), `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-stars`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-zoo-trainer`, `roman-phot-batch` |
 | [calibration-and-ops.md](reference/calibration-and-ops.md) | `roman-l1-batch`, `roman-lolo`, `roman-flat`, `roman-cmdlog`, `roman-phot-digest`, `roman-s3-check` |
 | [telemetry.md](reference/telemetry.md) | `roman-telem`, `roman_telem_plot`, CAR bands, `--ice-monitor`, `roman-nea` (guiding NEA) |
 | [attitude.md](reference/attitude.md) | `roman-radec-to-pitchyaw`, `roman-pitchyaw-to-radec`, pitch/roll/yaw (`roman_attitude`, from roman-opup-tools) |
