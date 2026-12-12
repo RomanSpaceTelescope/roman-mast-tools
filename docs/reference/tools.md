@@ -937,14 +937,12 @@ sources fall back to the V1 pointing in `*_metadata.csv`, which is about 0.6°
 from the WFI centre. Placeholder pointings are left out.
 
 Pitch and roll come from `pitch_deg` / `roll_deg` in `*_metadata.csv` (filled by
-`roman-phot` when `roman_opup_tools` is installed). Where they are empty but
-`pa_v3_deg` is there (`roman-phot` writes it from now on; MAST gives it for older
-outputs), `roman-sky` computes
-them with the same definitions — pitch = Sun angle − 90° (negative = towards
-the Sun), roll = PA_V3 minus the PA that puts the Sun in the V1–V3 plane — using
-astropy's geocentric Sun. Against `roman_opup_tools` with the JPL Sun seen from
-Roman this is within 0.21° in pitch and 0.25° in roll (20 exposures, Sep–Oct
-2026). Repeats at one attitude share a marker (one per program and 0.5° cell);
+`roman-phot`). Where they are empty but `pa_v3_deg` is there (`roman-phot`
+writes it; MAST gives it for older outputs), `roman-sky` computes them with
+`roman_attitude` ([attitude.md](attitude.md)) — pitch = Sun angle − 90°
+(negative = towards the Sun), roll = PA_V3 minus the PA that puts the Sun in
+the V1–V3 plane — with the JPL Sun seen from Roman (astropy's geocentric Sun
+offline, within 0.5°). Repeats at one attitude share a marker (one per program and 0.5° cell);
 the box is Roman's |pitch| ≤ 36°, |roll| ≤ 15°.
 
 | File | What it shows |

@@ -12,10 +12,10 @@ The guiding noise-equivalent angle (FAC telemetry, in `roman-phot` and
 `roman-nea`) is [at the end](#guiding-noise-equivalent-angle-nea-roman-phot-and-roman-nea).
 
 Walk-through on real data: [workflows/telemetry.md](../workflows/telemetry.md).
-The EDB needs the same MAST token as the science data, found the same way
-(`--api-token`, `$MAST_API_TOKEN`, `~/.mast_token`; see
-[data-access.md](data-access.md#before-you-start-a-mast-token)). Set it up
-once with `roman-mast --save-token`.
+The EDB telemetry is public: no token is needed. A MAST token found the
+usual way (`--api-token`, `$MAST_API_TOKEN`, `~/.mast_token`; see
+[data-access.md](data-access.md#before-you-start-a-mast-token)) is sent
+along when there is one.
 
 ---
 
@@ -72,7 +72,7 @@ the list is de-duplicated.
 | `--gap-break-minutes N` | Don't join points across gaps longer than this (default 30, or `gap_break_minutes:` in the YAML; 0 = never break) |
 | `--car-csv PATH` | CAR bands (see below) |
 | `--program-spans`, `--program-filter N`, `--program-gap-minutes` (30), `--program-spans-kinds` (`all`), `--mast-token` | Shade the time spans of Roman exposures (from the science MAST) instead of CARs. Without `--program-filter` this asks MAST for every exposure, which is slow |
-| `--api-token` | MAST token (otherwise `$MAST_API_TOKEN`, then `~/.mast_token`) |
+| `--api-token` | MAST token, optional (otherwise `$MAST_API_TOKEN`, then `~/.mast_token`, else none) |
 | `--max-retries` (3), `--retry-delay` (1 s, growing linearly), `-q/--quiet` | Robustness / quiet |
 | `--ice-*` | The ice monitor, [below](#roman-telem---ice-monitor-rcs-photodiode-stability) |
 
@@ -141,7 +141,7 @@ from roman_telem import MASTEngDBQuery, query_telemetry
 from roman_telem_plot import plot_telemetry
 
 # One mnemonic, long format: ObsTime, EUValue, mnemonic
-q = MASTEngDBQuery()        # finds the token as the CLI does; or api_token='...'
+q = MASTEngDBQuery()        # anonymous, or the token the CLI would find; or api_token='...'
 pd1 = q.query_mnemonic('WFI_MCE_SRCS_PD1_V',
                        start_time='2026-09-29T16:00', end_time='2026-09-29T17:00')
 
@@ -379,12 +379,12 @@ control errors over the exposure, from start to end time:
 | `WFIF_FAC_ZETA` | ζ (zeta) | roll about the boresight (about 10× larger than ε and δ) |
 
 The EDB stores them in radians; the tools give milliarcseconds. The query
-goes through `roman_telem.MASTEngDBQuery` with the same MAST token.
+goes through `roman_telem.MASTEngDBQuery` (no token needed).
 
 ### In `roman-phot`
 
 On by default for MAST and `--l2-dir` exposures (not for stacks, mosaic
-tiles or URI files); `--no-nea` turns it off. Without a token or pandas it
+tiles or URI files); `--no-nea` turns it off. Without network or pandas it
 prints a warning and carries on. It costs three EDB queries per exposure
 (about 1 s).
 
@@ -427,8 +427,9 @@ cell (2° by default), with the number of exposures in each cell. The
 colour scale is logarithmic over the 2nd–98th percentile of the exposures.
 The field of regard (|pitch| ≤ 36°, |roll| ≤ 15°) is dashed. Pitch and roll
 come from `pitch_deg` / `roll_deg` in the metadata. Where those are empty
-they are computed with `roman_opup_tools` (as in `roman-sky`), from the
-metadata's V1 + `pa_v3_deg`. Without opup those exposures are left out.
+they are computed with `roman_attitude` (as in `roman-sky`), from the
+metadata's V1 + `pa_v3_deg` and start time (`--no-pitch-roll` leaves those
+exposures out).
 Outputs: `nea_pitch_roll_{stat}.png`, `nea_pitch_roll_{stat}.csv` (one row
 per axis and cell) and `nea_exposures.csv` (with each exposure's `element`
 and `period`, see below).

@@ -6,7 +6,6 @@ was re-run on 2026-10-07. Reference:
 [telemetry.md](../reference/telemetry.md).
 
 ```bash
-roman-mast --check-token      # the same token as for science data (roman-mast --save-token once)
 export ROMAN_TELEM_GROUPS=/path/to/roman-mast-tools/config/tlm_groups.yaml
 ```
 
@@ -139,3 +138,118 @@ On 2026-10-01, before 1063 was added, the same command covered 47 passes of
 1039 in 37 s (94 EDB queries).
 
 For a paper figure use `--plot-output ice.pdf --ice-no-title`.
+
+## 6. More examples on one real exposure
+
+All of these were run on 2026-12-12 **without a MAST token**: the
+Engineering DB telemetry is public. They use the first exposure of program
+1062 (visit 0106201001001001001, exposure 1, F062, 2026-09-29
+02:31:31.8 → 02:36:41.8 UTC). Each query took 2–3 s unless noted.
+
+### 6a. Where was the telescope pointing? The attitude quaternion
+
+`config/ACS_Attitude.txt` lists the attitude control mnemonics: the
+ECI → body quaternion `SCF_AC_SDR_QBJ_1..4` (x, y, z, w) and the control mode.
+
+```bash
+roman-telem --mnemonics-file config/ACS_Attitude.txt \
+    -s 2026-09-29T02:31:31 -e 2026-09-29T02:36:42 -o acs.csv
+```
+
+1246 rows at 4 Hz; the mode is `SETTLE` for the first 15 samples (4 s),
+then `IH` (inertial hold). Turn the quaternion into the V1 boresight and
+V3 position angle with `roman_attitude`:
+
+```python
+import pandas as pd, numpy as np, roman_attitude as A
+df = pd.read_csv('acs.csv')
+ih = df[df.SCF_AC_SDR_MODE == 'IH']
+ra, dec, pa = A.quat_to_radec_pa_array(ih.SCF_AC_SDR_QBJ_1, ih.SCF_AC_SDR_QBJ_2,
+                                       ih.SCF_AC_SDR_QBJ_3, ih.SCF_AC_SDR_QBJ_4)
+print(np.median(ra), np.median(dec), np.median(pa))
+```
+
+```
+59.33860 -49.13249 115.16643        telemetry
+59.33375 -49.13710 115.17009        MAST ra_v1, dec_v1, pa_v3 (roman-mast --visit-id ...)
+```
+
+The two agree to 20″ on the sky and 0.004° in PA, and the quaternion
+moves by 0.03″ rms during the exposure. `tests/test_real_mast.py` checks
+this.
+
+### 6b. Pitch, roll and yaw of that pointing
+
+```python
+A.pitch_roll_yaw(59.33375, -49.13710, 115.17009, '2026-09-29T02:31:31.838')
+# (20.714, 4.585, 168.709)       pitch, off-normal roll, yaw in degrees
+```
+
+`roman-mast --visit-id 0106201001001001001 --pitch-roll --csv p.csv` gives
+the same numbers per exposure (`pitch`, `roll`, `yaw` columns), and roman-phot
+writes `pitch_deg`, `roll_deg`, `yaw_deg` to each exposure's metadata CSV.
+The Sun comes from JPL Horizons as seen from Roman; offline, astropy's
+geocentric Sun is used (within 0.5° of it; see
+[attitude.md](../reference/attitude.md)).
+
+### 6c. Guiding: the fine attitude control errors
+
+```bash
+roman-telem -m WFIF_FAC_EPSILON WFIF_FAC_DELTA WFIF_FAC_ZETA \
+    -s 2026-09-29T02:31:31 -e 2026-09-29T02:36:42 \
+    -o fac.csv --plot-output fac.png --plot-per-mnemonic
+```
+
+1576 rows at 5 Hz, in radians. Their standard deviations over the exposure
+are the guiding noise-equivalent angle (NEA), which roman-phot puts in every
+exposure's metadata. In Python:
+
+```python
+import roman_nea
+stats, samples = roman_nea.exposure_nea('2026-09-29T02:31:31.838', '2026-09-29T02:36:41.760')
+# nea_epsilon_mas 16.9, nea_delta_mas 43.7, nea_zeta_mas 274 (1568 samples)
+```
+
+Epsilon and delta move the image across the focal plane; zeta is the roll
+about the boresight and is always much larger.
+
+### 6d. Detector temperatures, with the program shaded
+
+```bash
+roman-telem --plot-groups config/tlm_groups.yaml --select-groups temp_mpa_ctrl,temp_scea_ctrl \
+    -s 2026-09-29T02:00 -e 2026-09-29T04:00 -o fps.csv --plot-output fps.png
+roman-telem --plot-groups config/tlm_groups.yaml --select-groups temp_mpa_ctrl \
+    -s 2026-09-29T02:00 -e 2026-09-29T06:00 --program-spans --program-filter 1062 \
+    --plot-output mpa_1062.png
+```
+
+The MPA control sensor read 89.5481–89.5517 K (mean 89.5502 K) and the SCEA
+153.695–153.697 K over those two hours. Both are derived mnemonics, computed
+from raw ADC channels by the formulas in `tlm_groups.yaml`; the raw
+`WFI_MCU_B_ANALOG_*` columns are in the CSV too. The second command shades
+program 1062 (36 exposures from 02:31 to 06:03) behind the trace; it took
+17 s, most of it the MAST search. Give `--program-filter`: without it MAST
+returns only part of the archive, and the window can come out empty.
+
+### 6e. One day of the RCS photodiodes, as parquet
+
+```bash
+roman-telem --plot-groups config/tlm_groups.yaml --select-groups rcs_pd \
+    -s 2026-12-10 -e 2026-12-11 -o pd.parquet
+```
+
+86 407 rows (1 Hz, 16 s), 0.084–2.50 V. Parquet keeps the time index and
+types, and reads back with `pandas.read_parquet`.
+
+### 6f. The same from Python
+
+```python
+from roman_telem import MASTEngDBQuery
+q = MASTEngDBQuery()                       # no token needed
+pd1 = q.query_mnemonic('WFI_MCE_SRCS_PD1_V', '2026-09-29T02:31:00', '2026-09-29T02:32:00')
+both = q.query_multiple_mnemonics(['WFI_MCE_SRCS_PD1_V', 'WFI_MCE_SRCS_PD2_V'],
+                                  '2026-09-29T02:31:00', '2026-09-29T02:32:00', combine=True)
+```
+
+`pd1` is long format (`ObsTime`, `EUValue`, `mnemonic`), 62 rows; `both`
+is one column per mnemonic on a time index.

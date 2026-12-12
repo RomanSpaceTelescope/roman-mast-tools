@@ -24,7 +24,7 @@ pixels as they are, with no resampling. HiPS are always on one grid
 (HEALPix), so Pixel Clarity doesn't need this.
 
 ```bash
-roman-mast --check-token     # set it up once with roman-mast --save-token
+roman-mast --check-token     # optional: no token is needed for public data
 # one grid for every filter of the selection
 roman-mosaic --program 1054 --execution-plan 3 --group-by filter --write-grid grid.json
 # each filter on it; roman-mosaic writes <label>/<label>_hips/ (FITS + PNG) too

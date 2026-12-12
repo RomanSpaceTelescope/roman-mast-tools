@@ -21,7 +21,7 @@ tool on master.
 | [mosaics.md](workflows/mosaics.md) | put dithered exposures on one sky grid and pan around it in a browser (1084) |
 | [pixel-clarity-colour.md](workflows/pixel-clarity-colour.md) | set colors by eye in Pixel Clarity, export the JSON, and make the full-resolution browser zoom and color HiPS with them (any number of filters) |
 | [ramps-to-l2.md](workflows/ramps-to-l2.md) | make L2 from L1 ramps on SLURM, use local L2, fit non-linearity (1024) |
-| [telemetry.md](workflows/telemetry.md) | trend engineering telemetry, mark CARs, run the RCS ice monitor |
+| [telemetry.md](workflows/telemetry.md) | trend engineering telemetry, mark CARs, run the RCS ice monitor; attitude quaternion, guiding NEA and temperatures on one real exposure |
 
 ## Reference: every option and output
 
@@ -41,6 +41,7 @@ tool on master.
 | [program-tools.md](reference/program-tools.md) | `roman-catalog`, `roman-l4`, `roman-catalog-plots`, `roman-trend`, `roman-sky`, `roman-stars`, `roman-ext-vet`, `roman-zoo-force`, `roman-zoo-align`, `roman-zoo-label`, `roman-zoo-trainer`, `roman-phot-batch` |
 | [calibration-and-ops.md](reference/calibration-and-ops.md) | `roman-l1-batch`, `roman-lolo`, `roman-flat`, `roman-cmdlog`, `roman-phot-digest`, `roman-s3-check` |
 | [telemetry.md](reference/telemetry.md) | `roman-telem`, `roman_telem_plot`, CAR bands, `--ice-monitor`, `roman-nea` (guiding NEA) |
+| [attitude.md](reference/attitude.md) | `roman-radec-to-pitchyaw`, `roman-pitchyaw-to-radec`, pitch/roll/yaw (`roman_attitude`, from roman-opup-tools) |
 | [internals.md](reference/internals.md) | modules, streaming, settings and environment variables, dependencies, other scripts, notebooks, tips, FAQ |
 | [module-notes.md](reference/module-notes.md) | per-module developer notes: design decisions, defaults, test results, traps (the detail behind `CLAUDE.md`'s file map) |
 | [lessons-learned.md](lessons-learned.md) | what running these tools on Roman WFI data taught us: getting data, sizing jobs, measuring reliably, batch runs |
@@ -74,7 +75,6 @@ are marked *new*. "Workaround" is what the pages above recommend.
 | `roman-telem` | `--mnemonics` is read as `--mnemonics-file`, and the error text still suggests `--mnemonics`; *new* `python -m roman_telem_plot` can't read Parquet/HDF5 | Use `-m`; save CSV |
 | `roman-telem --ice-monitor` | *new* 1039 passes 71–73 (from 2026-10-06) jump by up to 10 % with PD1 and PD2 disagreeing; not a known reset | `--ice-reset-after 11 57` |
 | `roman-cmdlog` | *new* `roman-l1-batch`, `roman-zoom`, `roman-s3-check` and `roman_telem_plot` are not logged | — |
-| `roman-phot`, `roman-color` | *new* Every run prints `could not compute pitch/roll: roman_opup_tools is required for --pitch-roll` even without asking for it | Harmless; the title just has no pitch/roll |
 
 ## External references
 

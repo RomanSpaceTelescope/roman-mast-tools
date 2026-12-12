@@ -51,7 +51,7 @@ Streaming one SCA takes 5–15 s. For repeated runs on the same data:
   `roman-zoo-align`) read only CSV/FITS on disk and run in seconds.
 - `roman-telem --ice-monitor --ice-cache-dir DIR` caches finished passes.
 
-Without a MAST token, the pre-launch **simulated** tutorial set is still on
+The pre-launch **simulated** tutorial set is also on
 public S3 (checked 2026-10-01):
 
 ```bash
@@ -73,8 +73,9 @@ python -m pytest
 ```
 
 `tests/test_workflow_*.py` run the 9 README workflows end to end on
-synthetic L2 data made by `tests/synthetic.py`, so they need no MAST token
-and no network. Run them before every change. Changes to measurements are
+synthetic L2 data made by `tests/synthetic.py`, so they need no network.
+The tests marked `network` use small real public data from MAST and the
+Engineering DB (no token; skipped with `--offline`). Run them before every change. Changes to measurements are
 also checked on real data:
 
 - **Photometry and classification.** Compare catalogs and `summary.csv`
@@ -89,7 +90,7 @@ also checked on real data:
 
 ## Documentation
 
-- `README.md`: front page only: install, token, every workflow in short
+- `README.md`: front page only: install, every workflow in short
   (commands, key result, link) and the tools table. Per-tool detail goes in
   `docs/reference/`, not here: when the README grows a tool manual again,
   merges of long-running branches interleave it.

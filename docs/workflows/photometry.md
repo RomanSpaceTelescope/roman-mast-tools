@@ -59,7 +59,7 @@ is normal for this field.
 Warnings you can expect:
 
 - `stpsf not available`: no STPSF aperture correction (factor 1.0).
-- `roman_opup_tools is required`: no pitch/roll in the titles.
+- `JPL Horizons unavailable ... using the geocentric Sun`: no network to JPL; pitch/roll come from astropy's Sun (within 0.5°).
 - The CRDS zeropoint lookup failing: `zp_ab` = 27.5 (see below).
 
 With 18 SCAs on a small machine, workers can be killed for memory. On the

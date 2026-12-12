@@ -9,7 +9,7 @@ the command-line tools (`roman-mast`, `roman-fits`, `roman-phot`,
 
 - Python 3.10 or newer (3.11 and 3.12 are in use).
 - `git` on your `PATH`: pip clones the astroquery fork (below).
-- A MAST API token with Roman access (see [docs/reference/data-access.md](docs/reference/data-access.md#before-you-start-a-mast-token)).
+- Optional: a MAST API token, only for data still in an exclusive-access period (see [docs/reference/data-access.md](docs/reference/data-access.md#before-you-start-a-mast-token)). Public Roman data need none.
 
 ## venv + pip (recommended)
 
@@ -69,7 +69,6 @@ skipped, usually with a warning.
 | `pyarrow` | `pip install pyarrow` | No Parquet output in `roman-telem` |
 | `tables` | `pip install tables` | No HDF5 output in `roman-telem` |
 | `openpyxl` | `pip install openpyxl` | `extract_car_info.py` can't read the CAST spreadsheet |
-| `roman_opup_tools` | from its repository | No sun pitch/roll (`roman-mast --pitch-roll`, mosaic titles) |
 
 ## Windows
 
@@ -98,8 +97,7 @@ except ImportError:
 print('OK')
 EOF
 
-roman-mast --save-token      # once: prompts for the token, saves ~/.mast_token
-roman-mast --check-token     # logs in to MAST to check it
+roman-mast --check-token     # optional: says whether a token is set (none is needed)
 roman-mast --visit-id 0106201001001005001     # 2 exposures, F158, ~5 s
 ```
 
@@ -111,9 +109,9 @@ python -m ipykernel install --user --name roman-mast-tools --display-name "Pytho
 jupyter lab notebooks/
 ```
 
-Start with `notebooks/comm_streaming_example.ipynb`. It finds the token the
-same way as the tools: `$MAST_API_TOKEN` (set it before starting Jupyter),
-then `~/.mast_token` from `roman-mast --save-token`.
+Start with `notebooks/comm_streaming_example.ipynb`. It needs no token; if you
+have one it is found the same way as by the tools: `$MAST_API_TOKEN` (set it
+before starting Jupyter), then `~/.mast_token` from `roman-mast --save-token`.
 For the others see [docs/reference/internals.md](docs/reference/internals.md#notebooks-notebooks).
 
 ## After pulling changes
@@ -126,8 +124,8 @@ console script was added (`py-modules` / `[project.scripts]` in
 
 | Symptom | Cause |
 | --- | --- |
-| `MAST token not found` | No token saved yet: run `roman-mast --save-token` (or set `MAST_API_TOKEN`) |
+| `MAST login with the token from ... failed; going on without a token` | The saved token expired or was revoked: public data still work; for exclusive-access data make a new one and run `roman-mast --save-token` |
 | `'MastMissionsClass' object has no attribute 'read_product'` | Released astroquery; reinstall the fork (above) |
 | `ModuleNotFoundError: No module named 'pandas'` from `roman-telem` | Install from before 2026-10 that didn't list pandas; `pip install -e .` again |
-| `401 Only authorized users can make search API calls` though the log says the token was accepted | A MAST-side outage (seen 2026-10-01, cleared within hours); retry later |
+| `401 Only authorized users can make search API calls` | A MAST-side outage (seen 2026-10-01, cleared within hours); retry later |
 | `command not found: roman-zoo-align` (or another new tool) | Run `pip install -e .` again |

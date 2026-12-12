@@ -16,7 +16,8 @@ root (the `py-modules` list in `pyproject.toml`).
 **Data access and images**
 
 ```
-roman_token.py        the MAST token: --api-token, $MAST_API_TOKEN, ~/.mast_token, --save-token
+roman_token.py        the optional MAST token: --api-token, $MAST_API_TOKEN, ~/.mast_token, --save-token
+roman_attitude.py     pitch, roll, yaw, V3PA (ported from roman-opup-tools); roman-radec-to-pitchyaw
 roman_mast.py         roman-mast: MAST login, search (list_data → DataResults of Exposure),
                       visit-ID parsing, streaming (astroquery MastMissions.read_product),
                       --l2-dir local files (list_local, LocalMissions)
@@ -158,8 +159,11 @@ output_root = /data/phot
 
 | Variable | What it means |
 | --- | --- |
-| `MAST_API_TOKEN` | MAST token, for science data and the Engineering DB. Every tool looks for it after `--api-token`; then in `~/.mast_token` (`roman-mast --save-token` writes it), then `./mast_api_token.txt` (older setups) |
+| `MAST_API_TOKEN` | Optional MAST token, for science data and the Engineering DB (public data work without one). Every tool looks for it after `--api-token`; then in `~/.mast_token` (`roman-mast --save-token` writes it), then `./mast_api_token.txt` (older setups) |
 | `MAST_TOKEN_FILE` | Read the token from this file instead of `~/.mast_token` |
+| `ROMAN_SUN_SOURCE` | `jpl`, `astropy` or `auto` (default): where `roman_attitude` gets the Sun for pitch/roll/yaw ([attitude.md](attitude.md)) |
+| `ROMAN_ATTITUDE_BACKEND` | `builtin` (default) or `opup`: `roman_mast.compute_pitch_roll` through `roman_attitude` or roman-opup-tools (if installed) |
+| `ROMAN_TEST_CACHE`, `ROMAN_TESTS_OFFLINE` | Tests: cache folder for the real-data (`network`) tests (default `~/.cache/roman-mast-tools-tests`); `1` skips them |
 | `AWS_PROFILE` | Not needed: public S3 data is read anonymously. Only s3fs/botocore read it |
 
 **Where things go**
@@ -232,7 +236,8 @@ Optional, used when present:
 | `botocore` (comes with s3fs) | Route-table lookup in `roman-s3-check` |
 | `tifffile` (`pip install -e .[zoom]`) | `roman-zoom --format tiff` |
 | `py-spy`, `snakeviz` (`.[profile]`) | Profiling `roman-phot` |
-| `roman_opup_tools` | Sun pitch/roll (`roman-mast --pitch-roll`, mosaic titles) |
+| `roman_opup_tools` | Not needed: `roman_attitude` replaces it. `ROMAN_ATTITUDE_BACKEND=opup` uses it for a side-by-side check |
+| `pysiaf` | Not needed: WFI_CEN's V2/V3 reference is built in; when installed, its SIAF value is used |
 | `jdaviz` | `roman_fits.to_imviz` (Imviz) |
 
 After pulling a version that adds a module, re-run `pip install -e .`:
@@ -307,11 +312,11 @@ its SCAs once through the same path `roman-phot` uses and caches them as
 
 ## FAQ
 
-**Do I need a MAST token?** For anything from MAST (science data and the
-Engineering DB), yes. Save it once with `roman-mast --save-token` (or set
-`MAST_API_TOKEN`); `roman-mast --check-token` tests it. Not for the simulated tutorial data
-on public S3 (`s3://stpubdata/...`), local files (`--l2-dir`, a URI list of
-local paths), or re-plotting a saved telemetry file.
+**Do I need a MAST token?** No. Roman data on MAST and the Engineering DB
+telemetry are public, and every tool works anonymously. A token is used when
+one is found, for data still in an exclusive-access period: save it once
+with `roman-mast --save-token` (or set `MAST_API_TOKEN`); `roman-mast
+--check-token` tests it.
 
 **How do I work offline?** Download the files once (`roman-asdf`, see
 [data-access.md](data-access.md)) and read them with `--l2-dir`, or give

@@ -6,8 +6,7 @@ data. Every command and number here is from a run on 2026-10-01 in an
 [roman-color.md](../reference/roman-color.md).
 
 ```bash
-roman-mast --save-token      # once: prompts for your MAST token, saves ~/.mast_token
-roman-mast --check-token     # logs in to check it
+roman-mast --check-token     # optional: no token is needed (Roman data on MAST are public)
 ```
 
 ## 1. What is on MAST?
@@ -116,7 +115,7 @@ Add `--phot --phot-out sca10.csv` for a quick DAOStarFinder list (3390
 detections, 415 at SNR ≥ 5, 31 s). Add `--cache-dir ./cache` so the next run
 skips the download. Use `roman-phot` for real photometry.
 
-No token? The pre-launch simulated tutorial set is still public:
+The pre-launch simulated tutorial set is public too:
 
 ```bash
 roman-view-sca s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \

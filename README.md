@@ -33,7 +33,7 @@ covered by an offline test on synthetic data
 | 5 | [Photometric trends in a revisited field](#5-photometric-trends-in-a-revisited-field) | `roman-catalog`, `roman-trend` |
 | 6 | [A gap-filled mosaic, viewed in the browser](#6-a-gap-filled-mosaic-viewed-in-the-browser) | `roman-mosaic`, `roman-zoom`, `roman-fits --stack` |
 | 7 | [L1 ramps → L2, then detector non-linearity](#7-l1-ramps--l2-then-detector-non-linearity) | `roman-l1-batch`, `--l2-dir`, `roman-lolo` |
-| 8 | [Telemetry and the RCS ice monitor](#8-telemetry-and-the-rcs-ice-monitor) | `roman-telem` |
+| 8 | [Telemetry, attitude and the RCS ice monitor](#8-telemetry-attitude-and-the-rcs-ice-monitor) | `roman-telem`, `roman-nea`, `roman-radec-to-pitchyaw` |
 | 9 | [Many exposures on a SLURM cluster, and the roman-phot watchdog](#9-many-exposures-on-a-slurm-cluster-and-the-roman-phot-watchdog) | `slurm/submit*.sh`, `slurm/watch.sbatch`, `roman-cmdlog` |
 
 The examples use commissioning programs (1024, 1043, 1062, 1084, and the
@@ -177,12 +177,21 @@ non-linearity from lamp-on / lamp-off sets. Size the romancal jobs from a
 one-file test: a 16-resultant ramp needs more than 7 GB.
 → [workflows/ramps-to-l2.md](docs/workflows/ramps-to-l2.md)
 
-### 8. Telemetry and the RCS ice monitor
+### 8. Telemetry, attitude and the RCS ice monitor
 
 ```bash
 roman-telem --plot-groups config/tlm_groups.yaml --list-groups                # what groups exist
 roman-telem -m WFI_MCE_SRCS_PD1_V WFI_MCE_SRCS_PD2_V -s 2026-09-29 -e 2026-09-30 \
     -o pd.csv --plot-output pd.png                                            # two mnemonics, one day
+roman-telem --plot-groups config/tlm_groups.yaml --select-groups temp_mpa_ctrl \
+    -s 2026-09-29T02:00 -e 2026-09-29T06:00 --program-spans --program-filter 1062 \
+    --plot-output mpa.png                                                     # detector temperature, 1062 shaded
+roman-telem --mnemonics-file config/ACS_Attitude.txt -s 2026-09-29T02:31:31 \
+    -e 2026-09-29T02:36:42 -o acs.csv                                         # attitude quaternion over one exposure
+roman-telem -m WFIF_FAC_EPSILON WFIF_FAC_DELTA WFIF_FAC_ZETA -s 2026-09-29T02:31:31 \
+    -e 2026-09-29T02:36:42 -o fac.csv --plot-output fac.png --plot-per-mnemonic   # guiding errors
+roman-radec-to-pitchyaw 83.82 -5.39 2026-11-21                                # pitch/yaw/PA of a target on a date
+roman-mast --visit-id 0106201001001001001 --pitch-roll                        # pitch/roll/yaw of real exposures
 roman-telem --ice-monitor --ice-cache-dir ~/ice_cache -o ice.csv --plot-output ice.png
 ```
 
@@ -192,8 +201,11 @@ roman-telem --ice-monitor --ice-cache-dir ~/ice_cache -o ice.csv --plot-output i
 The ice monitor follows the RCS photodiodes through every pass of the ice
 monitor programs (1039 and 1063), per LED band, relative to a reference
 pass. Use `-m`, not `--mnemonics`, which argparse reads as
-`--mnemonics-file`.
-→ [workflows/telemetry.md](docs/workflows/telemetry.md)
+`--mnemonics-file`. The telemetry is public: no token. More examples (the
+attitude quaternion turned into RA/Dec/PA and checked against MAST, guiding
+NEA, Python API, parquet output):
+→ [workflows/telemetry.md](docs/workflows/telemetry.md),
+attitude: [reference/attitude.md](docs/reference/attitude.md)
 
 ### 9. Many exposures on a SLURM cluster, and the roman-phot watchdog
 
@@ -333,7 +345,7 @@ Go back to [the workflows](#workflows). Each page under
 
 | Command | What it does | Reference |
 | --- | --- | --- |
-| `roman-mast` | List exposures and products on MAST (program, visit ID, filter, date, ...) or in local L2 folders; save and check the MAST token | [data-access](docs/reference/data-access.md) |
+| `roman-mast` | List exposures and products on MAST (program, visit ID, filter, date, ...) or in local L2 folders, with pitch/roll/yaw (`--pitch-roll`); save and check an optional MAST token | [data-access](docs/reference/data-access.md) |
 | `roman-fits` | Stream SCAs to FITS files; L3 visit coadds (`--coadd`) | [data-access](docs/reference/data-access.md) |
 | `roman-fits --stack` | Stack repeats or dithers on the SCA grids; drizzle (`--stack-oversample`); destripe | [stacks-and-mosaics](docs/reference/stacks-and-mosaics.md) |
 | `roman-asdf` | Download the ASDF files themselves, names unchanged | [data-access](docs/reference/data-access.md) |
@@ -384,6 +396,7 @@ Go back to [the workflows](#workflows). Each page under
 | `roman-phot-digest` | Which programs and exposures roman-phot processed since you last looked; CSV / PostgreSQL export | [calibration-and-ops](docs/reference/calibration-and-ops.md) |
 | `roman-s3-check` | Where this machine's S3 traffic goes and what it costs | [calibration-and-ops](docs/reference/calibration-and-ops.md) |
 | `roman-telem` | Engineering DB telemetry: query, save, plot, CAR bands, RCS ice monitor | [telemetry](docs/reference/telemetry.md) |
+| `roman-radec-to-pitchyaw`, `roman-pitchyaw-to-radec` | Roman pitch, yaw and V3PA for a target and a date, and back (from roman-opup-tools; roman-opup-tools itself is not needed) | [attitude](docs/reference/attitude.md) |
 | `python -m roman_telem_plot` | Re-plot a saved telemetry CSV | [telemetry](docs/reference/telemetry.md) |
 
 Every tool takes `--help`. The per-tool manual, with each tool's main
@@ -406,7 +419,9 @@ options and examples, is [docs/reference/tools.md](docs/reference/tools.md).
 ## Tests
 
 ```bash
-python -m pytest -q                         # all tests, offline, a few minutes
+python -m pytest -q                         # all tests, a few minutes
+python -m pytest -q --offline               # skip the real-data (network) tests
+python -m pytest -q -m network              # only the real-data tests (~1 min, cached)
 python -m pytest -q tests/test_workflow_2_photometry.py
 python tests/make_doc_figures.py            # rebuild the synthetic figures in docs/img
 ```
@@ -419,6 +434,17 @@ and SLURM with small stand-ins. They check results, not only that files
 appear. For example, stars must land where the WCS puts them, `roman-trend`
 must measure the injected throughput loss, and `roman-lolo` must recover
 the injected non-linearity.
+
+Tests marked `network` (`tests/test_real_mast.py`, part of
+`tests/test_roman_attitude.py`) use real public data instead, with no
+token: MAST searches on program 1062, Engineering DB telemetry for one of
+its exposures, and the JPL Horizons Sun. They check that independent real
+sources agree, for example the attitude quaternion in the telemetry
+against MAST's pointing. Results are cached in `$ROMAN_TEST_CACHE`
+(default `~/.cache/roman-mast-tools-tests`); without network they are
+skipped. The workflow tests stay synthetic: they need full-size L2 files
+(about 130 MB per SCA) and a known truth (injected stars, trends, ice and
+non-linearity) to check against.
 
 ## Documentation
 

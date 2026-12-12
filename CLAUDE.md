@@ -1,6 +1,6 @@
 # roman-mast-tools: notes for contributors and coding agents
 
-Modules live in `src/`, one per tool plus shared ones (`roman_mast.py`, `roman_token.py`, ...); console scripts are listed in `pyproject.toml`. Run the tests with `python -m pytest -q` (offline, a few minutes). Heavy processing belongs on SLURM (`slurm/README.md`), not on a login node.
+Modules live in `src/`, one per tool plus shared ones (`roman_mast.py`, `roman_token.py`, ...); console scripts are listed in `pyproject.toml`. Run the tests with `python -m pytest -q` (a few minutes; `--offline` skips the real-data `network` tests). Heavy processing belongs on SLURM (`slurm/README.md`), not on a login node.
 
 ## Where to look
 
@@ -9,11 +9,11 @@ Modules live in `src/`, one per tool plus shared ones (`roman_mast.py`, `roman_t
 - `docs/reference/internals.md` — how streaming works, `config.ini`, environment variables, dependencies, other scripts and notebooks, FAQ.
 - `DEVELOPMENT.md` — setup, running a worktree with an existing env, iterating without re-streaming.
 - `docs/lessons-learned.md` — what running these tools on WFI data taught us; read it before changing how data are fetched, batched or measured.
-- `tests/` — offline unit and workflow tests on synthetic L2 (`tests/synthetic.py`, `tests/conftest.py`); `tests/make_doc_figures.py` rebuilds the synthetic figures in `docs/img`.
+- `tests/` — unit and workflow tests on synthetic L2 (`tests/synthetic.py`, `tests/conftest.py`), plus `network`-marked tests on small real public data (`tests/test_real_mast.py`, cached in `$ROMAN_TEST_CACHE`); `tests/make_doc_figures.py` rebuilds the synthetic figures in `docs/img`.
 
 ## Common tasks
 
-- **Real-data run**: save the MAST token once with `roman-mast --save-token` (`~/.mast_token`; `roman_token.py` has the lookup order), then `roman-phot ...`; outputs go under `$ROMAN_PHOT_OUTPUT_ROOT` (else the `config.ini` root) as `<root>/<program>/exposures/<exp_label>/`. Local L2 instead of MAST: `--l2-dir PATH`.
+- **Real-data run**: `roman-phot ...` (no MAST token needed: Roman data and EDB telemetry are public; one saved with `roman-mast --save-token` is used when present, `roman_token.py` has the lookup order); outputs go under `$ROMAN_PHOT_OUTPUT_ROOT` (else the `config.ini` root) as `<root>/<program>/exposures/<exp_label>/`. Local L2 instead of MAST: `--l2-dir PATH`.
 - **Many exposures / groups on SLURM**: `roman-phot-batch plan|run|report` (`slurm/README.md`), `roman-group-batch` for stacks/mosaics, `roman-l1-batch` for L1 → L2; `sbatch --array slurm/run_tool.sbatch roman-<tool> ... --slurm-array` for tools with `--count`/`--slurm-array`/`--merge`. Jobs source `$ROMAN_PHOT_ENV` (a copy of `slurm/env.sh.example`) and inherit only the submitting shell's environment, so the token must be readable there (`~/.mast_token` or `MAST_API_TOKEN`).
 - **Find what was run and what it wrote**: `roman-cmdlog --find PATH` (every roman-* CLI logs itself; new CLIs need `@roman_cmdlog.logged('roman-x')`).
 - **Add a module or console script**: put it in `src/`, add it to `py-modules` / `[project.scripts]` in `pyproject.toml`, `pip install -e .`, a `--help` check comes free from `tests/test_cli_help.py`, a one-line entry in the file map below, a section in `docs/reference/module-notes.md`, user docs in `docs/reference/` + the README tools table.
@@ -78,6 +78,7 @@ One line per module; details in `docs/reference/module-notes.md` (same groups an
 - `roman_telem.py`, `roman_telem_plot.py`, `roman_telem_cars.py`, `roman_telem_mast.py` — EDB queries (`MASTEngDBQuery`), plot groups (`*.yaml`, schema in telemetry.md), plots, CAR bands, program spans.
 - `roman_telem_ice.py` — `--ice-monitor`: RCS photodiode trend over programs 1039 + 1063.
 - `roman_nea.py` — guiding noise-equivalent angle from FAC telemetry (`roman-nea fill|map`).
+- `roman_attitude.py` — `roman-radec-to-pitchyaw` / `roman-pitchyaw-to-radec`: Sun pitch, off-normal roll, yaw, V3PA, quaternion → RA/Dec/PA; ported from roman-opup-tools (no longer a dependency), used by `roman_mast.compute_pitch_roll` (roman-phot, roman-mast --pitch-roll, roman-sky, roman-nea, roman-color) (`attitude.md`).
 
 ## Dev workflow
 
@@ -100,5 +101,5 @@ Write PRs for a reader who knows the science but not the code: plain words, shor
 
 ## MAST and Engineering DB
 
-- One token for MAST searches and the Engineering DB, found by `roman_token.get_token()`: `--api-token`, then `MAST_API_TOKEN`, then `~/.mast_token` (or `$MAST_TOKEN_FILE`).
+- The MAST token is optional (anonymous access works for public data). When present, one token serves MAST searches and the Engineering DB, found by `roman_token.get_token()`: `--api-token`, then `MAST_API_TOKEN`, then `~/.mast_token` (or `$MAST_TOKEN_FILE`). A refused token warns and falls back to anonymous (`connect(strict=True)` for `--check-token`).
 - MAST rejects more than four search filters in one query, and ignores `--visit-id` when `--detector` is given (use `--scas`).

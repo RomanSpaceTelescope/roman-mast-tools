@@ -56,7 +56,7 @@ def cache_path(visit_id, exposure, sca, cache_dir=None):
 
 def load_scas(visit_id, exposure, scas, *, cache_dir=None, server=None, max_workers=4):
     """{sca: arrays dict} for one exposure, streamed from MAST only for SCAs
-    not already cached. Needs $MAST_API_TOKEN for anything not cached."""
+    not already cached (anonymous MAST access; a token is used if set)."""
     scas = [int(s) for s in np.atleast_1d(scas)]
     out, todo = {}, []
     for s in scas:

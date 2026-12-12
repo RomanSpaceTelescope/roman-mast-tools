@@ -24,7 +24,7 @@ submit.sh ─► roman-phot-batch plan  ─► manifest.jsonl (exposures not yet
    `roman-group-batch`, `roman-l1-batch` and `roman-epsf-lib-batch`).
 2. `cp slurm/env.sh.example /shared/roman/env.sh`, then set the environment
    activation, `ROMAN_PHOT_OUTPUT_ROOT`, the shared cache paths (`CRDS_PATH`,
-   `STPSF_PATH`, `ROMAN_APCORR_CACHE_DIR`) and the MAST token file.
+   `STPSF_PATH`, `ROMAN_APCORR_CACHE_DIR`) and, only if you use one, the MAST token file.
 3. Warm the aperture-correction cache once per filter set:
    `sbatch --export=ALL,ROMAN_PHOT_ENV=/shared/roman/env.sh slurm/warm_cache.sbatch`.
    Skip this if you run with `--no-stpsf`.
@@ -79,8 +79,8 @@ $ROMAN_PHOT_OUTPUT_ROOT/
 ```
 
 Scheduled jobs start with a bare environment, so `env.sh` must also
-activate the Python environment (uncomment one of the lines at its top) and
-point at the MAST token file.
+activate the Python environment (uncomment one of the lines at its top) and,
+if you use a MAST token, point at the token file (public data need none).
 
 ### 2. What to watch
 
@@ -160,7 +160,7 @@ login nodes, a crontab line calling `submit.sh` works too.
 ### 4c. No SLURM (one workstation)
 
 ```bash
-export ROMAN_PHOT_OUTPUT_ROOT=/data/roman/phot    # plus MAST_API_TOKEN
+export ROMAN_PHOT_OUTPUT_ROOT=/data/roman/phot    # plus MAST_API_TOKEN if you use one
 while true; do
   RUN=$ROMAN_PHOT_OUTPUT_ROOT/_runs/$(date -u +%Y%m%dT%H%M%SZ); mkdir -p "$RUN"
   N=$(roman-phot-batch plan --manifest "$RUN/manifest.jsonl" --output-root "$ROMAN_PHOT_OUTPUT_ROOT" \

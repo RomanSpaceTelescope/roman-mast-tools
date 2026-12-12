@@ -6,7 +6,7 @@ then panned and zoomed in a web browser. Real program 1084 (F158), run on
 [stacks-and-mosaics.md](../reference/stacks-and-mosaics.md).
 
 ```bash
-roman-mast --check-token     # set it up once with roman-mast --save-token
+roman-mast --check-token     # optional: no token is needed for public data
 ```
 
 ```

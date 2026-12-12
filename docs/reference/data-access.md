@@ -23,14 +23,18 @@ destriping) and gap-filled mosaics are in
 
 ## Before you start: a MAST token
 
-Every MAST search needs a token, public programs included. Set it up once:
+A token is **optional**. Roman data on MAST are public, so searches and
+streaming work anonymously, and so does the Engineering DB. Every tool uses a
+token when it finds one (for data still in an exclusive-access period), and
+runs anonymously otherwise; a token that MAST refuses gives a warning and the
+tool goes on without it. To use one, set it up once:
 
 ```bash
 roman-mast --save-token      # prompts for the token, saves it to ~/.mast_token (mode 600), logs in to check
-roman-mast --check-token     # check it later
+roman-mast --check-token     # check it later (without a token it says that is fine)
 ```
 
-Every tool finds the token in this order:
+Every tool looks for a token in this order:
 
 1. `--api-token TOKEN`
 2. `$MAST_API_TOKEN`
@@ -38,11 +42,8 @@ Every tool finds the token in this order:
 4. `./mast_api_token.txt` in the current folder (older setups; still read)
 
 To get one: sign in at [auth.mast.stsci.edu](https://auth.mast.stsci.edu/token)
-with your STScI account and generate an API token. The same token works for
+with your STScI account and generate an API token. The same token is sent to
 the Engineering DB (`roman-telem`, see [telemetry.md](telemetry.md)).
-
-No token is needed for local files (`--l2-dir`, below) or for
-`roman-view-sca` given a local folder or a public `s3://` path.
 
 ---
 
@@ -92,7 +93,7 @@ and `roman-color` take these. `roman-view-sca` has its own, shorter set
 | `--enumerate-products` | Ask MAST for the real file list instead of building file names from `fileSetName`. Slow on wide searches; rarely needed. |
 | `--l2-dir PATH` | Read local L2 `_cal.asdf` files instead of MAST ([below](#local-l2-files---l2-dir)) |
 | `--server URL` | Another MAST host. The default, production `mast.stsci.edu`, holds the commissioning data. |
-| `--api-token TOKEN` | MAST token for this run (otherwise found as in [the token section](#before-you-start-a-mast-token)) |
+| `--api-token TOKEN` | MAST token for this run (optional; otherwise found as in [the token section](#before-you-start-a-mast-token), else anonymous) |
 | `--quiet`, `--color auto\|always\|never`, `--no-color` | Less progress output; terminal colours |
 
 Product kinds (`roman-mast --list-kinds`):
@@ -130,7 +131,7 @@ for a coadd row.
 >   worked. Both cleared within hours.
 >
 > If a search fails, use `--visit-id` (exact or wildcard) and fewer fields,
-> and try again a little later before suspecting your token.
+> and try again a little later.
 
 MAST returns at most 5000 rows per search. When a search hits that cap the
 tools split it by pass, then segment, observation and visit, and join the
@@ -277,7 +278,7 @@ sorted by start time.
 | `--csv PATH` | Also write one row per exposure: visit fields, filter, start/end, exposure time, RA/Dec, V1 RA/Dec, PA_V3, number of SCAs, PI, title, file names |
 | `--show-files` | Also print the flat file list |
 | `--no-proposal`, `--pi-width N`, `--title-width N` | Hide the PI and program-title columns, or set their width (22 / 40) |
-| `--pitch-roll` | Sun pitch and roll per exposure (also in `--csv`). Needs `roman_opup_tools`, which is not installed by default. |
+| `--pitch-roll` | Sun pitch, off-normal roll and yaw per exposure (also in `--csv`), from `roman_attitude` ([attitude.md](attitude.md)); no extra package |
 
 `program_title` is `WFI_IMAGING` for every commissioning program, and no MAST
 column carries the CAR number. Map a CAR to its APT program and pass from the
@@ -890,8 +891,9 @@ is what `--no-dark` sends), `exposure_type` (`WFI_IMAGE`, `WFI_DARK`, …),
 `res.exposures` lists the exposures; `res.coadd_groups` the L3 visit
 coadds of a `kinds=['coadd']` search.
 
-`roman_mast.connect()` (called by `list_data`) reads the token as described
-[above](#before-you-start-a-mast-token).
+`roman_mast.connect()` (called by `list_data`) logs in with a token found as
+described [above](#before-you-start-a-mast-token), else returns an anonymous
+session.
 
 ---
 
