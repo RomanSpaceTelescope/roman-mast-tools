@@ -5600,8 +5600,9 @@ def build_parser():
                          'Needs MAST_API_TOKEN and pandas; skipped with a warning without them')
     ap.add_argument('--no-l4', action='store_true',
                     help="Skip MAST's own (L4) source catalogs. By default (MAST and --l2-dir "
-                         'runs) each SCA\'s r..._cat.parquet is put in <exposure>/l2/ (from '
-                         '<program>/l2/ or next to the local _cal.asdf if there, else '
+                         'runs) each SCA\'s r..._cat.parquet is put in <exposure>/l4/ (from '
+                         '<exposure>/l2/ (older outputs), <program>/l2/ or next to the '
+                         'local _cal.asdf if there, else '
                          'downloaded), matched to every catalog row (l4_* columns: L4 label, '
                          'separation, class, PSF/aperture/Kron AB mags, flags), written whole '
                          'to {exp}_l4.csv with the roman-phot row each L4 source matched, and '
@@ -5986,7 +5987,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                 with timer.stage('nea'):
                     nea = exposure_nea(exp_start, exp_end, server=getattr(args, 'server', None),
                                        quiet=args.quiet)
-            # MAST's own (L4) source catalogs of the same SCA files, into <exp>/l2/.
+            # MAST's own (L4) source catalogs of the same SCA files, into <exp>/l4/.
             if not getattr(args, 'no_l4', False) and results:
                 with timer.stage('l4_fetch'):
                     l4_paths = exposure_l4(exp, [r['sca'] for r in results], out_dir,
@@ -6079,9 +6080,11 @@ def exposure_nea(exp_start, exp_end, *, server=None, quiet=False):
 def exposure_l4(exp, scas, out_dir, *, missions=None, program_dir=None, server=None,
                 quiet=False):
     """{sca: path} of MAST's L4 source catalogs (roman_l4) of the exposure's
-    SCA files, put in <out_dir>/l2/: already there, else copied from
-    <program>/l2/ (roman-l4 fetch / roman-asdf) or from next to a local
-    `_cal.asdf` (--l2-dir), else downloaded. None when that can't be done
+    SCA files, put in <out_dir>/l4/: already there, else copied from
+    <out_dir>/l2/ (where they went before issue #242, and where roman-asdf
+    puts them in an exposure folder), <program>/l2/ (roman-l4 fetch /
+    roman-asdf) or from next to a local `_cal.asdf` (--l2-dir), else
+    downloaded. None when that can't be done
     (no pyarrow, no token, MAST down: a warning, the run goes on)."""
     try:
         import pyarrow  # noqa: F401 - roman_l4 reads the catalogs with it
@@ -6091,14 +6094,16 @@ def exposure_l4(exp, scas, out_dir, *, missions=None, program_dir=None, server=N
         return None
     names = {s: roman_l4.l4_filename(exp.visit_id, exp.exposure, s, exp.optical_element)
              for s in scas}
-    search = [os.path.join(program_dir, 'l2')] if program_dir else []
+    dest, search = roman_l4.exposure_l4_dirs(out_dir)
+    if program_dir:
+        search.append(os.path.join(program_dir, 'l2'))
     local = getattr(missions, 'is_local', False)
     if local:
         prefix = f'r{exp.visit_id}_{int(exp.exposure):04d}_'
         search += sorted({os.path.dirname(p) for fn, p in missions.paths.items()
                           if fn.startswith(prefix)})
     try:
-        return roman_l4.find_or_fetch(names, os.path.join(out_dir, 'l2'), search_dirs=search,
+        return roman_l4.find_or_fetch(names, dest, search_dirs=search,
                                       missions=None if local else missions, server=server,
                                       attempts=2, wait_s=5, quiet=quiet)
     except Exception as exc:                   # noqa: BLE001
