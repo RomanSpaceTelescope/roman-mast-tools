@@ -248,7 +248,7 @@ def bucket_region(bucket, timeout=10):
 
 
 def mast_data_bucket(filename):
-    """(bucket, region) behind MAST's pre-signed URL for `filename` (needs a token)."""
+    """(bucket, region) behind MAST's pre-signed URL for `filename`."""
     from urllib.parse import urlparse
     import roman_mast
     missions = roman_mast.connect()
@@ -522,7 +522,7 @@ def main(argv=None):
                          '(LIST requests only, no downloads)')
     ap.add_argument('--mast-file', metavar='FILENAME',
                     help='Re-measure MAST\'s data bucket and region from this file\'s '
-                         'pre-signed URL (needs MAST_API_TOKEN)')
+                         'pre-signed URL')
     args = ap.parse_args(argv)
     if args.bucket and len(args.paths) != 1:
         ap.error('--bucket needs exactly one PATH')

@@ -33,10 +33,10 @@ v1`), the V1 pointing in `*_metadata.csv` is used; V1 is the telescope axis,
 about 0.6 deg from the WFI field centre, and gives no range.
 
 Pitch and roll come from `*_metadata.csv` (`pitch_deg`, `roll_deg`, written by
-roman-phot when roman_opup_tools is installed). When they are missing but the
-V1 pointing, `pa_v3_deg` (from MAST for old outputs) and the start time are
-there, they are computed here with roman_opup_tools, as `roman-mast
---pitch-roll` (pitch = Sun angle - 90 deg, roll = PA_V3 minus the nominal PA).
+roman-phot). When they are missing but the V1 pointing, `pa_v3_deg` (from MAST
+for old outputs) and the start time are there, they are computed here with
+roman_attitude (ported from roman-opup-tools), as `roman-mast --pitch-roll`
+(pitch = Sun angle - 90 deg, roll = PA_V3 minus the nominal PA).
 MAST's placeholder pointing gets no pitch/roll.
 
 Outputs (default `{root}/analysis/sky/`):
@@ -81,7 +81,7 @@ import roman_cmdlog
 FRAMES = ('equatorial', 'galactic', 'ecliptic')
 CVZ_ECL_LAT = 54.0         # deg; Roman continuous viewing zones are |beta| > 54
 GAL_BAND = 10.0            # deg; dotted lines at |b| = 10 around the plane
-# Roman attitude limits, as roman_opup_tools' RomanPointing (pitch_limits) and
+# Roman attitude limits, as roman_attitude.PITCH_LIMITS_DEG (from roman-opup-tools) and
 # its field-of-regard map: |pitch| <= 36 deg (Sun angle 54-126), |roll| <= 15 deg.
 PITCH_LIMIT = 36.0
 ROLL_LIMIT = 15.0
@@ -672,7 +672,6 @@ def query_mast_pointings(programs, workers=4):
         _log(f'MAST: program {prog}: {len(got)} exposures in {time.monotonic() - t0:.1f} s')
         return got
 
-    rm.require_token()
     verbose, rm.VERBOSE = rm.VERBOSE, False
     try:
         with ThreadPoolExecutor(max(1, min(workers, len(programs)))) as ex:
@@ -726,7 +725,7 @@ def apply_mast(rows, mast_cache, query=query_mast_pointings):
         progs = [p for p in todo if p.isdigit()]
         try:
             got = query(progs) if progs else {}
-        except Exception as exc:               # noqa: BLE001 - no token / no network
+        except Exception as exc:               # noqa: BLE001 - no network / MAST error
             _log(f'MAST lookup failed: {exc}')
             got = {}
         want = {}
@@ -816,9 +815,9 @@ def scan(root, programs=None, positions='auto', workers=8, cache=None, mast_cach
     return rows
 
 
-def opup_pitch_roll(ra_v1, dec_v1, pa_v3, time):
-    """(pitch, roll) in deg via roman_mast.compute_pitch_roll (roman_opup_tools'
-    RomanPointing), as `roman-mast --pitch-roll`."""
+def computed_pitch_roll(ra_v1, dec_v1, pa_v3, time):
+    """(pitch, roll) in deg via roman_mast.compute_pitch_roll (roman_attitude),
+    as `roman-mast --pitch-roll`."""
     from types import SimpleNamespace
     from roman_mast import compute_pitch_roll
     return compute_pitch_roll(SimpleNamespace(ra_v1=float(ra_v1), dec_v1=float(dec_v1),
@@ -827,7 +826,7 @@ def opup_pitch_roll(ra_v1, dec_v1, pa_v3, time):
 
 def fill_pitch_roll(rows):
     """Pitch/roll for records whose metadata lacks them but has V1, PA_V3 and a
-    start time (`pitch_roll_from` = 'opup'; PA_V3 may come from MAST, see
+    start time (`pitch_roll_from` = 'computed'; PA_V3 may come from MAST, see
     apply_mast). MAST's placeholder pointing gets none, also not from metadata."""
     bad = [r for r in rows if placeholder_pointing(r['ra_v1'], r['dec_v1'])]
     for r in bad:
@@ -840,22 +839,16 @@ def fill_pitch_roll(rows):
             and not placeholder_pointing(r['ra_v1'], r['dec_v1'])]
     if not todo:
         return
-    try:
-        import roman_opup_tools  # noqa: F401
-    except ImportError:
-        _log(f'roman_opup_tools not installed: no pitch/roll for {len(todo)} exposure(s) '
-             f'without it in their metadata')
-        return
     n_fail = 0
     for r in todo:
         try:
-            p, q = opup_pitch_roll(r['ra_v1'], r['dec_v1'], r['pa_v3'],
+            p, q = computed_pitch_roll(r['ra_v1'], r['dec_v1'], r['pa_v3'],
                                    r['exp_start'].replace(' ', 'T'))
         except Exception:                      # noqa: BLE001 - one bad time string
             n_fail += 1
             continue
         if p is not None:
-            r.update(pitch_deg=float(p), roll_deg=float(q), pitch_roll_from='opup')
+            r.update(pitch_deg=float(p), roll_deg=float(q), pitch_roll_from='computed')
     if n_fail:
         _log(f'could not compute pitch/roll for {n_fail} exposure(s)')
 
@@ -1151,7 +1144,7 @@ def attitude_groups(exposures, step=ATTITUDE_STEP):
                     'x': float(np.clip(p, -PITCH_AXIS, PITCH_AXIS)),
                     'y': float(np.clip(q, -ROLL_AXIS, ROLL_AXIS)),
                     'outside': abs(p) > PITCH_AXIS or abs(q) > ROLL_AXIS,
-                    'computed': any(r['pitch_roll_from'] == 'opup' for r in rs),
+                    'computed': any(r['pitch_roll_from'] == 'computed' for r in rs),
                     'filters': ' '.join(sorted({r['filter'] for r in rs if r['filter']},
                                                key=_filter_key)),
                     'first_start': starts[0] if starts else '',
@@ -1220,11 +1213,11 @@ def plot_pitch_roll(exposures, styles, path, *, title):
                    labelcolor=_TEXT, fontsize=7, title='program', title_fontsize=8,
                    handletextpad=0.3, columnspacing=1.0, borderaxespad=0.6)
         fig.legends[-1].get_title().set_color(_INK)
-    n_calc = sum(r['pitch_roll_from'] == 'opup' for r in exposures)
+    n_calc = sum(r['pitch_roll_from'] == 'computed' for r in exposures)
     n_out = sum(g['n'] for g in groups if g['outside'])
     notes = []
     if n_calc:
-        notes.append(f'{n_calc} computed from V1 + PA_V3 with roman_opup_tools')
+        notes.append(f'{n_calc} computed from V1 + PA_V3 (roman_attitude)')
     if n_out:
         notes.append(f'{n_out} off the axes (hollow, on the edge)')
     if n_have < len(exposures):
@@ -1387,7 +1380,7 @@ def _hover_attitude(g):
     return (f'<b>program {html.escape(g["program"])}</b> · {g["n"]} exposure'
             f'{"s" if g["n"] > 1 else ""}<br>'
             f'pitch {g["pitch"]:+.2f}°  roll {g["roll"]:+.2f}°'
-            + (' (computed, opup)' if g['computed'] else '') + '<br>'
+            + (' (computed)' if g['computed'] else '') + '<br>'
             f'{html.escape(g["filters"])}<br>e.g. {html.escape(g["label"])}'
             + (f'<br>{g["first_start"][:16]} → {g["last_start"][:16]}'
                if g['first_start'] else ''))
@@ -1742,8 +1735,8 @@ def main(argv=None):
     if any(np.isfinite(r['pitch_deg']) for r in exposures):
         plot_pitch_roll(exposures, styles, out('pitch_roll.png'), title=title)
     else:
-        _log('no exposure has pitch/roll (metadata from roman-phot with roman_opup_tools, '
-             'or pa_v3_deg): pitch/roll plot skipped')
+        _log('no exposure has pitch/roll (metadata from roman-phot, or V1 + pa_v3_deg + '
+             'start time): pitch/roll plot skipped')
     if not args.no_html:
         write_html(fields, programs, styles, curves, out('map.html'), title=title,
                    bin_deg=args.bin_deg, exposures=exposures)

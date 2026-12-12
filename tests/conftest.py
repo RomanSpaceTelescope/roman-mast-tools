@@ -9,6 +9,12 @@ pytest's temporary folder.
 
 The slow fixtures (roman-phot over a few synthetic exposures) are built once
 per test session and shared.
+
+Tests marked `network` use real public data instead: MAST searches and
+metadata, the Engineering DB, JPL Horizons (no token needed), with small
+results cached in $ROMAN_TEST_CACHE (default ~/.cache/roman-mast-tools-tests).
+They are skipped with `--offline`, with ROMAN_TESTS_OFFLINE=1, or when MAST
+can't be reached; `-m network` runs only them.
 """
 from __future__ import annotations
 
@@ -19,6 +25,53 @@ import tomllib
 from pathlib import Path
 
 import pytest
+
+OFFLINE_ENV = 'ROMAN_TESTS_OFFLINE'
+
+
+def pytest_addoption(parser):
+    parser.addoption('--offline', action='store_true',
+                     help='skip the tests marked network (real MAST / EDB / JPL data)')
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        'markers', 'network: uses real public data from MAST, the Engineering DB or JPL '
+                   'Horizons (no token); skipped with --offline, ROMAN_TESTS_OFFLINE=1 or '
+                   'when MAST is unreachable')
+
+
+def _mast_reachable(timeout=5.0) -> bool:
+    import socket
+    try:
+        socket.create_connection(('mast.stsci.edu', 443), timeout=timeout).close()
+        return True
+    except OSError:
+        return False
+
+
+def pytest_collection_modifyitems(config, items):
+    net = [it for it in items if 'network' in it.keywords]
+    if not net:
+        return
+    if config.getoption('--offline') or os.environ.get(OFFLINE_ENV, '') not in ('', '0'):
+        why = 'offline run (--offline / ROMAN_TESTS_OFFLINE)'
+    elif not _mast_reachable():
+        why = 'mast.stsci.edu unreachable'
+    else:
+        return
+    for it in net:
+        it.add_marker(pytest.mark.skip(reason=why))
+
+
+@pytest.fixture(scope='session')
+def real_cache() -> Path:
+    """Folder for small real-data downloads shared between test runs."""
+    d = Path(os.environ.get('ROMAN_TEST_CACHE')
+             or Path.home() / '.cache' / 'roman-mast-tools-tests')
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))      # synthetic.py
@@ -42,6 +95,7 @@ def tool_env(tmp: Path, **extra) -> dict:
         'MAST_TOKEN_FILE': str(tmp / 'no_token'),     # never the real ~/.mast_token
         'ROMAN_CMDLOG_DIR': str(tmp / 'cmdlog'),
         'MPLBACKEND': 'Agg',
+        'ROMAN_SUN_SOURCE': 'astropy',                # pitch/roll offline (no JPL query)
         'PYTHONPATH': os.pathsep.join([str(REPO / 'src')] + [
             p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p]),
     })

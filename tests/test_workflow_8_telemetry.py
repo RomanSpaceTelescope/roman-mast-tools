@@ -58,8 +58,11 @@ class _Resp:
         pass
 
 
+SEEN_HEADERS = []
+
+
 def fake_edb(url, params=None, headers=None, **kw):
-    assert headers['Authorization'].startswith('token ')
+    SEEN_HEADERS.append(dict(headers or {}))
     t = pd.date_range(params['s_time'], params['e_time'], freq='2s')
     df = pd.DataFrame({'ObsTime': t.strftime('%Y-%m-%dT%H:%M:%S.%f'),
                        'EUValue': _pd_volts(t, params['mnemonic'])})
@@ -89,12 +92,25 @@ def test_query_save_plot(tmp_path):
     assert png.stat().st_size > 10_000
 
 
-def test_no_token_is_explained(tmp_path, capsys):
-    rc = roman_telem.main(['-m', 'WFI_MCE_SRCS_PD1_V', '-s', '2026-10-01', '-e', '2026-10-02',
-                           '-o', str(tmp_path / 'x.csv'), '--quiet'])
-    assert rc != 0
-    cap = capsys.readouterr()
-    assert 'roman-mast --save-token' in cap.out + cap.err
+def test_token_sent_when_given(tmp_path):
+    SEEN_HEADERS.clear()
+    rc = roman_telem.main(['-m', 'WFI_MCE_SRCS_PD1_V', '-s', '2026-10-01T00:00:00',
+                           '-e', '2026-10-01T00:05:00', '-o', str(tmp_path / 'x.csv'),
+                           '--api-token', 'test-token', '--quiet'])
+    assert rc in (0, None)
+    assert SEEN_HEADERS and SEEN_HEADERS[-1]['Authorization'] == 'token test-token'
+
+
+def test_no_token_is_anonymous(tmp_path):
+    """The EDB is public: without a token the query goes out with no
+    Authorization header and succeeds."""
+    SEEN_HEADERS.clear()
+    rc = roman_telem.main(['-m', 'WFI_MCE_SRCS_PD1_V', '-s', '2026-10-01T00:00:00',
+                           '-e', '2026-10-01T00:05:00', '-o', str(tmp_path / 'x.csv'),
+                           '--quiet'])
+    assert rc in (0, None)
+    assert SEEN_HEADERS and 'Authorization' not in SEEN_HEADERS[-1]
+    assert len(pd.read_csv(tmp_path / 'x.csv')) > 100
 
 
 def test_list_groups(capsys):

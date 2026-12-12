@@ -37,7 +37,7 @@ covered by an offline test on synthetic data
 | 9 | [Many exposures on a SLURM cluster, and the roman-phot watchdog](#9-many-exposures-on-a-slurm-cluster-and-the-roman-phot-watchdog) | `slurm/submit*.sh`, `slurm/watch.sbatch`, `roman-cmdlog` |
 
 The examples use commissioning programs (1024, 1043, 1062, 1084, and the
-1039 ice monitor). Use any program your MAST token can see. Outputs go
+1039 ice monitor), which are public on MAST: no token needed. Outputs go
 under `$ROMAN_PHOT_OUTPUT_ROOT`, here `/data/phot`.
 
 ### 1. Find an exposure and look at it
@@ -280,10 +280,22 @@ roman-phot --uri-file examples/tutorial_exposure_uris.txt --scas 1 --workers 1
 ls $ROMAN_PHOT_OUTPUT_ROOT/00032/exposures/*/
 ```
 
-### 4. Get a MAST token
+### 4. Search MAST (no token)
 
-Every MAST search and every Engineering DB query needs a token, even for
-public programs.
+Roman data on MAST and the Roman Engineering DB telemetry are public, so
+searches, streaming and telemetry work without a token:
+
+```bash
+roman-mast --program 1062 --execution-plan 1 --pass 1    # one line per exposure
+roman-mast --help                                        # every filter
+roman-telem -m SCF_AC_SDR_QBJ_1 -s 2026-11-10T00:00:00 -e 2026-11-10T00:01:00 -o q.csv  # telemetry
+```
+
+### 5. A MAST token (optional)
+
+You only need a token for data that are still in an exclusive-access
+period. Every tool uses one when it finds one, and runs anonymously
+otherwise.
 
 1. Sign in at <https://auth.mast.stsci.edu/token> and create a token with
    Roman access.
@@ -291,21 +303,13 @@ public programs.
 
 ```bash
 roman-mast --save-token      # paste the token; saved to ~/.mast_token, readable only by you
-roman-mast --check-token     # logs in to MAST and says whether it worked
+roman-mast --check-token     # says where the token comes from and whether MAST accepts it
 ```
 
 Every tool finds the token the same way: `--api-token` on the command line,
 then the `MAST_API_TOKEN` environment variable, then `~/.mast_token` (or the
-file named by `MAST_TOKEN_FILE`). Never commit the token.
-
-### 5. Search MAST
-
-```bash
-roman-mast --program 1062 --execution-plan 1 --pass 1    # one line per exposure
-roman-mast --help                                        # every filter
-```
-
-Replace the program with any program your token can see.
+file named by `MAST_TOKEN_FILE`). A token MAST refuses gives a warning, and
+the tool goes on anonymously. Never commit the token.
 
 ### 6. Choose where outputs go
 
@@ -430,8 +434,8 @@ the injected non-linearity.
 
 ## Notes
 
-- MAST sometimes fails searches for a while (`401 Only authorized users…`
-  even though the token is accepted). Wait and retry.
+- MAST sometimes fails searches for a while (`401 Only authorized users…`,
+  with or without a token). Wait and retry.
 - Questions about Roman data products or MAST access: the Roman Help Desk
   at STScI.
 - License: [LICENSE.md](LICENSE.md), [NOTICE.md](NOTICE.md).

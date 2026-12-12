@@ -2188,9 +2188,9 @@ def _rbt_summary(results, info):
 def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
                                  pitch=None, roll=None, pa_v3=None, exp_label=None,
                                  zodi=None, rbt=None, footprint=None, exp_end=None,
-                                 nea=None, quiet=False):
+                                 nea=None, yaw=None, quiet=False):
     """Write a small per-exposure metadata CSV: RA/DEC, ecliptic, galactic, time,
-    pitch, roll, PA_V3, the guiding NEA (`nea`, roman_nea.nea_stats), the
+    pitch, roll, yaw (roman_attitude), PA_V3, the guiding NEA (`nea`, roman_nea.nea_stats), the
     focal-plane zodi and rbt predictions (`zodi`, `rbt`,
     see _zodi_summary / _rbt_summary) and the sources' sky footprint
     (`footprint`, roman_sky.footprint_metadata: roman-sky reads it instead of
@@ -2202,6 +2202,7 @@ def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
            'ecl_lon_deg': None, 'ecl_lat_deg': None,
            'gal_l_deg': None, 'gal_b_deg': None,
            'pitch_deg': pitch, 'roll_deg': roll, 'pa_v3_deg': pa_v3,
+           'yaw_deg': yaw,
            'exp_end': str(exp_end).split('.')[0] if exp_end is not None else '',
            'nea_epsilon_mas': None, 'nea_delta_mas': None, 'nea_zeta_mas': None,
            'nea_n_samples': None,
@@ -3751,7 +3752,7 @@ def phot_exposure_mast_stream(exposure, *, server=None, scas=None, phot_kwargs=N
 
     No arrays are held in (or pickled from) the main process, and SCA
     downloads overlap with other SCAs' compute. Workers authenticate once
-    via roman_mast.connect() (token from roman_token.get_token). With
+    via roman_mast.connect() (anonymous, or with the token roman_token.get_token finds). With
     `local` (the roman_mast.LocalMissions of --l2-dir) they read the local
     files instead; each task carries only its own file's path.
     """
@@ -4591,7 +4592,7 @@ def _render_sca_overlay(thumb, pt, ext, out_path, *, art=None, bs=None, gaia=Non
 def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                       ra=None, dec=None, exp_start=None, pitch=None, roll=None,
                       pa_v3=None, exp_end=None, nea=None, program_dir=None, unit='MJy/sr',
-                      pool=None, timer=None, l4_paths=None):
+                      pool=None, timer=None, l4_paths=None, yaw=None):
     """Write CSV/PNG outputs from a completed photometry results list.
 
     Shared by both the MAST and URI-file code paths so the output logic
@@ -4799,7 +4800,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
             p(f'{exp_label}_metadata.csv'),
             ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll, pa_v3=pa_v3,
             exp_label=exp_label, zodi=zodi_meta, rbt=rbt_meta, footprint=footprint,
-            exp_end=exp_end, nea=nea_stats, quiet=args.quiet,
+            exp_end=exp_end, nea=nea_stats, yaw=yaw, quiet=args.quiet,
         )
         if nea is not None:
             import roman_nea
@@ -5536,7 +5537,7 @@ def build_parser():
                     help='Skip the guiding noise-equivalent angle (std of the WFIF_FAC_EPSILON/'
                          'DELTA/ZETA telemetry from the MAST Engineering DB over the exposure: '
                          'nea_*_mas CSV columns, NEA in the mosaic titles, {exp}_nea.csv/.png). '
-                         'Needs MAST_API_TOKEN and pandas; skipped with a warning without them')
+                         'Needs pandas and network access (no token); skipped with a warning without them')
     ap.add_argument('--no-l4', action='store_true',
                     help="Skip MAST's own (L4) source catalogs. By default (MAST and --l2-dir "
                          'runs) each SCA\'s r..._cat.parquet is put in <exposure>/l2/ (from '
@@ -5545,7 +5546,7 @@ def build_parser():
                          'separation, class, PSF/aperture/Kron AB mags, flags), written whole '
                          'to {exp}_l4.csv with the roman-phot row each L4 source matched, and '
                          'summarised per SCA in the summary (l4_dmag_psf/aper = L4 - roman-phot '
-                         'for clean stars at SNR > 50). Needs pyarrow (and a MAST token to '
+                         'for clean stars at SNR > 50). Needs pyarrow (and network access to '
                          'download); skipped with a warning without them')
     ap.add_argument('--l4-match-radius', type=float, default=None, metavar='ARCSEC',
                     help='Match radius for point sources, bright stars and artifacts '
@@ -5907,12 +5908,12 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                         local=(missions if getattr(missions, 'is_local', False)
                                else None), **common)
 
-            # Compute pitch/roll if roman_opup_tools is available
+            # Pitch/roll/yaw (roman_attitude: JPL Horizons Sun, astropy offline)
             with timer.stage('pitch_roll'):
                 try:
                     from roman_mast import compute_pitch_roll
                     pitch_deg, roll_deg = compute_pitch_roll(exp)
-                except (ImportError, Exception) as e:
+                except Exception as e:      # noqa: BLE001 - bad metadata
                     if not args.quiet:
                         print(f'[roman_phot] WARNING: could not compute pitch/roll: {e}',
                               file=sys.stderr)
@@ -5972,6 +5973,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
             pa_v3=pa_v3, exp_end=exp_end, nea=nea, program_dir=program_dir,
             unit='DN/s' if args.DN else 'MJy/sr',
             pool=pool, timer=timer, l4_paths=l4_paths,
+            yaw=getattr(job.exp, 'yaw', None),
         )
 
     timer.freeze()
@@ -5998,7 +6000,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
 def exposure_nea(exp_start, exp_end, *, server=None, quiet=False):
     """The exposure's guiding NEA (roman_nea) as {'stats', 'arrays',
     'duration_s'} for _run_phot_results, or None when it can't be had (no
-    token, no pandas, EDB down: a warning, the run goes on). `server` is
+    pandas, EDB down: a warning, the run goes on). `server` is
     accepted for the caller's convenience; the EDB is always production MAST."""
     try:
         import roman_nea
@@ -6019,7 +6021,7 @@ def exposure_l4(exp, scas, out_dir, *, missions=None, program_dir=None, server=N
     SCA files, put in <out_dir>/l2/: already there, else copied from
     <program>/l2/ (roman-l4 fetch / roman-asdf) or from next to a local
     `_cal.asdf` (--l2-dir), else downloaded. None when that can't be done
-    (no pyarrow, no token, MAST down: a warning, the run goes on)."""
+    (no pyarrow, MAST down: a warning, the run goes on)."""
     try:
         import pyarrow  # noqa: F401 - roman_l4 reads the catalogs with it
         import roman_l4

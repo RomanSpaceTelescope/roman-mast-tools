@@ -48,13 +48,12 @@ EDB_URL = "https://mast.stsci.edu/edp/api/v0.1/mnemonics/spa/roman/data"
 
 class MASTEngDBQuery:
     def __init__(self, api_token: Optional[str] = None):
-        from roman_token import TOKEN_HELP, get_token
+        from roman_token import get_token
         self.base_url = EDB_URL
-        # Same token, same lookup order as the MAST search tools
-        # (--api-token, $MAST_API_TOKEN, ~/.mast_token; see roman_token).
+        # The EDB telemetry is public: no token needed. One found the same way
+        # as for MAST searches (--api-token, $MAST_API_TOKEN, ~/.mast_token;
+        # see roman_token) is sent along.
         self.api_token = get_token(api_token)
-        if not self.api_token:
-            raise ValueError(TOKEN_HELP)
 
     def _format_datetime(self, dt: Union[str, datetime]) -> str:
         if isinstance(dt, str):
@@ -83,7 +82,7 @@ class MASTEngDBQuery:
             "result_format": result_format,
         }
 
-        headers = {"Authorization": f"token {self.api_token}"}
+        headers = {"Authorization": f"token {self.api_token}"} if self.api_token else {}
 
         response = requests.get(self.base_url, params=params, headers=headers)
         response.raise_for_status()
@@ -1035,9 +1034,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # Server / auth
     p.add_argument("--api-token", default=None,
-                   help="MAST API token. Default: $MAST_API_TOKEN, else "
-                        "~/.mast_token (set it up once with "
-                        "`roman-mast --save-token`).")
+                   help="MAST API token (optional: the telemetry is public). "
+                        "Default: $MAST_API_TOKEN, else ~/.mast_token "
+                        "(`roman-mast --save-token`), else none.")
 
 # Query behavior
     p.add_argument("--no-combine", action="store_true",
@@ -1086,8 +1085,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--program-filter", type=int, default=None, metavar="PROGRAM",
                    help="Restrict span overlay to a single APT program ID.")
     p.add_argument("--mast-token", default=None,
-                   help="MAST token for --program-spans. Default: the same "
-                        "token as --api-token.")
+                   help="MAST token for --program-spans (optional). Default: "
+                        "the same token as --api-token.")
     p.add_argument("--program-spans-kinds", default="all",
                    help="Product kinds to include for program-span overlays "
                         "(default: 'all' includes L1 uncals and darks). "

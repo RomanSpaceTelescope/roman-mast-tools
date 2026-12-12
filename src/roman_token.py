@@ -1,14 +1,18 @@
-"""Where every roman-mast-tools command finds your MAST token.
+"""Where every roman-mast-tools command finds your MAST token, if you have one.
 
-One place, one order, for MAST searches (roman-mast, roman-fits, roman-phot,
-...) and Engineering DB telemetry (roman-telem) alike:
+A token is optional. Roman data on MAST and the Roman Engineering DB
+telemetry are public, so every tool works without one (anonymous access).
+When a token is found it is used, for example for data still in an
+exclusive-access period. One place, one order, for MAST searches
+(roman-mast, roman-fits, roman-phot, ...) and Engineering DB telemetry
+(roman-telem, roman-nea) alike:
 
     1. a token passed in code or on the command line (--api-token)
     2. the MAST_API_TOKEN environment variable
     3. the file ~/.mast_token (or the file named by $MAST_TOKEN_FILE)
     4. mast_api_token.txt in the current folder (older setups)
 
-The easy way to set it up once, on any machine:
+To use a token, set it up once, on any machine:
 
     roman-mast --save-token      # paste the token; saved to ~/.mast_token (mode 600)
     roman-mast --check-token     # logs in to MAST and says whether it worked
@@ -27,10 +31,14 @@ TOKEN_URL = 'https://auth.mast.stsci.edu/token'
 LEGACY_TOKEN_FILE = 'mast_api_token.txt'
 
 TOKEN_HELP = (
-    "No MAST token found. Create one at " + TOKEN_URL + ", then either run\n"
+    "No MAST token found. A token is optional: public Roman data work without\n"
+    "one. To use one, create it at " + TOKEN_URL + ", then either run\n"
     "    roman-mast --save-token\n"
     "(saves it to ~/.mast_token) or set the MAST_API_TOKEN environment variable."
 )
+
+ANONYMOUS_NOTE = ("No MAST token: anonymous access (public data only). "
+                  "Set one with `roman-mast --save-token` if you need exclusive-access data.")
 
 
 def token_file() -> str:
@@ -69,8 +77,18 @@ def token_source(token: Optional[str] = None) -> Optional[str]:
     return None
 
 
+def auth_headers(token: Optional[str] = None) -> dict:
+    """HTTP headers for MAST APIs: {'Authorization': 'token ...'} when a token
+    is found, else {} (anonymous)."""
+    tok = get_token(token)
+    return {'Authorization': f'token {tok}'} if tok else {}
+
+
 def require_token(token: Optional[str] = None) -> str:
-    """get_token(), or raise RuntimeError with the set-up instructions."""
+    """get_token(), or raise RuntimeError with the set-up instructions.
+
+    No tool needs this any more (public data work anonymously); kept for
+    scripts that want to insist on a token."""
     tok = get_token(token)
     if not tok:
         raise RuntimeError(TOKEN_HELP)
