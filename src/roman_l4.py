@@ -35,7 +35,7 @@ magnitude offsets and scatter, class agreement.
 
 `merge` goes the other way: it puts the L4 catalogs inside roman-phot
 exposure folders, as roman-phot itself now does for MAST and --l2-dir runs
-(`--no-l4` skips): the parquets in <exp>/l2/, an l4_* block (L4 label,
+(`--no-l4` skips): the parquets in <exp>/l4/, an l4_* block (L4 label,
 separation, class, PSF / aperture / Kron AB magnitudes, flags) on every
 roman-phot catalog row that matches an L4 source on the sky (one to one,
 0.1"; extended rows 0.3"), {exp_label}_l4.csv with every L4 source and the
@@ -69,6 +69,12 @@ import numpy as np
 import roman_cmdlog
 
 NJY_ZP = 31.4                   # AB mag of 1 nJy: the L4 fluxes' zeropoint
+# Subfolder of a roman-phot exposure folder that holds the L4 parquets
+# (roman-phot and `roman-l4 merge`). Outputs made before issue #242 have
+# them in <exp>/l2/; that folder is still looked in (and is where
+# `roman-asdf EXPOSURE_DIR --kinds cat_sca` puts them).
+EXP_L4_DIR = 'l4'
+OLD_EXP_L4_DIRS = ('l2',)
 _CAT_RE = re.compile(r'^r(?P<visit_id>\d{19})_(?P<exposure>\d{4})_wfi(?P<sca>\d{2})_'
                      r'(?P<filter>[a-z0-9]+)_cat\.parquet$')
 # --star-flux choice -> (flux column, error column, roman-catalog flux_method)
@@ -791,10 +797,10 @@ def find_or_fetch(names, dest_dir, *, search_dirs=(), missions=None, server=None
                   download=True, attempts=3, wait_s=15, quiet=False):
     """{sca: path} of the L4 parquets `names` ({sca: MAST filename}) in
     `dest_dir`: already there, else copied from the first of `search_dirs`
-    that has it (roman-l4 fetch's / roman-asdf's <program>/l2/ cache, the
-    folder of a local `_cal.asdf`), else downloaded from MAST (`missions`, or
-    a fresh login on `server`; not with download=False; `attempts` tries
-    per file, `wait_s` x try number apart). SCAs MAST has no catalog for are
+    that has it (an older <exp>/l2/, roman-l4 fetch's / roman-asdf's
+    <program>/l2/ cache, the folder of a local `_cal.asdf`), else downloaded
+    from MAST (`missions`, or a fresh login on `server`; not with
+    download=False; `attempts` tries per file, `wait_s` x try number apart). SCAs MAST has no catalog for are
     left out."""
     import shutil
     out, todo = {}, []
@@ -827,7 +833,7 @@ def find_or_fetch(names, dest_dir, *, search_dirs=(), missions=None, server=None
         if bad:
             _log(f'WARNING: {len(bad)} L4 catalog download(s) failed: {bad[0]["error"]}')
     if not out and os.path.isdir(dest_dir) and not os.listdir(dest_dir):
-        os.rmdir(dest_dir)          # nothing came: no empty l2/ left behind
+        os.rmdir(dest_dir)          # nothing came: no empty folder left behind
     if not quiet:
         _log(f'L4 catalogs: {len(out)}/{len(names)} SCA(s) in {dest_dir}')
     return out
@@ -985,12 +991,21 @@ def _rewrite_csv(path, add, *, n_rows):
     os.replace(tmp, path)
 
 
+def exposure_l4_dirs(exp_dir):
+    """(dest, old) for a roman-phot exposure folder: <exp_dir>/l4/, where the
+    L4 parquets go, and the older folders to copy them from first
+    (<exp_dir>/l2/: roman-phot / roman-l4 merge before issue #242, or
+    roman-asdf --kinds cat_sca into the exposure folder)."""
+    return (os.path.join(exp_dir, EXP_L4_DIR),
+            [os.path.join(exp_dir, d) for d in OLD_EXP_L4_DIRS])
+
+
 def merge_exposure(exp_dir, *, radius=MATCH_RADIUS, ext_radius=EXT_MATCH_RADIUS,
                    missions=None, server=None, search_dirs=(), workers=8, quiet=False,
                    fetch=True):
     """`roman-l4 merge` for one roman-phot exposure folder: L4 parquets into
-    <exp_dir>/l2/ (cache / MAST), l4_* columns on its catalogs, {label}_l4.csv
-    and the summary's l4_* columns. Returns the per-SCA stats, or None when
+    <exp_dir>/l4/ (from an older <exp_dir>/l2/, the cache or MAST), l4_*
+    columns on its catalogs, {label}_l4.csv and the summary's l4_* columns. Returns the per-SCA stats, or None when
     the exposure has no summary or no L4 catalog."""
     from roman_catalog import _LABEL_RE
     exp_dir = os.path.abspath(exp_dir)
@@ -1004,9 +1019,10 @@ def merge_exposure(exp_dir, *, radius=MATCH_RADIUS, ext_radius=EXT_MATCH_RADIUS,
     scas = sorted({int(x) for x in s.get('sca', []) if np.isfinite(x)})
     names = {sca: l4_filename(m['visit_id'], m['exposure'], sca, m['filter']) for sca in scas}
     prog_l2 = os.path.join(os.path.dirname(os.path.dirname(exp_dir)), 'l2')
-    dest = os.path.join(exp_dir, 'l2')
-    paths = find_or_fetch(names, dest, search_dirs=(prog_l2, *search_dirs), missions=missions,
-                          server=server, workers=workers, download=fetch, quiet=quiet)
+    dest, old = exposure_l4_dirs(exp_dir)
+    paths = find_or_fetch(names, dest, search_dirs=(*old, prog_l2, *search_dirs),
+                          missions=missions, server=server, workers=workers,
+                          download=fetch, quiet=quiet)
     if not paths:
         _log(f'{label}: no L4 catalog for SCA(s) {scas}')
         return None
@@ -1238,7 +1254,7 @@ def main(argv=None):
                    help=f'Extended sources (default {EXT_MATCH_RADIUS})')
     g.add_argument('--cache-dir', action='append', default=None, metavar='DIR',
                    help='Also look here for *_cat.parquet before downloading (repeatable; '
-                        '<program>/l2/ is always looked in)')
+                        '<exp>/l2/ and <program>/l2/ are always looked in)')
     g.add_argument('--no-download', action='store_true',
                    help='Only use catalogs already on disk')
     g.add_argument('--server', default=None, help='MAST server URL (default production)')

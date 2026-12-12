@@ -250,14 +250,15 @@ roman-l4 convert /data/phot/01043 --star-flux aper04 --out-dir /data/phot/01043/
 roman-l4 compare /data/phot/01043/l4 /data/phot/01043
 
 # The L4 catalogs inside roman-phot folders made before roman-phot did it itself:
-# <exp>/l2/*_cat.parquet, l4_* columns on every catalog, {exp}_l4.csv, summary l4_*
+# <exp>/l4/*_cat.parquet, l4_* columns on every catalog, {exp}_l4.csv, summary l4_*
 roman-l4 merge /data/phot/01043
 ```
 
 `merge` is what roman-phot now does by default for every MAST or
 `--l2-dir` exposure ([roman-phot.md](roman-phot.md#masts-own-catalogs-next-to-roman-phots-l4)):
 the L4 sources stay next to roman-phot's own instead of in a separate
-program folder. It takes catalogs from `<program>/l2/` (or `--cache-dir`)
+program folder. The parquets go in `<exp>/l4/` (`<exp>/l2/` before issue
+#242). It takes catalogs from `<exp>/l2/`, `<program>/l2/` (or `--cache-dir`)
 before downloading (`--no-download`: only those). The added cells go at
 the end of each line, the rest of the line kept byte for byte; run again,
 it replaces its own columns. `{exp}_sources.csv` gets them too when its
