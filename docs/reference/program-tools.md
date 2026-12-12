@@ -229,7 +229,8 @@ isophotal fluxes in nJy, a point/extended flag, fit flags and DAOFind
 shape numbers. `roman-l4` downloads them (cached) and rewrites them in the
 layout `roman-phot` uses, so `roman-catalog`, `roman-trend` and the other
 program tools run on MAST's photometry without changes. It also compares the
-two catalogs, exposure by exposure. It is the quickest way to cross-check a
+two catalogs, exposure by exposure (`compare`), and statistically from
+roman-phot's own folders (`stats`, below). It is the quickest way to cross-check a
 trend: it needs no image downloads and no `roman-phot` run, and covers all
 18 SCAs in ~1 s per exposure.
 
@@ -248,6 +249,9 @@ roman-l4 convert /data/phot/01043 --star-flux aper04 --out-dir /data/phot/01043/
 
 # MAST vs roman-phot, per exposure and SCA -> l4/analysis/l4_vs_phot/
 roman-l4 compare /data/phot/01043/l4 /data/phot/01043
+
+# How the two catalogs differ, from roman-phot folders with the L4 merge -> analysis/l4_stats/
+roman-l4 stats /data/phot/01043
 
 # The L4 catalogs inside roman-phot folders made before roman-phot did it itself:
 # <exp>/l2/*_cat.parquet, l4_* columns on every catalog, {exp}_l4.csv, summary l4_*
@@ -293,6 +297,74 @@ and roman-trend leaves them out. `--keep-flagged` keeps their fluxes.
 | `l4_vs_phot_mag.csv` | per filter × 0.5 mag bin: median Δmag, its robust scatter, and the scatter expected from both quoted errors |
 | `l4_vs_phot_matches.csv` | every matched star pair |
 | `l4_vs_phot.png` | Δmag vs magnitude and the completeness fractions per SCA, one column per filter |
+
+### `stats`: how the two catalogs differ, statistically
+
+`compare` (above) needs a separate `l4/` program folder. `stats` works on
+the roman-phot folders themselves, which already carry the L4 catalog next
+to every row (roman-phot does this by default; `roman-l4 merge` for older
+outputs). It needs no MAST and no images, and takes seconds.
+
+```bash
+roman-l4 stats /data/phot/01043                       # -> /data/phot/01043/analysis/l4_stats/
+roman-l4 stats /data/phot/01043/exposures/0104306001001002001_000[23]_f062 --out-dir /tmp/f062
+roman-l4 stats /data/phot/01043 --color F062-F158 --snr-min 100 --cell 512
+```
+
+What it measures, per filter:
+
+| Question | How |
+| --- | --- |
+| Does each catalog find the other's sources? | Matched fraction vs magnitude, both ways: roman-phot stars (point sources + saturated bright stars) found in L4, and L4 point sources found by roman-phot. L4 point sources sharper than `--max-sharpness` (1.2: hot pixels, cosmic rays) and L4 extended sources are counted apart |
+| Do they agree on what a source is? | Crosstab of roman-phot table (point, bright star, extended, artifact, none) × L4 class (point, sharp point, extended, none), all rows and SNR > `--snr-min` |
+| Do star magnitudes agree? | L4 − roman-phot `mag_ab` for the L4 PSF, 0.4" aperture (÷ the file's encircled-energy fraction) and Kron magnitudes, plus L4 aperture − roman-phot aperture: median and robust σ vs magnitude (with the σ expected from both quoted errors), vs color, per SCA, per cell on the SCA |
+| Do positions agree? | L4 − roman-phot on the sky (mas) and on the detector (px), vs magnitude and per SCA |
+| Are the quoted errors right? | L4 / roman-phot error ratio; and from back-to-back exposures of one visit (same SCA, same stars for every measure), each catalog's real single-exposure scatter vs its quoted error (pull σ), and the bright-star floor (stars with roman-phot error < 10 mmag) |
+| What do the flags do? | Each L4 bit (`image_flags` = L2 DQ OR-ed over the segment, by name; `psf_flags` = photutils PSF-fit bits; `warning_flags`) and each roman-phot flag (saturated bright star, `bs_flag`, `psf_fit_flag`): share of the matched stars and their offsets |
+| How deep is each? | AB magnitude where the median SNR of point sources falls to 10 and 5 (extrapolated at −0.4 dex/mag past a catalog's faintest bin, as roman-catalog-plots does) |
+
+The summary numbers (per SCA, cell, color, flag-free) use **clean stars**
+with roman-phot SNR > `--snr-min` (50): a roman-phot point source with no
+`bs_flag` / `psf_fit_flag`, matched to an L4 point source without
+DO_NOT_USE at its centroid, without DO_NOT_USE or SATURATED anywhere in its
+segment, and without a PSF-fit flag romancal itself rejects (every bit but
+`n_pixels_fit_partial`). Other DQ bits in the segment (HOT, WARM,
+JUMP_DET, …) are common and barely move the photometry (see
+`l4_stats_flags.csv`), so they stay in. roman-phot's WFI zp correction
+(`zp_correction_dmag`) is taken off its magnitudes so both sides use the
+same CRDS calibration (`--keep-zp-correction` leaves it on). Star colors
+(`--color`, default bluest − reddest filter in the input) come from
+roman-phot magnitudes matched on the sky (0.15"), so they need every filter's
+exposures of the same field in the input.
+
+| Option | Default | What it means |
+| --- | --- | --- |
+| `--out-dir` | `<program>/analysis/l4_stats` | where the outputs go |
+| `--snr-min` | 50 | roman-phot SNR of the stars in the per-SCA, cell, color and summary offsets |
+| `--mag-bin` | 0.5 | magnitude bin |
+| `--cell` | 1024 | cell size on the SCA (px) |
+| `--color` | `auto` | `auto`, `F062-F213`, or `none` |
+| `--keep-zp-correction` | off | leave the WFI zp correction on roman-phot's magnitudes |
+| `--max-sharpness` | 1.2 | L4 point sources sharper than this are hot pixels / cosmic rays |
+| `--no-plots` | off | CSVs and the markdown report only |
+
+| File | Contents |
+| --- | --- |
+| `l4_stats_summary.csv` | one row per filter: counts per SCA file, matched fractions, offsets (`d{psf,aper,kron,aper_aper}_median/_rsigma`), astrometry, error ratios, depth (`depth10_*`, `depth5_*`, `*_extrap`), color slopes, repeatability floors and pulls |
+| `l4_stats_report.md` | the same as markdown tables |
+| `l4_stats_mag.csv` | filter × measure × magnitude bin: offset, robust σ, expected σ, both errors and their ratio, sky offsets |
+| `l4_stats_completeness.csv` | filter × direction × magnitude bin: matched fraction |
+| `l4_stats_classes.csv` | filter × sample × roman-phot table × L4 class: counts |
+| `l4_stats_sca.csv`, `l4_stats_cells.csv` | per SCA and per SCA × cell: offsets, astrometry, matched fractions |
+| `l4_stats_color.csv` | filter × measure × color bin: offset |
+| `l4_stats_flags.csv` | filter × flag: share of matched stars, median magnitude, offsets |
+| `l4_stats_repeat.csv` | filter × measure (`phot`, `phot_aper`, `l4_psf`, `l4_aper`) × magnitude bin: single-exposure σ, quoted error, pull σ |
+| `l4_stats_matches.csv` | every matched star (one row per detection) with both measurements, for your own cuts |
+| `l4_stats_{filter}.png` | eight panels: offset vs magnitude, completeness, offset vs color, per SCA, map on the SCA, astrometry vs magnitude, repeatability vs quoted error, flags |
+| `l4_stats_overview.png` | offsets, matched fractions, repeatability floors and depth across filters |
+
+A worked example on 1043 with the numbers is in
+[workflows/l4-vs-roman-phot.md](../workflows/l4-vs-roman-phot.md).
 
 ### Real example: 1043 EP3 + EP4 (2026-10-27)
 
