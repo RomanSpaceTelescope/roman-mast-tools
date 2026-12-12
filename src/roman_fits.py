@@ -434,18 +434,34 @@ STACK_JUMP_BITS = 4   # JUMP_DET
 STACK_JUMP_WEIGHT = 1e-10
 
 
+# Set by roman-mosaic --saturated-as-jump: SATURATED (DQ 2) pixels join the
+# jump class (STACK_JUMP_WEIGHT, a tie-breaker) instead of full weight, so a
+# cosmic ray romancal flagged SATURATED loses to any clean exposure, while a
+# star core saturated in every exposure still gets a value.
+SATURATED_AS_JUMP = False
+
+
 def stack_dq_classes(dq, data):
     """(bad, jump) boolean masks for one input of a stack.
 
     `bad`: a STACK_BAD_BITS bit or non-finite data (zero weight).
     `jump`: a STACK_JUMP_BITS bit and not bad (STACK_JUMP_WEIGHT).
+
+    The two 16x16 guide-window corner blocks (`roman_clean.GW_CORNER_BOXES`,
+    padded to detector [8:36]) are always bad on a full 4088² SCA: DQ flags
+    them only GW_AFFECTED_DATA, and one per SCA holds junk ±300–6000 DN/s
+    about 4 px off the flag.
     """
     bad = ~np.isfinite(data)
+    if bad.shape == (4088, 4088):
+        from roman_clean import gw_corner_mask
+        bad |= gw_corner_mask(bad.shape)
     if dq is None:
         return bad, np.zeros_like(bad)
     dq = np.asarray(dq).astype(np.uint32, copy=False)
     bad |= (dq & np.uint32(STACK_BAD_BITS)) != 0
-    jump = ((dq & np.uint32(STACK_JUMP_BITS)) != 0) & ~bad
+    bits = STACK_JUMP_BITS | (2 if SATURATED_AS_JUMP else 0)
+    jump = ((dq & np.uint32(bits)) != 0) & ~bad
     return bad, jump
 
 

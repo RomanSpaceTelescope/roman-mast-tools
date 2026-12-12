@@ -247,6 +247,8 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None,
         else:
             import roman_dumo
             delta, _, _ = roman_dumo.uniform_delta(data, np.asarray(raw[...]), dq, err, **dumo)
+            # dumo is ~ -1e4 DN/s on SATURATED (DQ 2) pixels: keep data there.
+            delta[(np.asarray(dq) & 2) != 0] = 0.0
             data = data + delta
             del delta
             dumo_used = True
@@ -256,6 +258,13 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None,
         else:
             _log(f"  {exp.visit_id}/{exp.exposure} SCA {sca:02d}: pattern "
                  f"{pattern.shape} vs data {data.shape}; not subtracted")
+    if flat is not None:
+        import roman_zp_correct
+        from roman_view_sca import l2_cal_info
+        if not roman_zp_correct.needs_lflat(l2_cal_info(dm)):
+            _log(f"  {exp.visit_id}/{exp.exposure} SCA {sca:02d}: romancal >= 1.2.0 + "
+                 f"CRDS >= roman_0104: L-flat not applied")
+            flat = None
     if flat is not None:
         if flat.shape == data.shape:
             f = np.where(np.isfinite(flat) & (flat > 0), flat, 1.0).astype(np.float32)
@@ -302,6 +311,10 @@ def _reduce_dm(dm, exp, sca, weight_mode, sip_degree, destripe=None,
                   stripes=stripes)
 
 
+# Set by roman-mosaic --dumo: used when a caller passes dumo=None.
+DEFAULT_DUMO = None
+
+
 def _iter_inputs(exp, missions, *, scas, weight_mode, sip_degree,
                  max_workers, want=None, keep=None, destripe=None,
                  pattern=None, flat=None, dumo=None, clean=None):
@@ -321,6 +334,8 @@ def _iter_inputs(exp, missions, *, scas, weight_mode, sip_degree,
 
     pairs = [(s, f) for s, f in zip(exp.scas, exp.filenames)
              if (scas is None or s in scas) and (want is None or want(s))]
+    if dumo is None:
+        dumo = DEFAULT_DUMO
 
     def work(sca, fname):
         _, dm = _stream_one_sca(sca, fname, missions, keep=keep,

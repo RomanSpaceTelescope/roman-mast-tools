@@ -143,6 +143,11 @@ the most time.
   blur, and its spikes are too thin. Build the outer PSF from the
   brightest saturated stars. Its stamps are optical PSFs sampled every
   ¼ px, not pixel-integrated.
+- **The ePSF header FWHM moves in steps** (a few distinct values per
+  filter in the blue). Use the contour FWHM or EE50 to compare PSF widths,
+  and don't sigma-clip on the header value.
+- **`roman_ice.throughput` needs `STPSF_PATH`.** Without it, it silently
+  falls back to one embedded WFI01 table for every SCA.
 - **The PSF is undersampled.** A 0.03 px shift changes the peak pixel by
   about 1 %.
   - Aperture sums are immune to this; per-pixel fits are not.
@@ -212,6 +217,11 @@ the most time.
     counted twice.
   - Files reprocessed with newer romancal and CRDS need no correction.
     The tools decide per SCA.
+- **Don't trend across a reprocessing.** A new romancal or CRDS context
+  can move star magnitudes by tenths of a magnitude, mostly per SCA (the
+  flats). The repo's zp table and L-flat are skipped per SCA for L2 from
+  romancal ≥ 1.2.0 with a new enough CRDS context, so keep one convention
+  per catalog.
 - **Overlap sky matching needs care.**
   - Per-input offsets chain small biases into ramps or a bowl across the
     mosaic.
@@ -237,6 +247,12 @@ the most time.
 - **Use one shared grid for every epoch** (`--write-grid`, then
   `--grid-from`), so epoch differences are pixel by pixel. `--write-grid`
   writes only the grid.
+- **`--sky overlap` keeps every resampled input on scratch** until the
+  solve, which reached hundreds of GB on a large field. For big areas use
+  the two-pass form (`--sky-solve-only`, then `--sky-offsets`).
+- **The two guide-window corner blocks** (16 × 16 px at detector
+  (4060, 12) and (12, 4060)) are flagged only GW_AFFECTED_DATA, and one of
+  them holds junk on every SCA. Stacks and mosaics always drop them.
 - **Warm pixels make fake slow transients** when a dither pattern repeats
   at one roll. Require the signal on several different detector pixels.
 - **Real mosaic differences have far more 5σ peaks than Gaussian noise.**

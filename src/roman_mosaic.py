@@ -248,7 +248,8 @@ def plan_grid(foot: dict, members, ref, *, pixel_scale=DEFAULT_PIXEL_SCALE,
     The tangent point is the centre of the reference footprint. Unless
     `north_up`, the pixel axes follow the detector axes of the reference SCA
     nearest that centre (same parity). `near` = (ra, dec) crops the grid to
-    a box of half-width `near_radius_arcmin` (0: one SCA width) around it.
+    a box of half-width `near_radius_arcmin` (0: one SCA width) around it;
+    a (half_x, half_y) pair gives a rectangle along the grid axes (--box).
     `grid` (a MosaicGrid, e.g. from `read_grid`) is used as is instead of
     planning one, so several mosaics share its pixels (`near` still crops).
     """
@@ -294,13 +295,15 @@ def plan_grid(foot: dict, members, ref, *, pixel_scale=DEFAULT_PIXEL_SCALE,
         y_lo, y_hi = math.floor(b[:, 2].min()), math.ceil(b[:, 3].max())
 
     if near is not None:
-        half = ((near_radius_arcmin * 60.0) if near_radius_arcmin > 0
-                else SCA_SIZE * pixel_scale / 2.0) / pixel_scale
+        r = near_radius_arcmin
+        rx, ry = (r if isinstance(r, (tuple, list)) else (r, r))
+        hx, hy = (((v * 60.0) if v > 0 else SCA_SIZE * pixel_scale / 2.0)
+                  / pixel_scale for v in (rx, ry))
         cx, cy = w.wcs_world2pix(np.array([near[0]]), np.array([near[1]]), 0)
-        x_lo = max(x_lo, math.floor(cx[0] - half))
-        x_hi = min(x_hi, math.ceil(cx[0] + half))
-        y_lo = max(y_lo, math.floor(cy[0] - half))
-        y_hi = min(y_hi, math.ceil(cy[0] + half))
+        x_lo = max(x_lo, math.floor(cx[0] - hx))
+        x_hi = min(x_hi, math.ceil(cx[0] + hx))
+        y_lo = max(y_lo, math.floor(cy[0] - hy))
+        y_hi = min(y_hi, math.ceil(cy[0] + hy))
         if x_hi <= x_lo or y_hi <= y_lo:
             raise ValueError(f"--near {near[0]} {near[1]} is outside the "
                              f"group's footprint")
@@ -768,9 +771,135 @@ def _fill_ref(acc: _Accumulators, res):
     acc.ref[ys, xs] = np.where(np.isfinite(cur), cur, _value(res))
 
 
+DRIZZLE_PIXFRAC = 0.7     # --pixfrac default (romancal's 1.0 blurs at 0.055")
+_DRIZ_STEP = 16           # input-pixel spacing of the gwcs evaluation grid
+_DRIZ_BAND = 512          # input rows per drizzle call (bounds memory)
+
+
+def _drizzle(acc: _Accumulators, inp, shift=None, pixfrac=DRIZZLE_PIXFRAC):
+    """Drizzle `inp` onto the grid (square kernel, `drizzle` package, the C
+    code romancal uses). Returns (ys, xs, A, B, C) like `_resample`, so
+    `_accumulate` takes it unchanged: B = drizzle weight (overlap area x
+    input mask x jump factor, in input-pixel units so a fully covered
+    output pixel has B ≈ 1; it varies across the drop pattern),
+    A = B x value, C = drizzled variance.
+
+    Pixel map: input pixel -> sky (L2 gwcs) -> grid pixel X', evaluated
+    every _DRIZ_STEP px and bilinearly upsampled. `shift` (the `_Shift`
+    the registration measured: the input's stars sit at X + d(X) after
+    the WCS mapping) is removed: X = X' - d(X), with d(X) ≈ d(X' - d(X')).
+    Done in row bands of the input so the full-SCA float64 maps never sit
+    in memory at once."""
+    from drizzle.resample import Drizzle
+    from roman_fits import STACK_JUMP_WEIGHT
+    from roman_stack import _lin_matrix
+
+    ny, nx = inp.data.shape
+    ox, oy = inp.origin
+    cx = np.unique(np.r_[np.arange(0, nx, _DRIZ_STEP), nx - 1]).astype(float)
+    cy = np.unique(np.r_[np.arange(0, ny, _DRIZ_STEP), ny - 1]).astype(float)
+    gx, gy = np.meshgrid(cx + ox, cy + oy)
+    ra, dec = inp.gwcs(gx, gy, with_bounding_box=False)
+    X, Y = acc.grid.to_pixel(ra, dec)
+    X, Y = np.asarray(X, float), np.asarray(Y, float)
+    if shift is not None:
+        dx, dy = shift(X, Y)
+        dx, dy = shift(X - dx, Y - dy)
+        X, Y = X - dx, Y - dy
+    ok = np.isfinite(X) & np.isfinite(Y)
+    if not ok.all():
+        return None                   # gwcs failed somewhere on the SCA
+    G = acc.grid
+    x0 = max(int(np.floor(X.min())) - 2, 0)
+    x1 = min(int(np.ceil(X.max())) + 3, G.nx)
+    y0 = max(int(np.floor(Y.min())) - 2, 0)
+    y1 = min(int(np.ceil(Y.max())) + 3, G.ny)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    mx = _lin_matrix(np.arange(nx, dtype=float), cx)
+    f = np.where(inp.jump > 0, STACK_JUMP_WEIGHT, 1.0).astype(np.float32)
+    wmap = (inp.mask * f).astype(np.float32)
+    del f
+    d = Drizzle(kernel='square', out_shape=(y1 - y0, x1 - x0), fillval=0.0,
+                fillval2=0.0, disable_ctx=True)
+    for a in range(0, ny, _DRIZ_BAND):
+        b = min(a + _DRIZ_BAND, ny)
+        my = _lin_matrix(np.arange(a, b, dtype=float), cy)
+        pm = np.empty((b - a, nx, 2), np.float64)
+        pm[..., 0] = my @ X @ mx.T - x0
+        pm[..., 1] = my @ Y @ mx.T - y0
+        if not (wmap[a:b] > 0).any():
+            continue
+        d.add_image(np.ascontiguousarray(inp.data[a:b], np.float32),
+                    exptime=1.0, pixmap=pm,
+                    data2=np.ascontiguousarray(inp.var[a:b], np.float32),
+                    weight_map=np.ascontiguousarray(wmap[a:b]),
+                    pixfrac=pixfrac, in_units='cps', scale=1.0)
+        del pm
+    # drizzle's weight is overlap area in output pixels; one input pixel
+    # covers `area` of them. Scaled so B ≈ 1 under a fully covered input,
+    # as for the bilinear path, which the err map (Σ w²·B·C) assumes.
+    jx = np.gradient(X, cx, axis=1), np.gradient(Y, cx, axis=1)
+    jy = np.gradient(X, cy, axis=0), np.gradient(Y, cy, axis=0)
+    area = float(np.median(np.abs(jx[0] * jy[1] - jx[1] * jy[0])))
+    B = np.asarray(d.out_wht, np.float32) * np.float32(area)
+    if not (B > 0).any():
+        return None
+    A = np.asarray(d.out_img, np.float32) * B
+    C = d.out_img2
+    C = np.asarray(C[0] if isinstance(C, (list, tuple)) else C, np.float32)
+    return slice(y0, y1), slice(x0, x1), A, B, C
+
+
 # ---------------------------------------------------------------------------
 # Driver: accumulate one group
 # ---------------------------------------------------------------------------
+
+def load_sky_offsets(path: str) -> dict:
+    """{(visit_id, exposure, sca): (offset, gain)} from the mosaic_inputs.csv
+    of a --sky-solve-only run (a folder: its filter_*/mosaic_inputs.csv)."""
+    import csv
+    import glob as _glob
+    if os.path.isdir(path):
+        found = sorted(_glob.glob(os.path.join(path, '**', 'mosaic_inputs.csv'),
+                                  recursive=True))
+        if len(found) != 1:
+            raise ValueError(f"--sky-offsets {path}: expected one "
+                             f"mosaic_inputs.csv, found {len(found)}")
+        path = found[0]
+    out = {}
+    with open(path) as fh:
+        for r in csv.DictReader(fh):
+            o, g = r.get('sky_offset', ''), r.get('sky_gain', '')
+            if o in ('', 'nan') or r.get('used') == 'False':
+                continue
+            out[(str(r['visit_id']), int(r['exposure']), int(r['in_sca']))] = (
+                float(o), float(g) if g not in ('', 'nan') else 1.0)
+    if not out:
+        raise ValueError(f"--sky-offsets {path}: no sky_offset values "
+                         f"(not a --sky overlap run?)")
+    _log(f"--sky-offsets: {len(out)} input offsets from {path}")
+    return out
+
+
+def _apply_sky_offset(inp, exp, sky_offsets):
+    """In place: data → g·data − o, var → g²·var. The resampling takes
+    A = interp(m·d), B = interp(m), so this gives g·A − o·B exactly, the
+    same as --sky overlap's own apply step (m may be fractional with
+    --feather, hence a plain constant, not o·m). An input the solve did not
+    have keeps its calibrated level (logged)."""
+    key = (str(exp.visit_id), int(exp.exposure), int(inp.sca))
+    if key not in sky_offsets:
+        _log(f"  SCA {inp.sca:02d}: not in --sky-offsets; level kept")
+        inp.sky_solved = dict(sky_offset=np.nan, sky_gain=np.nan)
+        return
+    o, g = sky_offsets[key]
+    if g != 1.0:
+        inp.data *= np.float32(g)
+        inp.var *= np.float32(g * g)
+    inp.data -= np.float32(o)
+    inp.sky_solved = dict(sky_offset=round(o, 7), sky_gain=round(g, 6))
+
 
 def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                      *, predicted=None, scas=None, weight='ivar',
@@ -778,8 +907,16 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                      sky='match', max_workers=3, retry_waits=(60, 180),
                      destripe=None, edge_trim=0, feather=0, start=0,
                      ref_exp=None, n_total=None, store=None, pattern=None,
-                     flat=None, clean=None, zp=None):
+                     flat=None, clean=None, zp=None, sky_offsets=None,
+                     drizzle=None):
     """Resample every SCA of `exposures` onto `grid` and add it to `acc`.
+    `drizzle`: None (bilinear resampling, the default), or {'pixfrac': p}:
+    what is added to the mosaic is drizzled instead (`_drizzle`), with the
+    registration shift measured on the bilinear resampling; registration,
+    the registration reference and --sky overlap keep the bilinear one.
+    `sky_offsets`: {(visit_id, exposure, sca): (offset, gain)} from a
+    --sky-solve-only run (`load_sky_offsets`); each input becomes
+    gain·data − offset before resampling (--sky-offsets, with --sky keep).
     SCAs that fail to stream (MAST has 401/5xx spells lasting minutes) are
     tried again after each wait in `retry_waits` (seconds). `destripe`:
     None, or `roman_destripe.row_offsets` keyword arguments. `edge_trim`:
@@ -822,8 +959,19 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
         expected = _wanted_scas(exp, predicted, grid, scas)
         seen = set()
         failed = []
-        def _commit(inp, win, res, row, cal, level, zp_k, zp_dmag, t_in):
+        def _commit(inp, win, res, row, cal, level, zp_k, zp_dmag, t_in,
+                    shift=None, src=None):
+            # `src`: the pixels to drizzle when they are not `inp` itself
+            # (a deferred pair keeps a cropped copy).
             nonlocal n_done
+            add = res
+            if res is not None and drizzle is not None:
+                add = _drizzle(acc, inp if src is None else src, shift,
+                               **drizzle)
+                if add is None:
+                    row.update(used=False, note=(row['note'] + '; ' if
+                               row['note'] else '') + 'drizzle failed; left out')
+                    res = None
             if res is not None:
                 if row.get('registered') and not np.isfinite(row['dx_fit']):
                     sh = _borrowed(fits_done)
@@ -832,15 +980,21 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                     d = sh(cx, cy)
                     row.update(dx_fit=round(float(d[0]), 3),
                                dy_fit=round(float(d[1]), 3))
-                _accumulate(win, res, inp.weight)
+                _accumulate(win, add, inp.weight)
+                acc.mark(add[0], add[1])
                 acc.mark(res[0], res[1])
                 _fill_ref(acc, res)
                 skies.append(level)
                 if store is not None:
-                    store.add(res, inp.weight, row)
+                    store.add(res, inp.weight, row,
+                              None if add is res else add)
             row.pop('out_sca', None)
             if clean is not None:
                 row.update(clean.row_for(exp, inp.sca))
+            if sky_offsets is not None:
+                row.update(getattr(inp, 'sky_solved', {}))
+            if drizzle is not None:
+                row['kernel'] = f"drizzle {drizzle['pixfrac']:g}"
             row.update(photmjsr=cal, zp_k=round(zp_k, 6),
                        zp_dmag=round(zp_dmag, 5), sky=round(level, 6),
                        x0=res[1].start if res is not None else -1,
@@ -869,17 +1023,23 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
             except ValueError as e:
                 _log(f"  SCA {inp.sca:02d}: {e}; skipped")
                 continue
+            if sky_offsets is not None:
+                _apply_sky_offset(inp, exp, sky_offsets)
             win = _window_for(acc, inp, margin)
             res = None if win is None else _resample(win, inp)
             if res is None:
                 continue
+            shift = None
             if i == 0:
                 row = _row(exp, inp, win, note='reference')
             elif not register:
                 row = _row(exp, inp, win, note='WCS only')
             else:
+                n_fit = len(fits_done)
                 res, row = _register_pair(win, inp, res, exp, max_shift_reg,
                                           max_post, fits_done, deferred)
+                if len(fits_done) > n_fit:
+                    shift = fits_done[-1][1]
                 if (row is not None and not row['used'] and _BORROW_ON_FAIL
                         and row['note'].endswith('; left out')):
                     # Its own fit failed (> --max-shift, or still off after
@@ -894,21 +1054,28 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                     # exposure's correction (or keep the WCS) right away
                     # rather than hold a full SCA until the exposure ends.
                     _, cin, row = deferred.pop()
-                    res = _resample(win, cin, shift=_borrowed(fits_done))
+                    shift = _borrowed(fits_done)
+                    res = _resample(win, cin, shift=shift)
                     if fits_done:
                         row.update(registered=True)
                         row['note'] += (f'; correction borrowed from '
                                         f'{len(fits_done)} measured SCA(s)')
                     else:
                         row['note'] += '; nothing measured yet, WCS only'
-                    del cin
-            _commit(inp, win, res, row, cal, level, zp_k, zp_dmag, t_in)
+                    # The deferred pair is the cropped copy `cin`.
+                    _commit(inp, win, res, row, cal, level, zp_k, zp_dmag,
+                            t_in, shift, src=cin)
+                    del cin, inp, res, win
+                    continue
+            _commit(inp, win, res, row, cal, level, zp_k, zp_dmag, t_in,
+                    shift)
             del inp, res, win
         for (inp, win, row, cal, level, zp_k, zp_dmag, t_in) in failed:
             res = None
             why = row['note'].replace('; left out', '')
+            shift = _borrowed(fits_done)
             if fits_done:
-                res_b = _resample(win, inp, shift=_borrowed(fits_done))
+                res_b = _resample(win, inp, shift=shift)
                 post = None if res_b is None else _measure_shift(
                     np.asarray(win.ref[res_b[0], res_b[1]]), _value(res_b))
                 if res_b is not None:
@@ -926,7 +1093,8 @@ def accumulate_group(exposures, missions, grid: MosaicGrid, acc: _Accumulators,
                             f"own fit rejected ({why}); correction borrowed "
                             f"from {len(fits_done)} measured SCA(s)"
                             + ('' if left is None else f"; {left:.2f} px left")))
-            _commit(inp, win, res, row, cal, level, zp_k, zp_dmag, t_in)
+            _commit(inp, win, res, row, cal, level, zp_k, zp_dmag, t_in,
+                    shift)
             del inp, res, win
         failed.clear()
         acc.flush()
@@ -1034,8 +1202,50 @@ def _nanmedian_blocks(cube, out, nuse, min_n):
             nuse[y0:y0 + _SELFCAL_ROWS] = np.minimum(n, 255)
 
 
+SELFCAL_MASKS = ('basic', 'strong')
+# 'strong' (opt-in, 2026-12-07, PID 1084): bright stars and galaxy wings leaked
+# into 'basic' patterns (WFI08 star + spikes, WFI07/09 halo blobs), because the
+# per-block threshold rises with the wings and a 2-px grow misses them.
+# Pass 1 = basic. Pass 2 looks for sources in a smooth_px x smooth_px boxcar
+# of (pointing mean − pass-1 pattern): smoothing brings faint wings above
+# the threshold and kills single hot pixels / cosmic-ray residues, which
+# per-pixel σ rules turned into boxes everywhere (tests v2/v3).
+_STRONG = dict(smooth_px=9, sigma=3.0, grow=4, bright_sigma=300.0,
+               bright_grow=64, passes=2)
+
+
+def _strong_extra_mask(r, ok):
+    """Pass-2 mask of one residual r = pointing mean − pattern (NaN = unusable):
+    smoothed > sigma·σ_s grown `grow` px, plus a ±bright_grow box around
+    smoothed cores > bright_sigma·σ_s. Returns (mask, (frac_faint, frac_bright))."""
+    from scipy.ndimage import maximum_filter, uniform_filter, median_filter
+    from astropy.stats import sigma_clipped_stats
+    k = _STRONG
+    n = k['smooth_px']
+    # 3x3 median first: isolated hot pixels / CR residues vanish, extended
+    # light and stars (FWHM ≥ 1.5 px) stay
+    v = median_filter(np.where(ok, r, 0.0).astype(np.float32), size=3)
+    wsum = uniform_filter(ok.astype(np.float32), n)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        rs = uniform_filter(v, n) / wsum
+    good = ok & (wsum > 0.5)
+    _, med, sig = sigma_clipped_stats(rs[good][::13], sigma=3.0, maxiters=5)
+    with np.errstate(invalid='ignore'):
+        faint = good & (rs > med + k['sigma'] * sig)
+        bright = good & (rs > med + k['bright_sigma'] * sig)
+    faint = maximum_filter(faint, size=2 * k['grow'] + 1)
+    b = 8
+    H, W = -(-r.shape[0] // b), -(-r.shape[1] // b)
+    pad = np.zeros((H * b, W * b), bool); pad[:r.shape[0], :r.shape[1]] = bright
+    bb = pad.reshape(H, b, W, b).any(axis=(1, 3))
+    g = max(1, k['bright_grow'] // b)
+    bb = maximum_filter(bb, size=2 * g + 1)
+    bmask = np.repeat(np.repeat(bb, b, 0), b, 1)[:r.shape[0], :r.shape[1]]
+    return faint | bmask, (float(faint[ok].mean()), float(bmask[ok].mean()))
+
+
 def _selfcal_sca(sca, tasks, n_point, missions, scratch, *, workers,
-                 min_pointings, nsigma=3.0, grow=2):
+                 min_pointings, nsigma=3.0, grow=2, mask='basic'):
     """Pattern of one SCA from `tasks` = [(exp, filename, pointing)].
     Returns (pattern float32 with NaN, pointings used per pixel uint8,
     info dict)."""
@@ -1094,28 +1304,47 @@ def _selfcal_sca(sca, tasks, n_point, missions, scratch, *, workers,
     del cnts
     first = np.empty((SCA_SIZE, SCA_SIZE), np.float32)
     _nanmedian_blocks(sums, first, None, min_pointings)
-    first0 = np.where(np.isfinite(first), first, 0.0).astype(np.float32)
-    masked = 0.0
-    for p in range(n_point):
-        m = np.asarray(sums[p])
-        r = m - first0
-        ok = np.isfinite(r)
-        if ok.sum() < 1000:
-            continue
-        _, med, rms = sigma_clipped_stats(r[ok][::13], sigma=3.0, maxiters=5)
-        with np.errstate(invalid='ignore'):
-            hot = r > _local_threshold(np.where(ok, r, np.nan), nsigma,
-                                       (med, rms))
-        if grow:
-            hot = maximum_filter(hot, size=2 * grow + 1)
-        masked += hot[ok].mean() / n_point
-        m[hot] = np.nan
-        sums[p] = m
-        del m, r, hot
+    ref = np.where(np.isfinite(first), first, 0.0).astype(np.float32)
+    strong = mask == 'strong'
+    passes = _STRONG['passes'] if strong else 1
     pattern = np.empty((SCA_SIZE, SCA_SIZE), np.float32)
     nuse = np.empty((SCA_SIZE, SCA_SIZE), np.uint8)
-    _nanmedian_blocks(sums, pattern, nuse, min_pointings)
-    del sums
+    for it in range(passes):
+        # pass 0: residual about the first median; later passes: about the
+        # pattern so far (leaked sources no longer hide in the reference).
+        # Masks only grow: masked pixels are NaN in `sums` from then on.
+        masked, fracs = 0.0, []
+        for p in range(n_point):
+            m = np.asarray(sums[p])
+            r = m - ref
+            ok = np.isfinite(r)
+            if ok.sum() < 1000:
+                continue
+            _, med, rms = sigma_clipped_stats(r[ok][::13], sigma=3.0,
+                                              maxiters=5)
+            if it == 0:
+                with np.errstate(invalid='ignore'):
+                    hot = r > _local_threshold(np.where(ok, r, np.nan),
+                                               nsigma, (med, rms))
+                if grow:
+                    hot = maximum_filter(hot, size=2 * grow + 1)
+            else:
+                hot, fr = _strong_extra_mask(r, ok)
+                fracs.append(fr)
+            masked += hot[ok].mean() / n_point
+            m[hot] = np.nan
+            sums[p] = m
+            del m, r, hot
+        _nanmedian_blocks(sums, pattern, nuse, min_pointings)
+        if strong:
+            fr = np.mean(fracs, axis=0) if fracs else (0.0, 0.0)
+            _log(f"  selfcal SCA {sca:02d} pass {it + 1}: masked {100 * masked:.1f}% "
+                 + (f"(smoothed faint {100 * fr[0]:.1f}%, bright boxes {100 * fr[1]:.2f}%) "
+                    if it else '(basic) ')
+                 + f"measured {100 * np.isfinite(pattern).mean():.1f}%")
+        if it + 1 < passes:
+            ref = np.where(np.isfinite(pattern), pattern, 0.0).astype(np.float32)
+    del sums, ref
     for suffix in ('_sum.npy', '_n.npy'):
         try:
             os.remove(base + suffix)
@@ -1124,7 +1353,7 @@ def _selfcal_sca(sca, tasks, n_point, missions, scratch, *, workers,
     meas = np.isfinite(pattern)
     info = dict(sca=sca, n_files=n_files, n_pointings=n_point,
                 frac_measured=round(float(meas.mean()), 4),
-                frac_source_masked=round(float(masked), 4))
+                frac_source_masked=round(float(masked), 4), mask=mask)
     if meas.any():
         v = pattern[meas]
         pattern -= np.float32(np.median(v))
@@ -1138,7 +1367,7 @@ def _selfcal_sca(sca, tasks, n_point, missions, scratch, *, workers,
 
 def build_patterns(exps, missions, scratch, *, predicted=None, grid=None,
                    scas=None, workers=3, min_pointings=SELFCAL_MIN_POINTINGS,
-                   save_dir=None):
+                   save_dir=None, mask='basic'):
     """Detector pattern of every SCA of the group (see the section comment).
     Streams every input once more. Returns ({sca: float32 array, NaN where
     not measured}, info rows); SCAs with fewer than `min_pointings`
@@ -1151,7 +1380,7 @@ def build_patterns(exps, missions, scratch, *, predicted=None, grid=None,
         for s, f in zip(exp.scas, exp.filenames):
             if s in want:
                 per_sca.setdefault(s, []).append((exp, f, p))
-    _log(f"--selfcal: {len(exps)} exposure(s) at {max(pidx) + 1} pointing(s), "
+    _log(f"--selfcal ({mask} mask): {len(exps)} exposure(s) at {max(pidx) + 1} pointing(s), "
          f"{sum(len(v) for v in per_sca.values())} SCA file(s) to stream")
     patterns, rows = {}, []
     for sca in sorted(per_sca):
@@ -1168,7 +1397,7 @@ def build_patterns(exps, missions, scratch, *, predicted=None, grid=None,
         t1 = time.perf_counter()
         pat, nuse, info = _selfcal_sca(sca, tasks, len(used), missions,
                                        scratch, workers=workers,
-                                       min_pointings=min_pointings)
+                                       min_pointings=min_pointings, mask=mask)
         info['seconds'] = round(time.perf_counter() - t1, 1)
         rows.append(info)
         patterns[sca] = pat
@@ -1239,15 +1468,28 @@ OVERLAPS_CSV = 'mosaic_overlaps.csv'
 class _OverlapStore:
     """The accumulated inputs of one mosaic, for `sky_overlap`."""
 
-    def __init__(self, scratch: str):
+    def __init__(self, scratch: str, save: bool = True, keep_var=False):
+        """`save` False (--sky-solve-only): keep only the block values, so
+        the solve needs no scratch; the offsets are then applied by a second
+        run (--sky-offsets), not here. `keep_var` (--outlier-reject): also
+        save each input's variance C, for `reject_outliers`."""
+        self.save = save
+        self.keep_var = keep_var
         self.dir = os.path.join(scratch, 'overlap')
-        os.makedirs(self.dir, exist_ok=True)
+        if save:
+            os.makedirs(self.dir, exist_ok=True)
         self.items = []
 
-    def add(self, res, weight: float, row: dict):
+    def add(self, res, weight: float, row: dict, added=None):
+        """`res`: the bilinear resampling (block values for the sky solve);
+        `added`: what went into the accumulators when it differs (drizzle),
+        saved instead of `res` so corrections apply to the right pixels."""
         ys, xs, A, B, _ = res
-        path = os.path.join(self.dir, f'{len(self.items):05d}.npy')
-        np.save(path, np.stack([A, B]))
+        path = None
+        sv = res if added is None else added
+        if self.save:
+            path = os.path.join(self.dir, f'{len(self.items):05d}.npy')
+            np.save(path, np.stack(sv[2:5] if self.keep_var else sv[2:4]))
         # Blocks on the grid's own OVERLAP_BIN lattice, so any two inputs'
         # blocks line up.
         b = OVERLAP_BIN
@@ -1264,8 +1506,8 @@ class _OverlapStore:
         with np.errstate(divide='ignore', invalid='ignore'):
             val = np.where(sb >= _OVERLAP_MIN_COVER * b * b, sa / sb,
                            np.nan).astype(np.float32)
-        self.items.append(dict(path=path, ys=ys, xs=xs, w=float(weight),
-                               row=row, by=by, bx=bx, val=val))
+        self.items.append(dict(path=path, ys=sv[0], xs=sv[1], w=float(weight),
+                               row=row, by=by, bx=bx, val=val, g=1.0, o=0.0))
 
 
 def _robust_fit(a, b, slope: bool, iters: int = 5):
@@ -1432,7 +1674,7 @@ def _anchor_trend(items, g, o, kind):
 
 def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
                 out_dir=None, units='', anchor=None, gain_per='input',
-                gain_prior=None):
+                gain_prior=None, keep_files=False):
     """Measure, solve and apply the per-input corrections (see above).
     Updates each input's row (sky_offset, sky_gain, n_overlaps) and writes
     OVERLAPS_CSV to `out_dir`. Returns a summary dict.
@@ -1508,13 +1750,17 @@ def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
     for it, oi, gi in zip(items, o, g):
         it['row'].update(sky_offset=round(float(oi), 7),
                          sky_gain=round(float(gi), 6))
+        it['g'], it['o'] = float(gi), float(oi)
+        if it['path'] is None:
+            continue
         if oi != 0.0 or gi != 1.0:
             ab = np.load(it['path'], mmap_mode='r')
             ys, xs = it['ys'], it['xs']
             acc.sum_wd[ys, xs] += np.float32(it['w']) * (
                 np.float32(gi - 1.0) * ab[0] - np.float32(oi) * ab[1])
             del ab
-        os.remove(it['path'])
+        if not keep_files:
+            os.remove(it['path'])
     for it, k in zip(items, n_pairs):
         it['row']['n_overlaps'] = int(k)
     acc.flush()
@@ -1549,6 +1795,184 @@ def sky_overlap(store: _OverlapStore, acc: _Accumulators, *, gain=False,
                 r[f'{side}_sca'] = row['in_sca']
         _write_csv(os.path.join(out_dir, OVERLAPS_CSV), rec)
     return summ
+
+
+# ---------------------------------------------------------------------------
+# --outlier-reject: a last pass over the saved inputs
+# ---------------------------------------------------------------------------
+#
+# Each saved input is compared with the mosaic made from all the OTHER
+# inputs (leave-one-out: its own contribution taken out of the sums, so an
+# outlier cannot pull its own reference). Pixels off by more than
+# snr·σ + scale·|∇mosaic| (σ² = its variance + the reference's; the
+# gradient term protects star cores and edges from sub-pixel
+# misregistration, as romancal's outlier_detection does) are taken back out
+# of the accumulators. Two high-only passes come first: a cosmic ray of
+# 1e3 × sky in one input lifts every other input's leave-one-out reference
+# at that pixel, and a two-sided test would throw those good inputs out
+# instead. The last pass is two-sided. Masks of a pass are all measured
+# against the same sums, then applied.
+
+OUTLIER_SNR = (5.0, 4.0)       # core, neighbours (romancal's "5.0 4.0")
+OUTLIER_SCALE = (1.2, 0.7)     # x |gradient| (romancal's "1.2 0.7")
+OUTLIER_PASSES = ('high', 'high', 'both')
+OUTLIER_MIN_OTHERS = 2         # inputs left on a pixel to judge it
+
+
+def _abs_grad(m):
+    """Largest |difference| to the 4 neighbours (NaN-safe, 0 at edges)."""
+    g = np.zeros_like(m)
+    for ax in (0, 1):
+        d = np.abs(np.diff(m, axis=ax))
+        d = np.where(np.isfinite(d), d, 0.0)
+        lo = [slice(None)] * 2
+        hi = [slice(None)] * 2
+        lo[ax], hi[ax] = slice(0, -1), slice(1, None)
+        g[tuple(lo)] = np.maximum(g[tuple(lo)], d)
+        g[tuple(hi)] = np.maximum(g[tuple(hi)], d)
+    return g
+
+
+def _dilate3(m):
+    out = m.copy()
+    out[1:] |= m[:-1]
+    out[:-1] |= m[1:]
+    o2 = out.copy()
+    o2[:, 1:] |= out[:, :-1]
+    o2[:, :-1] |= out[:, 1:]
+    return o2
+
+
+def _outlier_mask(acc, it, done, mode, snr, scale):
+    """New outlier pixels of one saved input (bool, its window)."""
+    ys, xs, w, g, o = it['ys'], it['xs'], it['w'], it['g'], it['o']
+    abc = np.load(it['path'], mmap_mode='r')
+    A, B, C = (np.asarray(a, np.float32) for a in abc)
+    del abc
+    if done is not None:                      # already taken out
+        B = np.where(done, 0.0, B).astype(np.float32)
+        A = np.where(done, 0.0, A).astype(np.float32)
+    A = np.float32(g) * A - np.float32(o) * B      # sky-corrected, x B
+    S_wd = np.asarray(acc.sum_wd[ys, xs], np.float32)
+    S_w = np.asarray(acc.sum_w[ys, xs], np.float32)
+    S_v = np.asarray(acc.sum_w2v[ys, xs], np.float32)
+    N = np.asarray(acc.nexp[ys, xs])
+    w = np.float32(w)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        mos = np.where(S_w > 0, S_wd / S_w, np.nan)
+        ow = S_w - w * B
+        good_ref = (ow > 0.5 * S_w / np.maximum(N, 1)) & (
+            N - (B > 0) >= OUTLIER_MIN_OTHERS)
+        ref = np.where(good_ref, (S_wd - w * A) / ow, np.nan)
+        vref = np.where(good_ref, (S_v - w * w * B * C) / (ow * ow), np.nan)
+        v = np.where(B > 0.5, A / B, np.nan)
+    grad = _abs_grad(mos.astype(np.float32))
+    sig = np.sqrt(np.maximum(C, 0) + np.maximum(vref, 0))
+    d = v - ref
+    if mode == 'high':
+        dd = d
+    else:
+        dd = np.abs(d)
+    with np.errstate(invalid='ignore'):
+        core = dd > snr[0] * sig + scale[0] * grad
+        near = dd > snr[1] * sig + scale[1] * grad
+    core &= np.isfinite(dd)
+    m = core | (_dilate3(core) & (near | ~np.isfinite(v)) & (B > 0))
+    if done is not None:
+        m &= ~done
+    return m
+
+
+def reject_outliers(store: _OverlapStore, acc: _Accumulators, *,
+                    snr=OUTLIER_SNR, scale=OUTLIER_SCALE,
+                    passes=OUTLIER_PASSES, workers=8, scratch=None):
+    """--outlier-reject (see above). Updates each input's row
+    (n_outlier_px) and returns (summary dict, rejected-count memmap or
+    None)."""
+    from concurrent.futures import ThreadPoolExecutor
+    items = [it for it in store.items if it['path'] is not None]
+    t0 = time.perf_counter()
+    nrej = None
+    if scratch is not None:
+        nrej = np.lib.format.open_memmap(
+            os.path.join(scratch, 'nrej.npy'), mode='w+', dtype=np.int16,
+            shape=(acc.grid.ny, acc.grid.nx))
+    done = [None] * len(items)
+    per_pass = []
+    for k, mode in enumerate(passes):
+        with ThreadPoolExecutor(max(1, workers)) as ex:
+            masks = list(ex.map(lambda ij: _outlier_mask(
+                acc, ij[1], done[ij[0]], mode, snr, scale),
+                enumerate(items)))
+        n_new = 0
+        for i, (it, m) in enumerate(zip(items, masks)):
+            if not m.any():
+                continue
+            ys, xs, w, g, o = it['ys'], it['xs'], it['w'], it['g'], it['o']
+            abc = np.load(it['path'], mmap_mode='r')
+            A, B, C = (np.where(m, np.asarray(a, np.float32), 0.0)
+                       .astype(np.float32) for a in abc)
+            del abc
+            w = np.float32(w)
+            acc.sum_wd[ys, xs] -= w * (np.float32(g) * A - np.float32(o) * B)
+            acc.sum_w[ys, xs] -= w * B
+            acc.sum_w2v[ys, xs] -= w * w * B * C
+            hit = (m & (B > 0)).astype(np.int16)
+            acc.nexp[ys, xs] -= hit
+            if nrej is not None:
+                nrej[ys, xs] += hit
+            n = int(hit.sum())
+            n_new += n
+            it['row']['n_outlier_px'] = it['row'].get('n_outlier_px', 0) + n
+            done[i] = m if done[i] is None else (done[i] | m)
+        # Rounding can leave tiny negative weights where everything left.
+        for ys, xs in acc.blocks():
+            sw = acc.sum_w[ys, xs]
+            bad = sw < 1e-6
+            if bad.any():
+                acc.sum_w[ys, xs] = np.where(bad, 0.0, sw)
+                acc.sum_wd[ys, xs] = np.where(bad, 0.0, acc.sum_wd[ys, xs])
+                acc.sum_w2v[ys, xs] = np.where(bad, 0.0, acc.sum_w2v[ys, xs])
+        acc.flush()
+        per_pass.append(n_new)
+        _log(f"outlier reject pass {k + 1}/{len(passes)} ({mode}): "
+             f"{n_new} input pixel(s) taken out "
+             f"[{time.perf_counter() - t0:.0f} s]")
+    for it in store.items:
+        it['row'].setdefault('n_outlier_px', 0)
+    n_tot = sum(per_pass)
+    n_in_px = sum(int(np.prod(it['ys'].stop - it['ys'].start) *
+                      (it['xs'].stop - it['xs'].start)) for it in items)
+    summ = dict(n_outlier_px=n_tot, per_pass=per_pass,
+                frac=n_tot / max(n_in_px, 1), snr=list(snr),
+                scale=list(scale))
+    _log(f"outlier reject: {n_tot} input pixel(s) ({100 * summ['frac']:.4f} % "
+         f"of saved window pixels) in {time.perf_counter() - t0:.0f} s")
+    return summ, nrej
+
+
+def write_nrej(nrej, grid, out_dir, label, b=8):
+    """Rejected input pixels per bin x bin block (sum) -> FITS."""
+    from astropy.io import fits
+    ny, nx = nrej.shape
+    by, bx = -(-ny // b), -(-nx // b)
+    out = np.zeros((by, bx), np.int32)
+    step = BLOCK - BLOCK % b if BLOCK >= b else b
+    for y0 in range(0, ny, step):
+        y1 = min(y0 + step, ny)
+        blk = np.asarray(nrej[y0:y1], np.int32)
+        pad = np.zeros((-(-(y1 - y0) // b) * b, bx * b), np.int32)
+        pad[:y1 - y0, :nx] = blk
+        out[y0 // b:y0 // b + pad.shape[0] // b] = pad.reshape(
+            pad.shape[0] // b, b, bx, b).sum(axis=(1, 3))
+    hdr = _binned_wcs(grid.wcs, b).to_header()
+    hdr['BUNIT'] = 'count'
+    hdr['COMMENT'] = (f'--outlier-reject: input pixels rejected per {b}x{b} '
+                      'mosaic pixels')
+    path = os.path.join(out_dir, f'{label}_outliers_bin{b}.fits')
+    fits.writeto(path, out, hdr, overwrite=True)
+    _log(f"outlier map → {path}")
+    return path
 
 
 def _inputs_with_retry(exp, missions, expected, seen, *, weight, max_workers,
@@ -2006,6 +2430,8 @@ def write_products(acc, exps, out_dir, label, members, rows, units, sky0, *,
         'PROGRAM': str(exps[0].program),
         'MOSLABEL': label,
         'MOSWGHT': (weight, 'Input weighting'),
+        'MOSKERN': (next((r['kernel'] for r in used if r.get('kernel')),
+                         'bilinear'), 'Resampling kernel (drizzle pixfrac)'),
         'MOSREG': (bool(register), 'Inputs registered to the mosaic'),
         'MOSSKY': (sky, "'match': per-SCA sky set to SKYLEVEL"),
         'MOSDSTRP': ((destripe or {}).get('window', 0),
@@ -2109,8 +2535,18 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
                 tiles_mode='full', zoom=None, selfcal=False,
                 selfcal_from=None, selfcal_save=None,
                 selfcal_min_pointings=SELFCAL_MIN_POINTINGS, hips=None,
-                overlap_opts=None, flat=None, clean=None, zp=None):
-    """Plan, accumulate and write one mosaic. Returns a summary dict.
+                overlap_opts=None, flat=None, clean=None, zp=None,
+                selfcal_mask='basic', selfcal_only=False,
+                sky_solve_only=False, sky_offsets=None, drizzle=None,
+                outlier=None):
+    """Plan, accumulate and write one mosaic. `outlier`: None, or
+    `reject_outliers` keyword arguments (--outlier-reject; keeps every input
+    on the scratch disk, like --sky overlap). `drizzle`: see
+    `accumulate_group`. Returns a summary dict.
+    `sky_solve_only` (--sky overlap*): pass 1 of the two-pass sky, keep
+    only block values, solve, write mosaic_inputs.csv + mosaic_overlaps.csv
+    with each input's offset, no mosaic. `sky_offsets`: pass 2, the dict
+    from `load_sky_offsets` (with sky 'keep').
     `selfcal`: measure the detector pattern from the group's inputs first
     (`build_patterns`; `selfcal_save` = folder for it); `selfcal_from`: a
     saved pattern folder instead. `hips`: roman_hips.export_mosaic keyword
@@ -2126,16 +2562,26 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
         workers=workers, max_mpix=max_mpix, grid_from=grid_from)
     overlap = sky.startswith('overlap')
     extra = 0
-    if overlap:
+    if sky_solve_only and not overlap:
+        raise ValueError("--sky-solve-only needs --sky overlap or overlap-gain")
+    if sky_offsets is not None and sky != 'keep':
+        raise ValueError("--sky-offsets goes with --sky keep")
+    if outlier is not None and (sky_solve_only or clean is not None):
+        raise ValueError("--outlier-reject does not go with --sky-solve-only"
+                         " or --clean")
+    if (overlap and not sky_solve_only) or outlier is not None:
         # Upper bound: every predicted input on the grid as a full SCA.
         n_in = sum(1 for boxes in predicted.values() for a, b, c, d in
                    boxes.values() if b >= 0 and d >= 0 and a <= grid.nx - 1
                    and c <= grid.ny - 1) or 18 * len(exps)
-        extra = n_in * SCA_SIZE * SCA_SIZE * _OVERLAP_BYTES_PER_PX
-        _log(f"--sky {sky}: up to {extra / 1e9:.0f} GB more scratch for "
+        extra = n_in * SCA_SIZE * SCA_SIZE * (
+            _OVERLAP_BYTES_PER_PX + (4 if outlier is not None else 0))
+        _log(f"--sky {sky}{' + --outlier-reject' if outlier else ''}: up to {extra / 1e9:.0f} GB more scratch for "
              f"{n_in} saved input(s)")
     if selfcal:
         extra = max(extra, selfcal_scratch_bytes(exps))
+        if selfcal_only:
+            extra = selfcal_scratch_bytes(exps)
     scratch = _scratch_for(grid, label, scratch_dir,
                            covered_px(grid, predicted), extra)
     try:
@@ -2144,24 +2590,49 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
             pattern, srows = build_patterns(
                 exps, missions, scratch, predicted=predicted, grid=grid,
                 scas=scas, workers=workers,
-                min_pointings=selfcal_min_pointings, save_dir=selfcal_save)
+                min_pointings=selfcal_min_pointings, save_dir=selfcal_save,
+                mask=selfcal_mask)
             _write_csv(os.path.join(out_dir, SELFCAL_CSV), srows)
-            tag = f'self, >= {selfcal_min_pointings} pointings'
+            tag = (f'self, >= {selfcal_min_pointings} pointings, '
+                   f'{selfcal_mask} mask')
+            if selfcal_only:
+                el = time.perf_counter() - t0
+                _log(f"{label}: --selfcal-only, {len(pattern)} pattern(s) "
+                     f"in {el / 60:.1f} min; no mosaic")
+                return dict(label=label, stage='selfcal-only',
+                            n_inputs=sum(r.get('n_files', 0) for r in srows),
+                            minutes=el / 60)
         elif selfcal_from:
             pattern, tag = load_patterns(selfcal_from), selfcal_from
         acc = _Accumulators(grid, scratch)
-        store = _OverlapStore(scratch) if overlap else None
+        store = (_OverlapStore(scratch, save=not sky_solve_only,
+                               keep_var=outlier is not None)
+                 if overlap or outlier is not None else None)
         members, rows, units, skies = accumulate_group(
             exps, missions, grid, acc, predicted=predicted, scas=scas,
             weight=weight, register=register, max_shift_reg=max_shift_reg,
             sky=sky, max_workers=workers, destripe=destripe,
             edge_trim=edge_trim, feather=feather, store=store,
-            pattern=pattern, flat=flat, clean=clean, zp=zp)
+            pattern=pattern, flat=flat, clean=clean, zp=zp,
+            sky_offsets=sky_offsets, drizzle=drizzle)
         del pattern
         if overlap:
-            sky_overlap(store, acc, gain=sky == 'overlap-gain',
-                        out_dir=out_dir, units=units or '',
-                        **(overlap_opts or {}))
+            summ = sky_overlap(store, acc, gain=sky == 'overlap-gain',
+                               out_dir=out_dir, units=units or '',
+                               keep_files=outlier is not None,
+                               **(overlap_opts or {}))
+        nrej = None
+        if outlier is not None:
+            osumm, nrej = reject_outliers(store, acc, scratch=scratch,
+                                          **outlier)
+        if sky_solve_only:
+            os.makedirs(out_dir, exist_ok=True)
+            _write_csv(os.path.join(out_dir, 'mosaic_inputs.csv'), rows)
+            el = time.perf_counter() - t0
+            _log(f"{label}: --sky-solve-only, {len(rows)} input offsets in "
+                 f"{el / 60:.1f} min → {out_dir}/mosaic_inputs.csv; no mosaic")
+            return dict(label=label, stage='sky-solve-only',
+                        n_inputs=len(rows), minutes=el / 60, **summ)
         summary = write_products(
             acc, exps, out_dir, label, members, rows, units or 'DN/s',
             _sky0(skies, sky), weight=weight, register=register, sky=sky,
@@ -2169,6 +2640,11 @@ def make_mosaic(exps, missions, out_dir, label, *, scas=None,
             max_side=max_side, png=png, compress=compress, display=display,
             tiles_mode=tiles_mode, zoom=zoom, selfcal=tag, hips=hips,
             flat=flat, clean=clean, zp=zp)
+        if nrej is not None:
+            summary['outliers'] = osumm
+            summary['outlier_map'] = write_nrej(nrej, grid, out_dir, label)
+            _write_json(os.path.join(out_dir, f'{label}_outliers.json'),
+                        osumm)
         if clean is not None:
             clean.write_csv(out_dir)
     finally:
@@ -2326,7 +2802,8 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
                     edge_trim=0, feather=0, grid_from=None, tiles_mode='full',
                     zoom=None, selfcal=False, selfcal_from=None,
                     selfcal_save=None, selfcal_min_pointings=None, hips=None,
-                    overlap_opts=None, flat=None, clean=None, zp=None):
+                    overlap_opts=None, flat=None, clean=None, zp=None,
+                    sky_offsets=None, drizzle=None, **_ignored):
     """One stage of a split mosaic: 'ref', a part number (1, 2, ...) or
     'merge'. Every stage must get the same group and options. Only a saved
     pattern (`selfcal_from`), no `selfcal`."""
@@ -2347,7 +2824,8 @@ def run_split_stage(stage, exps, missions, out_dir, label, *, chunk,
                   max_shift_reg=max_shift_reg, sky=sky, max_workers=workers,
                   destripe=destripe, edge_trim=edge_trim, feather=feather,
                   n_total=len(exps),
-                  ref_exp=exps[0], flat=flat, clean=clean, zp=zp)
+                  ref_exp=exps[0], flat=flat, clean=clean, zp=zp,
+                  sky_offsets=sky_offsets, drizzle=drizzle)
     if selfcal_from and stage != 'merge':
         acc_kw['pattern'] = load_patterns(selfcal_from)
 
@@ -3041,6 +3519,19 @@ Examples:
                    help='Output pixel scale (default 0.11, native). Coarser '
                         'scales point-sample the inputs (bilinear), fine for '
                         'a look, not for photometry.')
+    p.add_argument('--kernel', choices=['interp', 'drizzle'],
+                   default='interp',
+                   help="How inputs land on the grid. 'interp' (default): "
+                        "bilinear resampling. 'drizzle': square-kernel "
+                        "drizzle (the C code romancal uses), for a grid finer "
+                        "than the native 0.11\" (e.g. --pixel-scale 0.055) "
+                        "from sub-pixel dithers. Registration, sky offsets "
+                        "and patterns are the same either way.")
+    p.add_argument('--pixfrac', type=float, default=DRIZZLE_PIXFRAC,
+                   metavar='F',
+                   help='--kernel drizzle: input pixel shrink factor '
+                        f'(default {DRIZZLE_PIXFRAC:g}). Smaller = sharper '
+                        'but noisier and needs more dithers to fill.')
     p.add_argument('--north-up', action='store_true',
                    help='North-up, east-left grid. Default: aligned with the '
                         "first exposure's detectors (smaller grid, half the "
@@ -3051,6 +3542,11 @@ Examples:
                         'only input SCAs that reach it are streamed.')
     p.add_argument('--radius', type=float, default=0.0, metavar='ARCMIN',
                    help='--near: half-width of the box (default: half an SCA).')
+    p.add_argument('--box', nargs=2, type=float, default=None,
+                   metavar=('WIDTH', 'HEIGHT'),
+                   help='--near: crop to a WIDTH x HEIGHT arcmin rectangle '
+                        'centred there, along the grid x/y axes (with '
+                        '--grid-from: that grid\'s axes). Replaces --radius.')
     p.add_argument('--weight', choices=['ivar', 'uniform'], default='ivar',
                    help="'ivar' (default): one weight per input SCA, 1 / "
                         "median err²; 'uniform': plain mean.")
@@ -3067,6 +3563,37 @@ Examples:
                         "gain. Both keep every input on the scratch disk "
                         f"({_OVERLAP_BYTES_PER_PX} bytes/px) and need one "
                         "job (no --split).")
+    p.add_argument('--saturated-as-jump', action='store_true',
+                   help="Give SATURATED (DQ 2) pixels the JUMP_DET tie-break "
+                        "weight instead of full weight: cosmic rays romancal "
+                        "flagged SATURATED lose to any other exposure (what "
+                        "--clean did as a side effect), star cores saturated "
+                        "everywhere keep a value. No extra streaming.")
+    p.add_argument('--dumo', action='store_true',
+                   help="Use data + dumo (uniform-weight ramp fit) for every "
+                        "input instead of data; dumo = 0 on SATURATED pixels, "
+                        "JUMP_DET pixels keep data when dumo disagrees "
+                        "(roman_dumo.uniform_delta jumps='clip'). An SCA "
+                        "without a dumo array stays data.")
+    p.add_argument('--outlier-reject', action='store_true',
+                   help="Last step: compare every input with the mosaic of "
+                        "all the others (leave-one-out) and take out pixels "
+                        "off by > SNR·σ + SCALE·|gradient| (cosmic rays, "
+                        "satellite trails, saturated hits); 2 high-only "
+                        "passes, then a two-sided one. Writes "
+                        "<label>_outliers_bin8.fits, n_outlier_px per input. "
+                        "Keeps every input on scratch (12 bytes/px), one job "
+                        "(no --split, no --clean).")
+    p.add_argument('--outlier-snr', nargs=2, type=float, default=OUTLIER_SNR,
+                   metavar=('CORE', 'NEAR'),
+                   help='--outlier-reject thresholds in σ for a pixel and its '
+                        '3x3 neighbours (default %(default)s).')
+    p.add_argument('--outlier-scale', nargs=2, type=float,
+                   default=OUTLIER_SCALE, metavar=('CORE', 'NEAR'),
+                   help='--outlier-reject slack in units of the mosaic '
+                        '|gradient| (default %(default)s).')
+    p.add_argument('--outlier-workers', type=int, default=8,
+                   help='Threads for --outlier-reject (default 8).')
     p.add_argument('--sky-anchor', choices=['plane', 'quad'], default=None,
                    help="--sky overlap[-gain]: take the mosaic-scale trend "
                         "(a plane, or a quadratic, over the input centres) "
@@ -3085,6 +3612,20 @@ Examples:
                    help='--sky overlap-gain: prior σ on gain − 1 (e.g. 0.01): '
                         'gains are pulled to 1 unless the overlaps need '
                         'them. Default: none.')
+    p.add_argument('--sky-solve-only', action='store_true',
+                   help='Two-pass sky, pass 1: with --sky overlap[-gain], '
+                        'measure and solve the per-input offsets from 8x8 '
+                        'block values only (no saved inputs, so almost no '
+                        'scratch), write mosaic_inputs.csv (sky_offset, '
+                        'sky_gain) + mosaic_overlaps.csv, and stop: no mosaic. '
+                        'Use the same grid and input options as pass 2.')
+    p.add_argument('--sky-offsets', default=None, metavar='CSV|DIR',
+                   help='Two-pass sky, pass 2: with --sky keep, subtract each '
+                        'input\'s offset (and apply its gain) from a '
+                        '--sky-solve-only mosaic_inputs.csv (or its output '
+                        'folder) before resampling. Same result as --sky '
+                        'overlap in one job, without its scratch; works with '
+                        '--split-stage.')
     p.add_argument('--feather', type=int, default=0, metavar='PX',
                    help='Taper each input SCA\'s weight from 0 at its '
                         '(trimmed) edge to full at PX px in (default 0 = '
@@ -3159,6 +3700,17 @@ Examples:
     p.add_argument('--no-zp-correction', action='store_true',
                    help='Mosaic the L2 MJy/sr as they are (no flux-scale '
                         'correction).')
+    p.add_argument('--selfcal-mask', choices=SELFCAL_MASKS, default='basic',
+                   help="--selfcal source mask: 'basic' (default; 3σ over the "
+                        "first median, grown 2 px) or 'strong' (basic, then a "
+                        "second pass on a 9x9-smoothed residual about the "
+                        "first pattern: > 3σ grown 4 px, a ±64-px box around "
+                        "> 300σ smoothed cores). Use 'strong' when bright "
+                        "stars or galaxy wings show in pattern_scaNN.fits.")
+    p.add_argument('--selfcal-only', action='store_true',
+                   help='--selfcal: measure (and with --selfcal-save write) '
+                        'the patterns, then stop without a mosaic. Apply them '
+                        'later with --selfcal-from.')
     p.add_argument('--selfcal-min-pointings', type=int,
                    default=SELFCAL_MIN_POINTINGS, metavar='N',
                    help='--selfcal: distinct pointings needed per SCA and per '
@@ -3341,6 +3893,15 @@ Examples:
         p.error('--clip-to-scas, --png and --fits apply with --from-tiles')
     if args.groups_json and not args.list:
         p.error('--groups-json goes with --list')
+    if args.box is not None:
+        if args.near is None:
+            p.error('--box needs --near RA DEC (the box centre)')
+        if args.from_tiles:
+            p.error('--box is for building a mosaic, not --from-tiles')
+        if min(args.box) <= 0:
+            p.error('--box WIDTH HEIGHT must be > 0 arcmin')
+    near_r = ((args.box[0] / 2.0, args.box[1] / 2.0) if args.box is not None
+              else args.radius)
     if args.write_grid and args.grid_from:
         p.error('--write-grid and --grid-from: one or the other')
     if args.write_grid and (args.list or args.split_stage):
@@ -3349,6 +3910,8 @@ Examples:
         p.error('--selfcal and --selfcal-from: one or the other')
     if args.selfcal_save and not args.selfcal:
         p.error('--selfcal-save goes with --selfcal')
+    if args.selfcal_only and not (args.selfcal and args.selfcal_save):
+        p.error('--selfcal-only needs --selfcal --selfcal-save DIR')
     if args.selfcal and args.split_stage and not args.list:
         p.error('--selfcal needs every input in one job; use --selfcal '
                 '--selfcal-save DIR first, then --selfcal-from DIR')
@@ -3415,6 +3978,13 @@ Examples:
         args.split_stage = st
     elif not args.list and (args.split_chunk or args.split_dir):
         p.error('--split-chunk / --split-dir go with --split-stage')
+    if args.sky_solve_only and not args.sky.startswith('overlap'):
+        p.error('--sky-solve-only needs --sky overlap or overlap-gain')
+    if args.sky_solve_only and args.split_stage:
+        p.error('--sky-solve-only needs every input in one job (no --split-stage)')
+    if args.sky_offsets and args.sky != 'keep':
+        p.error('--sky-offsets goes with --sky keep')
+    sky_offsets = load_sky_offsets(args.sky_offsets) if args.sky_offsets else None
     args.sca_only = True
     res = list_data_from_args(args)
     if res.n_exposures == 0:
@@ -3469,7 +4039,7 @@ Examples:
         grid, predicted = plan_grid(foot, everyone, ref,
                                     pixel_scale=args.pixel_scale,
                                     north_up=args.north_up, near=args.near,
-                                    near_radius_arcmin=args.radius)
+                                    near_radius_arcmin=near_r)
         write_grid(args.write_grid, grid, pixel_scale=args.pixel_scale,
                    north_up=bool(args.north_up),
                    reference=f'{ref.visit_id}_{ref.exposure:04d}',
@@ -3523,6 +4093,14 @@ Examples:
             failed.append(name)
             continue
         run = make_mosaic
+        if args.saturated_as_jump:
+            import roman_fits
+            roman_fits.SATURATED_AS_JUMP = True
+        if args.dumo:
+            import roman_stack
+            roman_stack.DEFAULT_DUMO = dict(jumps='clip')
+        if args.split_stage and args.outlier_reject:
+            raise SystemExit("--outlier-reject needs one job (no --split-stage)")
         if args.split_stage:
             run = functools.partial(run_split_stage, args.split_stage,
                                     chunk=args.split_chunk,
@@ -3531,7 +4109,7 @@ Examples:
             summaries.append(run(
                 members, res.missions, out_dir, name, scas=scas,
                 pixel_scale=args.pixel_scale, north_up=args.north_up,
-                near=args.near, near_radius_arcmin=args.radius,
+                near=args.near, near_radius_arcmin=near_r,
                 weight=args.weight, register=not args.no_register,
                 max_shift_reg=args.max_shift, sky=args.sky,
                 tile=args.tile_size, bin_=args.bin, png=not args.no_png,
@@ -3544,8 +4122,20 @@ Examples:
                 tiles_mode='none' if not args.tile_size else args.tiles,
                 zoom=zoom, selfcal=args.selfcal,
                 selfcal_from=args.selfcal_from,
-                selfcal_save=args.selfcal_save,
+                selfcal_save=(os.path.join(args.selfcal_save, name)
+                              if args.selfcal_save and len(groups) > 1
+                              else args.selfcal_save),
                 selfcal_min_pointings=args.selfcal_min_pointings,
+                selfcal_mask=args.selfcal_mask,
+                selfcal_only=args.selfcal_only,
+                sky_solve_only=args.sky_solve_only,
+                sky_offsets=sky_offsets,
+                drizzle=(dict(pixfrac=args.pixfrac)
+                         if args.kernel == 'drizzle' else None),
+                outlier=(dict(snr=tuple(args.outlier_snr),
+                              scale=tuple(args.outlier_scale),
+                              workers=args.outlier_workers)
+                         if args.outlier_reject else None),
                 hips=hips, flat=flat, clean=clean, zp=zp, overlap_opts=dict(
                     anchor=args.sky_anchor, gain_per=args.sky_gain_per,
                     gain_prior=args.sky_gain_prior)))
