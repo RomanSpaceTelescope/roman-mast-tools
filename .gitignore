@@ -16,7 +16,7 @@ metadata*
 profile.txt
 photometry.prof
 *.fits
-.claude/settings.json
+.claude/
 *.out
 julia/crowdphot/Manifest.toml
 

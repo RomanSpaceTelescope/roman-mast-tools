@@ -2,9 +2,9 @@
 
 One section per module: what it does, the design decisions, defaults, test
 results and traps found while building it. This is the detail behind the
-short file map in `CLAUDE.md`; user-facing options and examples are in the
+short file map in [DEVELOPMENT.md](../../DEVELOPMENT.md#where-things-are); user-facing options and examples are in the
 other `docs/reference/` pages. When a module changes, update its section here
-(and its one line in `CLAUDE.md` only if the summary changes).
+(and its one line in DEVELOPMENT.md only if the summary changes).
 
 ---
 

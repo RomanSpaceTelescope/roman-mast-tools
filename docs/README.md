@@ -44,7 +44,7 @@ tool on master.
 | [telemetry.md](reference/telemetry.md) | `roman-telem`, `roman_telem_plot`, CAR bands, `--ice-monitor`, `roman-nea` (guiding NEA) |
 | [attitude.md](reference/attitude.md) | `roman-radec-to-pitchyaw`, `roman-pitchyaw-to-radec`, pitch/roll/yaw (`roman_attitude`, from roman-opup-tools) |
 | [internals.md](reference/internals.md) | modules, streaming, settings and environment variables, dependencies, other scripts, notebooks, tips, FAQ |
-| [module-notes.md](reference/module-notes.md) | per-module developer notes: design decisions, defaults, test results, traps (the detail behind `CLAUDE.md`'s file map) |
+| [module-notes.md](reference/module-notes.md) | per-module developer notes: design decisions, defaults, test results, traps (the detail behind the file map in [DEVELOPMENT.md](../DEVELOPMENT.md#where-things-are)) |
 | [lessons-learned.md](lessons-learned.md) | what running these tools on Roman WFI data taught us: getting data, sizing jobs, measuring reliably, batch runs |
 
 Also: [INSTALL.md](../INSTALL.md), [DEVELOPMENT.md](../DEVELOPMENT.md),
