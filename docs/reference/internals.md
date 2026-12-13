@@ -215,7 +215,8 @@ output_root = /data/phot
 | `NO_COLOR` | No colours in `roman-mast` terminal output |
 | `AWS_EC2_METADATA_SERVICE_ENDPOINT`, `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL` | Read by `roman-s3-check` |
 
-Notebooks: `LOLO_L2_DIR` and `LOLO_OUT` (`lolo_exploration.ipynb`),
+Notebooks: `LOLO_L2_DIR` (a local L2 folder instead of the public MAST
+1024 files) and `LOLO_OUT` (`lolo_exploration.ipynb`),
 `ROMAN_PHOT_ROOT` (`phot_products/`).
 
 ---
