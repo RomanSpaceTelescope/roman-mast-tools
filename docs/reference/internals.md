@@ -192,6 +192,14 @@ output_root = /data/phot
 | `ROMAN_CMDLOG_SINK`, `ROMAN_CMDLOG_PARENT` | Set by the log itself for workers and child commands; don't set them |
 | `ROMAN_PHOT_DIGEST` | [roman-phot digest](calibration-and-ops.md#roman-phot-digest-what-roman-phot-processed) file (default `$ROMAN_CMDLOG_DIR/roman_phot_digest.jsonl`); `0` = don't record |
 
+**Optional data kept outside the repository**
+
+| Variable | What it means |
+| --- | --- |
+| `ROMAN_ZOO_STORE` | `roman-zoo-trainer`'s label and model folder, whose `class_model.json` roman-phot uses by default (default `~/.roman-mast-tools/zoo`) |
+| `ROMAN_RBT_EFFAREA` | CRDS effective-area table for `roman-rbt` band averages (default `~/.roman-mast-tools/wfi_effective_area_0090.npz`; a top-hat band without it) |
+| `ROMAN_CROWDPHOT_PROJECT`, `ROMAN_JULIA` | Julia project with CrowdPhot.jl, and the `julia` launcher, for `roman-phot --crowdphot` (default: the ones `roman-crowdphot-install` set up; [crowdphot.md](crowdphot.md)) |
+
 **Performance and debugging**
 
 | Variable | What it means |
@@ -207,7 +215,8 @@ output_root = /data/phot
 | `NO_COLOR` | No colours in `roman-mast` terminal output |
 | `AWS_EC2_METADATA_SERVICE_ENDPOINT`, `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL` | Read by `roman-s3-check` |
 
-Notebooks: `LOLO_L2_DIR` and `LOLO_OUT` (`lolo_exploration.ipynb`),
+Notebooks: `LOLO_L2_DIR` (a local L2 folder instead of the public MAST
+1024 files) and `LOLO_OUT` (`lolo_exploration.ipynb`),
 `ROMAN_PHOT_ROOT` (`phot_products/`).
 
 ---
@@ -258,11 +267,10 @@ editable installs don't pick up new modules by themselves.
 | `slurm/` | SLURM runners for roman-phot, groups, L1, ePSF library, and `run_tool.sbatch` for one run of any tool ([slurm/README.md](../../slurm/README.md)) |
 | `config/tlm_groups.yaml`, `config/wfi_mce_srcs.yaml` | Telemetry groups files |
 | `config/ACS_Attitude.txt` | Attitude-control mnemonic list, for `roman-telem --mnemonics-file` |
-| `config/car_summary.csv` | CAR list that `roman-telem` draws as bands by default |
+| `config/car_summary.csv` | Not shipped. If you make one with `extract_car_info.py` and put it here, `roman-telem` draws its CARs as bands by default |
 | `config/config.ini.example` | Output-root config (above) |
-| `examples/tutorial_exposure_uris.txt` | URI list of **simulated** pre-launch tutorial data on public S3, for `roman-phot --uri-file` (no token) |
-| `calib/` | Calibration tables: WFI quantum efficiency, zeropoint corrections, L-flats, the zoo labels and model |
-| `julia/crowdphot/` | The Julia project for `roman-phot --crowdphot` ([crowdphot.md](crowdphot.md)) |
+| `examples/carina_1059_color.json` | Pixel Clarity colors of the Carina mosaic (README workflow 6) |
+| `src/roman_crowdphot_jl/` | The Julia driver scripts for `roman-phot --crowdphot` and `juliapkg.json`, the pinned optional CrowdPhot.jl dependency ([crowdphot.md](crowdphot.md)) |
 | `tests/` | Offline tests (`python -m pytest`), including the README workflows on synthetic L2 data ([DEVELOPMENT.md](../../DEVELOPMENT.md#testing)) |
 
 `src/extract_car_info.py` is not installed as a command; run it with

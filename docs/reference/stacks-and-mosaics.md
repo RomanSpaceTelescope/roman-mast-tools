@@ -347,8 +347,8 @@ The full-resolution tiles (`tiles/*.fits`) open in any FITS viewer.
   exact gwcs maps, bilinear resampling, one inverse-variance weight), plus:
   - units: DN/s × the SCA's own PHOTMJSR → **MJy/sr**, because different
     detectors land on the same pixel;
-  - **flux-scale correction** (on by default): × k[filter, SCA] from the
-    newest `calib/wfi_zp_correction_*.ecsv` (k = 10^(−0.4 dmag); see
+  - **flux-scale correction** (off by default; older L2s only): × k[filter, SCA]
+    from the `--zp-correction ECSV` table (k = 10^(−0.4 dmag); see
     [below](#flux-scale-correction---zp-correction));
   - `--sky match` (default): subtract the SCA's sigma-clipped median and add
     back the median over all inputs, so detector outlines don't show. The
@@ -392,10 +392,10 @@ The full-resolution tiles (`tiles/*.fits`) open in any FITS viewer.
 | `--destripe`, `--destripe-window ROWS` | Row destriping, see [below](#row-destriping---stack-destripe---destripe) |
 | `--clean`, `--clean-steps`, `--clean-psf`, `--clean-mask` | Mask bad pixels and fill saturated star cores first, for display: [clean.md](clean.md) |
 | `--selfcal`, `--selfcal-save DIR`, `--selfcal-from DIR`, `--selfcal-min-pointings N` | Measure and subtract the fixed detector pattern, see [below](#fixed-detector-pattern---selfcal) |
-| `--flat-correction PATH` | L-flat applied to every input SCA. **Default: `calib/lflat/lflat_<FILTER>.json` for each group's filter** (1006 dumo "both" fits, all 8 imaging filters; none for GRISM/PRISM). PATH = one JSON / `merge` folder, or a folder of `lflat_<FILTER>.json`; see [lflat.md](lflat.md) |
-| `--no-flat-correction` | No L-flat (back to per-SCA zp correction k[filter, SCA]) |
-| `--zp-correction PATH`, `--no-zp-correction` | WFI flux-scale correction table (default: the newest `calib/wfi_zp_correction_*.ecsv`, on), or none, see [below](#flux-scale-correction---zp-correction) |
-| `--ice-correction VERSION`, `--ice-ref-time UTC` | Off by default. Each input × P(t_ref)/P(t_exp) of the car-190 public ice model (e.g. `v4`; flat F_nu, 32×32 cells per SCA): the zp table × L-flat describe the ice at t_ref (calib/lflat = 1006, use `2026-11-10T00:00:00`), this moves every exposure to that epoch. Needs the zp correction |
+| `--flat-correction PATH` | L-flat applied to every input SCA. **Default: none.** PATH = one JSON / `merge` folder, or a folder of `lflat_<FILTER>.json` (each group's filter looked up; none for GRISM/PRISM); see [lflat.md](lflat.md) |
+| `--no-flat-correction` | No L-flat (the default; kept for old command lines) |
+| `--zp-correction PATH`, `--no-zp-correction` | WFI flux-scale correction table (ECSV: `filter`, `sca`, `dmag`; off by default, older L2s only); `--no-zp-correction` is a no-op kept for old command lines, see [below](#flux-scale-correction---zp-correction) |
+| `--ice-correction VERSION`, `--ice-ref-time UTC` | Off by default. Each input × P(t_ref)/P(t_exp) of the car-190 public ice model (e.g. `v4`; flat F_nu, 32×32 cells per SCA): the zp table × L-flat describe the ice at t_ref (the commissioning 1006 L-flats: `2026-11-10T00:00:00`), this moves every exposure to that epoch. Needs the zp correction |
 | `--no-register`, `--max-shift PX` | Trust the WCS; largest correction accepted (default 50) |
 | `--strict-registration` | Leave out an SCA whose own registration fit is rejected, instead of using the correction of its exposure's other SCAs (default) |
 | `--tile-size PX` | Full-resolution FITS tiles (default 4096; 0 = no tiles, binned products only) |
@@ -489,45 +489,45 @@ the CRDS flats are not normalised to 1 per SCA (medians 0.88–1.22) while
 photom already carries each SCA's level, and photom is built on the
 end-of-life throughput. Uncorrected, neighbouring SCAs in a mosaic differ
 by up to ~20 % in flux (sky and stars alike), and the filter's level is
-6–15 % off. The table `calib/wfi_zp_correction_YYYY-MM-DD.ecsv` (one row per
-filter × SCA) gives
+6–15 % off. A correction table (ECSV with `filter`, `sca`, `dmag` columns, one
+row per filter × SCA; none ships with the tools, you supply it) gives
 `dmag` (add to AB magnitudes) and `k` = 10^(−0.4 dmag) (multiply fluxes and
 images by it). roman-mosaic multiplies every input SCA's MJy/sr data and
 err by k before resampling (its weight follows, 1/err²). It is the same
 `dmag` that roman-phot adds to `zp_ab`, so a star measured on a corrected
 mosaic and on the corrected L2 exposure agree.
 
-The current table (`2026-11-06`) is measured on the CALSPEC DA white dwarfs
+The commissioning table (`2026-11-06`, no longer in the repository) was measured on the CALSPEC DA white dwarfs
 (WD1657+343, WDFS1557+55, WD1057+719, WDFS0458-56; programs 1009 + 1093,
 October 2026): k = CALSPEC / Roman per filter × SCA (roman-phot PSF
 photometry on data + dumo, median per WD, then over WDs; every SCA has at
 least one WD). The two non-WD standards, held out, read Roman/CALSPEC
 0.99–1.01 after k in every filter but F062 (1.027); before, 1.08–1.16.
-It replaces the `2026-11-04` model table (k = CRDS flat median / BOL-over-v8
+It replaced the `2026-11-04` model table (k = CRDS flat median / BOL-over-v8
 throughput, kept as column `k_model`), which left the filters' absolute
 levels −5…+8 % off; the two differ by 0–80 mmag per filter (median) and
 22–45 mmag rms per SCA.
 
 ```bash
-# Default: the newest table in calib/
+# Default: no correction (the L2 MJy/sr as they are)
 roman-mosaic --program 1084 --filter F158 --pass 2
-# A given table, or none (the L2 MJy/sr as they are)
+# A table you supply: applied only to older inputs (romancal < 1.2.0 or CRDS < roman_0102)
 roman-mosaic --program 1084 --filter F158 --zp-correction my_table.ecsv
-roman-mosaic --program 1084 --filter F158 --no-zp-correction
 ```
 
 Input SCAs from romancal ≥ 1.2.0 with CRDS ≥ `roman_0102` (header `CALVER` /
 `CRDSCTX`, copied from the L2 by the stacking reader) get no correction (k = 1),
-like roman-phot. Caveat: the default L-flat (`calib/lflat`, built on corrected
-1006 data) still carries the per-SCA level, so for those inputs use
-`--no-flat-correction` until a flat from 1.2.0 data exists.
+like roman-phot, even when a table is given (MAST's reprocessed L2s, from
+2026-11-30, are such files). Caveat: an L-flat built on corrected pre-1.2.0
+data (like the commissioning 1006 fits) still carries the per-SCA level, so
+leave `--flat-correction` out for those inputs until a flat from 1.2.0 data exists.
 
 The L-flat is skipped in the same way, per input SCA, for romancal ≥ 1.2.0 with CRDS ≥ `roman_0104`, even when `--flat-correction` is given: those L2 already carry romancal's own flats. The log says `L-flat not applied` for each such SCA.
 
 - **With an L-flat**, what happens depends on the magnitudes it was fitted on
   (`mag_zp_correction.applied` in its JSON, written by `roman-lflat fit`):
-  - **fitted on zp-corrected roman-phot catalogs** (the default
-    `calib/lflat` 1006 fits): its SCA steps are what is *left* after
+  - **fitted on zp-corrected roman-phot catalogs** (like the
+    commissioning 1006 fits): its SCA steps are what is *left* after
     k[filter, SCA], so the mosaic applies **both in full** (`MOSZPMOD = sca`).
     A warning is logged if the L-flat's zp table differs from the mosaic's.
   - **fitted without it** (MAST L4 catalogs, merge folders, JSONs older than

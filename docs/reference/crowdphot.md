@@ -15,74 +15,84 @@ pipeline; the others go through the normal pipeline. `--crowdphot on` sends
 every SCA to CrowdPhot. The default is `off`: nothing changes and Julia is
 not needed.
 
-## Installing Julia and CrowdPhot
+## Credits
 
-You need Julia 1.11 or newer (tested with 1.13.1) and about 1.5 GB of disk
-for Julia plus the packages. These steps follow the CrowdPhot README.
+CrowdPhot.jl is written by **Chris Garling** ([github.com/cgarling](https://github.com/cgarling))
+and contributors, and released under the MIT license (parts derived from
+Bessels.jl, MIT, Michael Helton, Oscar Smith, Chris Geoga and
+contributors). roman-mast-tools does not include or redistribute it: it
+only runs it. If CrowdPhot photometry goes into a paper, credit CrowdPhot.jl
+and its developers; questions and bug reports about CrowdPhot itself go to
+its [issues](https://github.com/crowdphot/CrowdPhot.jl/issues).
 
-1. **Install Julia with juliaup**, Julia's version manager (like `uv` for
-   Python versions):
+## Installing CrowdPhot (optional)
 
-   ```bash
-   # Linux / macOS
-   curl -fsSL https://install.julialang.org | sh
-   # Windows (PowerShell)
-   winget install --name Julia --id 9NJNWW8PVKMN -e -s msstore
-   ```
+CrowdPhot is an **optional dependency**. Without it every tool works,
+including `roman-phot` with the default `--crowdphot off`, `roman-crowd-check`
+on finished outputs and `roman-crowdphot-flag`; only `--crowdphot auto|on`
+needs it. It is installed outside this repository, into your Python
+environment's own Julia project, by [juliapkg](https://github.com/JuliaPy/pyjuliapkg):
 
-   Open a new shell, then check: `julia --version`. juliaup installs the
-   latest stable release; `juliaup add 1.12` adds another one and
-   `juliaup default 1.12` makes it the default. To leave your shell
-   profile alone, install with
-   `curl -fsSL https://install.julialang.org | sh -s -- --yes --add-to-path no`
-   and roman-phot finds `~/.juliaup/bin/julia` by itself. roman-phot takes
-   the first candidate that answers `julia --version`: `$ROMAN_JULIA`, then
-   `~/.juliaup/bin/julia`, then `julia` on `PATH`. A leftover juliaup backup
-   (`~/.juliaup/.juliaup-backup-*/old/julia`) can sit first on `PATH` and
-   fail with "failed to load a configuration file"; it is skipped.
+```bash
+pip install "roman-mast-tools[crowd]"    # or, from a clone: pip install -e ".[crowd]"
+roman-crowdphot-install                  # Julia (only if none is found) + CrowdPhot
+# [crowdphot] .../julia, CrowdPhot 0.1.0 (.../venv/julia_env)
+```
 
-2. **Install CrowdPhot into this repo's Julia project.** `julia/crowdphot/`
-   is a Julia "project" (Julia's version of a virtual environment). Its
-   `Project.toml` names CrowdPhot (not yet in Julia's package registry, so
-   it comes from GitHub, pinned to the tested commit). From the repo root:
+`roman-crowdphot-install` reads the pinned CrowdPhot commit from
+`src/roman_crowdphot_jl/juliapkg.json` (CrowdPhot is not yet in Julia's
+package registry, so it comes from GitHub). It uses a Julia 1.11 or newer
+that it finds on your `PATH`, or downloads one into the environment (about
+200 MB). Then it downloads and compiles CrowdPhot and its dependencies:
+2–4 minutes and about 1.1 GB (measured 2026-12-13 on an Apple M-series Mac:
+2 min 14 s, 355 MB in the Julia depot + 784 MB of Julia and packages in
+`<venv>/julia_env`). `roman-crowdphot-install --check` only says which
+Julia and project roman-phot would use.
 
-   ```bash
-   julia --project=julia/crowdphot -e 'using Pkg; Pkg.instantiate()'
-   ```
+The Julia scripts that drive CrowdPhot (`run_crowdphot.jl`,
+`epsf_seed.jl`, `build_epsf.jl`) are roman-mast-tools' own and ship with the
+Python package (`src/roman_crowdphot_jl/`).
 
-   This downloads CrowdPhot and its dependencies and compiles them (about
-   2 minutes the first time). It writes `julia/crowdphot/Manifest.toml`
-   with the exact versions installed (not committed).
+**Your own Julia project instead.** If you manage Julia yourself (juliaup, a
+cluster module), install CrowdPhot in any Julia project and point
+roman-phot at it:
 
-   The same thing interactively: start `julia --project=julia/crowdphot`,
-   press `]` to get the `pkg>` prompt, type `instantiate`, then backspace and
-   `using CrowdPhot` to check it loads.
+```bash
+julia --project=~/crowdphot-env -e 'using Pkg; Pkg.add(url="https://github.com/crowdphot/CrowdPhot.jl", rev="8aabb6af1e000b98c63d4da9c058b2364c51a86c")'
+export ROMAN_CROWDPHOT_PROJECT=~/crowdphot-env
+export ROMAN_JULIA=~/.juliaup/bin/julia    # optional; else juliaup's, then julia on PATH
+roman-crowdphot-install --check
+```
 
-3. **Check it from roman-phot's side:**
+roman-phot takes the first launcher that answers `julia --version`:
+`$ROMAN_JULIA`, then juliapkg's (after `roman-crowdphot-install`), then
+`~/.juliaup/bin/julia`, then `julia` on `PATH`. A leftover juliaup backup
+(`~/.juliaup/.juliaup-backup-*/old/julia`) can sit first on `PATH` and fail
+with "failed to load a configuration file"; it is skipped.
 
-   ```bash
-   python -c "import roman_crowdphot as r; r.check_install()"
-   # [crowdphot] /home/you/.juliaup/bin/julia, CrowdPhot 0.1.0
-   ```
+**What happens without it.** `roman-phot --crowdphot auto|on` stops before
+streaming anything, with the two install commands above in the message.
+`import roman_crowdphot` never needs Julia: the crowding check, the quality
+flags and `roman-crowdphot-flag` are plain Python.
 
-4. **Reference files** (ePSF and pixel area map) come from CRDS. roman-phot
-   asks the CRDS server directly, so the `crds` Python package is not
-   needed. They are cached in `$CRDS_PATH` (default `~/crds_cache`). One
-   ePSF is about 180 MB and there is one per detector and filter, so point
-   `CRDS_PATH` somewhere with room on a cluster.
+**Reference files** (ePSF and pixel area map) come from CRDS. roman-phot
+asks the CRDS server directly, so the `crds` Python package is not needed.
+They are cached in `$CRDS_PATH` (default `~/crds_cache`). One ePSF is about
+180 MB and there is one per detector and filter, so point `CRDS_PATH`
+somewhere with room on a cluster.
 
 | Environment variable | What it means |
 | --- | --- |
-| `ROMAN_JULIA` | Path to the `julia` launcher, tried first (e.g. `~/.juliaup/bin/julia`); else `~/.juliaup/bin/julia`, then `PATH` |
-| `ROMAN_CROWDPHOT_PROJECT` | Use another Julia project than `julia/crowdphot` (e.g. one with a newer CrowdPhot) |
+| `ROMAN_CROWDPHOT_PROJECT` | Use this Julia project (one with CrowdPhot) instead of juliapkg's |
+| `ROMAN_JULIA` | Path to the `julia` launcher, tried first |
 | `JULIA_DEPOT_PATH` | Where Julia keeps packages and compiled code (default `~/.julia`); set it the same way for the install and the runs |
 | `CRDS_PATH` | Reference-file cache (default `~/crds_cache`) |
 | `CRDS_SERVER_URL` | CRDS server (default `https://roman-crds.stsci.edu`) |
 | `CRDS_CONTEXT` | Pin a CRDS context (default: the server's operational one) |
 
-**Updating CrowdPhot:** change `rev` in `julia/crowdphot/Project.toml` to
-the new commit (or remove `rev` to follow `main`), then run
-`julia --project=julia/crowdphot -e 'using Pkg; Pkg.update()'`.
+**Updating CrowdPhot:** change `rev` in
+`src/roman_crowdphot_jl/juliapkg.json` to the new commit (or remove it to
+follow `main`), then run `roman-crowdphot-install` again.
 
 ## Using it
 
@@ -92,6 +102,32 @@ roman-phot --visit-id 0105501001001004005 --exposures 5 --crowdphot auto
 # every SCA through CrowdPhot
 roman-phot --l2-dir l2/ --crowdphot on
 ```
+
+### Example: the core of M13
+
+Run on 2026-12-13 on an Apple M-series Mac (32 GB), no MAST token, CrowdPhot
+installed with `roman-crowdphot-install` as above:
+
+```bash
+roman-phot --visit-id 0105501001001004005 --exposures 5 --scas 2 --crowdphot on --workers 1
+```
+
+3 min 9 s in all: 25 s to stream the SCA, 1 s for the crowding check
+(88 % of the 256 px boxes at ≥ 1500 peaks per arcmin², median 2660,
+max 5540), 83 s for CrowdPhot (fit 47 s; the Julia process peaked at
+4.7 GB), then the SCA's own ePSF, the overlays and the MAST L4 comparison.
+
+| Result (`*_summary.csv`, `*_point_sources.csv`) | Value |
+| --- | --- |
+| `phot_method` | `crowdphot` |
+| CrowdPhot rows | 358 887 |
+| `cp_flag` empty (good) | 215 557 (60 %), median F146 mag 22.0 |
+| `bad_fit` / `low_snr` / `near_bright` / `too_sharp` | 73 377 / 38 400 / 26 988 / 4 565 |
+| ePSF from the SCA's own stars (`epsf_source` crowdphot) | FWHM 1.62 px, EE50 1.14 px, EE80 2.23 px, 300 stars |
+| MAST L4 sources matched | 107 407 of 116 246; L4 − CrowdPhot (SNR > 50) −0.015 mag |
+
+<p align="center"><img src="../img/crowdphot_m13_wfi02.jpg" width="640" alt="CrowdPhot sources on the M13 core, SCA WFI02, F146: one dot per source without a quality flag"><br>
+<em>The overlay PNG: WFI02 of 1055 visit 0105501001001004005, exposure 5 (F146), one dot per source with an empty <code>cp_flag</code>.</em></p>
 
 ### The crowding check
 
@@ -284,7 +320,7 @@ seed EE80 2.25 px / EE90 4.5 px, rebuilt EE80 2.0 px / EE90 3.9 px, FWHM
 
 Python writes the SCA's data (DN/s), error and bad-pixel mask as raw
 arrays plus a `job.toml` into a temporary folder and runs
-`julia/crowdphot/run_crowdphot.jl` on it. The Julia script loads the CRDS
+`src/roman_crowdphot_jl/run_crowdphot.jl` on it (in the Julia project of [Installing](#installing-crowdphot-optional)). The Julia script loads the CRDS
 ePSF (`psf` = with inter-pixel capacitance, G2V, in focus), multiplies the
 pixel area map into the image and the errors, uses 1/err² as weights (0 on
 DO_NOT_USE, NO_LIN_CORR, DEAD, HOT and WARM pixels; CrowdPhot's own Roman

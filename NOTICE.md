@@ -32,6 +32,24 @@ respective project for details.
   keyring, python-dotenv    (MIT / BSD-3-Clause)
 
 --------------------------------------------------------------------------
+Optional Dependency: CrowdPhot.jl
+--------------------------------------------------------------------------
+
+roman-phot --crowdphot runs CrowdPhot.jl
+(https://github.com/crowdphot/CrowdPhot.jl), PSF photometry in crowded
+stellar fields for the Roman Space Telescope, by Chris Garling and
+contributors. Copyright (c) 2026 Chris Garling, MIT License; the parts of
+CrowdPhot.jl derived from JuliaMath/Bessels.jl are Copyright (c) 2021-2023
+Michael Helton, Oscar Smith, Chris Geoga, and contributors, MIT License.
+
+CrowdPhot.jl is not included in or redistributed with this project. It is
+installed separately, only on request (pip extra "crowd" + the
+roman-crowdphot-install command, which uses juliapkg, MIT License,
+https://github.com/JuliaPy/pyjuliapkg). The Julia driver scripts in
+src/roman_crowdphot_jl/ are part of this project and call CrowdPhot.jl's
+public functions.
+
+--------------------------------------------------------------------------
 Methods From Other Work
 --------------------------------------------------------------------------
 

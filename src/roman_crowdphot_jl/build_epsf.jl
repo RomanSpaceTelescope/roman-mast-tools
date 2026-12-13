@@ -1,5 +1,6 @@
 # Standalone seed ePSF from a kept roman_crowdphot job folder (see epsf_seed.jl):
-#   julia --project=julia/crowdphot julia/crowdphot/build_epsf.jl JOBDIR OUTDIR [key=value ...]
+#   julia --project=$(python -c "import juliapkg; print(juliapkg.project())") \
+#       src/roman_crowdphot_jl/build_epsf.jl JOBDIR OUTDIR [key=value ...]
 # Keys: fwhm n_psf psf_rad fit_rad oversampling iso_ratio bkg_mesh fit_bkg maxiters sigma.
 # Writes OUTDIR/epsf.f32 (oversampled stamp, row = y), epsf.toml, stars.csv.
 

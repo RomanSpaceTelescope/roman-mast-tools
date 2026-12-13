@@ -1,0 +1,10 @@
+{
+    "julia": "1.11",
+    "packages": {
+        "CrowdPhot": {
+            "uuid": "ad925fdb-984f-459a-854d-8ffe66f81286",
+            "url": "https://github.com/crowdphot/CrowdPhot.jl",
+            "rev": "8aabb6af1e000b98c63d4da9c058b2364c51a86c"
+        }
+    }
+}

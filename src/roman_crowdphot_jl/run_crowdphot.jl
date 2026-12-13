@@ -4,7 +4,8 @@
 # (roman-phot --crowdphot).  Python writes a job folder; this script reads it,
 # runs CrowdPhot's multipass fitter and writes a CSV catalog back:
 #
-#     julia --project=julia/crowdphot julia/crowdphot/run_crowdphot.jl JOBDIR [JOBDIR ...]
+#     julia --project=$(python -c "import juliapkg; print(juliapkg.project())") \
+#         src/roman_crowdphot_jl/run_crowdphot.jl JOBDIR [JOBDIR ...]
 #
 # JOBDIR/job.toml   ny, nx, epsf (CRDS ePSF path), psf_subtype (psf or
 #                   psf_noipc), area (CRDS pixel area map path or ""), fit

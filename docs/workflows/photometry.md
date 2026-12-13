@@ -173,6 +173,14 @@ all 8 filters (right): 5–11 mmag → 1–3 mmag.*
 - `background/coarse/…_bkg_mosaic_residual.png`: structure left after the
   background fit (stray light, glows).
 - `…_epsf_mosaic.png` and `epsf_*` in the summary: the PSF of each SCA.
+  Below is the one from the 18-SCA run of exposure 4 (re-run 2026-12-13 on
+  an Apple M-series Mac, no token, `--workers 4`: 10 min 46 s, 50 704
+  sources, no failed SCA). Each SCA's ePSF is built from 100 of its own
+  stars: FWHM 1.72 px, EE50 1.14–1.27 px, EE80 2.60–2.77 px; the right
+  panel overlays the 18 radial profiles, which agree to a few percent out
+  to 12 px.
+
+  <p align="center"><img src="../img/epsf_mosaic_1084_f158.jpg" width="760" alt="ePSF of each of the 18 SCAs of 1084 exposure 4 (F158), in focal-plane layout, with their radial profiles"></p>
 - `…_nea.png`: the guiding during the exposure.
 
 ## Next

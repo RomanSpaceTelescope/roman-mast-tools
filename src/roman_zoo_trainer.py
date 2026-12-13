@@ -12,7 +12,7 @@ them:
       batches of candidate extended sources: from the program you pick in
       the app, or from a random program. You click artifacts / stars /
       galaxies; every click goes to ONE label file (the store, by default
-      calib/zoo/ in this repo). Every --retrain-every labels the model is
+      ~/.roman-mast-tools/zoo/, or $ROMAN_ZOO_STORE). Every --retrain-every labels the model is
       refitted and the next batches favour the objects it is least sure
       about (uncertainty sampling), with a share of random ones so it keeps
       seeing the whole population.
@@ -23,7 +23,7 @@ them:
       labels).
 
   roman-phot ...
-      uses the store's model (calib/zoo/class_model.json) by default when
+      uses the default store's model (class_model.json) by default when
       it exists: extended rows the model scores below its threshold get
       ext_flag 'model_doubt' (--class-model-action remove: artifact table).
       --no-class-model turns it off; --class-model PATH picks another one.
@@ -31,7 +31,7 @@ them:
 The model is roman_zoo_label's: class-balanced logistic regression (galaxy
 vs not) on the classifier's PSF-relative numbers, fitted on labelled rows
 of the extended table only. Labels from the store can also be applied
-object by object with roman-phot --zoo-labels calib/zoo.
+object by object with roman-phot --zoo-labels ~/.roman-mast-tools/zoo.
 
 See docs/reference/program-tools.md (roman-zoo-trainer).
 """
@@ -53,7 +53,10 @@ import numpy as np
 import roman_cmdlog
 import roman_zoo_label as zl
 
-STORE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'calib', 'zoo')   # repo root
+# The label/model store lives with the command log, outside the repository
+# (a pip-installed package has no repo folder): ~/.roman-mast-tools/zoo, or
+# $ROMAN_ZOO_STORE.
+STORE_DIR = os.environ.get('ROMAN_ZOO_STORE') or os.path.join(os.path.expanduser('~'), '.roman-mast-tools', 'zoo')
 LABELS_NAME = 'zoo_labels.csv'       # *zoo_labels*.csv: roman-phot --zoo-labels DIR finds it
 MODEL_NAME = 'class_model.json'      # roman-phot's default --class-model
 HISTORY_NAME = 'history.csv'
@@ -93,7 +96,7 @@ def default_model_status(model):
 
 
 def default_model_path(quiet=True):
-    """roman-phot's default --class-model: calib/zoo/class_model.json if it
+    """roman-phot's default --class-model: <store>/class_model.json (STORE_DIR) if it
     exists and passes default_model_status, else None."""
     p = os.path.join(STORE_DIR, MODEL_NAME)
     if not os.path.isfile(p):
@@ -287,7 +290,7 @@ class Pool:
 # ---------------------------------------------------------------------------
 
 class Store:
-    """calib/zoo/ (or --store): zoo_labels.csv (append-only, newest label
+    """~/.roman-mast-tools/zoo/ (or --store): zoo_labels.csv (append-only, newest label
     per object wins, '' = erased), class_model.json + report, history.csv."""
 
     def __init__(self, folder=STORE_DIR):
@@ -709,7 +712,7 @@ function showState(s){
     pct(m.cv_not_galaxy_removed)+', balanced accuracy '+pct(m.cv_balanced_accuracy)+
     ' · threshold '+m.threshold+' · next refit in '+Math.max(0,s.retrain_every-s.since_fit)+' labels'+
     ' · roman-phot default: '+(m.roman_phot_default?'yes':'not yet ('+m.roman_phot_default_why+')')+
-    (m.is_repo_store?'':' if copied to calib/zoo')):
+    (m.is_repo_store?'':' if copied to the default store')):
     ('no model yet: needs '+s.need_galaxy+' more galaxies and '+s.need_not_galaxy+
      ' more artifacts/stars among labelled extended rows; batches are random until then');
   $('msg').textContent=s.message||'';
@@ -795,8 +798,8 @@ def _build_parser():
     for p in (s, sub.add_parser('train', help='Refit the model from the store; report + '
                                 'learning curve')):
         p.add_argument('--store', default=STORE_DIR,
-                       help='Label/model folder (default: calib/zoo in this repo, which roman-phot '
-                            'reads by default)')
+                       help='Label/model folder (default: ~/.roman-mast-tools/zoo or $ROMAN_ZOO_STORE, '
+                            'which roman-phot reads by default)')
         p.add_argument('--labels', action='append', default=[], metavar='PATH',
                        help='Also learn from these label CSVs / folders (e.g. per-exposure '
                             '*_zoo_labels.csv saved from roman-phot pages); repeatable')
@@ -826,7 +829,7 @@ def main(argv=None):
         for c in curve:
             print(f"  {c['n']:5d} training labels ({c['n_galaxy']} galaxies, {c['n_not']} not): "
                   f"held-out {zl._fmt_rates(c)}")
-        _log(f'model -> {store.model_path} (roman-phot reads it by default if this is calib/zoo); '
+        _log(f'model -> {store.model_path} (roman-phot reads it by default if this is the default store); '
              f'learning curve -> {out}')
         return 0
     roots = args.roots

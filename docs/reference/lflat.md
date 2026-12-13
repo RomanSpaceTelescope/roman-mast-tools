@@ -16,9 +16,10 @@ roman-lflat merge $ROOT/01059/l4/analysis/lflat/lflat_F158.json \
 roman-mosaic --program 1061 --filter F158 --flat-correction flatcorr_F158
 ```
 
-`roman-mosaic` picks up `calib/lflat/lflat_<FILTER>.json` on its own (see
-`calib/lflat/README.md`); to install a new L-flat, copy its
-`lflat_F.json` there. `--no-flat-correction` turns it off.
+`roman-mosaic` applies no L-flat by default. `--flat-correction DIR` with a
+folder of `lflat_<FILTER>.json` files picks each group's filter from it.
+L2s from romancal 1.2.0 + CRDS roman_0104 or later are never L-flat
+corrected.
 
 ## Inputs
 
