@@ -99,7 +99,9 @@ def query_fac(start, end, *, api_token=None, verbose=False):
         combine=True, verbose=verbose)
     cols = [f'{a}_mas' for a in NEA_AXES]
     if wide is None or wide.empty:
-        return pd.DataFrame(columns=cols)
+        empty = pd.DataFrame(columns=cols)
+        empty.attrs['edb_errors'] = list(getattr(q, 'last_errors', []))
+        return empty
     out = pd.DataFrame(index=pd.DatetimeIndex(wide.index, name='ObsTime'))
     for a in NEA_AXES:
         m = NEA_MNEMONICS[a]
@@ -138,7 +140,11 @@ def exposure_nea(start, end, *, api_token=None, quiet=False):
         return None, None
     stats = nea_stats(samples)
     if not quiet:
-        if stats['nea_n_samples'] < 2:
+        errs = samples.attrs.get('edb_errors') if hasattr(samples, 'attrs') else None
+        if stats['nea_n_samples'] < 2 and errs:
+            _log(f'WARNING: the Engineering DB did not answer ({errs[0].split(" for url")[0]}): '
+                 'NEA = NaN; try again later')
+        elif stats['nea_n_samples'] < 2:
             _log(f'WARNING: no FAC telemetry between {start} and {end} '
                  f'(not guiding?): NEA = NaN')
         else:

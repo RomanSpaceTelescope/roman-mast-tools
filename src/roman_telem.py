@@ -139,7 +139,12 @@ class MASTEngDBQuery:
                             f"✗ Error querying {mnemonic} after {attempts} "
                             f"attempts: {str(e)}"
                         )
-
+        # Callers that get an empty frame can tell "nothing there" from
+        # "the EDB didn't answer" (roman_nea's warning).
+        if last_exception is not None:
+            if not hasattr(self, 'last_errors'):
+                self.last_errors = []
+            self.last_errors.append(f'{mnemonic}: {last_exception}')
         return pd.DataFrame()
 
     def query_multiple_mnemonics(
