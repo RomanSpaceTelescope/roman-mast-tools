@@ -18,10 +18,10 @@ photometry.prof
 *.fits
 .claude/
 *.out
-julia/crowdphot/Manifest.toml
+# (CrowdPhot.jl is installed by juliapkg into the Python environment, not here)
 
 # Local run outputs (watch cycles, repro runs)
 _runs/
-# roman-zoo-trainer's repo-wide label store: labels + refit history are shared
-!calib/zoo/zoo_labels.csv
-!calib/zoo/history.csv
+
+# Documentation figures are committed
+!docs/img/*.png

@@ -9,8 +9,15 @@ for crowding (star-peak density, galactic latitude) and crowded ones are
 photometered by CrowdPhot instead; ``--crowdphot on`` sends every SCA there.
 
 Python and Julia talk through a job folder (raw arrays + job.toml in,
-catalog.csv + run.toml out), one ``julia`` process per SCA, run with the
-project in ``julia/crowdphot`` (CrowdPhot pinned there). Reference files
+catalog.csv + run.toml out), one ``julia`` process per SCA running this
+package's driver script (``roman_crowdphot_jl/run_crowdphot.jl``) in a Julia
+project that has CrowdPhot. CrowdPhot is an optional dependency, not part of
+this repository: ``pip install "roman-mast-tools[crowd]"`` adds ``juliapkg``,
+and ``roman-crowdphot-install`` installs Julia (if needed) and the pinned
+CrowdPhot (``roman_crowdphot_jl/juliapkg.json``) into the Python
+environment's own Julia project. ``$ROMAN_CROWDPHOT_PROJECT`` (+
+``$ROMAN_JULIA``) points at a Julia project of your own instead. Without
+either, everything but ``--crowdphot auto|on`` works. Reference files
 (ePSF, pixel area map) come from CRDS over its JSON-RPC interface, so the
 ``crds`` Python package is not needed; they are cached under ``$CRDS_PATH``
 (default ``~/crds_cache``) in the same layout as the crds client.
@@ -31,8 +38,13 @@ from contextlib import contextmanager
 
 import numpy as np
 
-PROJECT_DIR = Path(__file__).resolve().parent.parent / 'julia' / 'crowdphot'   # repo root
-RUNNER = 'run_crowdphot.jl'
+import roman_crowdphot_jl
+
+RUNNER = roman_crowdphot_jl.RUNNER          # driver script, shipped with the package
+INSTALL_HINT = ('CrowdPhot is optional: pip install "roman-mast-tools[crowd]", then '
+                'roman-crowdphot-install (installs Julia if needed and CrowdPhot); or set '
+                'ROMAN_CROWDPHOT_PROJECT to a Julia project that has CrowdPhot. '
+                'See docs/reference/crowdphot.md')
 CRDS_SERVER_DEFAULT = 'https://roman-crds.stsci.edu'
 CRDS_PATH_DEFAULT = os.path.join('~', 'crds_cache')
 PIXEL_SCALE_ARCSEC = 0.11
@@ -76,13 +88,41 @@ _FIT_DEFAULTS = dict(blend_threshold=0.25, blend_threshold_initial=0.5, blend_pa
 # Julia
 # ---------------------------------------------------------------------------
 
+def _juliapkg():
+    """The juliapkg module, or None when the [crowd] extra is not installed."""
+    try:
+        import juliapkg
+    except ImportError:
+        return None
+    return juliapkg
+
+
+def _juliapkg_ready(jp):
+    """True when juliapkg has already resolved (installed) the dependencies,
+    so asking it for julia / the project does not start an install."""
+    try:
+        from juliapkg import deps
+        return bool(deps.can_skip_resolve())
+    except Exception:
+        return False
+
+
 def find_julia():
-    """Path of the first working julia launcher: $ROMAN_JULIA, juliaup's, then PATH.
+    """Path of the first working julia launcher: $ROMAN_JULIA, juliapkg's
+    (after roman-crowdphot-install), juliaup's, then PATH.
 
     A candidate must run `--version` successfully: a stale juliaup backup
     (old/julia) exists and is executable but exits with a config-file error.
     """
-    cands = (os.environ.get('ROMAN_JULIA'), os.path.expanduser('~/.juliaup/bin/julia'),
+    jp_exe = None
+    if not os.environ.get('ROMAN_CROWDPHOT_PROJECT'):
+        jp = _juliapkg()
+        if jp is not None and _juliapkg_ready(jp):
+            try:
+                jp_exe = jp.executable()
+            except Exception:
+                jp_exe = None
+    cands = (os.environ.get('ROMAN_JULIA'), jp_exe, os.path.expanduser('~/.juliaup/bin/julia'),
              shutil.which('julia'))
     for cand in cands:
         if not (cand and os.path.isfile(cand) and os.access(cand, os.X_OK)):
@@ -97,25 +137,55 @@ def find_julia():
 
 
 def project_dir():
-    return Path(os.environ.get('ROMAN_CROWDPHOT_PROJECT') or PROJECT_DIR)
+    """The Julia project CrowdPhot runs in: $ROMAN_CROWDPHOT_PROJECT, else
+    juliapkg's project for this Python environment, else None."""
+    env = os.environ.get('ROMAN_CROWDPHOT_PROJECT')
+    if env:
+        return Path(env)
+    jp = _juliapkg()
+    if jp is not None and _juliapkg_ready(jp):
+        try:
+            return Path(jp.project())
+        except Exception:
+            return None
+    return None
+
+
+def julia_cmd(script, *args):
+    """[julia, --project=..., script, args...] for one CrowdPhot run, or
+    RuntimeError with the install hint."""
+    julia, proj = find_julia(), project_dir()
+    if julia is None or proj is None:
+        raise RuntimeError(f'CrowdPhot is not installed. {INSTALL_HINT}')
+    return [julia, f'--project={proj}', '--startup-file=no', str(script), *map(str, args)]
 
 
 def check_install(quiet=False):
-    """Raise RuntimeError with the install hint unless Julia + CrowdPhot load."""
-    julia = find_julia()
-    hint = ('see docs/reference/crowdphot.md (juliaup, then '
-            f'`julia --project={project_dir()} -e "using Pkg; Pkg.instantiate()"`)')
+    """Raise RuntimeError with the install hint unless Julia + CrowdPhot load.
+
+    On success the launcher and project go into $ROMAN_JULIA and
+    $ROMAN_CROWDPHOT_PROJECT, so worker processes use the same ones without
+    asking juliapkg again."""
+    julia, proj = find_julia(), project_dir()
+    if proj is None:
+        jp = _juliapkg()
+        why = ('juliapkg is not installed' if jp is None
+               else 'CrowdPhot has not been installed yet')
+        raise RuntimeError(f'--crowdphot: {why}. {INSTALL_HINT}')
     if julia is None:
-        raise RuntimeError(f'--crowdphot: no julia found (PATH, $ROMAN_JULIA); {hint}')
-    proc = subprocess.run([julia, f'--project={project_dir()}', '--startup-file=no', '-e',
+        raise RuntimeError(f'--crowdphot: no julia found ($ROMAN_JULIA, juliapkg, juliaup, '
+                           f'PATH). {INSTALL_HINT}')
+    proc = subprocess.run([julia, f'--project={proj}', '--startup-file=no', '-e',
                            'using CrowdPhot; print(pkgversion(CrowdPhot))'],
                           capture_output=True, text=True)
     if proc.returncode != 0:
         tail = '\n'.join(proc.stderr.strip().splitlines()[-5:])
-        raise RuntimeError(f'--crowdphot: CrowdPhot does not load in {project_dir()}: '
-                           f'{tail}\n{hint}')
+        raise RuntimeError(f'--crowdphot: CrowdPhot does not load in {proj}: '
+                           f'{tail}\n{INSTALL_HINT}')
+    os.environ['ROMAN_JULIA'] = julia
+    os.environ['ROMAN_CROWDPHOT_PROJECT'] = str(proj)
     if not quiet:
-        print(f'[crowdphot] {julia}, CrowdPhot {proc.stdout.strip()}', file=sys.stderr)
+        print(f'[crowdphot] {julia}, CrowdPhot {proc.stdout.strip()} ({proj})', file=sys.stderr)
     return julia
 
 
@@ -348,7 +418,7 @@ def _run_julia(cmd, timeout, tries=4, wait=20.0):
 
 def _run_measured(cmd, timeout):
     """subprocess.run(capture_output, text) that also records the child's peak RSS
-    (os.wait4 rusage, Linux KB) as proc.peak_rss_mb: the Julia process is not in
+    (os.wait4 rusage) as proc.peak_rss_mb: the Julia process is not in
     the worker's own ru_maxrss, and RUSAGE_CHILDREN is a max over every child."""
     import tempfile as _tf
     with _tf.TemporaryFile('w+') as fo, _tf.TemporaryFile('w+') as fe:
@@ -366,7 +436,8 @@ def _run_measured(cmd, timeout):
         p.returncode = os.waitstatus_to_exitcode(status)
         fo.seek(0), fe.seek(0)
         proc = subprocess.CompletedProcess(cmd, p.returncode, fo.read(), fe.read())
-    proc.peak_rss_mb = ru.ru_maxrss / 1024.0
+    # ru_maxrss is in KB on Linux but in bytes on macOS
+    proc.peak_rss_mb = ru.ru_maxrss / (1024.0 ** 2 if sys.platform == 'darwin' else 1024.0)
     return proc
 
 
@@ -430,9 +501,7 @@ def run_sca(data, err, dq, *, detector, filter_name, start_time, photmjsr, pixel
     """
     from astropy.table import Table
     o = {**DEFAULT_OPTS, **(opts or {})}
-    julia = find_julia()
-    if julia is None:
-        raise RuntimeError('no julia found; see docs/reference/crowdphot.md')
+    julia_cmd(RUNNER)          # RuntimeError with the install hint, before any work
     t0 = time.time()
     refs = crds_references(detector, filter_name, start_time)
     t_crds = time.time() - t0
@@ -444,8 +513,7 @@ def run_sca(data, err, dq, *, detector, filter_name, start_time, photmjsr, pixel
         jobdir = Path(tempfile.mkdtemp(prefix='crowdphot_'))
     try:
         _write_job(jobdir, data, err, dq, refs, o, write_residual=bool(keep))
-        cmd = [julia, f'--project={project_dir()}', '--startup-file=no',
-               str(project_dir() / RUNNER), str(jobdir)]
+        cmd = julia_cmd(RUNNER, jobdir)
         if not quiet:
             print(f'[crowdphot] {sca_tag} {detector} {filter_name}: julia CrowdPhot '
                   f'({o["fit_type"]}), ePSF {Path(refs["epsf"]).name}', file=sys.stderr)
@@ -524,9 +592,7 @@ def run_psf_job(data, err, bad, psf_stamp, oversampling, *, sources=None, area='
     folder (residual included when `write_residual`).
     """
     from astropy.table import Table
-    julia = find_julia()
-    if julia is None:
-        raise RuntimeError('no julia found; see docs/reference/crowdphot.md')
+    julia_cmd(RUNNER)          # RuntimeError with the install hint, before any work
     t0 = time.time()
     tmp = jobdir is None
     jobdir = Path(tempfile.mkdtemp(prefix='crowdphot_') if tmp else jobdir)
@@ -550,8 +616,7 @@ def run_psf_job(data, err, bad, psf_stamp, oversampling, *, sources=None, area='
         with open(jobdir / 'job.toml', 'w') as f:
             for k, v in job.items():
                 f.write(f'{k} = {json.dumps(v)}\n')
-        proc = subprocess.run([julia, f'--project={project_dir()}', '--startup-file=no',
-                               str(project_dir() / RUNNER), str(jobdir)],
+        proc = subprocess.run(julia_cmd(RUNNER, jobdir),
                               capture_output=True, text=True, timeout=timeout)
         if proc.returncode != 0:
             tail = '\n'.join((proc.stderr or proc.stdout).strip().splitlines()[-15:])
@@ -939,6 +1004,51 @@ def _flag_main(argv=None):
           f'{" (dry run)" if args.dry_run else ""}: {n} rows, '
           f'{tot["good"]} good ({tot["good"] / max(n, 1):.0%}), '
           + ', '.join(f'{r} {tot[r]}' for r in FLAG_REASONS))
+
+
+def _install_parser():
+    import argparse
+    return argparse.ArgumentParser(
+        prog='roman-crowdphot-install',
+        description='Install the optional CrowdPhot.jl dependency of roman-phot --crowdphot: '
+                    'Julia (only if no compatible one is found) and CrowdPhot at the pinned '
+                    'commit (roman_crowdphot_jl/juliapkg.json), into this Python '
+                    "environment's own Julia project (juliapkg), not into the repository. "
+                    'Needs the [crowd] extra: pip install "roman-mast-tools[crowd]". '
+                    'The first install downloads and compiles for several minutes '
+                    '(about 1.5 GB in the Julia depot).',
+        epilog='examples:\n'
+               '  pip install "roman-mast-tools[crowd]"\n'
+               '  roman-crowdphot-install            # install (or update to the pin) and check\n'
+               '  roman-crowdphot-install --check    # only say whether CrowdPhot loads\n',
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+
+
+def _install_main(argv=None):
+    ap = _install_parser()
+    ap.add_argument('--check', action='store_true',
+                    help='install nothing; say which julia and project roman-phot would use')
+    args = ap.parse_args(argv)
+    if not args.check and not os.environ.get('ROMAN_CROWDPHOT_PROJECT'):
+        jp = _juliapkg()
+        if jp is None:
+            sys.exit(f'[crowdphot] juliapkg is not installed. {INSTALL_HINT}')
+        print(f'[crowdphot] resolving {roman_crowdphot_jl.DEPS_FILE} with juliapkg '
+              '(downloads Julia if needed, then CrowdPhot; several minutes the first time)',
+              file=sys.stderr)
+        jp.resolve()
+        print(f'[crowdphot] julia {jp.executable()}\n[crowdphot] project {jp.project()}',
+              file=sys.stderr)
+    try:
+        check_install()
+    except RuntimeError as exc:
+        sys.exit(f'[crowdphot] {exc}')
+
+
+def install_main(argv=None):
+    """roman-crowdphot-install console script."""
+    import roman_cmdlog
+    return roman_cmdlog.logged('roman-crowdphot-install')(_install_main)(argv)
 
 
 def flag_main(argv=None):
