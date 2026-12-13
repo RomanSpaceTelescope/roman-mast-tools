@@ -103,6 +103,32 @@ roman-phot --visit-id 0105501001001004005 --exposures 5 --crowdphot auto
 roman-phot --l2-dir l2/ --crowdphot on
 ```
 
+### Example: the core of M13
+
+Run on 2026-12-13 on an Apple M-series Mac (32 GB), no MAST token, CrowdPhot
+installed with `roman-crowdphot-install` as above:
+
+```bash
+roman-phot --visit-id 0105501001001004005 --exposures 5 --scas 2 --crowdphot on --workers 1
+```
+
+3 min 9 s in all: 25 s to stream the SCA, 1 s for the crowding check
+(88 % of the 256 px boxes at ≥ 1500 peaks per arcmin², median 2660,
+max 5540), 83 s for CrowdPhot (fit 47 s; the Julia process peaked at
+4.7 GB), then the SCA's own ePSF, the overlays and the MAST L4 comparison.
+
+| Result (`*_summary.csv`, `*_point_sources.csv`) | Value |
+| --- | --- |
+| `phot_method` | `crowdphot` |
+| CrowdPhot rows | 358 887 |
+| `cp_flag` empty (good) | 215 557 (60 %), median F146 mag 22.0 |
+| `bad_fit` / `low_snr` / `near_bright` / `too_sharp` | 73 377 / 38 400 / 26 988 / 4 565 |
+| ePSF from the SCA's own stars (`epsf_source` crowdphot) | FWHM 1.62 px, EE50 1.14 px, EE80 2.23 px, 300 stars |
+| MAST L4 sources matched | 107 407 of 116 246; L4 − CrowdPhot (SNR > 50) −0.015 mag |
+
+<p align="center"><img src="../img/crowdphot_m13_wfi02.jpg" width="640" alt="CrowdPhot sources on the M13 core, SCA WFI02, F146: one dot per source without a quality flag"><br>
+<em>The overlay PNG: WFI02 of 1055 visit 0105501001001004005, exposure 5 (F146), one dot per source with an empty <code>cp_flag</code>.</em></p>
+
 ### The crowding check
 
 Takes about 2 s per SCA. It removes a 64 px background, smooths with a

@@ -124,13 +124,6 @@ In this crowded field many faint "detections" are blends and noise. Add
 `--cache-dir ./cache` so the next run skips the download. Use `roman-phot`
 for real photometry.
 
-The pre-launch simulated tutorial set is public too:
-
-```bash
-roman-view-sca s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \
-    r0003201001001001004_0001_wfi11_f106_cal.asdf
-```
-
 ## 6. The same in Python
 
 ```python

@@ -59,10 +59,11 @@ the other scripts are in [docs/reference/internals.md](docs/reference/internals.
 - `roman_epsf.py`, `roman_epsf_lib.py`, `roman_epsf_lib_batch.py`, `roman_epsf_compare.py` — per-SCA ePSF + fit; 9-zone ePSF library (+ wings, SLURM build); compare/inspect/crds.
 - `roman_zodi.py`, `roman_rbt.py` — predicted zodi (zodipy); STScI Roman Background Tool sky.
 - `roman_depth.py`, `roman_dumo.py` — 5σ depth per SCA; data + dumo (uniform ramp fit) photometry.
-- `roman_crowdphot.py`, `roman_crowd_epsf.py`, `roman_crowd_check.py` — CrowdPhot.jl for crowded SCAs (+ quality flags); its ePSF from its own stars; is crowded photometry right?
+- `roman_crowdphot.py`, `roman_crowd_epsf.py`, `roman_crowd_check.py` — CrowdPhot.jl for crowded SCAs (+ quality flags, `roman-crowdphot-install`); its ePSF from its own stars; is crowded photometry right?
+- `roman_crowdphot_jl/` (package) — the Julia driver scripts (`run_crowdphot.jl`, `epsf_seed.jl`, `build_epsf.jl`) and `juliapkg.json`, the pinned optional CrowdPhot.jl dependency (`pip install ".[crowd]"` + `roman-crowdphot-install`; not vendored).
 - `roman_zp_correct.py`, `roman_phot_rezp.py` — WFI flux-scale correction table (default in roman-phot/mosaic) and in-place fix of finished outputs; pre-2026-10-21 zeropoint fix.
 - `roman_zoo_label.py`, `roman_zoo_stamps.py` — clickable zoo page, labels, class model; zoo-stamp FITS.
-- `roman_zoo_trainer.py` — `roman-zoo-trainer`: one labelling app over every program's zoo pages; repo-wide labels + model in `calib/zoo/` (roman-phot's default `--class-model` once good enough).
+- `roman_zoo_trainer.py` — `roman-zoo-trainer`: one labelling app over every program's zoo pages; labels + model in `~/.roman-mast-tools/zoo/` (`$ROMAN_ZOO_STORE`, `--store DIR`; roman-phot's default `--class-model` once good enough).
 - `roman_phot_batch.py` + `slurm/` — roman-phot as a SLURM array.
 
 **Bright-star wings** (`psf-grating.md`, `grating-spec.md`, `halo.md`)
@@ -114,18 +115,16 @@ Streaming one SCA takes 5–15 s. For repeated runs on the same data:
   `roman-zoo-align`) read only CSV/FITS on disk and run in seconds.
 - `roman-telem --ice-monitor --ice-cache-dir DIR` caches finished passes.
 
-The pre-launch **simulated** tutorial set is also on
-public S3 (checked 2026-10-01):
+A small real SCA to iterate on (public on MAST, no token; ~70 MB):
 
 ```bash
-roman-view-sca --cache-dir ./cache \
-    s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \
-    r0003201001001001004_0001_wfi11_f106_cal.asdf --phot      # one SCA, cached in ./cache
-roman-phot --uri-file examples/tutorial_exposure_uris.txt     # S3 URI list, no token
+roman-view-sca --cache-dir ./cache --program 1084 --execution-plan 4 --pass 3 \
+    --segment 1 --observation 8 --visit 1 --exposure 4 --sca 10 --phot   # cached in ./cache
+roman-phot --visit-id 0108404003001008001 --exposures 4 --scas 10 --workers 1
 ```
 
-`roman-view-sca` treats any `uri` that doesn't start with `s3://` as a local
-folder.
+`roman-view-sca` also takes a folder (or `s3://` prefix) and a file name
+instead of the MAST options.
 
 ## Rules for contributions
 
@@ -133,6 +132,12 @@ folder.
   and `--help` must exit 0 (`tests/test_cli_help.py` checks it).
 - A tool must work without any site setup: no environment variable may be
   required (`roman_env.py` sets the CRDS defaults; see INSTALL.md).
+- No data files in the repository that a tool reads by default: a pip
+  (non-editable) install has no repository folder. Package data goes in a
+  package under `src/` with `[tool.setuptools.package-data]` (like
+  `src/roman_crowdphot_jl/`); user state goes under `~/.roman-mast-tools/`.
+- Optional heavy dependencies (CrowdPhot.jl, gaiaxpy, tifffile) are extras
+  in `pyproject.toml`; import them lazily and fail with the install command.
 - Never commit a MAST token, on-orbit images, or outputs; outputs go under
   `$ROMAN_PHOT_OUTPUT_ROOT` (or `--out-dir`), outside the repository.
 

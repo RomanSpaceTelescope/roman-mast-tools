@@ -56,13 +56,13 @@ roman-color --sca 10 --program 1059 --pass 1 --gray observation=5,visit=1,exposu
 # Every header keyword of 4 SCAs as one CSV
 roman-metadata --visit-id 0105901001001005001 --exposures 1 --scas 1-4 -o meta_f158.csv
 
-# One SCA with its amplifier-channel grid, from a local folder or an s3:// prefix
-roman-view-sca s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2 \
-    r0003201001001001004_0001_wfi01_f106_cal.asdf --grid --save-png wfi01.png
+# One SCA with its amplifier-channel grid (1084 visit 0108404003001008001, exposure 4)
+roman-view-sca --program 1084 --execution-plan 4 --pass 3 --segment 1 --observation 8 \
+    --visit 1 --exposure 4 --sca 10 --grid --save-png wfi10.png
 ```
 
-<p align="center"><img src="docs/img/tutorial_wfi01.jpg" width="420" alt="roman-view-sca on SCA 1 of the public simulated tutorial exposure"><br>
-<sub>roman-view-sca on SCA 1 of the public simulated tutorial exposure (no token needed).</sub></p>
+<p align="center"><img src="docs/img/view_sca_1084_wfi10.jpg" width="420" alt="roman-view-sca on SCA 10 of a program 1084 exposure, with the channel grid"><br>
+<sub>roman-view-sca on SCA 10 of program 1084 (F158), streamed from MAST with no token.</sub></p>
 
 The 19-digit visit ID is program / execution plan / pass / segment /
 observation / visit. MAST rejects more than four search filters, and it
@@ -128,9 +128,6 @@ roman-phot --program 1043 --execution-plan 3 --pass 1 --observation 8 --no-zoo  
 roman-catalog /data/phot/01043 --execution-plan 3 --max-sources 0
 roman-trend /data/phot/01043 --max-zp-offset 20 --cell 512    # repeatability + trend per filter/SCA/cell
 ```
-
-<p align="center"><img src="docs/img/trend_synthetic.png" width="380" alt="roman-trend on synthetic data with a 1 %/day throughput loss"><br>
-<sub>roman-trend on synthetic data: three passes, sources made 1 % fainter per day.</sub></p>
 
 `roman-trend` measures how well back-to-back exposures repeat, star by
 star and per exposure, and how throughput changes from epoch to epoch.
@@ -198,8 +195,8 @@ roman-mast --visit-id 0105901001001001001 --pitch-roll                        # 
 roman-telem --ice-monitor --ice-cache-dir ~/ice_cache -o ice.csv --plot-output ice.png
 ```
 
-<p align="center"><img src="docs/img/ice_synthetic.png" width="460" alt="Ice-monitor plot from a stand-in Engineering DB"><br>
-<sub>The ice-monitor plot, made from a stand-in Engineering DB in which LED band 3 grows 0.5 % per pass.</sub></p>
+<p align="center"><img src="docs/img/telem_rcs_pd_led_sequence.png" width="560" alt="The two RCS photodiodes through one LED sequence, from roman-telem"><br>
+<sub>The two RCS photodiodes through one LED sequence on 2026-09-29 (<code>roman-telem -m WFI_MCE_SRCS_PD1_V WFI_MCE_SRCS_PD2_V</code>, 30 min of public Engineering DB telemetry). More plots: <a href="docs/workflows/telemetry.md">workflows/telemetry.md</a>.</sub></p>
 
 The ice monitor follows the RCS photodiodes through every pass of the ice
 monitor programs (1039 and 1063), per LED band, relative to a reference
@@ -277,24 +274,23 @@ python -m pytest -q                                 # everything, a few minutes
 The tests make small synthetic L2 files and run every workflow above on
 them, offline.
 
-### 3. Look at public data (no token)
+### 3. Look at real Roman data (no token)
 
-The simulated tutorial exposure on STScI's public S3 bucket needs no
-token. Stream one SCA and save a picture:
+Roman data on MAST are public. Stream one SCA of program 1084 and save a
+picture:
 
 ```bash
-roman-view-sca s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2 \
-    r0003201001001001004_0001_wfi01_f106_cal.asdf --grid --save-png wfi01.png
+roman-view-sca --program 1084 --execution-plan 4 --pass 3 --segment 1 --observation 8 \
+    --visit 1 --exposure 4 --sca 10 --grid --save-png wfi10.png
 ```
 
-That takes a few minutes, most of it for the ~200 MB download. Then run
-photometry on the same SCA. `examples/tutorial_exposure_uris.txt` lists all
-18 SCAs, and `--scas 1` keeps one:
+That takes under a minute, most of it for the ~70 MB download. Then run
+photometry on the same SCA:
 
 ```bash
 export ROMAN_PHOT_OUTPUT_ROOT=$HOME/roman_phot     # where outputs go
-roman-phot --uri-file examples/tutorial_exposure_uris.txt --scas 1 --workers 1
-ls $ROMAN_PHOT_OUTPUT_ROOT/00032/exposures/*/
+roman-phot --visit-id 0108404003001008001 --exposures 4 --scas 10 --workers 1
+ls $ROMAN_PHOT_OUTPUT_ROOT/01084/exposures/*/
 ```
 
 ### 4. Search MAST (no token)
@@ -367,7 +363,8 @@ Go back to [the workflows](#workflows). Each page under
 | `roman-phot-rezp` | Fix the magnitudes of older roman-phot outputs (DN/s zeropoint on MJy/sr data) in place | [roman-phot](docs/reference/roman-phot.md) |
 | `roman-zp-correct` | Bring finished roman-phot / roman-l4 outputs to the WFI flux-scale correction table (per filter × SCA) in place | [roman-phot](docs/reference/roman-phot.md) |
 | `roman-nea` | Guiding noise-equivalent angle (FAC telemetry) for roman-phot outputs, and NEA vs pitch and roll | [telemetry](docs/reference/telemetry.md) |
-| `roman-phot --crowdphot` | Crowded SCAs measured by CrowdPhot.jl (Julia) | [crowdphot](docs/reference/crowdphot.md) |
+| `roman-phot --crowdphot` | Crowded SCAs measured by [CrowdPhot.jl](https://github.com/crowdphot/CrowdPhot.jl) (Julia, by Chris Garling; optional: `pip install ".[crowd]"`, then `roman-crowdphot-install`) | [crowdphot](docs/reference/crowdphot.md) |
+| `roman-crowdphot-install`, `roman-crowdphot-flag` | Install the optional CrowdPhot.jl (and Julia if needed) outside the repository; add or recompute CrowdPhot quality flags in finished catalogs | [crowdphot](docs/reference/crowdphot.md) |
 | `roman-crowd-check` | Is the photometry right in a crowded field? Model and residual images, artificial stars, repeatability per method | [crowded-photometry](docs/reference/crowded-photometry.md) |
 | `roman-zodi` | Predicted zodiacal light (zodipy) for any pointing, time and filter | [roman-phot](docs/reference/roman-phot.md) |
 | `roman-rbt` | Predicted total sky (STScI Roman Background Tool: zodi + galactic + thermal) | [roman-phot](docs/reference/roman-phot.md) |
@@ -411,15 +408,13 @@ options and examples, is [docs/reference/tools.md](docs/reference/tools.md).
 
 | Folder | What is in it |
 | --- | --- |
-| `src/` | The Python modules: one per tool, plus shared ones such as `roman_mast.py` and `roman_token.py` |
+| `src/` | The Python modules: one per tool, plus shared ones such as `roman_mast.py` and `roman_token.py`; `src/roman_crowdphot_jl/` holds the Julia scripts that drive the optional CrowdPhot.jl |
 | `config/` | Telemetry groups (`tlm_groups.yaml`), the CAR list, `config.ini.example` |
-| `calib/` | Small calibration tables the tools apply (zeropoint corrections, L-flats, effective areas) |
 | `slurm/` | SLURM job scripts, `env.sh.example` and the watchdog ([slurm/README.md](slurm/README.md)) |
-| `julia/` | The CrowdPhot.jl driver used by `roman-phot --crowdphot` |
 | `notebooks/` | Tutorial and explanatory notebooks, and `phot_products/` for browsing outputs |
-| `examples/` | `tutorial_exposure_uris.txt`: the public simulated tutorial exposure |
+| `examples/` | `carina_1059_color.json`: the Pixel Clarity colors of the Carina mosaic (workflow 6) |
 | `docs/` | Workflow walk-throughs, reference pages, lessons learned |
-| `tests/` | Unit tests, offline workflow tests on synthetic data (`synthetic.py`), and `make_doc_figures.py` |
+| `tests/` | Unit tests, offline workflow tests on synthetic data (`synthetic.py`), and real-data tests (marked `network`) |
 
 ## Tests
 
@@ -428,7 +423,6 @@ python -m pytest -q                         # all tests, a few minutes
 python -m pytest -q --offline               # skip the real-data (network) tests
 python -m pytest -q -m network              # only the real-data tests (~1 min, cached)
 python -m pytest -q tests/test_workflow_2_photometry.py
-python tests/make_doc_figures.py            # rebuild the synthetic figures in docs/img
 ```
 
 `tests/synthetic.py` writes real `roman_datamodels` L2 files with stars and
@@ -462,6 +456,18 @@ non-linearity) to check against.
   [docs/README.md](docs/README.md#known-problems-checked-2026-10-07).
 - [INSTALL.md](INSTALL.md), [DEVELOPMENT.md](DEVELOPMENT.md),
   [slurm/README.md](slurm/README.md).
+
+## Credits
+
+- [CrowdPhot.jl](https://github.com/crowdphot/CrowdPhot.jl), the crowded-field
+  PSF photometry behind `roman-phot --crowdphot`, is developed by Chris
+  Garling and contributors (MIT license). It is an optional dependency, not
+  part of this repository; see [docs/reference/crowdphot.md](docs/reference/crowdphot.md#credits).
+- `roman-clean` follows the methods of [flo](https://github.com/darioflute/flo)
+  by Dario Fadda (a separate implementation).
+- `roman-rbt` is a port of STScI's Roman Background Tool
+  ([roman_notebooks](https://github.com/spacetelescope/roman_notebooks)).
+- Third-party packages and licenses: [NOTICE.md](NOTICE.md).
 
 ## Notes
 

@@ -786,10 +786,9 @@ roman-view-sca --program 1062 --pass 1 --observation 5 --visit 1 \
 # A local ASDF file (folder + file name)
 roman-view-sca ./data r0106201001001005001_0001_wfi10_f158_cal.asdf
 
-# Simulated tutorial data on public S3 (no token)
-roman-view-sca \
-    s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \
-    r0003201001001001004_0001_wfi11_f106_cal.asdf
+# A public 1084 exposure (no token, ~80 s), 8-section grid, saved as PNG
+roman-view-sca --program 1084 --execution-plan 4 --pass 3 --segment 1 \
+    --observation 8 --visit 1 --exposure 4 --sca 10 --grid --save-png wfi10.png
 ```
 
 MAST mode starts as soon as any of `--program`, `--pass`,

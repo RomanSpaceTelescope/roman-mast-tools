@@ -22,8 +22,9 @@ pip install --upgrade pip
 pip install -e ".[dev]"          # editable, with jupyter and pytest
 pip install crds                 # calibrated zeropoints (see Optional packages)
 
-# optional extra
+# optional extras
 pip install -e ".[profile]"      # py-spy, snakeviz (roman-phot --profile)
+pip install -e ".[crowd]"        # roman-phot --crowdphot, then: roman-crowdphot-install
 ```
 
 `pip install -e .` without `[dev]` installs the tools only.
@@ -39,9 +40,10 @@ mamba activate roman-mast-tools
 ## The astroquery fork (required)
 
 Streaming uses `MastMissions.read_product`, which exists only in Sam
-Bianco's astroquery fork:
-`git+https://github.com/snbianco/astroquery.git@mast-beta-release`. Both
-`pyproject.toml` and `environment.yml` pin it. Released astroquery from PyPI
+Bianco's astroquery fork (branch `mast-beta-release`). `pyproject.toml`
+pins the tested commit:
+`git+https://github.com/snbianco/astroquery.git@0afaaeeeb602` (a later commit of the
+branch broke downloads). Released astroquery from PyPI
 or conda-forge does **not** have it.
 
 Two ways to lose it:
@@ -54,7 +56,7 @@ The symptom is that every SCA fails with
 `'MastMissionsClass' object has no attribute 'read_product'`. To fix it:
 
 ```bash
-pip install --force-reinstall --no-deps "git+https://github.com/snbianco/astroquery.git@mast-beta-release"
+pip install --force-reinstall --no-deps "git+https://github.com/snbianco/astroquery.git@0afaaeeeb602b7856ff5e83d568e42cad82c7f75"
 ```
 
 ## For roman-phot: STPSF data and CRDS (required)
@@ -82,9 +84,10 @@ the tools use `CRDS_SERVER_URL=https://roman-crds.stsci.edu` and
 `CRDS_PATH=~/crds_cache` unless you set them yourself (a shared cache
 saves downloads on a cluster).
 
-No other environment variable is needed. Outputs go to `--out-dir`, else
-`$ROMAN_PHOT_OUTPUT_ROOT`, else the `output_root` of a `config.ini` (home
-folder, then current folder), else the current folder.
+No other environment variable is needed. `roman-phot` and the program tools
+write under `$ROMAN_PHOT_OUTPUT_ROOT`, else the `output_root` of a
+`config.ini` (home folder, then current folder), else the current folder;
+most other tools take `--out-dir`.
 
 ## Optional packages
 
@@ -93,9 +96,12 @@ skipped, usually with a warning.
 
 | Package | Install | Without it |
 | --- | --- | --- |
-| `pyarrow` | `pip install pyarrow` | No Parquet output in `roman-telem` |
+| CrowdPhot.jl (Julia) | `pip install -e ".[crowd]"`, then `roman-crowdphot-install` | No `roman-phot --crowdphot auto\|on`; everything else works ([crowdphot.md](docs/reference/crowdphot.md)) |
+| `crds` | `pip install crds` | roman-phot zeropoints fall back to 27.5 |
 | `tables` | `pip install tables` | No HDF5 output in `roman-telem` |
 | `openpyxl` | `pip install openpyxl` | `extract_car_info.py` can't read the CAST spreadsheet |
+| `tifffile` | `pip install -e ".[zoom]"` | No `roman-zoom --format tiff` |
+| `gaiaxpy` | `pip install -e ".[seds]"` | `roman-seds` uses only the archive-sampled XP spectra |
 
 ## Windows
 
@@ -105,7 +111,7 @@ in galsim's `setup.py`, install everything else and skip romancal:
 
 ```bash
 pip install --no-deps -e .
-pip install numpy scipy pandas pyyaml "astropy>=5.0" "matplotlib>=3.3" tqdm keyring python-dotenv requests "roman_datamodels>=1.0.0" "rad>=1.0.0" "fsspec[s3]" s3fs photutils reproject scikit-image astroalign "zodipy>=1.1" "git+https://github.com/snbianco/astroquery.git@mast-beta-release"
+pip install numpy scipy pandas pyyaml "astropy>=5.0" "matplotlib>=3.3" tqdm keyring python-dotenv requests "roman_datamodels>=1.2.0" "rad>=1.2.1" "stpsf>=2.3" pyarrow "fsspec[s3]" s3fs photutils reproject astropy-healpix scikit-image astroalign "zodipy>=1.1" "git+https://github.com/snbianco/astroquery.git@0afaaeeeb602b7856ff5e83d568e42cad82c7f75"
 ```
 
 ## Check the install

@@ -1,8 +1,9 @@
 # Workflow: telemetry trends and the RCS ice monitor
 
 Pull engineering telemetry, plot it, mark commissioning activities on it, and
-run the RCS photodiode trend. Real queries from 2026-10-01; the ice monitor
-was re-run on 2026-10-07. Reference:
+run the RCS photodiode trend. Every command below was re-run on 2026-12-13
+without a MAST token (the Engineering DB is public), and the plots on this
+page are what they wrote. Reference:
 [telemetry.md](../reference/telemetry.md).
 
 ```bash
@@ -32,7 +33,7 @@ roman-telem -m WFI_MCE_SRCS_PD1_V WFI_MCE_SRCS_PD2_V \
     -s 2026-09-29 -e 2026-09-30 -o pd.csv --plot-output pd.png
 ```
 
-This took 7 s and returned 86 403 rows (1 Hz):
+This took 11 s and returned 86 407 rows (1 Hz):
 
 ```
 ObsTime,WFI_MCE_SRCS_PD2_V,WFI_MCE_SRCS_PD1_V
@@ -41,7 +42,21 @@ ObsTime,WFI_MCE_SRCS_PD2_V,WFI_MCE_SRCS_PD1_V
 ```
 
 The plot is flat at the dark level (≈0.112 / 0.116 V) except for the RCS
-LED sequence around 16:30 UTC, when both photodiodes jump up to 2.5 V.
+LED sequence around 16:30 UTC, when both photodiodes jump up to 2.5 V. The
+same two mnemonics over just those 30 minutes show the sequence step by
+step:
+
+```bash
+roman-telem -m WFI_MCE_SRCS_PD1_V WFI_MCE_SRCS_PD2_V \
+    -s 2026-09-29T16:20 -e 2026-09-29T16:50 -o pd_led.csv --plot-output pd_led.png
+```
+
+<p align="center"><img src="../img/telem_rcs_pd_led_sequence.png" width="720" alt="RCS photodiodes PD1 and PD2 through one LED sequence on 2026-09-29"></p>
+
+Each plateau is one LED setting; the 2.5 V plateaus are the photodiode
+readout at its ceiling. PD1 and PD2 see each LED at slightly different
+levels, and they part most at 16:37–16:38, when PD2 is at the ceiling and
+PD1 reads 1.3 V.
 
 ## 3. A thermal overview by group name
 
@@ -49,12 +64,14 @@ LED sequence around 16:30 UTC, when both photodiodes jump up to 2.5 V.
 roman-telem temp_fps -s 2026-09-28 -e 2026-09-30 -o temp_fps.csv --plot-output temp_fps.png
 ```
 
-This took 7 s. `temp_fps` is made of three groups, so the plot has three
+This took 13 s (50 305 rows). `temp_fps` is made of three groups, so the plot has three
 panels:
 
 - MPA control sensor, ≈89.550 K, with mK steps;
 - SCEA control sensor, ≈153.70 K;
 - MCU-B board temperatures, 10–22 °C, with rolling-median smoothing.
+
+<p align="center"><img src="../img/telem_temp_fps.png" width="720" alt="temp_fps: MPA and SCEA control sensors and MCU-B board temperatures, 2026-09-28 to 09-30"></p>
 
 The temperatures are **derived** mnemonics computed from raw ADC channels.
 The raw `WFI_MCU_B_ANALOG_*` inputs are in the CSV too.
@@ -68,8 +85,9 @@ python -m roman_telem_plot pd_WFI_MCE_SRCS_PD1_V.csv --output pd1.png
 
 ## 4. Commissioning activities on the plot
 
-With a CAR summary extracted from the as-run CAST spreadsheet (the
-repository has one in `config/car_summary.csv`):
+With a CAR summary extracted from the as-run CAST spreadsheet. The
+repository does not ship one (the CAST file is not public); copied to
+`config/car_summary.csv` in a clone, roman-telem draws it by default:
 
 ```bash
 python src/extract_car_info.py RST_Commissioning_CAST_AS_RUN.xlsx car_summary.csv --year 2026
@@ -89,26 +107,28 @@ every 24 min from 2026-09-24 to 09-27, between 1039 passes 37 and 38).
 roman-telem --ice-monitor --ice-cache-dir ~/ice_cache -o ice.csv --plot-output ice.png
 ```
 
-Re-run on 2026-10-07 (cache from an earlier run, so only the newest pass was
-queried; 50 s):
+Re-run on 2026-12-13 from an empty cache: 2 min 34 s, 558 Engineering DB
+queries, no token:
 
 ```
-[roman_telem_ice] 59 pass(es), 412 exposure(s) in window          (program 1039)
-[roman_telem_ice] 126 pass(es), 1890 exposure(s) in window        (program 1063)
-[roman_telem_ice] 2 EDB queries, 368 from cache
+[roman_telem_ice] 105 pass(es), 794 exposure(s) in window         (program 1039)
+[roman_telem_ice] 174 pass(es), 2731 exposure(s) in window        (program 1063)
+[roman_telem_ice] 558 EDB queries, 0 from cache
 RCS resets after program 1039 pass 11
 Warm-up program 1039 pass 1, not used as reference
-Repeated-state exposures left out: 1008
+Repeated-state exposures left out: 1573
 Missing program 1039 passes 12 and 58–70
 Latest pass vs. reference, per step:
-          mnemonic  step   ref_pass  ref_signal    pass_id   signal  change_pct
-WFI_MCE_SRCS_PD1_V band1 0103902013     0.27593 0103903073  0.24747     -10.313
-WFI_MCE_SRCS_PD1_V band4 0103902013     0.28776 0103903073  0.29066       1.006
-WFI_MCE_SRCS_PD2_V band1 0103902013     0.24325 0103903073  0.23156     -4.8067
-WFI_MCE_SRCS_PD2_V band4 0103902013     0.24109 0103903073  0.24583      1.9683
+          mnemonic  step   ref_pass  ref_signal    pass_id  signal  change_pct
+WFI_MCE_SRCS_PD1_V band1 0103902013     0.27593 0103905012 0.24668     -10.601
+WFI_MCE_SRCS_PD1_V band4 0103902013     0.28776 0103905012 0.29342      1.9642
+WFI_MCE_SRCS_PD2_V band1 0103902013     0.24325 0103905012 0.23122     -4.9471
+WFI_MCE_SRCS_PD2_V band4 0103902013     0.24109 0103905012 0.24864      3.1302
 ...
-Saved 2588 step rows to ice.csv and 4604 exposure rows to ice_exposures.csv
+Saved 3904 step rows to ice.csv and 7050 exposure rows to ice_exposures.csv
 ```
+
+<p align="center"><img src="../img/telem_ice_monitor.png" width="720" alt="RCS photodiode change per LED band over programs 1039 and 1063, 2026-09-12 to 12-11"></p>
 
 `ice.png` has one panel per state (the dark and LED bands 1–6), PD1 and
 PD2 overlaid:
@@ -213,6 +233,12 @@ stats, samples = roman_nea.exposure_nea('2026-10-23T06:07:41.099', '2026-10-23T0
 Epsilon and delta move the image across the focal plane; zeta is the roll
 about the boresight and is always much larger.
 
+<p align="center"><img src="../img/telem_fac_guiding_1059.png" width="720" alt="FAC guiding errors epsilon, delta and zeta over the first 1059 exposure"></p>
+
+In this exposure epsilon and delta wander by about ±1e-7 and ±5e-8 rad
+(20 and 10 mas) with a period of about 10 s; zeta settles from −0.3e-5 to
+−1.2e-5 rad in the first 40 s and then stays flat.
+
 ### 6d. Detector temperatures, with the program shaded
 
 ```bash
@@ -228,7 +254,10 @@ The MPA control sensor read 89.5488–89.5518 K (mean 89.5501 K) and the SCEA
 from raw ADC channels by the formulas in `tlm_groups.yaml`; the raw
 `WFI_MCU_B_ANALOG_*` columns are in the CSV too. The second command shades
 program 1059 (144 exposures from 06:07 to 17:18, one span) behind the trace;
-it took 20 s, most of it the MAST search. Give `--program-filter`: without it MAST
+it took 12 s, most of it the MAST search.
+
+<p align="center"><img src="../img/telem_mpa_temp_1059.png" width="720" alt="MPA control sensor temperature on 2026-10-23 with program 1059 shaded"></p>
+ Give `--program-filter`: without it MAST
 returns only part of the archive, and the window can come out empty.
 
 ### 6e. One day of the RCS photodiodes, as parquet

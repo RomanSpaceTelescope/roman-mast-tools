@@ -406,7 +406,7 @@ aperture photometry.
 
 ### Input modes
 
-1. **Direct S3 or local path** — pass positional `uri` + `filename`.
+1. **Local path or S3 prefix** — pass positional `uri` (folder) + `filename`.
 2. **MAST query** — pass `--program` / `--pass` / etc. plus `--sca N`.
 
 ### Output
@@ -419,30 +419,29 @@ to `PATH_bkg.png`.
 ### Examples
 
 ```bash
-# Stream WFI11 from the public tutorial dataset (anonymous S3)
-roman-view-sca \
-    s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \
-    r0003201001001001004_0001_wfi11_f106_cal.asdf
+# MAST query mode: SCA 10 of a public 1084 exposure (no token, ~80 s), 8-section grid, saved as PNG
+roman-view-sca --program 1084 --execution-plan 4 --pass 3 --segment 1 \
+    --observation 8 --visit 1 --exposure 4 --sca 10 --grid --save-png wfi10.png
 
-# A local folder + file name
-roman-view-sca ./cache r0003201001001001004_0001_wfi11_f106_cal.asdf
+# A local ASDF file (folder + file name)
+roman-view-sca ./cache r0108404003001008001_0004_wfi10_f158_cal.asdf
 
-# Same, with 2D polynomial background subtraction (model + residuals figure)
-roman-view-sca --bkg \
-    s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \
-    r0003201001001001004_0001_wfi11_f106_cal.asdf
+# Same SCA, with 2D polynomial background subtraction (model + residuals figure)
+roman-view-sca --bkg --program 1084 --execution-plan 4 --pass 3 --segment 1 \
+    --observation 8 --visit 1 --exposure 4 --sca 10
 
 # Background + aperture photometry together (shares the same polynomial fit)
-roman-view-sca --bkg --phot \
-    s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2/ \
-    r0003201001001001004_0001_wfi11_f106_cal.asdf
+roman-view-sca --bkg --phot --program 1084 --execution-plan 4 --pass 3 --segment 1 \
+    --observation 8 --visit 1 --exposure 4 --sca 10
 
 # MAST query mode — pick SCA 4 of exposure 1
 roman-view-sca --program 1039 --execution-plan 2 --pass 4 --observation 7 --exposure 1 --sca 4
 
-# Save the figure as a PNG (headless), with a photometry table
-roman-view-sca --phot --phot-out phot.csv --save-png sca11.png \
-    ./cache r0003201001001001004_0001_wfi11_f106_cal.asdf
+# Save the figure as a PNG (headless), with a photometry table; keep the
+# streamed arrays (.npz) in ./view_cache so the next run is instant
+roman-view-sca --phot --phot-out phot.csv --save-png wfi10.png --cache-dir ./view_cache \
+    --program 1084 --execution-plan 4 --pass 3 --segment 1 \
+    --observation 8 --visit 1 --exposure 4 --sca 10
 ```
 
 ### Photometry parameters (`--phot`)
@@ -1063,17 +1062,19 @@ using `--class-model-action remove`.
 
 One app over every `*_zoo.html` page under an output root. It hands you
 batches of candidate extended sources from the program you pick, or from a
-random one. Every click goes to one repo-wide label file
-(`calib/zoo/zoo_labels.csv`). The model is refitted every 25 labels, and
+random one. Every click goes to one label file
+(`~/.roman-mast-tools/zoo/zoo_labels.csv`, or under `$ROMAN_ZOO_STORE` /
+`--store DIR`). The model is refitted every 25 labels, and
 after that batches favour the objects it is least sure about. roman-phot
-uses `calib/zoo/class_model.json` as its default `--class-model` (flag
+uses the store's `class_model.json` as its default `--class-model` (flag
 only), once that model has ≥ 50 galaxies and ≥ 50 non-galaxies and keeps
-≥ 90 % of galaxies. No model is committed yet.
+≥ 90 % of galaxies. No model ships with the tools. To share labels, copy the
+store folder.
 
 ```bash
 roman-zoo-trainer serve /data/phot                  # open http://127.0.0.1:8235/, pick a program or stay random
-roman-zoo-trainer train                             # refit from calib/zoo + learning curve, no app
-roman-phot ... --no-class-model                     # skip the repo-wide model for one run
+roman-zoo-trainer train                             # refit from the store + learning curve, no app
+roman-phot ... --no-class-model                     # skip the store's model for one run
 ```
 → [program-tools.md](program-tools.md#roman-zoo-trainer-one-labelling-app-for-every-program)
 
