@@ -162,16 +162,32 @@ python -m pytest
 
 `tests/test_workflow_*.py` run the 9 README workflows end to end on
 synthetic L2 data made by `tests/synthetic.py`, so they need no network.
-The tests marked `network` use small real public data from MAST and the
-Engineering DB (no token; skipped with `--offline`). Run them before every change. Changes to measurements are
-also checked on real data:
+The tests marked `network` use real public data from MAST and the
+Engineering DB (no token; skipped with `--offline`). Run them before every change.
+
+Why both: synthetic data have a known answer (injected positions and
+magnitudes), never change, and run anywhere in a few minutes; but their
+SCAs are 512 px with a plain tangent-plane WCS, so they can't show real
+distortion, crowding or what MAST's files hold. `tests/test_real_phot.py`
+covers that: roman-phot on one real full-size SCA (1084 visit
+0108404003001008001 exp 4, SCA 10), checked for the pixel-area map
+(`pam` 0.985–1.009, along y), the CRDS zeropoint (25.28), agreement with
+MAST L4 (aperture within 0.01 mag) and the guiding NEA. It downloads ~70 MB
+once into `$ROMAN_TEST_CACHE`, then takes ~3 min and ~3 GB per run, and
+needs the STPSF data:
+
+```bash
+python -m pytest tests/test_real_phot.py      # or -m network for every real-data test
+```
+
+Changes to measurements are also checked on real data:
 
 - **Photometry and classification.** Compare catalogs and `summary.csv`
   against `master` on the same exposure and SCAs. The tutorial notebooks
   in `notebooks/` (`tutorial_1_pipeline_stages.ipynb`,
   `tutorial_2_morphology_classification.ipynb`) show the expected behavior.
-- **Program tools.** Use an exposure set with a good WCS (1062 EP1,
-  2026-09-29) and look at the PNGs.
+- **Program tools.** Use an exposure set with a good WCS (e.g. 1084 EP4,
+  2026-10-05, or 1062 EP1, 2026-09-29) and look at the PNGs.
 - **Memory.** On machines with ≤ 8 GB use `roman-phot --workers 1–2` and few
   SCAs, and run one heavy job at a time. Render processes are the first to
   be killed (see [workflows/photometry.md](docs/workflows/photometry.md)).

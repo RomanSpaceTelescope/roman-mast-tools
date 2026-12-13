@@ -41,6 +41,12 @@ no site setup, examples on real public programs.
   says which it was. Before, an empty answer failed the whole exposure
   after every SCA was measured.
 
+### Tests
+- `tests/test_real_phot.py`: roman-phot on one real full-size SCA (1084),
+  checked for the pixel-area map, the CRDS zeropoint, agreement with MAST
+  L4 and the guiding NEA (`network`; ~3 min). `tests/test_clean_env.py`:
+  the tools in an empty environment.
+
 ### Docs
 - Walk-throughs on public data: Carina (1059) for looking at an exposure,
   telemetry and a five-filter colour mosaic; the 1084 deep field for
