@@ -143,18 +143,21 @@ thin-film ice model to all filters at once.
 ### 6. A gap-filled mosaic, viewed in the browser
 
 ```bash
-roman-mosaic --program 1084 --pass 2 --filter F158 --list            # groups, nothing streamed
-roman-mosaic --program 1084 --pass 2 --filter F158 --exposures 1,4 \
-    --near 264.35 73.184 --radius 4 --north-up --out-dir /data/mosaics   # a crop
-roman-mosaic --from-tiles /data/mosaics/<label> --stretch sqrt       # new look, no MAST
-roman-zoom /data/mosaics/<label>                                     # open <label>_zoom/index.html
+roman-mosaic --program 1059 --group-by filter --near 159.223629 -58.617608 --box 6 6 \
+    --north-up --write-grid grid.json                                 # one grid for every filter
+for g in 1 3 4 5 7; do                                                # F062 F106 F129 F158 F213
+  roman-mosaic --program 1059 --group-by filter --groups $g --grid-from grid.json \
+      --near 159.223629 -58.617608 --box 6 6 --sky overlap --out-dir mosaics
+done
+roman-zoom --color-json examples/carina_1059_color.json mosaics      # colour picture, open index.html
 ```
 
 <p align="center"><img src="docs/img/mosaic_1059_carina_5filter.jpg" width="480" alt="Five-filter Roman colour mosaic of the Carina nebula"><br>
 <sub>6′ of the Carina nebula (program 1059), five filters, colours set in Pixel Clarity and made with <code>roman-zoom --color-json</code> (<a href="docs/workflows/mosaics.md">how</a>).</sub></p>
 
-Every input SCA's sky is matched, and the dithers fill the gaps between
-SCAs. For photometry on summed repeats, use `roman-fits --stack` then
+The dithers fill the gaps between SCAs. `--sky overlap` levels each SCA
+on its overlaps with the others; the default `--sky match` uses each SCA's
+median, which in a nebula is mostly nebula and leaves steps. For photometry on summed repeats, use `roman-fits --stack` then
 `roman-phot --stack-dir`. For a finer grid from sub-pixel dithers, add
 `--stack-oversample 2`.
 → [workflows/mosaics.md](docs/workflows/mosaics.md),
