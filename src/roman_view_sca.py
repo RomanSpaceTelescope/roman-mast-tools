@@ -10,17 +10,17 @@ Usage
     # Via a MAST query (needs a MAST token: roman-mast --save-token). There is no --visit-id here;
     # pin the visit with the separate fields (at most 4 of them).
     # List matching exposures:
-    roman-view-sca --program 1062 --pass 1 --observation 5 --visit 1 --list
+    roman-view-sca --program 1059 --pass 1 --observation 5 --visit 1 --list
 
     # SCA 10 of exposure 1 in a matplotlib window:
-    roman-view-sca --program 1062 --pass 1 --observation 5 --visit 1 --exposure 1 --sca 10
+    roman-view-sca --program 1059 --pass 1 --observation 5 --visit 1 --exposure 1 --sca 10
 
     # Same as a PNG, with a quick photometry table; keep the arrays in ./cache:
-    roman-view-sca --program 1062 --pass 1 --observation 5 --visit 1 --exposure 1 --sca 10 \\
+    roman-view-sca --program 1059 --pass 1 --observation 5 --visit 1 --exposure 1 --sca 10 \\
         --phot --phot-out phot.csv --cache-dir ./cache --save-png sca10.png
 
     # A local ASDF file (folder + file name):
-    roman-view-sca ./data r0106201001001005001_0001_wfi10_f158_cal.asdf
+    roman-view-sca ./data r0105901001001005001_0001_wfi10_f158_cal.asdf
 
     # Pre-launch simulated tutorial data on public S3 (no token needed):
     roman-view-sca \\
@@ -33,7 +33,7 @@ Usage
         r0003201001001001004_0001_wfi11_f106_cal.asdf
 
     # Channel dividers and section grid (both off by default):
-    roman-view-sca --channels --grid ./data r0106201001001005001_0001_wfi10_f158_cal.asdf
+    roman-view-sca --channels --grid ./data r0105901001001005001_0001_wfi10_f158_cal.asdf
 
     # Background subtraction only (no photometry) — shows model + residuals figure:
     roman-view-sca --bkg \\
@@ -550,7 +550,7 @@ def main():
 
     # Roman MAST filters (when not using uri + filename)
     ap.add_argument('--program', type=int, default=None, metavar='N',
-                    help='APT program ID (e.g. 1062)')
+                    help='APT program ID (e.g. 1059)')
     ap.add_argument('--pass', type=int, default=None, metavar='N', dest='pass_',
                     help='Pass within the execution plan (e.g. 4)')
     ap.add_argument('--execution-plan', type=int, default=None, metavar='N',

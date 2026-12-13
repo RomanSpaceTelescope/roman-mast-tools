@@ -141,10 +141,10 @@ For a paper figure use `--plot-output ice.pdf --ice-no-title`.
 
 ## 6. More examples on one real exposure
 
-All of these were run on 2026-12-12 **without a MAST token**: the
+All of these were run on 2026-12-13 **without a MAST token**: the
 Engineering DB telemetry is public. They use the first exposure of program
-1062 (visit 0106201001001001001, exposure 1, F062, 2026-09-29
-02:31:31.8 → 02:36:41.8 UTC). Each query took 2–3 s unless noted.
+1059 (Carina; visit 0105901001001001001, exposure 1, F062, 2026-10-23
+06:07:41.1 → 06:11:54.1 UTC). Each query took 4–5 s unless noted.
 
 ### 6a. Where was the telescope pointing? The attitude quaternion
 
@@ -153,11 +153,11 @@ ECI → body quaternion `SCF_AC_SDR_QBJ_1..4` (x, y, z, w) and the control mode.
 
 ```bash
 roman-telem --mnemonics-file config/ACS_Attitude.txt \
-    -s 2026-09-29T02:31:31 -e 2026-09-29T02:36:42 -o acs.csv
+    -s 2026-10-23T06:07:41 -e 2026-10-23T06:11:55 -o acs.csv
 ```
 
-1246 rows at 4 Hz; the mode is `SETTLE` for the first 15 samples (4 s),
-then `IH` (inertial hold). Turn the quaternion into the V1 boresight and
+1018 rows at 4 Hz, all in mode `IH` (inertial hold; an exposure that starts
+right after a slew shows `SETTLE` for its first few seconds). Turn the quaternion into the V1 boresight and
 V3 position angle with `roman_attitude`:
 
 ```python
@@ -170,22 +170,22 @@ print(np.median(ra), np.median(dec), np.median(pa))
 ```
 
 ```
-59.33860 -49.13249 115.16643        telemetry
-59.33375 -49.13710 115.17009        MAST ra_v1, dec_v1, pa_v3 (roman-mast --visit-id ...)
+159.18792 -57.59591 50.25422       telemetry
+159.19397 -57.60064 50.24909       MAST ra_v1, dec_v1, pa_v3 (roman-mast --visit-id ...)
 ```
 
-The two agree to 20″ on the sky and 0.004° in PA, and the quaternion
-moves by 0.03″ rms during the exposure. `tests/test_real_mast.py` checks
+The two agree to 21″ on the sky and 0.005° in PA, and the quaternion
+moves by 0.01″ rms during the exposure. `tests/test_real_mast.py` checks
 this.
 
 ### 6b. Pitch, roll and yaw of that pointing
 
 ```python
-A.pitch_roll_yaw(59.33375, -49.13710, 115.17009, '2026-09-29T02:31:31.838')
-# (20.714, 4.585, 168.709)       pitch, off-normal roll, yaw in degrees
+A.pitch_roll_yaw(159.19397, -57.60064, 50.24909, '2026-10-23T06:07:41.099')
+# (-31.023, 7.969, 173.071)       pitch, off-normal roll, yaw in degrees
 ```
 
-`roman-mast --visit-id 0106201001001001001 --pitch-roll --csv p.csv` gives
+`roman-mast --visit-id 0105901001001001001 --pitch-roll --csv p.csv` gives
 the same numbers per exposure (`pitch`, `roll`, `yaw` columns), and roman-phot
 writes `pitch_deg`, `roll_deg`, `yaw_deg` to each exposure's metadata CSV.
 The Sun comes from JPL Horizons as seen from Roman; offline, astropy's
@@ -196,18 +196,18 @@ geocentric Sun is used (within 0.5° of it; see
 
 ```bash
 roman-telem -m WFIF_FAC_EPSILON WFIF_FAC_DELTA WFIF_FAC_ZETA \
-    -s 2026-09-29T02:31:31 -e 2026-09-29T02:36:42 \
+    -s 2026-10-23T06:07:41 -e 2026-10-23T06:11:55 \
     -o fac.csv --plot-output fac.png --plot-per-mnemonic
 ```
 
-1576 rows at 5 Hz, in radians. Their standard deviations over the exposure
+1287 rows at 5 Hz, in radians. Their standard deviations over the exposure
 are the guiding noise-equivalent angle (NEA), which roman-phot puts in every
 exposure's metadata. In Python:
 
 ```python
 import roman_nea
-stats, samples = roman_nea.exposure_nea('2026-09-29T02:31:31.838', '2026-09-29T02:36:41.760')
-# nea_epsilon_mas 16.9, nea_delta_mas 43.7, nea_zeta_mas 274 (1568 samples)
+stats, samples = roman_nea.exposure_nea('2026-10-23T06:07:41.099', '2026-10-23T06:11:54.096')
+# nea_epsilon_mas 12.0, nea_delta_mas 6.4, nea_zeta_mas 366.5 (1280 samples)
 ```
 
 Epsilon and delta move the image across the focal plane; zeta is the roll
@@ -217,18 +217,18 @@ about the boresight and is always much larger.
 
 ```bash
 roman-telem --plot-groups config/tlm_groups.yaml --select-groups temp_mpa_ctrl,temp_scea_ctrl \
-    -s 2026-09-29T02:00 -e 2026-09-29T04:00 -o fps.csv --plot-output fps.png
+    -s 2026-10-23T06:00 -e 2026-10-23T08:00 -o fps.csv --plot-output fps.png
 roman-telem --plot-groups config/tlm_groups.yaml --select-groups temp_mpa_ctrl \
-    -s 2026-09-29T02:00 -e 2026-09-29T06:00 --program-spans --program-filter 1062 \
-    --plot-output mpa_1062.png
+    -s 2026-10-23T06:00 -e 2026-10-23T22:00 --program-spans --program-filter 1059 \
+    --plot-output mpa_1059.png
 ```
 
-The MPA control sensor read 89.5481–89.5517 K (mean 89.5502 K) and the SCEA
-153.695–153.697 K over those two hours. Both are derived mnemonics, computed
+The MPA control sensor read 89.5488–89.5518 K (mean 89.5501 K) and the SCEA
+153.6954–153.6966 K over those two hours. Both are derived mnemonics, computed
 from raw ADC channels by the formulas in `tlm_groups.yaml`; the raw
 `WFI_MCU_B_ANALOG_*` columns are in the CSV too. The second command shades
-program 1062 (36 exposures from 02:31 to 06:03) behind the trace; it took
-17 s, most of it the MAST search. Give `--program-filter`: without it MAST
+program 1059 (144 exposures from 06:07 to 17:18, one span) behind the trace;
+it took 20 s, most of it the MAST search. Give `--program-filter`: without it MAST
 returns only part of the archive, and the window can come out empty.
 
 ### 6e. One day of the RCS photodiodes, as parquet

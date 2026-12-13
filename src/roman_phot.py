@@ -9,17 +9,17 @@ light, and writes catalogs, mosaics and zoo pages.
 Usage
 -----
     # What would run, then one exposure (all 18 SCAs):
-    roman-phot --visit-id 0106201001001005001 --list
-    roman-phot --visit-id 0106201001001005001 --exposures 1
+    roman-phot --visit-id 0108404003001008001 --list
+    roman-phot --visit-id 0108404003001008001 --exposures 4
 
     # A quick test on a small machine: two SCAs, two workers
-    roman-phot --visit-id 0106201001001005001 --exposures 1 --scas 1,10 --workers 2
+    roman-phot --visit-id 0108404003001008001 --exposures 4 --scas 1,10 --workers 2
 
     # S3 or local paths, one per line (# comments OK):
     roman-phot --uri-file my_exposure.txt
 
     # Outputs: <output_root>/<PPPPP>/exposures/<exp_label>/ (exp_label =
-    # {visit_id}_{NNNN}_{filter}, e.g. 0106201001001005001_0001_f158), every
+    # {visit_id}_{NNNN}_{filter}, e.g. 0108404003001008001_0004_f158), every
     # file prefixed {exp_label}_: point_sources.csv, extended_sources.csv,
     # bright_stars.csv, artifacts.csv, sources.csv, summary.csv,
     # metadata.csv, timing.json, mosaic PNGs, overlays/, zoo/,
@@ -27,7 +27,7 @@ Usage
     # ~/config.ini or ./config.ini (else the current folder).
 
     # Redraw the background mosaics from a previous run:
-    roman-phot --remake-mosaics <output_root>/01062/exposures/<exp_label>/<exp_label>_mosaic_data.npz
+    roman-phot --remake-mosaics <output_root>/01084/exposures/<exp_label>/<exp_label>_mosaic_data.npz
 
     # Docs: docs/reference/roman-phot.md, docs/workflows/photometry.md
 

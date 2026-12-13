@@ -46,9 +46,9 @@ two different pointings.
 
 Usage
 -----
-    roman-ext-vet /data/phot/01062 --list
-    roman-ext-vet /data/phot/01062                    # -> 01062/analysis/ext_vet/
-    roman-ext-vet /data/phot/01062 --filter F106,F158
+    roman-ext-vet /data/phot/01084 --list
+    roman-ext-vet /data/phot/01084                    # -> 01084/analysis/ext_vet/
+    roman-ext-vet /data/phot/01084 --filter F106,F158
 
     # Outputs (prefix = 5-digit program, or --name):
     #   {prefix}_ext_vet.csv            one row per extended detection + verdict

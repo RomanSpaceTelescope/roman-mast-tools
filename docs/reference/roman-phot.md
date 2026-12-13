@@ -192,12 +192,24 @@ does not redraw the zodi or rbt maps.
    1.5–1.9 in F146, and within ±0.2 mag in F184/F213, per SCA (mosaic
    catalogs were not affected). Fix older outputs in place with
    [`roman-phot-rezp`](#fixing-older-outputs-roman-phot-rezp), no re-streaming. With `--DN`,
-   `zp_ab` comes from the CRDS photometry reference file. This
-   needs the `crds` package, which `pip install -e .` does **not** install
-   (see [INSTALL.md](../../INSTALL.md)). Without it, or without a reachable
-   CRDS server, every SCA gets `zp_ab` = 27.5. Only a Python warning says
-   so, and `--quiet` hides even that. `roman-catalog` then warns that the
-   fluxes are not calibrated. Check `zp_ab` in `summary.csv`.
+   `zp_ab` comes from the CRDS photometry reference file. `crds` comes
+   with `romancal`, and every tool uses `CRDS_SERVER_URL=https://roman-crds.stsci.edu`
+   and `CRDS_PATH=~/crds_cache` unless you set them (`roman_env`). If the
+   CRDS server can't be reached, every SCA gets `zp_ab` = 27.5. Only a
+   Python warning says so, and `--quiet` hides even that. `roman-catalog`
+   then warns that the fluxes are not calibrated. Check `zp_ab` in
+   `summary.csv`.
+8. **Pixel-area map (point sources, on by default since 1.0.0).** The
+   zeropoint uses the SCA's nominal pixel area, but the area changes over
+   an SCA (0.977–1.019 of nominal on 1043 and 1084, mostly along y). Every
+   point-source and bright-star flux is multiplied by `pam` = Ω(x, y) / Ω,
+   with Ω(x, y) the area of the pixel under the star from the exposure's
+   SIP WCS, and its magnitudes move by −2.5 log10(`pam`), as MAST's L4
+   catalogs do. `pam` is written as a column. On 1043 EP6 P1 this took the
+   spread of L4 − roman-phot between 1024-px cells of one SCA from 5–11 to
+   1–3 mmag in all 8 filters (issue #243; [photometry.md](../workflows/photometry.md#the-pam-column-point-sources-on-the-pixel-area-map)).
+   Not applied to extended sources or to `--mosaic-dir` tiles. `--no-pam`
+   turns it off (the behaviour before 1.0.0, when `--no-pam` did nothing).
 
    **WFI flux-scale correction (default since 2026-11-04, issue #213).**
    The CRDS calibration reads 0.05–0.3 mag faint, differently per filter
@@ -242,7 +254,10 @@ and the sky-model comparison run.
 
 Point sources are first measured with an aperture of 2.5 × FWHM and a local
 sky in a 10–15 × FWHM annulus, corrected to total with STPSF aperture
-corrections when `stpsf` is installed (`--no-stpsf`: no correction).
+corrections from STPSF. roman-phot needs `stpsf` and its data files of
+the version it asks for, and stops at start when they are missing
+([INSTALL.md](../../INSTALL.md#for-roman-phot-stpsf-data-and-crds-required));
+`--no-stpsf` runs without them on purpose (correction 1.0).
 
 Then point sources and bright stars are measured the same way: the per-SCA
 effective PSF (`roman_epsf`, built from that exposure's stellar-locus stars,
@@ -395,7 +410,7 @@ Things to know:
 - The depth is `zp_ab` − 2.5 log10(5σ), so it inherits the zeropoint. With
   the 27.5 fallback (no `crds`) it is meaningless as an absolute number;
   differences between SCAs and exposures of one filter still hold.
-- Without `stpsf` the aperture correction is 1, so `depth_ap` is the depth
+- With `--no-stpsf` the aperture correction is 1, so `depth_ap` is the depth
   of the uncorrected aperture flux (fainter by the aperture loss), while
   `depth_psf` is still put on that same scale by `psf_flux_scale`.
 - Empty sky is where nothing was detected. Faint sources below the detection
@@ -610,12 +625,12 @@ Options, outputs, results and the SLURM build: [epsf-library.md](epsf-library.md
 | `--dumo-jumps MODE` | `clip` | `JUMP_DET` pixels in `data + dumo`: `clip`, `keep` or `data` (see above) |
 | `--dumo-cr-nsigma N` | 5 | `clip` threshold N (see above) |
 | `--dumo-cr-frac F` | 0.2 | `clip` signal fraction F (0 = `err` only) |
-| `--no-stpsf` | | No STPSF aperture correction (factor 1.0) |
+| `--no-stpsf` | | No STPSF aperture correction (factor 1.0): fluxes miss the light outside the aperture. Without this flag roman-phot needs STPSF and its data |
 | `--no-depth` | | Skip the 5σ depth (`depth_*` summary columns NaN) |
 | `--depth-apertures N` | 3000 | Empty-sky measurements per SCA for the depth |
 | `--zp-correction ECSV` | newest `calib/wfi_zp_correction_*.ecsv` | WFI flux-scale correction added to `zp_ab` per filter × SCA (step 7) |
 | `--no-zp-correction` | | CRDS calibration as it is (`zp_correction_dmag` = 0) |
-| `--no-pam` | | Has no effect at present: `roman-phot` never applies the pixel-area map, it only reads the zeropoint from CRDS |
+| `--no-pam` | | Point-source fluxes on the nominal pixel area (default: on the WCS pixel-area map, `pam` column; step 8) |
 | `--DN` | | Keep DN/s instead of converting to MJy/sr |
 | `--synth-err` | | Ignore the L2 `err` array and use √(data + rms²) |
 | `--deblend-nlevels N` | 32 | Deblending levels in the point pass; fewer is faster and changes the catalog |
@@ -708,8 +723,12 @@ Details: [epsf-library.md](epsf-library.md).
   3 times per run) and runs that exposure once more. The failed attempt
   stays in `errors.json` even when the retry worked, so check that
   `summary.csv` has every SCA.
-- **Zeropoint fallback.** Without `crds`, `zp_ab` is 27.5 on every SCA
-  (step 7 above).
+- **Zeropoint fallback.** When CRDS can't be reached, `zp_ab` is 27.5 on
+  every SCA (step 7 above).
+- **NEA left empty.** `nea_*_mas` are NaN when the Engineering DB has no
+  guiding data for the exposure (`no FAC telemetry ... (not guiding?)`) or
+  did not answer (`the Engineering DB did not answer (503 ...)`: run again
+  later). The rest of the run is not affected.
 - **`--uri-file` with `--no-bkg-mosaic`** only draws the image and stamp
   mosaics and measures nothing (a bug as of 2026-10-07). Add
   `--no-image-mosaic` too, or use `--l2-dir` for local files.

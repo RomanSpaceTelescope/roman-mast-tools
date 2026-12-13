@@ -8,7 +8,7 @@
 #   ROMAN_PHOT_ENV=/shared/roman/env.sh slurm/submit_epsf_lib.sh --retry RUN_DIR
 # Examples:
 #   slurm/submit_epsf_lib.sh /shared/roman/epsf_lib
-#   slurm/submit_epsf_lib.sh /shared/roman/epsf_lib --filters F158 F213 --programs 1043 1062
+#   slurm/submit_epsf_lib.sh /shared/roman/epsf_lib --filters F158 F213 --programs 1043 1084
 #   slurm/submit_epsf_lib.sh --retry $ROMAN_PHOT_OUTPUT_ROOT/_runs/epsf-lib-20261006T120000Z
 #
 # The options are roman-epsf-lib build's (--filters, --scas, --programs,

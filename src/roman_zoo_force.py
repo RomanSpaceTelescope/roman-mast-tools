@@ -16,10 +16,10 @@ blank sky in the repeats; persistence often carries the PERSISTENCE flag.
 
 Usage
 -----
-    roman-zoo-force /data/phot/01062 --plan                 # what would be streamed
-    roman-zoo-force /data/phot/01062 --n-objects 100        # -> 01062/analysis/forced/
-    roman-zoo-force /data/phot/01062 --verdicts transient   # look at the flagged ones
-    roman-zoo-force /data/phot/01062 --classification pair --execution-plan 1 --n-objects 0
+    roman-zoo-force /data/phot/01084 --plan                 # what would be streamed
+    roman-zoo-force /data/phot/01084 --n-objects 100        # -> 01084/analysis/forced/
+    roman-zoo-force /data/phot/01084 --verdicts transient   # look at the flagged ones
+    roman-zoo-force /data/phot/01084 --classification pair --execution-plan 1 --n-objects 0
                                      # every 'pair' of plan 1 -> analysis/forced_pair_plan01/
 
     # Outputs (prefix = 5-digit program; exposures split by pointing cluster

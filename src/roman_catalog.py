@@ -22,9 +22,9 @@ matched together; `class` is the majority vote over a source's detections.
 Usage
 -----
     # Program folder written by roman-phot ({output_root}/{program}):
-    roman-catalog /data/phot/01062 --list            # what would be merged
-    roman-catalog /data/phot/01062                    # -> 01062/catalog/
-    roman-catalog /data/phot/01062 --execution-plan 1 --pass 1 --filter F158,F106
+    roman-catalog /data/phot/01084 --list            # what would be merged
+    roman-catalog /data/phot/01084                    # -> 01084/catalog/
+    roman-catalog /data/phot/01084 --execution-plan 4 --pass 3 --filter F158,F106
     # Several execution plans / passes at once (union), minus one visit:
     roman-catalog /data/phot/01043 --select EP3 --select "EP4 P1" --exclude "EP4 O1"
     # A new pass went through roman-phot: add only its exposures (same selection):

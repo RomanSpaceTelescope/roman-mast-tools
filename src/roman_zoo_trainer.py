@@ -6,7 +6,7 @@ roman-phot already writes one labelling page per exposure
 (`zoo/{exp}_zoo.html`, roman_zoo_label). This tool works across all of
 them:
 
-  roman-zoo-trainer serve ROOT [--program 1062]
+  roman-zoo-trainer serve ROOT [--program 1084]
       finds every *_zoo.html under ROOT (a roman-phot output root, a
       program folder, or single pages), and serves one app that hands you
       batches of candidate extended sources: from the program you pick in

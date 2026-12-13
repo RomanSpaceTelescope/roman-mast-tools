@@ -24,14 +24,14 @@ product MAST knows about (be prepared for it to be large / slow).
 
 Filter reference
 ----------------
-    program         : int             — APT program ID (e.g. 1062)
+    program         : int             — APT program ID (e.g. 1059)
     execution_plan  : int             — execution plan within the program (e.g. 1)
     pass_           : int             — pass within the execution plan (e.g. 1)
     segment         : int             — segment within the pass
     observation     : int             — observation within the segment
     visit           : int             — visit within the observation
     detector        : str | int       — 'WFI04' / 'wfi04' / 4  → 'WFI04'
-    visit_id        : str             — full ID or wildcard, e.g. '01062010010010*'
+    visit_id        : str             — full ID or wildcard, e.g. '01059010010010*'
     exposure        : int             — matches last 4 digits of observation_id
     optical_element : str             — e.g. 'F062', 'F129'
     exposure_type   : str             — e.g. 'WFI_IMAGE', 'WFI_DARK'
@@ -49,10 +49,10 @@ Filter reference
 Example
 -------
     >>> from roman_mast import list_data, print_summary
-    >>> res = list_data(program=1062, pass_=1, observation=5, detector='WFI04')
+    >>> res = list_data(program=1059, pass_=1, observation=5, detector='WFI04')
     >>> print_summary(res)
     >>> [str(f) for f in res.filenames][:2]
-    ['r0106201001001005001_0001_wfi04_f158_cal.asdf', 'r0106201001001005001_0002_wfi04_f158_cal.asdf']
+    ['r0105901001001005001_0001_wfi04_f158_cal.asdf', 'r0105901001001005001_0002_wfi04_f158_cal.asdf']
 """
 
 # Null keyring so headless envs don't hit DBus/SecretService.
@@ -2585,7 +2585,7 @@ def add_list_data_args(parser):
     Keeps flag names / help text in one place.
     """
     parser.add_argument('--program',         type=int, default=None,
-                        help='APT program ID, e.g. 1062')
+                        help='APT program ID, e.g. 1059')
     parser.add_argument('--execution-plan',  dest='execution_plan',
                         type=_parse_plans, default=None, metavar='N[,N...]',
                         help='Execution plan number within the program; '
@@ -2601,7 +2601,7 @@ def add_list_data_args(parser):
     parser.add_argument('--detector',        default=None,
                         help="Detector — 'WFI04', 'wfi04', or 4")
     parser.add_argument('--visit-id',        default=None,
-                        help='Full 19-digit visit ID or wildcard, e.g. 01062010010010*')
+                        help='Full 19-digit visit ID or wildcard, e.g. 01059010010010*')
     parser.add_argument('--exclude-visit-id', dest='exclude_visit_id', default=None,
                         metavar='PATTERNS',
                         help='Drop exposures whose visit ID matches any of these '
@@ -2812,24 +2812,24 @@ def _cli():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""\
 Examples:
-  # Pass 1 of program 1062 (visit_id wildcard: PPPPPCCAAASSSOOOVVV)
-  roman-mast --visit-id '01062010010010*'
+  # Pass 1 of program 1059 (visit_id wildcard: PPPPPCCAAASSSOOOVVV)
+  roman-mast --visit-id '01059010010010*'
 
   # Every F158 exposure of observation 5 (both passes)
-  roman-mast --program 1062 --observation 5 --filter F158
+  roman-mast --program 1059 --observation 5 --filter F158
 
   # One detector. MAST ignores --visit-id when --detector is set, so use the
   # separate fields (at most 4 filters per search; MAST rejects more)
-  roman-mast --program 1062 --pass 1 --observation 5 --detector WFI04
+  roman-mast --program 1059 --pass 1 --observation 5 --detector WFI04
 
   # Last two days, no darks, saved as CSV
   roman-mast --days 2 --no-dark --csv recent.csv
 
   # Level-1 (uncal) files
-  roman-mast --visit-id 0106201001001005001 --data-level 1
+  roman-mast --visit-id 0105901001001005001 --data-level 1
 
   # Every product kind for one visit (cal / uncal / cat / wcs / segm / ...)
-  roman-mast --visit-id 0106201001001005001 --data-level none
+  roman-mast --visit-id 0105901001001005001 --data-level none
 
 Listing is the default (there is no --list flag). Docs:
 docs/reference/data-access.md.

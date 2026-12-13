@@ -35,15 +35,15 @@ parallel threads (`--workers`) or spread over a SLURM array (`--task`,
 
 Usage
 -----
-    roman-catalog /data/phot/01062                      # first: the blind catalog
-    roman-catalog-force /data/phot/01062 --plan         # what would be streamed
-    roman-catalog-force /data/phot/01062                # stream, measure, merge
+    roman-catalog /data/phot/01084                      # first: the blind catalog
+    roman-catalog-force /data/phot/01084 --plan         # what would be streamed
+    roman-catalog-force /data/phot/01084                # stream, measure, merge
 
     # SLURM: one array over the SCA files, then the merge
-    roman-catalog-force /data/phot/01062 --plan         # prints N units
-    sbatch --array=0-63 slurm/run_tool.sbatch roman-catalog-force /data/phot/01062 --slurm-array
+    roman-catalog-force /data/phot/01084 --plan         # prints N units
+    sbatch --array=0-63 slurm/run_tool.sbatch roman-catalog-force /data/phot/01084 --slurm-array
     sbatch --dependency=afterany:JOBID slurm/run_tool.sbatch roman-catalog-force \\
-        /data/phot/01062 --merge
+        /data/phot/01084 --merge
 
     # Outputs in PROGRAM_DIR/catalog/forced/ (prefix = the catalog's):
     #   {prefix}_catalog_forced.csv   the catalog, gaps filled + {filter}_forced_* means

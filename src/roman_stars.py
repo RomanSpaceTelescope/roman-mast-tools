@@ -69,7 +69,7 @@ OUT/cache/, so a re-run only re-reads exposures that changed.
 Usage
 -----
     roman-stars /data/phot                        # every program under the root
-    roman-stars /data/phot --programs 1043,1062 --filters F062,F106,F158
+    roman-stars /data/phot --programs 1043,1084 --filters F062,F106,F158
     roman-stars /data/phot --workers 16 --min-snr 20 --out-dir stars20
     roman-stars /data/phot --no-gaia              # no network
     roman-stars /data/phot --only cmd,gaia        # just these plots

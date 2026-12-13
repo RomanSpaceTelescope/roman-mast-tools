@@ -176,8 +176,8 @@ output_root = /data/phot
 | `TMPDIR` | Scratch: memmap accumulators of stacks and mosaics, L1 ramps |
 | `ROMAN_APCORR_CACHE_DIR` | STPSF aperture-correction grids (default `~/.cache/roman-mast-tools/apcorr`); `roman-phot-batch warm-cache` fills it |
 | `ROMAN_RBT_CACHE` | Downloaded Roman Background Tool sky files (default `~/.cache/roman-mast-tools/rbt`) |
-| `CRDS_PATH`, `CRDS_SERVER_URL` | CRDS reference files: `roman-phot` pixel-area map and zeropoint, all reference types for `roman-l1-batch` (which defaults them to `~/crds_cache` and `https://roman-crds.stsci.edu`) |
-| `STPSF_PATH` | STPSF data files, read by the `stpsf` package for aperture corrections |
+| `CRDS_PATH`, `CRDS_SERVER_URL` | CRDS reference files (zeropoints; every reference type for `roman-l1-batch`). Optional: every CLI (via `roman_cmdlog.logged`) and `roman_photometry` set `~/crds_cache` and `https://roman-crds.stsci.edu` when unset (`roman_env.py`); a value you set is kept |
+| `STPSF_PATH` | STPSF data files (aperture corrections). Needed by `roman-phot` unless stpsf finds its data by itself; `roman-phot` checks the data version at start and stops with how to fix it |
 | `ROMAN_TELEM_GROUPS` | Default groups file for `roman-telem GROUP ...` (before `./tlm_groups.yaml` and `config/tlm_groups.yaml`) |
 
 **Command log** ([roman-cmdlog](calibration-and-ops.md#roman-cmdlog-what-was-run-and-what-it-wrote))
@@ -224,12 +224,17 @@ Installed by `pip install -e .` (see [INSTALL.md](../../INSTALL.md)):
 - **I/O:** `fsspec[s3]`, `s3fs`, `requests`, `tqdm`, `keyring`,
   `python-dotenv`.
 
+Required since 1.0.0 (installed by `pip install -e .`):
+
+| Package | For |
+| --- | --- |
+| `stpsf` (+ its data files, downloaded by hand) | STPSF aperture corrections in `roman-phot`, which stops at start without them (`--no-stpsf` to run anyway) |
+| `crds` (comes with `romancal`) | Zeropoints. If the CRDS server can't be reached every SCA gets `zp_ab` = 27.5; `roman-catalog` warns about it |
+
 Optional, used when present:
 
 | Package | For |
 | --- | --- |
-| `stpsf` (+ its data files) | STPSF aperture corrections in `roman-phot` (else 1.0, with a warning) |
-| `crds` (+ `CRDS_PATH`, `CRDS_SERVER_URL`) | Pixel-area map and zeropoint. **Without it every SCA gets `zp_ab` = 27.5** and fluxes are not calibrated; `roman-catalog` warns about it. Comes with `romancal` |
 | `pyarrow` | Parquet output |
 | `tables` | HDF5 output in `roman-telem` |
 | `openpyxl` | `src/extract_car_info.py` |

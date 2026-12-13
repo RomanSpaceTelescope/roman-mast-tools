@@ -1,8 +1,14 @@
 # Workflow: photometry of an exposure with `roman-phot`
 
-Catalogs, background maps and zoo pages for one exposure, on real 1062
-F158 data. All numbers below are from a run on 2026-10-01 in an 8 GB
-container with 2 workers. Reference: [roman-phot.md](../reference/roman-phot.md).
+Catalogs, background maps and zoo pages for one exposure, on real 1084
+F158 data (a deep field 7° from the north ecliptic pole). All numbers below
+are from a run on 2026-12-13 with roman-mast-tools 1.0.0, on a 16-CPU node
+with 8 workers and **no MAST token**. Reference:
+[roman-phot.md](../reference/roman-phot.md).
+
+Before you start: roman-phot needs STPSF and its data files for the
+aperture correction ([INSTALL.md](../../INSTALL.md#for-roman-phot-stpsf-data-and-crds-required)).
+Without them it stops at once and says what to install.
 
 ## 1. Say where outputs go
 
@@ -27,105 +33,130 @@ program-level tools later write next to it.
 ## 2. Check the selection, then run
 
 ```bash
-roman-phot --visit-id 0106201001001005001 --list
+roman-phot --visit-id 0108404003001008001 --list
 
-# A quick test: two SCAs of both exposures in the visit
-roman-phot --visit-id 0106201001001005001 --exposures 1,2 --scas 1,10 --workers 2
+# A quick test: two SCAs of one exposure
+roman-phot --visit-id 0108404003001008001 --exposures 4 --scas 1,10 --workers 2
 
-# The real thing: all 18 SCAs of exposure 1
-roman-phot --visit-id 0106201001001005001 --exposures 1
+# The real thing: all 18 SCAs of exposure 4
+roman-phot --visit-id 0108404003001008001 --exposures 4 --workers 8
 ```
 
-The two-SCA test took about 3 minutes per exposure. The log, for exposure 1:
+The two-SCA test took 3 min 54 s and peaked at 3.1 GB.
+
+`--list` shows the visit's four F158 exposures (2026-10-05, 297 s each,
+PI Barclay) and its 72 `_cal.asdf` files, and says it searched
+anonymously:
 
 ```
-[roman_phot] 2 exposure(s), 2 worker process(es)
-[roman_phot] output directory: /data/phot/01062/exposures/0106201001001005001_0001_f158/
-[roman_phot] SCA 10 (WFI10): bkg=0.174  rms=0.0159  point=339  extended=2330  bright_star=83
-[roman_phot] SCA 01 (WFI01): bkg=0.19  rms=0.0186  point=287  extended=2355  bright_star=73
-[roman_phot] bkg map: 8×8 superpixels  source mask=32.8%  rms=0.02715
-[roman_phot] point sources (626 rows) -> .../0106201001001005001_0001_f158_point_sources.csv
-[roman_phot] extended sources (4685 rows) -> ..._extended_sources.csv
-[roman_phot] artifacts (1612 rows) -> ..._artifacts.csv
-[roman_phot] bright stars (156 rows) -> ..._bright_stars.csv
-[roman_phot] predicted zodi (F158): 0.1027 MJy/sr; measured background / zodi = 1.78
+[roman_mast] No MAST token: anonymous access (public data only). ...
+  1  0108404003001008001   1084   4     3    1    8    1     1  F158       18   264.04339   +72.99183 ...
+  ...
+  4  0108404003001008001   1084   4     3    1    8    1     4  F158       18   263.96299   +72.93993 ...
 ```
 
-Each SCA took about 65 s (15 s of streaming, 7.5 s of background) and peaked
-at 1.7 GB. `source mask=32.8%` in the `bkg map` lines is the share of pixels
-masked (sources, bad pixels) before the background map is fitted; a third
-is normal for this field.
+The full exposure took **8 min 21 s** (`timing.json`: `total_wall_s`
+501), with the main process at 3.4 GB. The log, shortened:
+
+```
+[roman_phot] 1 exposure(s), 8 worker process(es)
+[roman_phot] SCA 01 (WFI01): bkg=0.119  rms=0.0133  point=437  extended=2576  bright_star=135  depth5=25.68(ap)/26.62(psf)
+[roman_phot] SCA 10 (WFI10): bkg=0.119  rms=0.0128  point=493  extended=2792  bright_star=123  depth5=25.67(ap)/26.63(psf)
+  ... (18 SCAs)
+[roman_phot] bkg map: 8×8 superpixels  source mask=31.6%  rms=0.0276
+[roman_phot] point sources (6570 rows) -> .../0108404003001008001_0004_f158_point_sources.csv
+[roman_phot] extended sources (41511 rows) -> ..._extended_sources.csv
+[roman_phot] artifacts (17413 rows) -> ..._artifacts.csv
+[roman_phot] bright stars (2623 rows) -> ..._bright_stars.csv
+[roman_phot] predicted zodi (F158): 0.08808 MJy/sr; measured background / zodi = 1.34
+[roman_phot] predicted background (rbt, day 277): 0.1157 MJy/sr = zodi 0.105 + galactic 0.00788 + thermal 0.00237; measured background / rbt = 1.02
+[roman_nea] NEA ε/δ/ζ: 38.8 / 29.2 / 984 mas (1504 samples)
+[roman_l4] L4 catalogs: 18/18 SCA(s) in .../l4
+[roman_l4] SCA 10: 3386/9162 L4 sources matched; roman-phot point sources with an L4 match 90%; L4 − roman-phot (SNR > 50, n 185): psf +0.111, aper +0.002 mag
+```
+
+- `source mask=31.6%` is the share of pixels masked (sources, bad pixels)
+  before the background map is fitted. About a third is normal here.
+- `depth5` is the 5σ point-source depth of the SCA, aperture / PSF.
+- `NEA` is the guiding jitter during the exposure, from the Engineering DB
+  (no token needed). This early-October exposure guided much worse than
+  December 1084 data (ε 3.2 mas on 2026-12-07).
+- The `roman_l4` lines compare with the MAST L4 catalog of each SCA
+  (fetched into `l4/`, see [l4-vs-roman-phot.md](l4-vs-roman-phot.md)):
+  aperture magnitudes agree to 0.002 mag.
 
 Warnings you can expect:
 
-- `stpsf not available`: no STPSF aperture correction (factor 1.0).
 - `JPL Horizons unavailable ... using the geocentric Sun`: no network to JPL; pitch/roll come from astropy's Sun (within 0.5°).
-- The CRDS zeropoint lookup failing: `zp_ab` = 27.5 (see below).
+- `the Engineering DB did not answer (503 ...)`: a MAST outage. NEA is left empty, the rest of the run is not affected; run again later for NEA.
+- `no FAC telemetry ... (not guiding?)`: the EDB has no guiding data for that time. NEA is left empty.
+- A download `attempt 1 failed (ConnectionError ...); retry`: MAST dropped a connection; the retry handles it.
 
-With 18 SCAs on a small machine, workers can be killed for memory. On the
-second exposure here the pool broke once
-(`worker pool broke (no SCAs completed successfully); rebuilding`), and the
-retry finished with identical catalogs. The failed attempt is still recorded
-in `…_errors.json`.
+On a small machine, 18 SCAs at once can be killed for memory: use fewer
+`--workers`, or fewer `--scas` per call. A broken worker pool is rebuilt and
+the SCAs retried; failed attempts are recorded in `…_errors.json`.
 
 ## 3. What came out
 
 ```
-/data/phot/01062/
-  exposures/0106201001001005001_0001_f158/
+/data/phot/01084/
+  exposures/0108404003001008001_0004_f158/
     …_point_sources.csv   …_extended_sources.csv   …_bright_stars.csv   …_artifacts.csv
-    …_sources.csv  …_summary.csv  …_metadata.csv  …_timing.json  …_mosaic_data.npz
-    …_sca01_epsf.fits  …_sca10_epsf.fits  …_psf_fit.csv
-    …_zoo_stamps.fits                                 (only with --zoo-stamps-fits)
+    …_sources.csv  …_summary.csv  …_metadata.csv  …_timing.json  …_digest.json  …_mosaic_data.npz
+    …_sca01_epsf.fits … …_sca18_epsf.fits  …_psf_fit.csv
+    …_nea.csv  …_nea.png                              guiding jitter (when the EDB has it)
+    …_l4.csv  l4/r…_wfiNN_f158_cat.parquet            MAST L4 catalogs and the match
     …_image_mosaic.png  …_stamp_mosaic.png  …_epsf_mosaic.png  …_source_mosaic.png
     …_bkg_mosaic_{fit,residual,full_fit,full_residual}.png  …_bkg_stamp_{fit,residual}.png
     …_zodi_mosaic.png  …_bkg_over_zodi_mosaic.png  …_rbt_mosaic.png  …_bkg_over_rbt_mosaic.png
     …_histograms.png  …_magnitudes.png
-    overlays/…_sca{NN}_overlay.png
-    zoo/…_extended_zoo_p01.png …                      (400 sources per page)
-  image/  image/postage-stamp/                         links to the mosaics above,
-  background/{coarse,full_fit,full_residual,zodi}/     one folder per kind,
-  background/postage-stamp/stamp_{fit,residual}/       for flipping through a program
+    overlays/…_sca{NN}_overlay.png                    one per SCA
+    zoo/…_extended_zoo_p01.png …                      (5 pages here)
+  image/  background/                                 links to the mosaics above, one
+                                                      folder per kind, for flipping
+                                                      through a program
 ```
 
-**Did the pictures get made?** The PNGs are drawn in a separate process pool
-after the catalogs are written. In the 2-SCA, 2-worker test above, every
-render task was killed for memory: the catalogs and
-`timing.json` were written, the PNGs were not, and the links in `image/` and
-`background/` pointed at nothing. The log shows
-`WARNING: render task failed: …`, and `timing.json` lists them under
-`render_errors`. The same exposure with **one SCA and `--workers 1`** drew
-all of them (1 min 25 s). On a small machine, run fewer SCAs per call. To
-redraw only the background mosaics, use `--remake-mosaics …_mosaic_data.npz`.
-
-`summary.csv`, one row per SCA:
+`summary.csv`, one row per SCA (two of the 18):
 
 | sca | n_point | n_extended | n_artifact | n_bright_stars | fwhm_psf | epsf_fwhm | bkg_fit_mjysr | zodi_mjysr | bkg_over_zodi | zp_ab |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 1 | 287 | 2355 | 1035 | 73 | 1.53 | 1.60 | 0.190 | 0.103 | 1.85 | 27.5 |
-| 10 | 339 | 2330 | 577 | 83 | 1.53 | 1.60 | 0.174 | 0.103 | 1.70 | 27.5 |
-
-Re-checked on 2026-10-07 with the current code (SCA 10 only,
-`--workers 1`, 1 min 25 s): 339 point, 2329 extended, 83 bright stars,
-background / zodi 1.7. The run now also predicts the total sky with the
-STScI background model (zodi + galactic light + thermal = 0.131 MJy/sr),
-and logs `measured background / rbt = 1.33`; see
-[roman-phot.md](../reference/roman-phot.md#predicted-total-sky-roman-rbt).
+| 1 | 437 | 2576 | 714 | 135 | 1.50 | 1.72 | 0.119 | 0.088 | 1.35 | 25.28 |
+| 10 | 493 | 2792 | 1363 | 123 | 1.50 | 1.72 | 0.119 | 0.088 | 1.35 | 25.28 |
 
 How to read it:
 
-- **Mostly galaxies.** 1062 is a high-latitude field (b = −48°), so about 9
-  extended rows for every point source is expected.
+- **Mostly galaxies.** 1084 is a deep extragalactic field, so there are
+  about 6 extended rows for every point source.
 - **Bright stars** are saturated stars measured on their wings with the
   ePSF. They are in their own table, not in the point sources.
-- **Artifacts** are what the classifier screened out. Here they are mostly
-  pieces of bright-star halos and spikes, plus hot pixels (`psf_flag`
-  `too_sharp`).
-- **`bkg_over_zodi` ≈ 1.7–1.85**: the sky is brighter than zodiacal light
-  alone predicts.
-- **`zp_ab` = 27.5** is the fallback used when the `crds` package is
-  missing. Calibrated magnitudes need `crds` installed; see
-  [INSTALL.md](../../INSTALL.md).
+- **Artifacts** are what the classifier screened out: mostly pieces of
+  bright-star halos and spikes, plus hot pixels (`psf_flag` `too_sharp`).
+- **`bkg_over_zodi` ≈ 1.35, background / rbt = 1.02**: zodiacal light
+  alone underpredicts the sky; STScI's background model (zodi + galactic
+  light + thermal) gets it within 2 %.
+- **`zp_ab` = 25.28** comes from CRDS (`photmjsr` and the pixel area). If
+  you ever see 27.5, the CRDS lookup failed and the magnitudes are not
+  calibrated.
+- **`fwhm_psf`** ran from 1.48 to 1.63 px over the 18 SCAs.
+
+### The `pam` column: point sources on the pixel-area map
+
+An L2 pixel holds surface brightness (MJy/sr). A star's flux is its summed
+pixels times the pixel's area on the sky, and that area changes over an
+SCA. roman-phot multiplies every point-source and bright-star flux by
+`pam` = (pixel area at the star, from the exposure's WCS) / (the SCA's
+nominal pixel area), and moves the magnitudes by −2.5 log10(`pam`), as
+MAST's L4 catalogs do. Here `pam` runs from 0.977 to 1.018, mostly along
+y: without it, magnitudes would drift by ~25 mmag from the bottom to the
+top of every SCA. `--no-pam` turns it off. Extended sources are not
+changed.
+
+![L4 − roman-phot vs y on the SCA, without and with the pixel-area map](../img/pam_l4_1043.jpg)
+
+*L4 − roman-phot (aperture) on 1043, without (left) and with (middle) the
+pixel-area map, and the spread of the per-cell offsets within each SCA in
+all 8 filters (right): 5–11 mmag → 1–3 mmag.*
 
 ## 4. Look before you trust it
 
@@ -134,24 +165,15 @@ How to read it:
 - `overlays/…_sca10_overlay.png`: the full SCA (4088 × 4496 px with the
   title and colour bar in MJy/sr). Point sources are drawn as circles,
   extended sources as squares and bright stars as red circles, with counts
-  in the legend (339 / 2330 / 83 on SCA 10). Artifacts are not drawn. Zoom
+  in the legend (493 / 2792 / 123 on SCA 10). Artifacts are not drawn. Zoom
   in on bright stars: their spikes should carry no extended squares.
-- `zoo/…_extended_zoo_p01.png`: every extended source, brightest first,
-  with its Kron ellipse and a label "SCA mag" (page 1 of 6 for SCA 10: 2282
-  objects, mag 19.1 down to 24.2). Bright "galaxies" that are really star
-  fragments, streaks or hot pixels show up here first.
+- `zoo/…_extended_zoo_p01.png`: extended sources, brightest first, with
+  their Kron ellipse and a label "SCA mag". Bright "galaxies" that are
+  really star fragments, streaks or hot pixels show up here first.
 - `background/coarse/…_bkg_mosaic_residual.png`: structure left after the
   background fit (stray light, glows).
 - `…_epsf_mosaic.png` and `epsf_*` in the summary: the PSF of each SCA.
-
-## 5. Same SCA, different exposure
-
-The second F158 exposure of pass 2 (`0106201002001005001`, exposure 2)
-gave SCA 1 a measured PSF FWHM of **1.83 px**, against 1.51–1.53 px for
-every other exposure and SCA here. With the wider PSF, 773 rows were
-classified as point sources instead of ~290. When counts jump like this, look
-at `fwhm_psf` and the ePSF first. The overlays show whether it is the
-optics, the guiding or the classifier.
+- `…_nea.png`: the guiding during the exposure.
 
 ## Next
 
@@ -159,5 +181,6 @@ optics, the guiding or the classifier.
   ([program-catalog.md](program-catalog.md)).
 - Merge them into one catalog: `roman-catalog`
   ([program-catalog.md](program-catalog.md)).
+- Compare with the MAST L4 catalogs: [l4-vs-roman-phot.md](l4-vs-roman-phot.md).
 - Vet the extended sources against each other:
   [zoo-artifacts.md](zoo-artifacts.md).

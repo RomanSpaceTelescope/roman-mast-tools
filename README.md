@@ -36,25 +36,25 @@ covered by an offline test on synthetic data
 | 8 | [Telemetry, attitude and the RCS ice monitor](#8-telemetry-attitude-and-the-rcs-ice-monitor) | `roman-telem`, `roman-nea`, `roman-radec-to-pitchyaw` |
 | 9 | [Many exposures on a SLURM cluster, and the roman-phot watchdog](#9-many-exposures-on-a-slurm-cluster-and-the-roman-phot-watchdog) | `slurm/submit*.sh`, `slurm/watch.sbatch`, `roman-cmdlog` |
 
-The examples use commissioning programs (1024, 1043, 1062, 1084, and the
+The examples use commissioning programs (1024, 1043, 1059, 1084, and the
 1039 ice monitor), which are public on MAST: no token needed. Outputs go
 under `$ROMAN_PHOT_OUTPUT_ROOT`, here `/data/phot`.
 
 ### 1. Find an exposure and look at it
 
 ```bash
-# What did pass 1 of program 1062 take?
-roman-mast --visit-id '01062010010010*'
+# What did pass 1 of program 1059 (Carina) take?
+roman-mast --visit-id '01059010010010*'
 
 # Two SCAs of the first F158 exposure as FITS (+ a metadata CSV)
-roman-fits --visit-id 0106201001001005001 --exposures 1 --scas 1,10 --out-dir /data/wfi
+roman-fits --visit-id 0105901001001005001 --exposures 1 --scas 1,10 --out-dir /data/wfi
 
 # A full-resolution grayscale PNG of SCA 10 (--mosaic instead of --sca: all 18 SCAs)
-roman-color --sca 10 --program 1062 --pass 1 --gray observation=5,visit=1,exposure=1 \
+roman-color --sca 10 --program 1059 --pass 1 --gray observation=5,visit=1,exposure=1 \
     --out-dir /data/color
 
 # Every header keyword of 4 SCAs as one CSV
-roman-metadata --visit-id 0106201001001005001 --exposures 1 --scas 1-4 -o meta_f158.csv
+roman-metadata --visit-id 0105901001001005001 --exposures 1 --scas 1-4 -o meta_f158.csv
 
 # One SCA with its amplifier-channel grid, from a local folder or an s3:// prefix
 roman-view-sca s3://stpubdata/roman/nexus/soc_simulations/tutorial_data/roman-2026.2 \
@@ -72,13 +72,13 @@ ignores `--visit-id` when `--detector` is given, so use `--scas` instead.
 ### 2. Photometry of an exposure
 
 ```bash
-roman-phot --visit-id 0106201001001005001 --list                               # what would run
-roman-phot --visit-id 0106201001001005001 --exposures 1 --scas 10 --workers 1  # 1 SCA, ~1.5 min
-roman-phot --visit-id 0106201001001005001 --exposures 1                        # all 18 SCAs
+roman-phot --visit-id 0108404003001008001 --list                               # what would run
+roman-phot --visit-id 0108404003001008001 --exposures 4 --scas 1,10 --workers 2  # 2 SCAs, ~4 min
+roman-phot --visit-id 0108404003001008001 --exposures 4 --workers 8            # all 18 SCAs, ~8 min
 roman-zodi --ra 58.6 --dec -49.4 --time 2026-09-29T04:13:00 --filter F158      # predicted zodi only
 ```
 
-Outputs go to `<output root>/01062/exposures/<exp_label>/`: point-source,
+Outputs go to `<output root>/01084/exposures/<exp_label>/`: point-source,
 extended-source and bright-star catalogs, a per-SCA summary, overlays, zoo
 pages, background, zodi and ePSF mosaics. On machines with 8 GB of memory
 or less, run a few SCAs per call: the PNG step can be killed for memory
@@ -93,10 +93,10 @@ it: `roman-phot --epsf-lib-add LIB` → `roman-epsf-lib build LIB` →
 ### 3. One catalog for a whole program
 
 ```bash
-roman-catalog /data/phot/01062 --list            # which exposures would be merged
-roman-catalog /data/phot/01062 --max-sources 0   # merge, Gaia DR3 names, every source kept
-roman-catalog-force /data/phot/01062             # forced photometry of every source in every covering exposure
-roman-catalog-plots /data/phot/01062             # Hess, color-color, counts, depth, repeatability, vs Gaia
+roman-catalog /data/phot/01084 --list            # which exposures would be merged
+roman-catalog /data/phot/01084 --max-sources 0   # merge, Gaia DR3 names, every source kept
+roman-catalog-force /data/phot/01084             # forced photometry of every source in every covering exposure
+roman-catalog-plots /data/phot/01084             # Hess, color-color, counts, depth, repeatability, vs Gaia
 roman-sky /data/phot                             # every program in the output root on one sky map
 ```
 
@@ -108,13 +108,13 @@ sources. Merge only exposures whose WCS is good (`gaia_recovered_frac`
 ### 4. Are these extended sources real?
 
 ```bash
-roman-ext-vet /data/phot/01062                                      # verdicts from the catalogs alone
-roman-zoo-force /data/phot/01062 --n-objects 20 --workers 4         # same positions in every exposure
-roman-zoo-force /data/phot/01062 --verdicts transient --n-objects 6 # look at what was flagged
-roman-zoo-align --program 1062 --n-objects 60                       # aligned + difference zoos
+roman-ext-vet /data/phot/01084                                      # verdicts from the catalogs alone
+roman-zoo-force /data/phot/01084 --n-objects 20 --workers 4         # same positions in every exposure
+roman-zoo-force /data/phot/01084 --verdicts transient --n-objects 6 # look at what was flagged
+roman-zoo-align --program 1084 --n-objects 60                       # aligned + difference zoos
 roman-zoo-label serve /data/phot                                    # click stamps: galaxy / star / artifact
 roman-zoo-trainer serve /data/phot                                  # the same over every program; model refits
-roman-phot ... --zoo-labels /data/phot/01062                        # use those labels in later runs
+roman-phot ... --zoo-labels /data/phot/01084                        # use those labels in later runs
 ```
 
 Only a dither separates sky from detector: repeats at one pointing land on
@@ -150,8 +150,8 @@ roman-mosaic --from-tiles /data/mosaics/<label> --stretch sqrt       # new look,
 roman-zoom /data/mosaics/<label>                                     # open <label>_zoom/index.html
 ```
 
-<p align="center"><img src="docs/img/mosaic_synthetic.png" width="420" alt="roman-mosaic of synthetic data"><br>
-<sub>roman-mosaic of synthetic data: two SCAs, two dithered exposures, north up.</sub></p>
+<p align="center"><img src="docs/img/mosaic_1059_carina_5filter.jpg" width="480" alt="Five-filter Roman colour mosaic of the Carina nebula"><br>
+<sub>6′ of the Carina nebula (program 1059), five filters, colours set in Pixel Clarity and made with <code>roman-zoom --color-json</code> (<a href="docs/workflows/mosaics.md">how</a>).</sub></p>
 
 Every input SCA's sky is matched, and the dithers fill the gaps between
 SCAs. For photometry on summed repeats, use `roman-fits --stack` then
@@ -184,14 +184,14 @@ roman-telem --plot-groups config/tlm_groups.yaml --list-groups                # 
 roman-telem -m WFI_MCE_SRCS_PD1_V WFI_MCE_SRCS_PD2_V -s 2026-09-29 -e 2026-09-30 \
     -o pd.csv --plot-output pd.png                                            # two mnemonics, one day
 roman-telem --plot-groups config/tlm_groups.yaml --select-groups temp_mpa_ctrl \
-    -s 2026-09-29T02:00 -e 2026-09-29T06:00 --program-spans --program-filter 1062 \
-    --plot-output mpa.png                                                     # detector temperature, 1062 shaded
+    -s 2026-10-23T06:00 -e 2026-10-23T08:00 --program-spans --program-filter 1059 \
+    --plot-output mpa.png                                                     # detector temperature, 1059 shaded
 roman-telem --mnemonics-file config/ACS_Attitude.txt -s 2026-09-29T02:31:31 \
     -e 2026-09-29T02:36:42 -o acs.csv                                         # attitude quaternion over one exposure
 roman-telem -m WFIF_FAC_EPSILON WFIF_FAC_DELTA WFIF_FAC_ZETA -s 2026-09-29T02:31:31 \
     -e 2026-09-29T02:36:42 -o fac.csv --plot-output fac.png --plot-per-mnemonic   # guiding errors
 roman-radec-to-pitchyaw 83.82 -5.39 2026-11-21                                # pitch/yaw/PA of a target on a date
-roman-mast --visit-id 0106201001001001001 --pitch-roll                        # pitch/roll/yaw of real exposures
+roman-mast --visit-id 0105901001001001001 --pitch-roll                        # pitch/roll/yaw of real exposures
 roman-telem --ice-monitor --ice-cache-dir ~/ice_cache -o ice.csv --plot-output ice.png
 ```
 
@@ -254,13 +254,15 @@ git clone https://github.com/RomanSpaceTelescope/roman-mast-tools.git
 cd roman-mast-tools
 python -m venv .venv
 source .venv/bin/activate
-pip install -e ".[dev]" crds
+pip install -e ".[dev]"
 ```
 
 This installs every `roman-*` command (see [All the tools](#all-the-tools))
-and the pinned `astroquery` that streaming needs. `crds` gives calibrated
-zeropoints: without it every `zp_ab` is 27.5. Conda, Windows and
-troubleshooting: [INSTALL.md](INSTALL.md).
+and the pinned `astroquery` that streaming needs. For `roman-phot`, also
+download the STPSF data files and set `STPSF_PATH`
+([INSTALL.md](INSTALL.md#for-roman-phot-stpsf-data-and-crds-required));
+nothing else needs setting up. Conda, Windows and troubleshooting:
+[INSTALL.md](INSTALL.md).
 
 ### 2. Check the install (no network, no token)
 
@@ -298,7 +300,7 @@ Roman data on MAST and the Roman Engineering DB telemetry are public, so
 searches, streaming and telemetry work without a token:
 
 ```bash
-roman-mast --program 1062 --execution-plan 1 --pass 1    # one line per exposure
+roman-mast --program 1059 --execution-plan 1 --pass 1    # one line per exposure
 roman-mast --help                                        # every filter
 roman-telem -m SCF_AC_SDR_QBJ_1 -s 2026-11-10T00:00:00 -e 2026-11-10T00:01:00 -o q.csv  # telemetry
 ```

@@ -31,11 +31,11 @@ the Gaia plot shows such an offset.
 
 Usage
 -----
-    roman-catalog-plots /data/phot/01062                  # -> 01062/analysis/catalog_plots/
-    roman-catalog-plots /data/phot/01062/catalog/01062_catalog.csv --out-dir plots
-    roman-catalog-plots /data/phot/01062 --filter F087,F106,F158
-    roman-catalog-plots /data/phot/01062 --cmd F087-F158,F106-F184 --ccd F087-F106:F106-F158
-    roman-catalog-plots /data/phot/01062 --only cmd,ccd
+    roman-catalog-plots /data/phot/01084                  # -> 01084/analysis/catalog_plots/
+    roman-catalog-plots /data/phot/01084/catalog/01084_catalog.csv --out-dir plots
+    roman-catalog-plots /data/phot/01084 --filter F087,F106,F158
+    roman-catalog-plots /data/phot/01084 --cmd F087-F158,F106-F184 --ccd F087-F106:F106-F158
+    roman-catalog-plots /data/phot/01084 --only cmd,ccd
 """
 
 import argparse

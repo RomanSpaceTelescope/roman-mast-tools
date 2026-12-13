@@ -2256,19 +2256,19 @@ Every run drops one folder per exposure under --out-dir (default cwd):
 
 Examples:
   # See what's available (no output yet)
-  roman-fits --visit-id 0106201001001005001 --list
+  roman-fits --visit-id 0105901001001005001 --list
 
-  # Two SCAs of exposure 1 as FITS under /tmp/wfi/v0106201001001005001_exp01/
-  roman-fits --visit-id 0106201001001005001 --exposures 1 --scas 1,10 --out-dir /tmp/wfi
+  # Two SCAs of exposure 1 as FITS under /tmp/wfi/v0105901001001005001_exp01/
+  roman-fits --visit-id 0105901001001005001 --exposures 1 --scas 1,10 --out-dir /tmp/wfi
 
   # All 18 SCAs, RICE compressed
-  roman-fits --visit-id 0106201001001005001 --exposures 1 --compress --out-dir /tmp/wfi
+  roman-fits --visit-id 0105901001001005001 --exposures 1 --compress --out-dir /tmp/wfi
 
   # Both exposures of the visit: one v..._expNN/ folder each
-  roman-fits --visit-id 0106201001001005001 --exposures 1-2 --out-dir /tmp/wfi
+  roman-fits --visit-id 0105901001001005001 --exposures 1-2 --out-dir /tmp/wfi
 
   # Co-add the two repeats SCA by SCA (same pointing)
-  roman-fits --visit-id 0106201001001005001 --exposures 1-2 --stack --out-dir /tmp/wfi
+  roman-fits --visit-id 0105901001001005001 --exposures 1-2 --stack --out-dir /tmp/wfi
 
   # Only some SCAs
   roman-fits --program 1039 --execution-plan 2 --pass 4 --observation 7 --sca-only \\

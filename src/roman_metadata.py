@@ -442,16 +442,16 @@ to pick which to include.
 
 Examples:
   # See what's available first (list only, no export)
-  roman-metadata --visit-id 0106201001001005001 --list
+  roman-metadata --visit-id 0105901001001005001 --list
 
   # Every SCA of exposure 1 to a CSV
-  roman-metadata --visit-id 0106201001001005001 --exposures 1 --output exp1_meta.csv
+  roman-metadata --visit-id 0105901001001005001 --exposures 1 --output exp1_meta.csv
 
   # Some SCAs of both exposures in the visit
-  roman-metadata --visit-id 0106201001001005001 --exposures 1-2 --scas 1-6
+  roman-metadata --visit-id 0105901001001005001 --exposures 1-2 --scas 1-6
 
   # Level-1 (uncal) metadata for one visit
-  roman-metadata --visit-id 0106201001001005001 --data-level 1
+  roman-metadata --visit-id 0105901001001005001 --data-level 1
 
 Without --exposures every exposure the search finds is exported. Read the CSV
 with pandas dtype={'visit_id': str} to keep the leading zero.

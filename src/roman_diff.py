@@ -25,10 +25,10 @@ selection). A side can also be a path to local L2 files (a *_cal.asdf, a
 folder or a cal_files.txt; same as --l2-dir).
 
     # Exposure 2 minus exposure 1 of one visit, every SCA
-    roman-diff --visit-id 0106201001001005001 --a "--exposures 2" --b "--exposures 1"
+    roman-diff --visit-id 0105901001001005001 --a "--exposures 2" --b "--exposures 1"
 
     # The same for two SCAs; see what would be done first
-    roman-diff --visit-id 0106201001001005001 --scas 1,10 \\
+    roman-diff --visit-id 0105901001001005001 --scas 1,10 \\
         --a "--exposures 2" --b "--exposures 1" --list
 
     # Ratio of SCA 7 in every pass of the 1043 ice monitor over pass 1
@@ -36,12 +36,12 @@ folder or a cal_files.txt; same as --l2-dir).
         --scas 7 --b "--pass 1"
 
     # Two different SCAs of one exposure
-    roman-diff --visit-id 0106201001001005001 --exposures 1 \\
+    roman-diff --visit-id 0105901001001005001 --exposures 1 \\
         --a "--scas 1" --b "--scas 10"
 
     # A local file against MAST
-    roman-diff --a /data/roman/01062/l2/r0106201001001005001_0002_wfi01_f158_cal.asdf \\
-        --b "--visit-id 0106201001001005001 --exposures 1 --scas 1"
+    roman-diff --a /data/roman/01059/l2/r0105901001001005001_0002_wfi01_f158_cal.asdf \\
+        --b "--visit-id 0105901001001005001 --exposures 1 --scas 1"
 
 B must be one exposure (or one SCA). A may match several exposures: each
 is compared with B (e.g. every pass of a monitor over the first one; B

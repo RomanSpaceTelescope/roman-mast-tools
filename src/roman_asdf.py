@@ -8,22 +8,22 @@ MAST name, for ASDF viewers (Pixel Clarity) or for the other tools' --l2-dir.
     <output-root>/<program>/l2/r{visit_id}_{exp}_wfi{NN}_{filter}_cal.asdf
 
 <program> is the 5-digit program folder roman-phot and roman-l1-batch use
-(01062). L2 kinds (cal, wcs, gw, segm_sca, cat_sca) go to l2/, L1 ramps
+(01059). L2 kinds (cal, wcs, gw, segm_sca, cat_sca) go to l2/, L1 ramps
 (--kinds uncal) to l1/, L3 coadd tiles (--kinds coadd, segm, cat) to l3/.
 --output-root defaults to $ROMAN_PHOT_OUTPUT_ROOT, else the current folder.
 
     # What would be downloaded (no download)
-    roman-asdf --visit-id 0106201001001005001 --list
+    roman-asdf --visit-id 0105901001001005001 --list
 
     # Two SCAs of exposure 1
-    roman-asdf --visit-id 0106201001001005001 --exposures 1 --scas 1,10 \\
+    roman-asdf --visit-id 0105901001001005001 --exposures 1 --scas 1,10 \\
         --output-root /data/roman
 
-    # Every F158 L2 file of program 1062, plus the per-SCA catalogs
-    roman-asdf --program 1062 --filter F158 --kinds cal,cat_sca
+    # Every F158 L2 file of program 1059, plus the per-SCA catalogs
+    roman-asdf --program 1059 --filter F158 --kinds cal,cat_sca
 
     # Read them back without MAST
-    roman-fits --l2-dir /data/roman/01062/l2 --list
+    roman-fits --l2-dir /data/roman/01059/l2 --list
 
 Or give roman-phot exposure folders (<root>/<program>/exposures/<exp_label>/,
 or a program folder for all of them): each exposure's files go into an l2/
@@ -32,8 +32,8 @@ folder inside its own exposure folder.
     # The 18 _cal.asdf of one roman-phot exposure, into its l2/ folder
     roman-asdf /data/roman/01043/exposures/0104303001001001001_0002_f062
 
-    # Every F158 exposure roman-phot measured in 1062, SCAs 1 and 10
-    roman-asdf /data/roman/01062 --filter F158 --scas 1,10
+    # Every F158 exposure roman-phot measured in 1084, SCAs 1 and 10
+    roman-asdf /data/roman/01084 --filter F158 --scas 1,10
 
 Files already on disk are skipped (--overwrite downloads them again). Each
 file goes to a `.part` file first and is renamed when complete, so an

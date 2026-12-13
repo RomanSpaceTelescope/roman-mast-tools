@@ -58,7 +58,7 @@ Outputs (default `{root}/analysis/sky/`):
 Usage
 -----
     roman-sky /data/phot                         # every program folder
-    roman-sky /data/phot --programs 1043,1062    # a few programs
+    roman-sky /data/phot --programs 1043,1084    # a few programs
     roman-sky /data/phot --bin-deg 5 --out-dir sky
     roman-sky /data/phot --positions sources     # old outputs: source tables, no MAST
     roman-sky /data/phot --positions v1          # V1 pointing only, no footprints
@@ -1635,7 +1635,7 @@ def build_parser():
                     help='roman-phot output root holding one folder per program '
                          '(default: output_root from config.ini, as roman-phot)')
     ap.add_argument('--programs', default=None,
-                    help='Comma-separated programs to include, e.g. 1043,1062 (default: all)')
+                    help='Comma-separated programs to include, e.g. 1043,1084 (default: all)')
     ap.add_argument('--bin-deg', type=float, default=2.0,
                     help='Exposures of one program within this many degrees of a field\'s '
                          'first exposure share one marker')

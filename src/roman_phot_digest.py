@@ -710,7 +710,7 @@ def build_parser():
                     help='last (default for the text view: since you last looked), all '
                          '(default for csv/jsonl/sql), 24h, 7d, or a date/time such as '
                          '2026-10-15 or 2026-10-15T08:00 (local time unless it ends in Z)')
-    ap.add_argument('--program', help='Only these programs (comma-separated, e.g. 1043,1062)')
+    ap.add_argument('--program', help='Only these programs (comma-separated, e.g. 1043,1084)')
     ap.add_argument('--status', help='Only these statuses (comma-separated: ok,partial,failed)')
     ap.add_argument('--by', choices=('program', 'exposure'), default='program',
                     help='Text view: one line per program (default) or per exposure')

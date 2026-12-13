@@ -33,7 +33,7 @@ submit.sh ─► roman-phot-batch plan  ─► manifest.jsonl (exposures not yet
 
 ```bash
 export ROMAN_PHOT_ENV=/shared/roman/env.sh
-slurm/submit.sh --visit-id '01062*'               # a MAST query (any roman-mast filters)
+slurm/submit.sh --visit-id '01059*'               # a MAST query (any roman-mast filters)
 slurm/submit.sh --days 2                           # "everything recent"
 slurm/submit.sh --s3-prefix s3://bucket/roman/l2   # direct S3, no MAST
 slurm/submit.sh --days 2 -- --no-stpsf --share-bkg # roman-phot options after --
@@ -499,7 +499,7 @@ submit_epsf_lib.sh ─► roman-epsf-lib-batch plan  ─► manifest.jsonl (one 
 ```bash
 export ROMAN_PHOT_ENV=/shared/roman/env.sh
 slurm/submit_epsf_lib.sh /shared/roman/epsf_lib                      # every filter and SCA collected
-slurm/submit_epsf_lib.sh /shared/roman/epsf_lib --filters F158 --programs 1043 1062
+slurm/submit_epsf_lib.sh /shared/roman/epsf_lib --filters F158 --programs 1043 1084
 # submit_epsf_lib.sh: tasks 0-143 -> array 1234, report 1235, run dir .../_runs/epsf-lib-20261006T120000Z
 ```
 

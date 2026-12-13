@@ -645,7 +645,7 @@ def _write_aligned_fits(tiles, ref_cat, out_path, ncols):
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--program', type=int, required=True,
-                   help='APT program ID (e.g. 1062).')
+                   help='APT program ID (e.g. 1059).')
     p.add_argument('--nexus-dir', default=_DEFAULT_NEXUS,
                    help='roman-phot output_root: the folder holding {program:05d}/. '
                         'Default: $ROMAN_PHOT_OUTPUT_ROOT.')

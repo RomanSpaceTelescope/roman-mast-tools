@@ -17,6 +17,55 @@ roman-zoom                   a tile pyramid you open in the browser
 roman-hips                   HiPS tiles for Aladin / Pixel Clarity, filters on one sky grid
 ```
 
+## Start here: a 5-filter colour mosaic of Carina (1059)
+
+<p align="center"><img src="../img/mosaic_1059_carina_5filter.jpg" width="640" alt="Five-filter Roman colour mosaic of a 6 arcminute field in the Carina nebula"></p>
+<p align="center"><em>6′ × 6′ of the Carina nebula around 10:36:53.7 −58:37:03, program 1059
+(2026-10-23), 18 exposures per filter. F062 blue, F106 azure, F129 green, F158 orange,
+F213 red. Made with the commands below (<code>roman-zoom --color-json</code>, binned ×3).</em></p>
+
+Real program 1059, run on 2026-12-13 with no MAST token. Four commands:
+a grid, the mosaics, colours chosen by eye, and the picture.
+
+```bash
+# 1. One 6' north-up grid that every filter will share (reads one exposure's WCS, ~1 min)
+roman-mosaic --program 1059 --group-by filter --near 159.223629 -58.617608 --box 6 6 \
+    --north-up --write-grid grid_1059_6arcmin.json
+
+# 2. Which group number is which filter?
+roman-mosaic --program 1059 --group-by filter --near 159.223629 -58.617608 --box 6 6 --list
+#   1. filter_F062  2. F087  3. F106  4. F129  5. F158  6. F184  7. F213  8. F146  (18 exposures each)
+
+# 3. The five mosaics, one per filter (each 4-7 min, 15 input SCAs, 3275 x 3274 px at 0.11")
+for g in 1 3 4 5 7; do
+  roman-mosaic --program 1059 --group-by filter --groups $g \
+      --grid-from grid_1059_6arcmin.json --near 159.223629 -58.617608 --box 6 6 \
+      --sky overlap --out-dir mosaics
+done
+
+# 4. The colour picture, with colours set in Pixel Clarity (12 s, 239 tiles + a TIFF)
+roman-zoom --color-json examples/carina_1059_color.json mosaics --format html,tiff
+```
+
+- **`--sky overlap`, not the default `--sky match`.** `match` takes each
+  SCA's own median as its sky, but in Carina that median is mostly nebula,
+  different on every SCA, so it left faint SCA-shaped steps (section 5.3).
+  `overlap` solves the offsets from where the SCAs overlap.
+- **Step 4's colours** came from opening the five mosaics in Pixel Clarity
+  as one colour mosaic (each filter its own hue, MTF stretch, saturation
+  2.5) and exporting its colour settings:
+  [examples/carina_1059_color.json](../../examples/carina_1059_color.json).
+  Step by step: [pixel-clarity-colour.md](pixel-clarity-colour.md).
+- **How close is it to Pixel Clarity?** Against Pixel Clarity's own
+  export of the same view: median difference 5–6 counts of 255. The
+  brightest areas come out up to ~13 counts less warm, because Pixel
+  Clarity's warmth (0.28 here) is not in the exported settings.
+- On SLURM, step 3 is one array task per filter
+  (`#SBATCH --array=1,3,4,5,7`, `--groups $SLURM_ARRAY_TASK_ID`; 8 CPUs,
+  32 GB was plenty).
+
+The sections below go through each step in more detail, on 1084, 1083 and 1054.
+
 ## 1. Which exposures go together?
 
 ```bash
@@ -55,9 +104,6 @@ prog01084_filter_F158_dither02_n01: 4365x4365 px, 4 input SCAs (0 left out), cov
   grid.
 - `--sky match` (default) puts every input SCA's sky on the group median
   (0.1466 MJy/sr here), so SCA-shaped steps don't show.
-
-<p align="center"><img src="../img/mosaic_synthetic.png" width="420" alt="roman-mosaic of synthetic data"></p>
-<p align="center"><em>What a roman-mosaic PNG looks like, made from synthetic data from the test suite (not 1084).</em></p>
 
 What is in `prog01084_filter_F158_dither01_n03/`:
 
