@@ -57,6 +57,35 @@ The symptom is that every SCA fails with
 pip install --force-reinstall --no-deps "git+https://github.com/snbianco/astroquery.git@mast-beta-release"
 ```
 
+## For roman-phot: STPSF data and CRDS (required)
+
+`roman-phot` corrects every aperture flux for the light outside the
+aperture with a model PSF from **STPSF** (about 0.2 mag at the default
+3.75 px radius). `pip install -e .` installs the `stpsf` package, but not
+its data files (a few GB), so:
+
+1. Download the STPSF data files **of the version stpsf asks for**, from
+   <https://stpsf.readthedocs.io/en/stable/installation.html#data-install>,
+   and unpack them anywhere.
+2. Point to them, e.g. in your shell profile:
+   ```bash
+   export STPSF_PATH=/path/to/stpsf-data
+   ```
+3. Check it: `python -c "import roman_photometry as r; print(r.stpsf_ready())"` prints `True`.
+
+If the data are missing or too old, `roman-phot` stops at start with a
+message saying what to fix. `--no-stpsf` runs without it on purpose
+(aperture correction 1.0, so fluxes are too faint).
+
+**CRDS** (installed with `romancal`) gives the zeropoints. Nothing to set:
+the tools use `CRDS_SERVER_URL=https://roman-crds.stsci.edu` and
+`CRDS_PATH=~/crds_cache` unless you set them yourself (a shared cache
+saves downloads on a cluster).
+
+No other environment variable is needed. Outputs go to `--out-dir`, else
+`$ROMAN_PHOT_OUTPUT_ROOT`, else the `output_root` of a `config.ini` (home
+folder, then current folder), else the current folder.
+
 ## Optional packages
 
 `pip install -e .` does not install these. Without them some features are
@@ -64,8 +93,6 @@ skipped, usually with a warning.
 
 | Package | Install | Without it |
 | --- | --- | --- |
-| `crds` | `pip install crds`; set `CRDS_SERVER_URL=https://roman-crds.stsci.edu` and `CRDS_PATH=<cache dir>` | `roman-phot` uses `zp_ab` = 27.5 on every SCA: **fluxes and magnitudes are not calibrated** |
-| `stpsf` + data | `pip install stpsf`; set `STPSF_PATH` to the data files | No STPSF aperture correction (factor 1.0) |
 | `pyarrow` | `pip install pyarrow` | No Parquet output in `roman-telem` |
 | `tables` | `pip install tables` | No HDF5 output in `roman-telem` |
 | `openpyxl` | `pip install openpyxl` | `extract_car_info.py` can't read the CAST spreadsheet |

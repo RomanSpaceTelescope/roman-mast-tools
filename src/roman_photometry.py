@@ -17,6 +17,9 @@ import json
 import warnings
 import numpy as np
 
+import roman_env
+roman_env.apply_defaults()
+
 from astropy.io import fits
 from astropy.stats import SigmaClip, sigma_clipped_stats
 from astropy.table import Table, vstack
@@ -996,8 +999,7 @@ def make_aperture_correction(filter_name, detector_name, aperture_radius_pix,
         except Exception as exc:
             warnings.warn(f"apcorr disk cache read failed ({disk_path}): {exc}")
 
-    if not HAS_STPSF:
-        warnings.warn("stpsf unavailable; aperture correction = 1.0")
+    if not stpsf_ready():
         def _flat(x, y):
             return np.ones_like(np.atleast_1d(x), dtype=float)
         return _flat
@@ -1070,6 +1072,34 @@ def make_aperture_correction(filter_name, detector_name, aperture_radius_pix,
 # ---------------------------------------------------------------------------
 # PIECE 7: CRDS integration (PAM + zeropoint)
 # ---------------------------------------------------------------------------
+
+_STPSF_STATE = {}
+
+
+def stpsf_ready():
+    """True when stpsf is installed and finds data files of the version it
+    needs. Checked once per process; when it fails, one clear message says
+    how to fix it and aperture corrections are 1.0 (fluxes then miss the
+    light outside the aperture, ~0.2 mag at 3.75 px)."""
+    if 'ok' in _STPSF_STATE:
+        return _STPSF_STATE['ok']
+    ok, why = HAS_STPSF, 'stpsf is not installed'
+    if ok:
+        try:
+            stpsf.utils.get_stpsf_data_path(
+                data_version_min=getattr(stpsf, 'DATA_VERSION_MIN', None))
+        except BaseException as e:          # stpsf raises OSError, sometimes SystemExit
+            ok, why = False, str(e).strip().splitlines()[0]
+    _STPSF_STATE['ok'] = ok
+    _STPSF_STATE['why'] = '' if ok else why
+    if not ok:
+        print("[roman-phot] WARNING: STPSF can't be used, so the aperture correction "
+              f"is 1.0 (fluxes too faint by the light outside the aperture): {why}\n"
+              "  Fix: download the STPSF data files of the version stpsf asks for "
+              "(https://stpsf.readthedocs.io/en/stable/installation.html#data-install) "
+              "and set STPSF_PATH to their folder.", file=sys.stderr)
+    return ok
+
 
 def wcs_pixel_area_sr(wcs_hdr, x, y):
     """Sky area (sr) of the pixel at each 0-based (x, y), from the exposure's

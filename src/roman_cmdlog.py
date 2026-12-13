@@ -415,6 +415,11 @@ def logged(tool):
     def deco(fn):
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
+            try:
+                import roman_env
+                roman_env.apply_defaults()
+            except Exception:
+                pass
             argv = args[0] if args and isinstance(args[0], (list, tuple)) else \
                 kwargs.get('argv')
             if argv is None:

@@ -190,17 +190,38 @@ def _log(msg):
 # Optics
 # ---------------------------------------------------------------------------
 
+_FALLBACK_WARNED = []
+
+
+def stpsf_data_root():
+    """STPSF data folder: $STPSF_PATH, else where stpsf itself finds it, else None."""
+    root = os.environ.get('STPSF_PATH')
+    if root:
+        return root
+    try:
+        import stpsf
+        return stpsf.utils.get_stpsf_data_path()
+    except BaseException:
+        return None
+
+
 def throughput(filt, sca=None):
     """(lambda in um, system throughput) of a WFI filter: the stpsf per-SCA
     file under $STPSF_PATH when there is one, else the embedded WFI01 table."""
     f = filt.upper()
-    root = os.environ.get('STPSF_PATH')
+    root = stpsf_data_root()
     if sca and root:
         path = os.path.join(root, 'WFI', 'filters', f'WFI{int(sca):02d}', f'{f}_throughput.fits')
         if os.path.exists(path):
             from astropy.io import fits
             d = fits.getdata(path)
             return np.asarray(d['WAVELENGTH'], float) / 1e4, np.asarray(d['THROUGHPUT'], float)
+    if sca and not _FALLBACK_WARNED:
+        _FALLBACK_WARNED.append(1)
+        import warnings
+        warnings.warn('roman_ice.throughput: no STPSF data files found, so every SCA uses '
+                      'the embedded WFI01 table (band edges 0.004-0.01 um off); install '
+                      'them and set STPSF_PATH (INSTALL.md)')
     if f not in _THROUGHPUT:
         raise KeyError(f'no throughput for {filt!r}; filters: {", ".join(_THROUGHPUT)}')
     start, vals = _THROUGHPUT[f]
@@ -443,7 +464,7 @@ def reflection_any(lam_um, d_ice_nm, coat, n_ice=N_ICE, filt=None):
 
 
 def sca_throughput_file(filt, sca):
-    root = os.environ.get('STPSF_PATH')
+    root = stpsf_data_root()
     if not (sca and root):
         return None
     path = os.path.join(root, 'WFI', 'filters', f'WFI{int(sca):02d}',

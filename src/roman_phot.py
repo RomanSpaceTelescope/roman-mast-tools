@@ -6328,6 +6328,24 @@ def main(argv=None):
         except RuntimeError as exc:
             sys.exit(f'[roman_phot] ERROR: {exc}')
 
+    # STPSF gives the aperture correction: without it every flux would miss
+    # the light outside the aperture (~0.2 mag), so stop here rather than
+    # after every SCA (--no-stpsf runs without it on purpose).
+    needs_stpsf = not (args.no_stpsf or args.list or getattr(args, 'list_kinds', False)
+                       or getattr(args, 'bkg_only', False)
+                       or (getattr(args, 'mosaic_dir', None)
+                           and getattr(args, 'mosaic_apcorr', 'stpsf') != 'stpsf'))
+    if needs_stpsf:
+        from roman_photometry import stpsf_ready, _STPSF_STATE
+        if not stpsf_ready():
+            sys.exit('[roman_phot] ERROR: roman-phot needs STPSF and its data files for '
+                     f'the aperture correction: {_STPSF_STATE["why"]}\n'
+                     '  Install: pip install stpsf, then download the data files of the '
+                     'version it asks for\n'
+                     '  (https://stpsf.readthedocs.io/en/stable/installation.html#data-install) '
+                     'and set STPSF_PATH to their folder.\n'
+                     '  Or run with --no-stpsf (aperture correction 1.0: fluxes too faint).')
+
     # ---------------------------------------------------------------------------
     # Determine input mode: MAST query, local URI file, or stacked FITS dir
     # ---------------------------------------------------------------------------
