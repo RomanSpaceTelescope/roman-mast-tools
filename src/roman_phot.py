@@ -6047,12 +6047,16 @@ def exposure_nea(exp_start, exp_end, *, server=None, quiet=False):
     except Exception as exc:                   # noqa: BLE001 - optional product
         print(f'[roman_phot] WARNING: NEA not computed: {exc}', file=sys.stderr)
         return None
-    stats, samples = roman_nea.exposure_nea(
-        exp_start, exp_end, quiet=quiet)
-    if stats is None:
+    try:
+        stats, samples = roman_nea.exposure_nea(exp_start, exp_end, quiet=quiet)
+        if stats is None or samples is None or len(samples) == 0:
+            return None
+        return dict(stats=stats, arrays=roman_nea.sample_arrays(samples, exp_start),
+                    duration_s=(roman_nea._utc(exp_end)
+                                - roman_nea._utc(exp_start)).total_seconds())
+    except Exception as exc:                   # noqa: BLE001 - optional product
+        print(f'[roman_phot] WARNING: NEA not computed: {exc}', file=sys.stderr)
         return None
-    return dict(stats=stats, arrays=roman_nea.sample_arrays(samples, exp_start),
-                duration_s=(roman_nea._utc(exp_end) - roman_nea._utc(exp_start)).total_seconds())
 
 
 def exposure_l4(exp, scas, out_dir, *, missions=None, program_dir=None, server=None,

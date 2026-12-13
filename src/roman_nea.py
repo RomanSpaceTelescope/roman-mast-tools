@@ -167,6 +167,10 @@ def sample_arrays(samples, start):
     """Plain arrays for plot_nea / the CSV: t_s (s since `start`), <axis>_mas,
     and the ISO times."""
     t0 = _utc(start)
+    if samples is None or len(samples) == 0:
+        out = {'time': np.array([], dtype=object), 't_s': np.array([], float)}
+        out.update({f'{a}_mas': np.array([], float) for a in NEA_AXES})
+        return out
     idx = samples.index
     out = {'time': np.array([t.isoformat(timespec='milliseconds') for t in idx], dtype=object),
            't_s': np.asarray((idx - t0).total_seconds(), float)}

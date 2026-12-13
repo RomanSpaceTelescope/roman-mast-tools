@@ -40,3 +40,15 @@ def test_roman_phot_stops_without_stpsf_data(tmp_path):
                        capture_output=True, text=True, timeout=300)
     assert p.returncode != 0
     assert 'needs STPSF' in p.stderr and '--no-stpsf' in p.stderr
+
+
+def test_nea_without_telemetry_does_not_fail_the_exposure(monkeypatch):
+    """No FAC telemetry (anonymous EDB, not guiding): NEA is skipped, not fatal."""
+    import pandas as pd
+    import roman_nea
+    import roman_phot
+    empty = pd.DataFrame({f'{a}_mas': [] for a in roman_nea.NEA_AXES})
+    monkeypatch.setattr(roman_nea, 'exposure_nea', lambda *a, **k: ({'n': 0}, empty))
+    assert roman_phot.exposure_nea('2026-10-05T17:19:07', '2026-10-05T17:24:05') is None
+    out = roman_nea.sample_arrays(empty, '2026-10-05T17:19:07')
+    assert len(out['t_s']) == 0
