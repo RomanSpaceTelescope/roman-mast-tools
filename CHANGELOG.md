@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased (issue #247: audit of the public branch)
+
+- **CrowdPhot.jl is an optional dependency, installed outside the
+  repository.** `pip install "roman-mast-tools[crowd]"`, then
+  `roman-crowdphot-install` (Julia too, if needed; ~2 min, ~1.1 GB). The
+  Julia driver scripts ship as package data (`src/roman_crowdphot_jl/`), so
+  non-editable installs work. Without it, `roman-phot --crowdphot auto|on`
+  stops at start with the install command; nothing else needs Julia.
+  `ROMAN_CROWDPHOT_PROJECT` / `ROMAN_JULIA` still select a Julia project of
+  your own. The `julia/` folder is gone.
+- **Credits** for CrowdPhot.jl (Chris Garling and contributors, MIT) in the
+  README, NOTICE.md and crowdphot.md.
+- **`calib/` removed.** No tool reads a data file from the repository by
+  default any more:
+  - the WFI zp-correction table is off unless `--zp-correction ECSV` is
+    given (MAST's reprocessed L2s, romancal 1.2.0 + CRDS roman_0102 or
+    later, never need it, so results on public data do not change);
+  - roman-mosaic has no default L-flat (`--flat-correction PATH`);
+  - roman-zoo-trainer's labels and model live in `~/.roman-mast-tools/zoo`
+    (`$ROMAN_ZOO_STORE`), roman-phot's default class model is read there;
+  - roman-rbt's optional effective-area table is
+    `~/.roman-mast-tools/wfi_effective_area_0090.npz` (`$ROMAN_RBT_EFFAREA`).
+- **Examples on real public data only.** The simulated tutorial examples
+  and synthetic figures are gone from the README and docs; new figures from
+  real runs: roman-view-sca on 1084, the 18-SCA ePSF mosaic, a CrowdPhot run
+  on the M13 core, five roman-telem plots (RCS LED sequence, FPS
+  temperatures, ice monitor, FAC guiding, MPA temperature).
+- **Broken image links fixed** (`*.png` was git-ignored, so two README
+  figures were never committed); one dead external link replaced.
+- Peak memory (`peak_rss_mb`, CrowdPhot's Julia RSS) is now in MB on macOS
+  too (it was bytes / 1024).
+- INSTALL.md: the astroquery pin matches `pyproject.toml`, optional extras
+  listed, output-folder wording corrected.
+
 ## 1.0.0 (2026-12-13): first public release
 
 The first release meant for anyone with public Roman data: no MAST token,
