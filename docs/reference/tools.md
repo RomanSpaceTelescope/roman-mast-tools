@@ -379,7 +379,7 @@ P=$ROMAN_PHOT_OUTPUT_ROOT/01043; OUT=$P/catalog_ep3; mkdir -p $OUT/logs
 roman-catalog $P --execution-plan 3 --list
 
 # 1. Catalog (run_tool.sbatch doesn't take roman-catalog, so --wrap); reuse the Gaia cache
-J1=$(sbatch --parsable --job-name=catalog --partition=cpun-2xlg --cpus-per-task=8 --mem=28G \
+J1=$(sbatch --parsable --job-name=catalog --partition=$PARTITION --cpus-per-task=8 --mem=28G \
   --time=04:00:00 -o $OUT/logs/catalog-%j.out \
   --wrap "source $ROMAN_PHOT_ENV; roman-catalog $P --execution-plan 3 --out-dir $OUT --gaia-cache-dir $P/catalog/gaia_cache")
 
