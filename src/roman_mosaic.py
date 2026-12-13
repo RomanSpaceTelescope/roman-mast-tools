@@ -79,13 +79,14 @@ resampling, one scalar inverse-variance weight. In addition:
   mosaic_inputs.csv, DN/s);
 * data and err are converted to MJy/sr with each SCA's PHOTMJSR, because
   detectors with different gains now land on the same pixel, and multiplied
-  by the WFI flux-scale correction k[filter, SCA] (on by default,
-  ``--zp-correction PATH`` / ``--no-zp-correction``; the newest
-  ``calib/wfi_zp_correction_*.ecsv``, the table roman-phot adds to its
-  zp_ab as dmag = -2.5 log10 k): the CRDS flats aren't normalised per SCA
+  by the WFI flux-scale correction k[filter, SCA] when a table is given
+  (``--zp-correction PATH``, off by default; the table roman-phot adds to
+  its zp_ab as dmag = -2.5 log10 k). Only early L2s (romancal < 1.2.0 or
+  CRDS < roman_0102) need it: their CRDS flats aren't normalised per SCA
   and photom is the end-of-life throughput, so uncorrected SCAs differ by
-  up to ~20 % and the filter level is 3-12 % off. With an L-flat fitted on
-  zp-corrected magnitudes (roman-phot catalogs, e.g. the calib/lflat 1006
+  up to ~20 % and the filter level is 3-12 % off; MAST's reprocessed L2s
+  are left alone even with a table. With an L-flat fitted on
+  zp-corrected magnitudes (roman-phot catalogs, e.g. the commissioning 1006
   fits) both k[filter, SCA] and the L-flat are applied in full; with one
   fitted without it (MAST L4 catalogs: its SCA steps are the same per-SCA
   levels, 1059 F158 correlation 0.95) only the filter's mean k is
@@ -103,8 +104,8 @@ resampling, one scalar inverse-variance weight. In addition:
   the sky-subtracted, source-masked per-pointing means; see the section
   comment) and subtracts it on the detector grid before destriping;
   ``--selfcal-save`` / ``--selfcal-from`` keep and reuse it;
-* ``--flat-correction PATH`` (default: calib/lflat/lflat_<FILTER>.json
-  for each group's filter when present; ``--no-flat-correction`` = off) multiplies data and err by a
+* ``--flat-correction PATH`` (off by default; a folder of
+  lflat_<FILTER>.json is looked up per group's filter) multiplies data and err by a
   per-SCA flat correction on the detector grid, after the selfcal pattern:
   a `roman-lflat fit` L-flat (JSON) or a `roman-lflat merge` folder that
   also brings in new per-pixel flats (`roman_lflat`);
@@ -508,41 +509,35 @@ def _photcal(inp) -> Optional[float]:
 # WFI flux-scale correction (issue #214)
 # ---------------------------------------------------------------------------
 #
-# calib/wfi_zp_correction_*.ecsv (the commissioning notes):
-# one row per filter x SCA. L2 MJy/sr images read too faint or too bright by
-# a per-SCA level (the CRDS flats aren't normalised to 1 per SCA while photom
+# A correction table (--zp-correction ECSV, from the commissioning notes; no
+# default since the calib/ folder was removed): one row per filter x SCA.
+# Early L2 MJy/sr images read too faint or too bright by a per-SCA level (the CRDS flats aren't normalised to 1 per SCA while photom
 # carries the level too) and a per-filter throughput (photom = end-of-life).
 # Corrected image = image x k, k = 10^(-0.4 dmag); roman-phot adds the same
 # dmag to its zp_ab, so a star measured on the mosaic and on the L2 SCA agree.
-# The default table is the newest by name, as in roman-phot.
-
-ZP_CALIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'calib')   # repo root
-ZP_TABLE_GLOB = 'wfi_zp_correction_*.ecsv'
+# There is no default table, as in roman-phot.
 
 
-def default_zp_table(calib_dir=ZP_CALIB_DIR) -> Optional[str]:
-    """Newest calib/wfi_zp_correction_*.ecsv (names carry the date), or None."""
-    import glob
-    hits = sorted(glob.glob(os.path.join(calib_dir, ZP_TABLE_GLOB)))
-    return hits[-1] if hits else None
+def default_zp_table() -> Optional[str]:
+    """The default correction table: none (calib/ was removed; MAST's
+    reprocessed L2s need no correction)."""
+    return None
 
 
-LFLAT_CALIB_DIR = os.path.join(ZP_CALIB_DIR, 'lflat')
-
-
-def find_flat_correction(spec, filt, calib_dir=LFLAT_CALIB_DIR):
+def find_flat_correction(spec, filt):
     """Flat-correction path for a group of filter `filt`, or None.
 
-    spec None = automatic: calib/lflat/lflat_<FILTER>.json if it exists
-    (None for filters without one, e.g. GRISM/PRISM). spec a folder of
-    L-flat JSONs: its lflat_<FILTER>.json (None if missing). spec a
+    spec None: no L-flat (the default). spec a folder of L-flat JSONs: its
+    lflat_<FILTER>.json (None if missing, e.g. GRISM/PRISM). spec a
     `roman-lflat merge` folder (flatcorr_scaNN.fits) or a JSON file: used
     as given, for every group."""
     import glob
-    folder = calib_dir if spec is None else spec
-    if spec is not None and not os.path.isdir(spec):
+    if spec is None:
+        return None
+    folder = spec
+    if not os.path.isdir(spec):
         return spec
-    if spec is not None and glob.glob(os.path.join(spec, 'flatcorr_sca*.fits')):
+    if glob.glob(os.path.join(spec, 'flatcorr_sca*.fits')):
         return spec
     f = os.path.join(folder, f'lflat_{str(filt).upper()}.json')
     return f if os.path.isfile(f) else None
@@ -673,11 +668,8 @@ class IceCorrection:
 def zp_correction_from_args(path, disabled, flat=None):
     """The ZpCorrection for the CLI options (None = off). With a flat
     correction the per-SCA part is left to it ('level' mode)."""
-    if disabled:
+    if disabled or not path:
         return None
-    path = path or default_zp_table()
-    if not path:
-        raise ValueError(f'no {ZP_TABLE_GLOB} in {ZP_CALIB_DIR}')
     return ZpCorrection(path, mode='level' if flat is not None else 'sca')
 
 
@@ -3670,20 +3662,19 @@ Examples:
                         '`roman-lflat fit` (1 / S) or a `roman-lflat merge` '
                         'folder (flatcorr_scaNN.fits), or a folder of '
                         'lflat_<FILTER>.json picked per group. Default: '
-                        'calib/lflat/lflat_<FILTER>.json for the group\'s '
-                        'filter when it exists (1006 dumo "both" fits). A '
-                        'single JSON/merge folder is for one filter: groups '
+                        'none (romancal >= 1.2.0 + CRDS >= roman_0104 L2s '
+                        'are never L-flat corrected). A single JSON/merge folder is for one filter: groups '
                         'of another filter are refused.')
     p.add_argument('--no-flat-correction', action='store_true',
-                   help='Do not apply any L-flat (not even the calib/lflat '
-                        'default).')
+                   help='Do not apply any L-flat (the default; kept for '
+                        'old command lines).')
     p.add_argument('--zp-correction', default=None, metavar='PATH',
-                   help='WFI flux-scale correction table (default: the newest '
-                        'calib/wfi_zp_correction_*.ecsv). On by default: every '
-                        'input SCA in MJy/sr is multiplied by its k[filter, SCA] '
+                   help='WFI flux-scale correction table (ECSV: filter, sca, '
+                        'dmag; off by default). Every early (romancal < 1.2.0 '
+                        'or CRDS < roman_0102) input SCA in MJy/sr is multiplied by its k[filter, SCA] '
                         '= 10^(-0.4 dmag), the same correction roman-phot adds '
                         'to zp_ab. Kept per SCA with an L-flat fitted on '
-                        'zp-corrected magnitudes (calib/lflat); with one '
+                        'zp-corrected magnitudes; with one '
                         'fitted without it (L4 catalogs) only the filter\'s '
                         'mean k is applied. Filters not in the table (GRISM, '
                         'PRISM) and DN/s inputs are left as they are.')
@@ -3695,11 +3686,11 @@ Examples:
                         'Off by default.')
     p.add_argument('--ice-ref-time', default=None, metavar='UTC',
                    help='Epoch the zp table x L-flat describe (required with '
-                        '--ice-correction; calib/lflat = program 1006, see '
-                        'the commissioning notes).')
+                        '--ice-correction; the commissioning L-flats = '
+                        'program 1006, 2026-11-10T00:00:00).')
     p.add_argument('--no-zp-correction', action='store_true',
                    help='Mosaic the L2 MJy/sr as they are (no flux-scale '
-                        'correction).')
+                        'correction; the default).')
     p.add_argument('--selfcal-mask', choices=SELFCAL_MASKS, default='basic',
                    help="--selfcal source mask: 'basic' (default; 3σ over the "
                         "first median, grown 2 px) or 'strong' (basic, then a "
@@ -3953,7 +3944,7 @@ Examples:
         p.error(f'--zp-correction: {e} (--no-zp-correction runs without it)')
     if args.ice_correction:
         if zp_sca is None:
-            p.error('--ice-correction needs the zp correction (drop --no-zp-correction)')
+            p.error('--ice-correction needs the zp correction (--zp-correction ECSV)')
         if not args.ice_ref_time:
             p.error('--ice-correction needs --ice-ref-time (epoch of the zp table x L-flat)')
         ice = IceCorrection(args.ice_correction, args.ice_ref_time)

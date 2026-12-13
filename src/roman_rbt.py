@@ -18,8 +18,9 @@ the NIRCam correction and the "calendar day (Jan 1 = 0)" indexing.
 
 What is added for Roman images:
 
-  * Band averaging with the CRDS photom effective area A(lambda) (calib/
-    wfi_effective_area_0090.npz, mean of the 18 SCAs, or one SCA via sca=):
+  * Band averaging with the CRDS photom effective area A(lambda)
+    (~/.roman-mast-tools/wfi_effective_area_0090.npz or $ROMAN_RBT_EFFAREA,
+    made by build_effective_area_table; mean of the 18 SCAs, or one SCA via sca=):
     weights A/lambda (photon counting). Falls back to a top-hat between the
     half-maximum edges (as roman_zodi) if the table is missing.
   * Spatial interpolation. rbt takes the nearest HEALPix pixel. Here the
@@ -213,8 +214,10 @@ def calendar_day(obstime):
     return int(np.floor((t.utc - jan1).jd))
 
 
-EFFAREA_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'calib',
-                            'wfi_effective_area_0090.npz')
+# Optional: build it once with build_effective_area_table from the CRDS photom
+# files; without it the band average is a top hat. Kept outside the package.
+EFFAREA_FILE = os.environ.get('ROMAN_RBT_EFFAREA') or os.path.join(
+    os.path.expanduser('~'), '.roman-mast-tools', 'wfi_effective_area_0090.npz')
 
 
 @functools.lru_cache(maxsize=None)
@@ -230,7 +233,7 @@ def _effarea_table():
 
 def build_effective_area_table(crds_dir, out=EFFAREA_FILE, first=73, last=90):
     """Collect the effective_area curves of roman_wfi_photom_00{first..last}.asdf
-    (one file per SCA, WFI01..18) into one small npz in calib/."""
+    (one file per SCA, WFI01..18) into one small npz (EFFAREA_FILE)."""
     import asdf
     tab, scas = {}, []
     for n in range(first, last + 1):
@@ -249,6 +252,7 @@ def build_effective_area_table(crds_dir, out=EFFAREA_FILE, first=73, last=90):
     out_d = {'wave': tab.pop('wave'), 'sca': np.array(scas)[order]}
     for f, rows in tab.items():
         out_d[f] = np.stack(rows)[order]
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     np.savez_compressed(out, **out_d)
     return out
 

@@ -207,8 +207,8 @@ the most time.
 
 - **The per-SCA zeropoint pattern came from the flats.** CRDS flats are
   not normalized per SCA, and photom already carries each SCA's level, so
-  L2 read too faint by the flat median. The WFI zp-correction table
-  (`calib/`) fixes this per filter and SCA.
+  L2 read too faint by the flat median. A WFI zp-correction table
+  (`--zp-correction ECSV`) fixes this per filter and SCA.
   - Apply it to catalogs (`zp_ab += dmag`) and to fluxes, and to each
     input SCA before mosaicking.
   - Catalogs made before and after the table jump by about 0.1 mag. Bring

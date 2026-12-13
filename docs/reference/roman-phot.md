@@ -211,13 +211,13 @@ does not redraw the zodi or rbt maps.
    Not applied to extended sources or to `--mosaic-dir` tiles. `--no-pam`
    turns it off (the behaviour before 1.0.0, when `--no-pam` did nothing).
 
-   **WFI flux-scale correction (default since 2026-11-04, issue #213).**
+   **WFI flux-scale correction (`--zp-correction ECSV`, off by default; issue #213).**
    The CRDS calibration reads 0.05–0.3 mag faint, differently per filter
    and SCA: the CRDS flats are not normalised to 1 per SCA (medians
    0.88–1.22) while photom already carries the per-SCA level, and photom is
-   built on the end-of-life throughput. roman-phot adds `dmag` from
-   `calib/wfi_zp_correction_*.ecsv` (one row per filter × SCA; the newest
-   file by name, or `--zp-correction PATH`) to the zeropoint above, in
+   built on the end-of-life throughput. With `--zp-correction ECSV` (a table
+   you supply: `filter`, `sca`, `dmag` columns, one row per filter × SCA; none
+   ships with the tools) roman-phot adds its `dmag` to the zeropoint above, in
    MJy/sr and with `--DN`, so every magnitude and the depths follow; the
    fluxes in the CSVs don't change. `summary.csv` records what was applied
    per SCA: `zp_correction_dmag` (0 = none) and `zp_correction_table` (the
@@ -234,11 +234,13 @@ does not redraw the zodi or rbt maps.
    multiplied by the same flux factor k = 10^(−0.4·dmag), so the sky levels
    and the focal-plane brightness agree with the corrected magnitudes (the
    photometry itself is not scaled twice: its `zp_ab` already has dmag).
-   `--no-zp-correction` gives the CRDS calibration as before. Outputs made
+   Without a table roman-phot gives the CRDS calibration (`--no-zp-correction`
+   is a no-op kept for old command lines). Outputs made
    before this change keep uncorrected images and sky levels. Older outputs, and outputs made with an older
    table: [`roman-zp-correct`](#wfi-zp-correction-on-finished-outputs-roman-zp-correct).
-   **Not applied to L2s from romancal ≥ 1.2.0 with CRDS context ≥ `roman_0102`**
-   (MAST's reprocessing from 2026-11-30, fixed flats/photom), decided per SCA from
+   **Not applied to L2s from romancal ≥ 1.2.0 with CRDS context ≥ `roman_0102`**,
+   even when a table is given (MAST's reprocessing from 2026-11-30, fixed
+   flats/photom), decided per SCA from
    the L2's `meta.calibration_software_version` and `meta.ref_file.crds.context`;
    both are written to the summary (`calibration_software_version`, `crds_context`).
 8. **Depth.** The 5σ point-source depth on empty sky, in aperture and in
@@ -585,10 +587,11 @@ exposures. A label wins over the model. Details, the model report and the
 
 **Repo-wide model (issue #235).** `roman-zoo-trainer` labels candidates from
 every program in one app and keeps one label file and one model in
-`calib/zoo/`. When `calib/zoo/class_model.json` exists, roman-phot uses it
+`~/.roman-mast-tools/zoo/` (or `$ROMAN_ZOO_STORE`). When `class_model.json`
+there exists and is good enough, roman-phot uses it
 as its default `--class-model` (flag only, the log says so); `--no-class-model`
-skips it, `--class-model PATH` uses another one. No model is installed
-there yet, so outputs don't change until someone trains and commits one.
+skips it, `--class-model PATH` uses another one. No model ships with the
+tools, so outputs don't change until you train one.
 See [`roman-zoo-trainer`](program-tools.md#roman-zoo-trainer-one-labelling-app-for-every-program).
 
 ## ePSF library
@@ -628,8 +631,8 @@ Options, outputs, results and the SLURM build: [epsf-library.md](epsf-library.md
 | `--no-stpsf` | | No STPSF aperture correction (factor 1.0): fluxes miss the light outside the aperture. Without this flag roman-phot needs STPSF and its data |
 | `--no-depth` | | Skip the 5σ depth (`depth_*` summary columns NaN) |
 | `--depth-apertures N` | 3000 | Empty-sky measurements per SCA for the depth |
-| `--zp-correction ECSV` | newest `calib/wfi_zp_correction_*.ecsv` | WFI flux-scale correction added to `zp_ab` per filter × SCA (step 7) |
-| `--no-zp-correction` | | CRDS calibration as it is (`zp_correction_dmag` = 0) |
+| `--zp-correction ECSV` | none (off) | WFI flux-scale correction table (`filter`, `sca`, `dmag`) added to `zp_ab` per filter × SCA, older L2s only (step 7) |
+| `--no-zp-correction` | | No-op, kept for old command lines (no correction is the default) |
 | `--no-pam` | | Point-source fluxes on the nominal pixel area (default: on the WCS pixel-area map, `pam` column; step 8) |
 | `--DN` | | Keep DN/s instead of converting to MJy/sr |
 | `--synth-err` | | Ignore the L2 `err` array and use √(data + rms²) |
@@ -676,8 +679,8 @@ Details: [epsf-library.md](epsf-library.md).
 | `--zoo-stamps-fits` | off | Also write `zoo_stamps.fits` (~300 MB) for `roman-zoo-align` without re-streaming |
 | `--no-zoo-html` | on | The labelling page `zoo/…_zoo.html` |
 | `--zoo-labels PATH` | | Labels from zoo pages (a `*_zoo_labels.csv`, a `roman-zoo-label collect` file or a folder; repeatable): each detection within 0.3" of a labelled object takes its class |
-| `--class-model JSON` | `calib/zoo/class_model.json` if it exists | Model from `roman-zoo-trainer` / `roman-zoo-label train`: extended rows it doubts get `ext_flag` `model_doubt` |
-| `--no-class-model` | | Apply no model, not even the repo-wide `calib/zoo/class_model.json` |
+| `--class-model JSON` | `~/.roman-mast-tools/zoo/class_model.json` (or `$ROMAN_ZOO_STORE`) if it exists and is good enough | Model from `roman-zoo-trainer` / `roman-zoo-label train`: extended rows it doubts get `ext_flag` `model_doubt` |
+| `--no-class-model` | | Apply no model, not even the store's default `class_model.json` |
 | `--class-model-action flag\|remove` | flag | `remove` moves the doubted rows to the artifact table instead (`psf_flag` `class_model`) |
 | `--no-bkg-mosaic` | on | Background and source-density mosaics, sky-model maps and `mosaic_data.npz` |
 | `--bkg-only` | | Background maps only, no photometry |
@@ -819,15 +822,14 @@ the new `zp_ab`: the two tools can run in either order.
 ## WFI zp correction on finished outputs (`roman-zp-correct`)
 
 Brings roman-phot (and `roman-l4`) exposure folders to a correction table
-in place, with no images (step 7 above). Per SCA the shift is the table's
+(`--table ECSV`, required unless `--remove`) in place, with no images (step 7 above). Per SCA the shift is the table's
 `dmag` minus the `zp_correction_dmag` already in `summary.csv` (none = 0).
 So:
 
 - outputs made before the correction get the whole `dmag`;
 - running it again changes nothing;
-- when a newer table lands in `calib/` (the default is the newest
-  `wfi_zp_correction_YYYY-MM-DD.ecsv`), the same command moves everything
-  by the difference, and new roman-phot runs use it too;
+- with a newer table (`--table NEW.ecsv`), the same command moves everything
+  by the difference;
 - `--remove` takes the correction out again.
 
 SCAs whose summary says romancal ≥ 1.2.0 and CRDS ≥ `roman_0102` are left
@@ -836,9 +838,8 @@ status `removed`). Summaries from before 2026-12-01 have no such columns and cou
 as old data.
 
 ```bash
-roman-zp-correct /data/phot --dry-run --report zp.csv          # what would change, per SCA
-roman-zp-correct /data/phot --update-catalogs                  # every folder, then the catalogs
-roman-zp-correct /data/phot/01043 --table calib/wfi_zp_correction_2026-12-01.ecsv
+roman-zp-correct /data/phot --table my_zp.ecsv --dry-run --report zp.csv   # what would change, per SCA
+roman-zp-correct /data/phot --table my_zp.ecsv --update-catalogs           # every folder, then the catalogs
 roman-zp-correct /data/phot/01043 --remove                     # back to the CRDS calibration
 ```
 

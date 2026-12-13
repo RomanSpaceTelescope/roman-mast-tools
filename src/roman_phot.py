@@ -222,9 +222,10 @@ def load_config(quiet=False):
 # ---------------------------------------------------------------------------
 
 def _peak_rss_mb():
-    """Process high-water RSS so far (Linux ru_maxrss is in KB)."""
+    """Process high-water RSS so far, MB (ru_maxrss: KB on Linux, bytes on macOS)."""
     import resource
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (
+        1024.0 ** 2 if sys.platform == 'darwin' else 1024.0)
 
 
 class StageTimer:
@@ -5514,10 +5515,11 @@ def build_parser():
                     help='Model from roman-zoo-trainer / roman-zoo-label train: extended rows it '
                          "scores below its threshold get ext_flag 'model_doubt' (see "
                          '--class-model-action); every row gets p_galaxy. Labels (--zoo-labels) '
-                         'win over the model. Default: the repo-wide model '
-                         'calib/zoo/class_model.json when it exists (roman-zoo-trainer writes it).')
+                         'win over the model. Default: the roman-zoo-trainer store model '
+                         '~/.roman-mast-tools/zoo/class_model.json (or $ROMAN_ZOO_STORE) when it exists and is '
+                         'good enough (roman-zoo-trainer writes it).')
     ap.add_argument('--no-class-model', action='store_true',
-                    help='Do not apply any class model (not even calib/zoo/class_model.json).')
+                    help='Do not apply any class model (not even the roman-zoo-trainer store\'s class_model.json).')
     ap.add_argument('--class-model-action', choices=('flag', 'remove'), default='flag',
                     help="flag: doubted rows stay in the extended catalog with ext_flag "
                          "'model_doubt' (shown on the zoo page's Screened tab); remove: they go "
@@ -5737,7 +5739,7 @@ def exposure_output_dir(job, output_root):
 
 def _class_model_from_args(args):
     """--class-model path; None with --no-class-model. Without either, the
-    repo-wide model calib/zoo/class_model.json (roman-zoo-trainer, issue
+    roman-zoo-trainer store's model (~/.roman-mast-tools/zoo/class_model.json, issue
     #235) if it exists and is good enough for a default
     (roman_zoo_trainer.default_model_status), else None."""
     if getattr(args, 'no_class_model', False):

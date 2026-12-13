@@ -1,31 +1,34 @@
 """WFI flux-scale (zeropoint) correction per filter and SCA (issue #213).
 
-The CRDS flats are not normalised to 1 per SCA while photom already carries
-the per-SCA level, and photom is built on the end-of-life throughput: L2 data
-(and everything measured on them) read 0.05-0.3 mag faint, differently per
-filter and SCA. The correction table (``calib/wfi_zp_correction_*.ecsv``, one
-row per filter x SCA, column ``dmag``; the commissioning notes)
+Early L2 files (romancal < 1.2.0 or CRDS context < roman_0102): the CRDS
+flats were not normalised to 1 per SCA while photom already carried the
+per-SCA level, and photom was built on the end-of-life throughput, so those
+L2 data (and everything measured on them) read 0.05-0.3 mag faint,
+differently per filter and SCA. MAST reprocessed the archive with fixed
+flats/photom (romancal 1.2.0, CRDS roman_0102+, from 2026-11-30); such L2s
+need no correction and get none (needs_correction). For older local L2s a
+correction table (ECSV, one row per filter x SCA, column ``dmag``; give it
+with ``--zp-correction`` / ``--table``, none ships with this package)
 fixes it: ``mag -> mag + dmag``, i.e. ``zp_ab -> zp_ab + dmag``. Fluxes stay
 as they are; tools that turn a flux into physical units through the summary's
 ``zp_ab`` (roman-catalog uJy, roman-catalog-force) follow.
 
 Two users:
 
-- roman-phot (and roman-l4 convert) apply it to new outputs by default
-  (``--zp-correction PATH`` / ``--no-zp-correction``), and record per SCA in
+- roman-phot (and roman-l4 convert) apply it to new outputs when given
+  (``--zp-correction PATH``; off by default), and record per SCA in
   ``{exp}_summary.csv`` what they applied: ``zp_correction_dmag`` (0 = none)
   and ``zp_correction_table`` (the table's file name, '' = none).
 - ``roman-zp-correct PATH...`` brings finished outputs to a table, in place,
   no streaming. Per SCA the shift is ``dmag(table) - zp_correction_dmag``
   (missing column = 0), so it is safe to re-run, works on outputs from before
-  the correction (shift = the whole dmag), and when a newer table lands in
-  ``calib/`` the same command moves everything to it (shift = the change).
+  the correction (shift = the whole dmag), and with a newer table the
+  same command moves everything to it (shift = the change).
   ``--remove`` takes it out again. ``--update-catalogs`` then runs
   ``roman-catalog --update`` on every catalog of the programs it changed, which
   re-reads just the changed exposures.
 
-The default table is the newest ``calib/wfi_zp_correction_YYYY-MM-DD.ecsv``
-(by name), so a new table version is picked up by both without a code change.
+There is no default table: the correction is off unless a table is given.
 
 Not corrected: SCAs on roman-phot's 27.5 fallback zeropoint (no CRDS zp:
 fix them with roman-phot-rezp first, then re-run this), GRISM/PRISM/DARK
@@ -47,8 +50,6 @@ from collections import Counter
 
 import roman_cmdlog
 
-CALIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'calib')   # repo root
-TABLE_GLOB = 'wfi_zp_correction_*.ecsv'
 DMAG_COL = 'zp_correction_dmag'
 TABLE_COL = 'zp_correction_table'
 FALLBACK_ZP = 27.5            # roman-phot's zeropoint when CRDS gave none
@@ -72,10 +73,11 @@ def _float(v):
 # The table
 # ---------------------------------------------------------------------------
 
-def default_table_path(calib_dir=CALIB_DIR):
-    """Newest calib/wfi_zp_correction_*.ecsv (names carry the date), or None."""
-    hits = sorted(glob.glob(os.path.join(calib_dir, TABLE_GLOB)))
-    return hits[-1] if hits else None
+def default_table_path():
+    """The default correction table: none (the repository's calib/ folder,
+    which held the commissioning tables, was removed for the public release;
+    MAST's reprocessed L2s need no correction). Kept for callers."""
+    return None
 
 
 def read_ecsv_rows(path):
@@ -120,17 +122,16 @@ class ZpCorrection:
 
 
 def load(path=None):
-    """ZpCorrection from `path` (default: the newest table in calib/)."""
-    path = path or default_table_path()
+    """ZpCorrection from the table at `path`."""
     if not path:
-        raise FileNotFoundError(f'no {TABLE_GLOB} in {CALIB_DIR}')
+        raise FileNotFoundError('no correction table given (--zp-correction / --table ECSV)')
     return ZpCorrection(path)
 
 
 def from_cli(path, disabled):
     """The correction spec for roman-phot / roman-l4 options, or None when
     off. Exits with a message when the table can't be read."""
-    if disabled:
+    if disabled or not path:
         return None
     try:
         return load(path).spec()
@@ -172,7 +173,8 @@ def needs_correction(l2_cal):
     return not (ver >= NEW_CAL_VERSION and ctx >= NEW_CRDS_CONTEXT)
 
 
-# The repo's L-flats (calib/lflat, program 1006) are not applied on top of
+# An L-flat (--flat-correction; the commissioning ones were fitted on program
+# 1006) is not applied on top of
 # L2s from romancal >= 1.2.0 with CRDS context >= roman_0104 (user decision
 # 2026-12-03: trust romancal's own flats for those).
 NEW_LFLAT_CRDS_CONTEXT = 104
@@ -212,16 +214,15 @@ def lookup(spec, filter_name, detector, zp_ab=None, l2_cal=None):
 
 def add_cli_options(ap, what='magnitudes'):
     """--zp-correction / --no-zp-correction (roman-phot, roman-l4)."""
-    default = default_table_path()
     ap.add_argument('--zp-correction', default=None, metavar='ECSV',
-                    help=f'WFI flux-scale correction per filter x SCA added to zp_ab and all '
-                         f'{what} (zp_correction_dmag / zp_correction_table in the summary; '
-                         'issue #213). Default: the newest calib/wfi_zp_correction_*.ecsv '
-                         f'({os.path.basename(default) if default else "none found"}). Not '
-                         'applied to roman-phot --mosaic-dir tiles, GRISM/PRISM, or SCAs on the '
-                         '27.5 fallback zeropoint. Older outputs: roman-zp-correct')
+                    help=f'WFI flux-scale correction table (filter, sca, dmag) added to zp_ab and '
+                         f'all {what} (zp_correction_dmag / zp_correction_table in the summary; '
+                         'issue #213). Off by default: only L2s from romancal < 1.2.0 or CRDS < '
+                         'roman_0102 need one (MAST\'s reprocessed files get none even with a '
+                         'table). Not applied to roman-phot --mosaic-dir tiles, GRISM/PRISM, or '
+                         'SCAs on the 27.5 fallback zeropoint. Older outputs: roman-zp-correct')
     ap.add_argument('--no-zp-correction', action='store_true',
-                    help='Use the CRDS calibration as it is (zp_correction_dmag = 0)')
+                    help='Use the CRDS calibration as it is (zp_correction_dmag = 0; the default)')
 
 
 # ---------------------------------------------------------------------------
@@ -452,8 +453,7 @@ def build_parser():
                          'recursively for {exp}_summary.csv + {exp}_metadata.csv')
     g = ap.add_mutually_exclusive_group()
     g.add_argument('--table', default=None, metavar='ECSV',
-                   help='Correction table (default: the newest calib/wfi_zp_correction_*.ecsv, '
-                        f'now {os.path.basename(default_table_path() or "none")})')
+                   help='Correction table (ECSV: filter, sca, dmag); required unless --remove')
     g.add_argument('--remove', action='store_true',
                    help='Take the correction out again (back to the CRDS zeropoints)')
     ap.add_argument('--update-catalogs', action='store_true',

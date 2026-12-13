@@ -94,6 +94,7 @@ def tool_env(tmp: Path, **extra) -> dict:
     env.update({
         'MAST_TOKEN_FILE': str(tmp / 'no_token'),     # never the real ~/.mast_token
         'ROMAN_CMDLOG_DIR': str(tmp / 'cmdlog'),
+        'ROMAN_ZOO_STORE': str(tmp / 'zoo'),          # never the user's zoo model
         'MPLBACKEND': 'Agg',
         'ROMAN_SUN_SOURCE': 'astropy',                # pitch/roll offline (no JPL query)
         'PYTHONPATH': os.pathsep.join([str(REPO / 'src')] + [
