@@ -1071,6 +1071,48 @@ def make_aperture_correction(filter_name, detector_name, aperture_radius_pix,
 # PIECE 7: CRDS integration (PAM + zeropoint)
 # ---------------------------------------------------------------------------
 
+def wcs_pixel_area_sr(wcs_hdr, x, y):
+    """Sky area (sr) of the pixel at each 0-based (x, y), from the exposure's
+    own WCS (the SIP header of the L2 gwcs): the cross product of the sky
+    directions of the pixel's x and y edges, both as unit vectors. This is the
+    pixel-area map romancal's source catalog uses for point sources (issue
+    #243). NaN where the WCS can't be evaluated."""
+    from astropy.wcs import WCS
+    x = np.atleast_1d(np.asarray(x, float))
+    y = np.atleast_1d(np.asarray(y, float))
+    w = WCS(wcs_hdr)
+
+    def _vec(px, py):
+        ra, dec = w.all_pix2world(px, py, 0)
+        ra, dec = np.radians(ra), np.radians(dec)
+        return np.stack([np.cos(dec) * np.cos(ra), np.cos(dec) * np.sin(ra),
+                         np.sin(dec)], axis=-1)
+
+    dx = _vec(x + 0.5, y) - _vec(x - 0.5, y)
+    dy = _vec(x, y + 0.5) - _vec(x, y - 0.5)
+    return np.linalg.norm(np.cross(dx, dy), axis=-1)
+
+
+def point_source_pam(wcs_hdr, x, y, pixel_area_sr):
+    """Pixel-area factor for point sources: Ω(x, y) / Ω_nominal.
+
+    L2 images are surface brightness (MJy/sr, or DN/s on a flat field), so a
+    star's summed pixels times the *nominal* pixel area (meta.photometry.
+    pixel_area, what the zeropoint uses) is off by the local pixel area over
+    the nominal one. Multiply fluxes by this factor (add -2.5 log10 of it to
+    magnitudes). 1.0 where there is no WCS or no nominal area."""
+    n = len(np.atleast_1d(x))
+    if wcs_hdr is None or not pixel_area_sr or not np.isfinite(pixel_area_sr):
+        return np.ones(n)
+    try:
+        r = wcs_pixel_area_sr(wcs_hdr, x, y) / float(pixel_area_sr)
+    except Exception as e:
+        warnings.warn(f'pixel-area map from the WCS failed: {e}')
+        return np.ones(n)
+    # A WCS that's broken far from the stars it was fit to: leave those alone.
+    return np.where(np.isfinite(r) & (r > 0.8) & (r < 1.25), r, 1.0)
+
+
 def apply_pam_and_get_zeropoint(data, err, detector_name, filter_name,
                                  start_time, pixel_area=None,
                                  apply_pam=True, need_arrays=True):

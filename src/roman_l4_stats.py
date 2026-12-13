@@ -69,7 +69,7 @@ PHOT_TABLES = (('point_sources', 'point', 'x', 'y'),
                ('bright_stars', 'bright_star', 'x', 'y'),
                ('extended_sources', 'extended', 'x_centroid', 'y_centroid'),
                ('artifacts', 'artifact', 'x_centroid', 'y_centroid'))
-_PHOT_COLS = ('sca', 'ra', 'dec', 'mag_ab', 'mag_err', 'mag_aper', 'mag_aper_err', 'mag_psf',
+_PHOT_COLS = ('sca', 'pam', 'ra', 'dec', 'mag_ab', 'mag_err', 'mag_aper', 'mag_aper_err', 'mag_psf',
               'mag_psf_err', 'flux_method', 'bs_flag', 'psf_fit_flag', 'psf_chi2r', 'snr',
               'l4_label', 'l4_sep_mas', 'l4_class')
 _L4_COLS = ('sca', 'label', 'x', 'y', 'ra', 'dec', 'class', 'mag_psf', 'mag_psf_err', 'mag_aper',
@@ -256,7 +256,13 @@ def load_exposure(exp_dir, *, keep_zp_correction=False, pam=True):
     for c in ('l4_warning_flags', 'l4_psf_flags', 'l4_image_flags'):
         ph[c] = pd.to_numeric(ph[c], errors='coerce').fillna(-1).astype(np.int64)
     ph['l4_class'] = ph['l4_class'].fillna('').astype(str)
-    ph['pam'] = pixel_area_ratio(ph, sp) if pam else np.nan
+    if 'pam' in ph.columns and (ph['pam'].to_numpy(float) != 1).any():
+        # roman-phot >= 1.0.0 already put its fluxes on the pixel-area map
+        # (its `pam` column): no second correction here.
+        ph['pam_phot'] = ph['pam']
+        ph['pam'] = 1.0 if pam else np.nan
+    else:
+        ph['pam'] = pixel_area_ratio(ph, sp) if pam else np.nan
     for k, v in meta.items():
         ph[k] = v
         l4[k] = v

@@ -1463,6 +1463,8 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
             phot_failed = True
             pts_phot, ext_phot, diag = _no_phot()
     diag.update(crowd_info)
+    _apply_point_source_pam(pts_phot, bs_phot, diag, phot_kwargs=phot_kwargs,
+                            wcs_hdr=wcs_hdr, pixel_area=pixel_area)
 
     for tbl in (pts_phot, ext_phot, art_phot, bs_phot):
         if tbl is not None and len(tbl) > 0:
@@ -1593,6 +1595,42 @@ def _phot_sca_core(data, dq, err, detector, sca_num, *, phot_kwargs, bkg_kwargs,
         'filter': filter_name,
         'stage_errors': stage_errors,
     }
+
+
+def _pam_flux_columns(tbl):
+    """Flux and magnitude columns the pixel-area factor applies to."""
+    flux = [c for c in tbl.colnames if c.startswith('flux')
+            and tbl[c].dtype.kind == 'f' and 'ratio' not in c and 'scale' not in c]
+    mag = [c for c in tbl.colnames if c.startswith('mag')
+           and not c.endswith('_err') and tbl[c].dtype.kind == 'f']
+    return flux, mag
+
+
+def _apply_point_source_pam(pts, bs, diag, *, phot_kwargs, wcs_hdr, pixel_area):
+    """Put point-source fluxes on the local pixel area (on by default; --no-pam
+    turns it off; issue #243). Each star's fluxes are multiplied by
+    pam = Ω(x, y) / Ω_nominal from the exposure's WCS and its magnitudes get
+    -2.5 log10(pam), as romancal's L4 catalogs do. Written as the `pam`
+    column; skipped on mosaic tiles (--mosaic-dir: their pixel area is the
+    zeropoint's) and for extended sources."""
+    diag['pam_applied'] = False
+    on = bool(phot_kwargs.get('apply_pam', True)) and phot_kwargs.get('zp_ab_fixed') is None
+    from roman_photometry import point_source_pam
+    for tbl in (pts, bs):
+        if tbl is None or len(tbl) == 0 or 'x' not in tbl.colnames:
+            continue
+        pam = (point_source_pam(wcs_hdr, tbl['x'], tbl['y'], pixel_area) if on
+               else np.ones(len(tbl)))
+        flux, mag = _pam_flux_columns(tbl)
+        for c in flux:
+            tbl[c] = np.asarray(tbl[c], float) * pam
+        for c in mag:
+            tbl[c] = np.asarray(tbl[c], float) - 2.5 * np.log10(pam)
+        tbl['pam'] = pam
+        if tbl is pts:
+            diag['pam_applied'] = bool(on and np.any(pam != 1.0))
+            diag['pam_min'] = float(np.min(pam))
+            diag['pam_max'] = float(np.max(pam))
 
 
 def _zp_image_scale(diag, phot_kwargs, filter_name, detector):
@@ -5273,7 +5311,8 @@ def build_parser():
     ap.add_argument('--no-stpsf', action='store_true',
                     help='Disable STPSF aperture correction (apply flat correction = 1.0)')
     ap.add_argument('--no-pam', action='store_true',
-                    help='Disable CRDS PAM correction (zeropoint is still computed)')
+                    help='Point-source fluxes on the nominal pixel area instead of the local one '
+                         '(default: multiply by the pixel-area map from the WCS, as MAST L4 does; `pam` column)')
     ap.add_argument('--max-ellipticity', type=float, default=DEFAULT_PHOT_PARAMS['max_ellipticity'], metavar='N',
                     help='Maximum ellipticity for point-source classification (default: %(default)s)')
     # Bright-star / classification fixes A-D (notebooks/bright_stars_extended_sources.ipynb).
