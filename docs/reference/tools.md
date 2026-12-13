@@ -1591,13 +1591,13 @@ choices (`mnemonic`, `ObsTime` / `time` / `datetime`, `EUValue` / `value`
 
 Telemetry plots can be annotated with **CAR activity spans** — colored vertical shaded regions labeled with CAR numbers and activity names. This helps correlate operations (thruster burns, slews, deployments, etc.) with telemetry anomalies or trending changes.
 
-CAR data comes from the **Roman commissioning operations CAST (Commissioning Activity Spreadsheet Template)**, which is publicly archived at STScI.
+CAR data comes from the **Roman commissioning operations CAST (Commissioning Activity Spreadsheet Template)**, the as-run spreadsheet kept by the Roman operations team. No CAR summary ships with the tools.
 
 ### Workflow: Download CAST and Extract CAR Summary
 
 #### Step 1: Download the CAST from STScI
 
-1. Visit the **[Roman Mission Operations Archive](https://www.stsci.edu/roman/mission-operations/)** (or search for "Roman CAST as-run")
+1. Get the as-run CAST from the Roman operations team (the STScI page this step used to link, `stsci.edu/roman/mission-operations/`, no longer exists, checked 2026-12-13)
 2. Download the **RST_Commissioning_CAST_AS_RUN.xlsx** file (or current version; filename may vary by revision)
 3. Save it locally, e.g. to your working directory
 

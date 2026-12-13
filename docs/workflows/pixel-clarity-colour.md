@@ -113,10 +113,11 @@ lists the folders it found.
 
 ## Does it match Pixel Clarity?
 
-Checked on a synthetic 4-filter field (3000 × 2400 px, labels and levels as
-in the example file):
-
-![Pixel Clarity colours in roman-zoom on a synthetic field](../img/pixel_clarity_color_synthetic.jpg)
+The recipe on real data is the Carina (1059) picture in
+[mosaics.md](mosaics.md). The numbers below are a code check, not an
+example: they compare two implementations of the recipe pixel by pixel on a
+made-up 4-filter field (3000 × 2400 px, labels and levels as in the example
+file), where every pixel value is known.
 
 - A second version of the recipe, written separately in plain Python (one
   pixel at a time, from the file's `pipeline` text), gives the same 8-bit

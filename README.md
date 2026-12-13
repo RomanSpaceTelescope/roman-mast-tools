@@ -84,6 +84,9 @@ pages, background, zodi and ePSF mosaics. On machines with 8 GB of memory
 or less, run a few SCAs per call: the PNG step can be killed for memory
 while the catalogs are fine.
 
+<p align="center"><img src="docs/img/epsf_mosaic_1084_f158.jpg" width="640" alt="ePSF of each of the 18 SCAs of 1084 exposure 4 (F158) with their radial profiles"><br>
+<em><code>…_epsf_mosaic.png</code> of the 18-SCA run above: each SCA's ePSF from 100 of its own stars (FWHM 1.72 px, EE50 1.14–1.27 px).</em></p>
+
 For many exposures of one filter, build an ePSF library once and fit with
 it: `roman-phot --epsf-lib-add LIB` → `roman-epsf-lib build LIB` →
 `roman-phot --epsf-lib LIB`.
