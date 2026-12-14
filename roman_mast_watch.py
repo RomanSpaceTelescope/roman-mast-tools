@@ -17,12 +17,13 @@ it writes:
     to Aladin Lite;
   - a DSS2 color picture of the sky around the field (CDS hips2fits) with the
     18 SCAs of every pointing drawn on it;
-  - a picture from MAST's own L3 previews, per filter: MAST makes a small PNG
-    (`_thumb.png`, 256 px, or `_preview.png`, 1080 px) of every L3 skycell tile
+  - a picture from MAST's own L3 previews (in the filter with the most
+    tiles, `--l3-filters` for more): MAST makes a small PNG (`_thumb.png`,
+    256 px, or `_preview.png`, 1080 px) of every L3 skycell tile
     (`p_visit_coadd`), so pasting them on their skycell grid gives an image of
-    the field without downloading any data (a few MB per group). L3 tiles
-    reach MAST a day or more after the L2 files, so groups without them are
-    checked again on later polls.
+    the field without downloading any science data (~8-35 MB of PNGs per
+    group). L3 tiles reach MAST a day or more after the L2 files, so groups
+    without them are checked again on later polls.
 
 Everything goes into one Markdown page per ISO week of observation, newest
 group on top, with the pictures beside it, plus an index of the weeks:
