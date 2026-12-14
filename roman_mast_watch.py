@@ -190,18 +190,43 @@ def coadd_fileset_pattern(visit_ids):
     return f'r{visit_ids[0][:5]}_p_v{prefix}*'
 
 
+MAX_VISIT_SEARCHES = 12   # per group, when one search for all its visits hits the row cap
+
+
 def query_coadd_tiles(missions, visit_ids):
     """L3 skycell tiles (p_visit_coadd rows) of the given visits (one program),
     as dicts (fileset, visit_id, filter, skycell, x_ref, y_ref, nx, ny,
     pixel_scale, ra, dec). One MAST search (~3 s); tiles of other visits that
-    match the wildcard are dropped."""
+    match the wildcard are dropped. If that search hits MAST's 5000-row cap
+    (dozens of visits on one field), one search per visit instead, latest
+    visit first, at most MAX_VISIT_SEARCHES (the latest tile per skycell is
+    the one shown anyway)."""
+    import warnings
     import roman_mast as rm
-    t = rm._query_criteria_retry(missions, product_type='p_visit_coadd',
-                                 fileSetName=coadd_fileset_pattern(visit_ids),
-                                 select_cols=COADD_COLUMNS)
+
+    def search(vids):
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')      # astroquery's NoResults / MaxResults
+            return rm._query_criteria_retry(missions, product_type='p_visit_coadd',
+                                            fileSetName=coadd_fileset_pattern(vids),
+                                            select_cols=COADD_COLUMNS)
+
+    t = search(visit_ids)
+    rows = list(t) if t is not None else []
+    if len(rows) >= rm._MAST_ROW_CAP and len(visit_ids) > 1:
+        _log(f'L3 search for {len(visit_ids)} visits hit the {rm._MAST_ROW_CAP}-row cap: '
+             f'one search per visit, latest {MAX_VISIT_SEARCHES}')
+        rows = []
+        for vid in list(reversed(visit_ids))[:MAX_VISIT_SEARCHES]:
+            t = search([vid])
+            rows += list(t) if t is not None else []
+    return _coadd_rows_to_tiles(rows, visit_ids)
+
+
+def _coadd_rows_to_tiles(rows, visit_ids):
     want = set(visit_ids)
     tiles = []
-    for row in (t if t is not None else []):
+    for row in rows:
         rec = {k: _cell(row, k) for k in COADD_COLUMNS}
         m = _COADD_RE.match(str(rec['fileSetName'] or ''))
         if not m or m['program'] + m['visit14'] not in want:
@@ -711,17 +736,42 @@ def canvas_wcs(tiles, s, ox, oy):
     return w
 
 
-def latest_tiles(tiles, visit_order):
-    """One tile per (filter, skycell): the one of the latest visit (by
-    `visit_order`, a list of visit_ids), so groups of many visits on one field
-    download each skycell once per filter."""
+def order_tiles(tiles, visit_order):
+    """Tiles in paste order: by visit (`visit_order`, a list of visit_ids), so
+    the latest visit ends on top where visits overlap; duplicates dropped.
+    All visits are kept: a later visit may cover only part of a skycell."""
     rank = {v: i for i, v in enumerate(visit_order)}
-    best = {}
-    for t in tiles:
-        k = (t['filter'], t['skycell'])
-        if k not in best or rank.get(t['visit_id'], -1) > rank.get(best[k]['visit_id'], -1):
-            best[k] = t
-    return sorted(best.values(), key=lambda t: (rank.get(t['visit_id'], -1), t['skycell']))
+    seen, out = set(), []
+    for t in sorted(tiles, key=lambda t: (rank.get(t['visit_id'], -1), t['skycell'])):
+        if t['fileset'] not in seen:
+            seen.add(t['fileset'])
+            out.append(t)
+    return out
+
+
+def select_tiles(tiles, visit_order, max_tiles):
+    """At most `max_tiles` tiles of one filter, in paste order (order_tiles):
+    first the latest visit's tile of every skycell (always all of them: they
+    outline the field), then tiles of earlier visits, latest first, which
+    fill skycells the latest visit covers only in part."""
+    rank = {v: i for i, v in enumerate(visit_order)}
+    newest = sorted(order_tiles(tiles, visit_order),
+                    key=lambda t: -rank.get(t['visit_id'], -1))
+    first, rest = {}, []
+    for t in newest:
+        if t['skycell'] in first:
+            rest.append(t)
+        else:
+            first[t['skycell']] = t
+    chosen = list(first.values()) + rest[:max(0, max_tiles - len(first))]
+    return order_tiles(chosen, visit_order)
+
+
+def pick_filters(by_filter, n):
+    """The `n` filters with the most L3 tiles (ties: bluest first), in
+    wavelength order."""
+    best = sorted(by_filter, key=lambda f: (-len(by_filter[f]), _filter_key(f)))[:max(0, n)]
+    return sorted(best, key=_filter_key)
 
 
 def clear_outside(img):
@@ -760,24 +810,72 @@ def fetch_previews(tiles, cache_dir, size='thumb', workers=8):
         return list(ex.map(one, tiles))
 
 
+MAX_CANVAS_PX = 8000      # side of a merged L3 canvas (thumbs: ~0.12 deg per 400 px)
+
+
+def merge_cells(parts):
+    """One canvas from several projection cells' canvases [(canvas, wcs, n_tiles)]:
+    the cell with the most tiles keeps its own grid (pasted as is, on top);
+    the others are resampled onto it (nearest pixel, reproject). Returns
+    (canvas, wcs, cells merged)."""
+    parts = sorted(parts, key=lambda p: -p[2])
+    main, wcs0 = parts[0][0], parts[0][1]
+    if len(parts) == 1:
+        return main, wcs0, 1
+    from reproject import reproject_interp
+    xs, ys = [0, main.shape[1] - 1], [0, main.shape[0] - 1]
+    for c, w, _ in parts[1:]:
+        h, wd = c.shape[:2]
+        ra, dec = w.wcs_pix2world([0, wd - 1, 0, wd - 1], [0, 0, h - 1, h - 1], 0)
+        x, y = wcs0.wcs_world2pix(ra, dec, 0)
+        xs += list(x)
+        ys += list(y)
+    x0, y0 = int(np.floor(min(xs))), int(np.floor(min(ys)))
+    nx, ny = int(np.ceil(max(xs))) - x0 + 1, int(np.ceil(max(ys))) - y0 + 1
+    if max(nx, ny) > MAX_CANVAS_PX:          # cells far apart: keep the main one
+        return main, wcs0, 1
+    wcs = wcs0.deepcopy()
+    wcs.wcs.crpix = [wcs0.wcs.crpix[0] - x0, wcs0.wcs.crpix[1] - y0]
+    wcs.wcs.set()
+    out = np.zeros((ny, nx, 4), np.uint8)
+    def resample(a, w):
+        return reproject_interp((a.astype(np.float32), w), wcs, shape_out=(ny, nx),
+                                order='nearest-neighbor', return_footprint=False)
+
+    for c, w, _ in parts[:0:-1]:             # smallest first; the main cell last
+        alpha = resample(c[..., 3], w)
+        m = np.isfinite(alpha) & (alpha > 0)
+        for k in range(3):
+            out[..., k][m] = resample(c[..., k], w)[m].astype(np.uint8)
+        out[..., 3][m] = 255
+    sub = out[-y0:-y0 + main.shape[0], -x0:-x0 + main.shape[1]]
+    m = main[..., 3] > 0
+    sub[m] = main[m]
+    return out, wcs, len(parts)
+
+
 def plot_l3(g, filt, tiles, images, path):
-    """The group's L3 tiles in one filter, pasted from MAST's previews, with
-    the SCA outlines -> PNG. Only the projection cell with the most tiles is
-    pasted (a field rarely spans two). Returns (tiles used, tiles left out)."""
+    """The group's L3 tiles in one filter, pasted from MAST's previews (one
+    canvas per projection cell, merged), with the first pointing's SCA
+    outlines -> PNG. Returns (tiles used, tiles left out)."""
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     ok = [(t, im) for t, im in zip(tiles, images) if im is not None]
     if not ok:
         return 0, 0
+    shape = max({im.shape for _, im in ok}, key=lambda s: sum(im.shape == s for _, im in ok))
+    ok = [(t, im) for t, im in ok if im.shape == shape]
     cells = {}
     for t, im in ok:
         cells.setdefault(projection_cell(t['skycell']), []).append((t, im))
-    cell = max(cells, key=lambda c: len(cells[c]))
-    use = cells[cell]
-    shape = use[0][1].shape
-    use = [(t, im) for t, im in use if im.shape == shape]
-    canvas, wcs = assemble_tiles([t for t, _ in use], [im for _, im in use])
+    parts = []
+    for cell in cells.values():
+        c, w = assemble_tiles([t for t, _ in cell], [im for _, im in cell])
+        parts.append((c, w, len(cell)))
+    canvas, wcs, n_cells = merge_cells(parts)
+    used = sum(p[2] for p in sorted(parts, key=lambda p: -p[2])[:n_cells])
+    use = ok if n_cells == len(parts) else cells[max(cells, key=lambda c: len(cells[c]))]
     ny, nx = canvas.shape[:2]
     fig = plt.figure(figsize=(5.2, float(np.clip(4.4 * ny / nx + 0.8, 3.0, 8.0))), dpi=110)
     ax = fig.add_subplot(projection=wcs)
@@ -793,7 +891,7 @@ def plot_l3(g, filt, tiles, images, path):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fig.savefig(path, facecolor='white')
     plt.close(fig)
-    return len(use), len(ok) - len(use)
+    return used, len(ok) - used
 
 
 # ---------------------------------------------------------------------------
@@ -814,7 +912,7 @@ def needs_l3(g, gs, now, l3_days, recheck_hours):
     if gs.get('l3_signature') != g['signature']:
         return True                          # new group, or more exposures since
     want = {f for f in g['filters'] if f not in ('GRISM', 'PRISM', 'DARK')}
-    have = {f for f, r in (gs.get('l3') or {}).items() if r.get('png')}
+    have = {f for f, r in (gs.get('l3') or {}).items() if r.get('png') or r.get('skipped')}
     if want <= have:
         return False
     checked = parse_time(gs.get('l3_checked'))
@@ -836,7 +934,7 @@ def do_dss(g, gs, out, cache):
         _log(f'DSS picture for {g["id"]} failed: {gs["dss_error"]}')
 
 
-def do_l3(g, gs, missions, out, cache, size, now):
+def do_l3(g, gs, missions, out, cache, size, now, max_filters=1, max_tiles=400):
     """Look for the group's L3 tiles and paste their previews, per filter.
     Returns True when a picture was (re)made."""
     gs['l3_checked'] = _iso(now)
@@ -846,13 +944,18 @@ def do_l3(g, gs, missions, out, cache, size, now):
         _log(f'L3 query for {g["id"]} failed: {exc}')
         return False
     gs['l3_signature'] = g['signature']
-    tiles = latest_tiles(tiles, g['visit_ids'])
+    tiles = order_tiles(tiles, g['visit_ids'])
     by_filter = {}
     for t in tiles:
         by_filter.setdefault(t['filter'], []).append(t)
     l3 = gs.setdefault('l3', {})
+    show = pick_filters(by_filter, max_filters)
+    for filt in by_filter:
+        if filt not in show:
+            l3[filt] = {'png': None, 'n_tiles': len(by_filter[filt]), 'skipped': True}
     made = False
-    for filt, ft in sorted(by_filter.items(), key=lambda kv: _filter_key(kv[0])):
+    for filt in show:
+        ft = select_tiles(by_filter[filt], g['visit_ids'], max_tiles)
         key = ','.join(sorted(t['fileset'] for t in ft))
         prev = l3.get(filt) or {}
         if prev.get('png') and prev.get('tiles_key') == hashlib.sha1(key.encode()).hexdigest():
@@ -864,7 +967,8 @@ def do_l3(g, gs, missions, out, cache, size, now):
         except Exception as exc:            # noqa: BLE001 - one picture, keep going
             _log(f'L3 picture {g["id"]} {filt} failed: {exc}')
             continue
-        l3[filt] = {'png': rel if n else None, 'n_tiles': n, 'n_left_out': left_out,
+        l3[filt] = {'png': rel if n else None, 'n_tiles': len(by_filter[filt]),
+                    'n_pasted': n, 'n_left_out': left_out,
                     'n_visits': len({t['visit_id'] for t in ft}), 'size': size,
                     'tiles_key': hashlib.sha1(key.encode()).hexdigest()}
         made = made or bool(n)
@@ -946,11 +1050,13 @@ def group_markdown(g, gs, visits):
     l3 = gs.get('l3') or {}
     done = {f: r for f, r in l3.items() if r.get('png')}
     if wants_l3(g):
-        if done:
+        if done or any(r.get('skipped') for r in l3.values()):
             out = sum(r.get('n_left_out', 0) for r in done.values())
             lines.append('- **L3 on MAST**: ' + ', '.join(
-                f'{f} {r["n_tiles"]} tiles' for f, r in done.items())
-                + (f' ({out} tiles in a second projection cell not shown)' if out else ''))
+                f'{f} {r["n_tiles"]} tiles' + (' (no picture)' if r.get('skipped') else '')
+                for f, r in sorted(l3.items(), key=lambda kv: _filter_key(kv[0]))
+                if r.get('png') or r.get('skipped'))
+                + (f'; {out} tiles in a projection cell too far away not shown' if out else ''))
         elif gs.get('l3_checked'):
             lines.append(f'- **L3 on MAST**: none yet (checked {_fmt_t(gs["l3_checked"])} UTC)')
         else:
@@ -1109,6 +1215,24 @@ def prune_state(state, now, keep_weeks=KEEP_WEEKS):
     return drop
 
 
+def prune_cache(cache, days):
+    """Delete cached DSS cutouts and MAST previews downloaded more than `days`
+    days ago (pictures already made keep working). Returns the count."""
+    cutoff = time.time() - days * 86400
+    n = 0
+    for sub in ('dss', 'l3'):
+        d = os.path.join(cache, sub)
+        for name in (os.listdir(d) if os.path.isdir(d) else []):
+            path = os.path.join(d, name)
+            try:
+                if os.path.getmtime(path) < cutoff:
+                    os.remove(path)
+                    n += 1
+            except OSError:
+                pass
+    return n
+
+
 # ---------------------------------------------------------------------------
 # One poll
 # ---------------------------------------------------------------------------
@@ -1162,10 +1286,13 @@ def poll(args, missions=None, now=None):
             _log(f'checking MAST for L3 tiles of {len(cand)} group(s)')
         with ThreadPoolExecutor(4) as ex:
             made = list(ex.map(lambda g: do_l3(g, gstate[g['id']], missions, out, cache,
-                                               args.l3_size, now), cand))
+                                               args.l3_size, now,
+                                               max_filters=args.l3_filters,
+                                               max_tiles=args.l3_max_tiles), cand))
         n_l3 = sum(made)
         touched |= {g['week'] for g in cand if g.get('week')}   # "checked" time changed
     touched.add(iso_week(now))               # this week's page always exists
+    prune_cache(cache, max(args.days, args.l3_days) + 7)
     summary = {'time': _iso(now), 'exposures': 0 if table is None else len(table),
                'visits': len(found), 'new_visits': len(new), 'updated_visits': len(updated),
                'changed_groups': len(changed), 'l3_pictures': n_l3,
@@ -1229,6 +1356,12 @@ def main(argv=None):
     ap.add_argument('--l3-size', choices=('thumb', 'preview'), default='thumb',
                     help="MAST's picture per L3 tile: thumb = 256 px (10-200 kB, ~1\"/px; "
                          'default), preview = 1080 px (~150 kB, ~0.25"/px)')
+    ap.add_argument('--l3-filters', type=int, default=1,
+                    help='L3 pictures for at most this many filters per group, those with '
+                         'the most tiles (default 1; the page lists the others)')
+    ap.add_argument('--l3-max-tiles', type=int, default=400,
+                    help='At most this many tile previews per picture: every skycell once '
+                         '(latest visit), then earlier visits filling it in (default 400)')
     ap.add_argument('--l3-days', type=float, default=None,
                     help='Keep looking for L3 tiles until this many days after a group '
                          '(default: --days)')

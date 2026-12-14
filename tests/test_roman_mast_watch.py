@@ -101,12 +101,27 @@ def test_coadd_pattern():
     assert W.coadd_fileset_pattern([V1]) == 'r01084_p_v01001001001001*'
 
 
-def test_latest_tiles():
-    t = [{'filter': 'F158', 'skycell': 'a', 'visit_id': V1, 'fileset': 'x1'},
-         {'filter': 'F158', 'skycell': 'a', 'visit_id': V2, 'fileset': 'x2'},
+def test_select_tiles():
+    t = [{'filter': 'F158', 'skycell': s, 'visit_id': v, 'fileset': f'{v}{s}'}
+         for v in (V1, V2) for s in ('a', 'b', 'c')]
+    t.append({'filter': 'F158', 'skycell': 'd', 'visit_id': V1, 'fileset': 'only-v1'})
+    got = W.select_tiles(t, [V1, V2], 5)
+    assert len(got) == 5
+    assert {x['skycell'] for x in got} == {'a', 'b', 'c', 'd'}          # every skycell
+    assert all(x['visit_id'] == V2 for x in got if x['skycell'] in 'abc'
+               and x['fileset'].startswith(V2)) and got[-1]['visit_id'] == V2
+    assert len(W.select_tiles(t, [V1, V2], 2)) == 4                     # outline kept
+
+
+def test_order_tiles_and_pick_filters():
+    t = [{'filter': 'F158', 'skycell': 'a', 'visit_id': V2, 'fileset': 'x2'},
+         {'filter': 'F158', 'skycell': 'a', 'visit_id': V1, 'fileset': 'x1'},
+         {'filter': 'F158', 'skycell': 'a', 'visit_id': V1, 'fileset': 'x1'},
          {'filter': 'F129', 'skycell': 'a', 'visit_id': V1, 'fileset': 'x3'}]
-    got = {(x['filter'], x['fileset']) for x in W.latest_tiles(t, [V1, V2])}
-    assert got == {('F158', 'x2'), ('F129', 'x3')}
+    assert [x['fileset'] for x in W.order_tiles(t, [V1, V2])] == ['x1', 'x3', 'x2']
+    by = {'F213': [1] * 5, 'F062': [1] * 5, 'F158': [1] * 9, 'F106': [1]}
+    assert W.pick_filters(by, 2) == ['F062', 'F158']
+    assert W.pick_filters(by, 9) == ['F062', 'F106', 'F158', 'F213']
 
 
 def _tile_wcs(x_ref, y_ref, scale, crval, nx=100):
@@ -166,7 +181,7 @@ def test_projection_cell():
 
 def _args(out, **kw):
     a = dict(out=str(out), days=7.0, programs=None, list_darks=True, no_dss=True, no_l3=True,
-             l3_size='thumb', l3_days=7.0, l3_recheck_hours=6.0, max_l3=40, login=False)
+             l3_size='thumb', l3_filters=1, l3_max_tiles=400, l3_days=7.0, l3_recheck_hours=6.0, max_l3=40, login=False)
     a.update(kw)
     return SimpleNamespace(**a)
 
@@ -215,6 +230,17 @@ def test_newest_group_on_top(tmp_path):
     assert md.count('<details>') == 2 and '[Aladin Lite](' in md
 
 
+def test_prune_cache(tmp_path):
+    d = tmp_path / 'l3'
+    d.mkdir()
+    old, new = d / 'old.png', d / 'new.png'
+    old.write_bytes(b'x')
+    new.write_bytes(b'x')
+    os.utime(old, (0, 0))
+    assert W.prune_cache(str(tmp_path), 10) == 1
+    assert new.exists() and not old.exists()
+
+
 def test_prune_keeps_index_summary(tmp_path):
     st = W.load_state(str(tmp_path / 'state.json'))
     vis = W.visits_from_table(_table(_rows()))
@@ -222,3 +248,47 @@ def test_prune_keeps_index_summary(tmp_path):
     dropped = W.prune_state(st, dt.datetime(2027, 3, 1, tzinfo=UTC))
     assert set(dropped) == {V1, V2, V3, DARK}
     assert sum(r['n_visits'] for r in st['week_summary']['2026-W50']) == 3
+
+
+def test_coadd_search_falls_back_per_visit(monkeypatch):
+    import roman_mast as rm
+    calls = []
+
+    def fake(missions, **kw):
+        calls.append(kw['fileSetName'])
+        if kw['fileSetName'] == W.coadd_fileset_pattern([V1, V2]):
+            n = rm._MAST_ROW_CAP                         # capped: rows of unknown visits
+            return Table({'fileSetName': ['r01084_p_v09999999999999_000p00x1y1_f158'] * n})
+        vid = V1 if V1[5:] in kw['fileSetName'] else V2
+        return Table({'fileSetName': [f'r01084_p_v{vid[5:]}_030m60x1y2_f158'],
+                      'optical_element': ['F158'], 'skycell_name': ['030m60x1y2'],
+                      'x_ref': [-100.5], 'y_ref': [200.5], 'pixel_scale_ref': [1.5e-5],
+                      'image_shape': ['[5000, 5000]'], 'ra': [30.0], 'dec': [-60.0]})
+
+    monkeypatch.setattr(rm, '_query_criteria_retry', fake)
+    W.VERBOSE = False
+    tiles = W.query_coadd_tiles(None, [V1, V2])
+    assert calls[1:] == [W.coadd_fileset_pattern([V2]), W.coadd_fileset_pattern([V1])]
+    assert {t['visit_id'] for t in tiles} == {V1, V2}
+    assert W.order_tiles(tiles, [V1, V2])[-1]['visit_id'] == V2
+
+
+def test_merge_cells():
+    """Two projection cells: the bigger keeps its grid on top, the other is
+    resampled next to it on the same sky grid."""
+    scale = 1e-3
+    a = np.zeros((20, 20, 4), np.uint8)
+    a[..., 0], a[..., 3] = 200, 255
+    b = np.zeros((20, 20, 4), np.uint8)
+    b[..., 1], b[..., 3] = 200, 255
+    wa = W.tan_wcs(30.0, -60.0, scale, 20, 20)
+    wb = W.tan_wcs(30.0, -60.0 + 15 * scale, scale, 20, 20)   # 15 px north
+    canvas, wcs, n = W.merge_cells([(b, wb, 5), (a, wa, 9)])
+    assert n == 2 and canvas.shape[0] >= 34 and canvas.shape[1] >= 20
+    x, y = wcs.wcs_world2pix(30.0, -60.0, 0)                  # center of a: red
+    assert canvas[int(round(float(y))), int(round(float(x))), 0] == 200
+    x, y = wcs.wcs_world2pix(30.0, -60.0 + 22 * scale, 0)     # only b there: green
+    px = canvas[int(round(float(y))), int(round(float(x)))]
+    assert px[1] == 200 and px[0] == 0 and px[3] == 255
+    x, y = wcs.wcs_world2pix(30.0, -60.0 + 8 * scale, 0)      # overlap: a on top
+    assert canvas[int(round(float(y))), int(round(float(x))), 0] == 200

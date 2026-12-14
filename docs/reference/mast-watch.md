@@ -62,9 +62,17 @@ flowchart LR
    10–200 kB) and `<tile>_preview.png` (1080 px, ~0.25″/px, 0.15 MB or more). Tiles of
    one projection cell share one pixel grid, so the PNGs are pasted on that
    grid (no resampling) and get an exact north-up TAN WCS: the tile corners
-   land on MAST's own tile outlines to 10⁻⁴ pixel. Where several visits of a
-   group cover one skycell, the latest visit's tile is used. One picture per
-   filter. The stretch and colors are MAST's.
+   land on MAST's own tile outlines to 10⁻⁴ pixel. MAST's previews are
+   opaque, with white outside the data; white regions that touch a tile's
+   edge are made transparent (white star cores inside the data stay). Every
+   skycell gets the latest visit's tile; tiles of earlier visits then fill
+   in skycells the latest visit covers only in part, up to 400 tiles per
+   picture (`--l3-max-tiles`), pasted in time order so the latest visit is
+   on top. A field that spans several projection cells is merged onto the
+   grid of the cell with the most tiles (the others resampled, nearest
+   pixel). By default one picture per group, in the filter with the most
+   tiles (`--l3-filters`); the page lists the other filters MAST has. The
+   stretch and colors are MAST's.
 6. **Pages.** The weekly page and the index are rewritten from `state.json`
    (never appended to), so a visit that reaches MAST late, or gets its L3
    tiles a day later, updates its own entry in place.
@@ -80,7 +88,8 @@ flowchart LR
     img/<first visit>_l3_f158.png
   2026-W50/ ...
   state.json               visits and groups seen so far (delete to start over)
-  cache/dss/, cache/l3/    DSS cutouts and MAST previews (safe to delete)
+  cache/dss/, cache/l3/    DSS cutouts and MAST previews (safe to delete;
+                           files older than --days + 7 days are deleted)
 ```
 
 A week is an ISO week (Monday to Sunday, UTC) of *observation*: a visit is
@@ -113,6 +122,8 @@ A week page has:
 | `--no-dss` | No DSS pictures (no requests to CDS) |
 | `--no-l3` | No L3 pictures |
 | `--l3-size thumb\|preview` | MAST's 256-px thumbnails (default) or 1080-px previews (15× the download, sharper) |
+| `--l3-filters N` | L3 pictures for at most N filters per group, those with the most tiles (default 1) |
+| `--l3-max-tiles N` | At most N tile previews per picture: every skycell once, then earlier visits filling in (default 400, ~35 MB of thumbnails) |
 | `--l3-days D` | Keep asking MAST for L3 tiles until D days after a group (default `--days`) |
 | `--l3-recheck-hours H` | Ask again for a group without L3 tiles after H hours (default 6) |
 | `--max-l3 N` | At most N groups checked for L3 tiles per poll, newest first (default 40) |
@@ -123,8 +134,9 @@ A week page has:
 
 - **Cost.** A poll with nothing new is one MAST search (~20–40 s). A new
   group costs one CDS cutout (~2 s, ~100 kB) and, for imaging, one MAST search
-  for its L3 tiles (~3 s) plus 10–200 kB per tile (a full WFI field in one
-  filter is ~90 tiles, 1–10 MB).
+  for its L3 tiles (~3 s) plus the thumbnails: 75–120 kB each on average, so
+  ~8 MB for a WFI field in one filter, up to ~35 MB at the 400-tile limit
+  (groups of many dithered visits). `--l3-size preview` is ~10× that.
 - **L3 tiles come later.** MAST makes the L3 visit coadds after the L2 files,
   often a day or more later; until then the entry says "none yet" with the
   time of the last check. Spectroscopic (GRISM/PRISM) visits get no L3 picture.
@@ -133,8 +145,12 @@ A week page has:
   once it is.
 - **Placeholder pointings.** Some MAST rows carry V1 = (1°, 1°) before the
   pointing is filled in; those exposures get no footprint until it is.
-- **A field across two projection cells.** Only the projection cell with the
-  most tiles is pasted; the page says how many tiles were left out.
+- **Fields across projection cells.** Cells are merged onto one grid; cells
+  that would make the picture wider than 8000 pixels are left out, and the
+  page says how many tiles.
+- **Many visits on one field.** The L3 search covers all visits of a group at
+  once; if it hits MAST's 5000-row cap, the latest 12 visits are searched one
+  by one instead.
 - **MAST's stretch.** The L3 previews are MAST's quick looks: their stretch
   and colormap are fixed by MAST and change from tile to tile, so seams can
   show. For a science-grade image use `roman-fits --coadd` or `roman-mosaic`.
