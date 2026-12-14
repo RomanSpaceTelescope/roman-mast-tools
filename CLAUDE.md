@@ -36,6 +36,7 @@ One line per module; details in `docs/reference/module-notes.md` (same groups an
 - `roman_fits.py` — `roman-fits`: parallel streaming, FITS/DS9, SIP WCS, same-SCA and dither stacks, L3 coadds, `--group-by`.
 - `roman_metadata.py`, `roman_view_sca.py` — meta tree → CSV; one SCA in DS9/matplotlib.
 - `roman_asdf.py` — `roman-asdf`: download MAST files as-is to `<root>/<program>/l1|l2|l3/` or into exposure folders.
+- `roman_mast_watch.py` — `roman-mast-watch`: MAST watchdog (anonymous); weekly Markdown log of new visits grouped per program segment + field, DSS2 cutout with SCA outlines, L3 picture pasted from MAST's skycell `_thumb.png` previews (`docs/reference/mast-watch.md`).
 - `roman_ssc_spec.py` — `roman-ssc-spec`: list, plot, export SSC prism `*_spec.asdf` spectra, mask-aware re-extraction + `--diversity` plot (`docs/reference/ssc-spec.md`).
 - `roman_diff.py` — `roman-diff` / `roman-ratio`: A − B, A / B of two selections on the detector grid.
 - `roman_stack.py`, `roman_drizzle.py`, `roman_destripe.py` — reprojected stacks, sub-pixel drizzle, row destriping.

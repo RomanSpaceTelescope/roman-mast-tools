@@ -74,6 +74,7 @@ This installs the following command-line tools:
 | `roman-mast` | Query and list Roman observations from MAST |
 | `roman-fits` | Stream WFI SCAs to FITS files or a DS9 mosaic |
 | `roman-asdf` | Download the ASDF files themselves to `<root>/<program>/l2/` (or into a roman-phot exposure folder's `l2/`), names unchanged |
+| `roman-mast-watch` | Watchdog: polls MAST for new Roman WFI data and keeps a weekly Markdown log of what ran, where it pointed (DSS picture with the SCAs) and a picture from MAST's L3 previews |
 | `roman-diff`, `roman-ratio` | A − B or A / B of two selections (SCAs or whole exposures, MAST or local), as L2-shaped ASDF + statistics |
 | `roman-metadata` | Export per-SCA ASDF metadata to CSV |
 | `roman-view-sca` | Stream and visualize a single SCA (DS9 or matplotlib) |
