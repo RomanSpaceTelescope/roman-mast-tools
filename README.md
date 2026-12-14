@@ -1,4 +1,5 @@
-# roman-mast-tools
+# roman-wfi-tools
+(old roman-mast-tools)
 
 Command-line tools and a Python API for Roman Space Telescope Wide Field
 Instrument (WFI) data on [MAST](https://mast.stsci.edu/):
