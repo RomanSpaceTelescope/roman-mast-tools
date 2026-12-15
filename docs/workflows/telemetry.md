@@ -7,7 +7,7 @@ page are what they wrote. Reference:
 [telemetry.md](../reference/telemetry.md).
 
 ```bash
-export ROMAN_TELEM_GROUPS=/path/to/roman-mast-tools/config/tlm_groups.yaml
+export ROMAN_TELEM_GROUPS=/path/to/roman-wfi-tools/config/tlm_groups.yaml
 ```
 
 ## 1. What groups exist?

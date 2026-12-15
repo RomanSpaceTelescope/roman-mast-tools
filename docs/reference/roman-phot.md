@@ -587,7 +587,7 @@ exposures. A label wins over the model. Details, the model report and the
 
 **Repo-wide model (issue #235).** `roman-zoo-trainer` labels candidates from
 every program in one app and keeps one label file and one model in
-`~/.roman-mast-tools/zoo/` (or `$ROMAN_ZOO_STORE`). When `class_model.json`
+`~/.roman-wfi-tools/zoo/` (or `$ROMAN_ZOO_STORE`). When `class_model.json`
 there exists and is good enough, roman-phot uses it
 as its default `--class-model` (flag only, the log says so); `--no-class-model`
 skips it, `--class-model PATH` uses another one. No model ships with the
@@ -679,7 +679,7 @@ Details: [epsf-library.md](epsf-library.md).
 | `--zoo-stamps-fits` | off | Also write `zoo_stamps.fits` (~300 MB) for `roman-zoo-align` without re-streaming |
 | `--no-zoo-html` | on | The labelling page `zoo/…_zoo.html` |
 | `--zoo-labels PATH` | | Labels from zoo pages (a `*_zoo_labels.csv`, a `roman-zoo-label collect` file or a folder; repeatable): each detection within 0.3" of a labelled object takes its class |
-| `--class-model JSON` | `~/.roman-mast-tools/zoo/class_model.json` (or `$ROMAN_ZOO_STORE`) if it exists and is good enough | Model from `roman-zoo-trainer` / `roman-zoo-label train`: extended rows it doubts get `ext_flag` `model_doubt` |
+| `--class-model JSON` | `~/.roman-wfi-tools/zoo/class_model.json` (or `$ROMAN_ZOO_STORE`) if it exists and is good enough | Model from `roman-zoo-trainer` / `roman-zoo-label train`: extended rows it doubts get `ext_flag` `model_doubt` |
 | `--no-class-model` | | Apply no model, not even the store's default `class_model.json` |
 | `--class-model-action flag\|remove` | flag | `remove` moves the doubted rows to the artifact table instead (`psf_flag` `class_model`) |
 | `--no-bkg-mosaic` | on | Background and source-density mosaics, sky-model maps and `mosaic_data.npz` |
@@ -969,7 +969,7 @@ Measured / predicted, median over SCAs, exposure 1 of 1043 EP3 pass 1 and
 The first use of a sky pixel downloads ~0.6 MB from archive.stsci.edu (one
 exposure touches ~15–25 sky pixels), plus two small reference files from
 GitHub. Files are kept in `$ROMAN_RBT_CACHE` (default
-`~/.cache/roman-mast-tools/rbt`); on a cluster point it at a shared folder.
+`~/.cache/roman-wfi-tools/rbt`); on a cluster point it at a shared folder.
 Without network the prediction is skipped with a warning. `--no-rbt` skips
 it.
 

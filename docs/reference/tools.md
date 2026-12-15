@@ -703,7 +703,7 @@ between HEALPix pixel centres.
 
 The first use of a sky pixel downloads ~0.6 MB (about 10–20 files per
 exposure); files are kept in `$ROMAN_RBT_CACHE` (default
-`~/.cache/roman-mast-tools/rbt`). `--no-rbt` skips it.
+`~/.cache/roman-wfi-tools/rbt`). `--no-rbt` skips it.
 
 ```bash
 roman-rbt --ra 268.0 --dec 65.5 --time 2026-09-20T12:00:00           # every filter
@@ -1063,7 +1063,7 @@ using `--class-model-action remove`.
 One app over every `*_zoo.html` page under an output root. It hands you
 batches of candidate extended sources from the program you pick, or from a
 random one. Every click goes to one label file
-(`~/.roman-mast-tools/zoo/zoo_labels.csv`, or under `$ROMAN_ZOO_STORE` /
+(`~/.roman-wfi-tools/zoo/zoo_labels.csv`, or under `$ROMAN_ZOO_STORE` /
 `--store DIR`). The model is refitted every 25 labels, and
 after that batches favour the objects it is least sure about. roman-phot
 uses the store's `class_model.json` as its default `--class-model` (flag
@@ -1745,7 +1745,7 @@ The label color matches the program's shaded bands — follow color → shaded r
 
 Every `roman-*` command logs itself, with no flags needed:
 
-- **Central log** `~/.roman-mast-tools/commands.jsonl` (folder:
+- **Central log** `~/.roman-wfi-tools/commands.jsonl` (folder:
   `$ROMAN_CMDLOG_DIR`): one line when a command starts (full command line,
   working folder, time, user, host, code version = git commit/branch and how
   many files had uncommitted changes, SLURM job/task) and one when it ends
@@ -1774,7 +1774,7 @@ roman-cmdlog --full                            # every output, code version, hos
 | Variable | What it means |
 |---|---|
 | `ROMAN_CMDLOG=0` | turn logging off |
-| `ROMAN_CMDLOG_DIR` | where `commands.jsonl` lives (default `~/.roman-mast-tools`) |
+| `ROMAN_CMDLOG_DIR` | where `commands.jsonl` lives (default `~/.roman-wfi-tools`) |
 | `ROMAN_CMDLOG_FOLDER_LOGS=0` | no `roman_commands.log` in output folders |
 | `ROMAN_CMDLOG_MAX_FILES` | list each file up to this many (default 20), else folders only |
 | `ROMAN_CMDLOG_IGNORE` | extra folders whose files never count as outputs (`:`-separated) |

@@ -4,7 +4,7 @@
 Every roman-* command (and the plot_*.py scripts) records itself when it runs:
 
   * one start line and one end line per run in a central log,
-    `~/.roman-mast-tools/commands.jsonl` (folder: `$ROMAN_CMDLOG_DIR`). Start:
+    `~/.roman-wfi-tools/commands.jsonl` (folder: `$ROMAN_CMDLOG_DIR`). Start:
     the full command, working folder, time, user, host, code version (git
     commit, branch, uncommitted changes), SLURM job/task. End: exit status,
     run time, error message, and what was written: every file when there are
@@ -56,6 +56,8 @@ import time
 from collections import Counter
 from datetime import datetime
 
+import roman_env
+
 ENV_SINK = 'ROMAN_CMDLOG_SINK'
 ENV_PARENT = 'ROMAN_CMDLOG_PARENT'
 LOG_NAME = 'commands.jsonl'
@@ -85,7 +87,7 @@ def enabled():
 def log_dir():
     d = os.environ.get('ROMAN_CMDLOG_DIR')
     return os.path.abspath(os.path.expanduser(d)) if d else \
-        os.path.join(os.path.expanduser('~'), '.roman-mast-tools')
+        roman_env.state_dir()
 
 
 def log_path():
@@ -263,7 +265,7 @@ def code_info():
     except (OSError, StopIteration, IndexError):
         try:
             from importlib.metadata import version
-            info['version'] = version('roman-mast-tools')
+            info['version'] = version('roman-wfi-tools')
         except Exception:
             pass
     if os.path.exists(os.path.join(code_dir, '.git')):
@@ -416,7 +418,6 @@ def logged(tool):
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
             try:
-                import roman_env
                 roman_env.apply_defaults()
             except Exception:
                 pass
@@ -608,7 +609,7 @@ def build_parser():
         description='Show the log of roman-* commands: what was run, where, and '
                     'which files it wrote.',
         epilog=f'Log file: $ROMAN_CMDLOG_DIR/{LOG_NAME} '
-               f'(default ~/.roman-mast-tools/{LOG_NAME}).')
+               f'(default ~/.roman-wfi-tools/{LOG_NAME}).')
     ap.add_argument('-n', type=int, default=20, help='Show the last N matching runs (default 20; 0 = all)')
     ap.add_argument('--tool', help='Only this tool, e.g. roman-phot (or just phot)')
     ap.add_argument('--grep', help='Only commands (or working folders) containing this text')

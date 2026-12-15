@@ -900,7 +900,7 @@ def _apcorr_disk_cache_path(key):
     """Path to the on-disk EE grid file for a given cache key.
 
     Location:
-      $ROMAN_APCORR_CACHE_DIR (if set), else ~/.cache/roman-mast-tools/apcorr/
+      $ROMAN_APCORR_CACHE_DIR (if set), else ~/.cache/roman-wfi-tools/apcorr/
     Filename encodes the key so grids computed once can be reused across
     exposures and processes.
     """
@@ -908,8 +908,7 @@ def _apcorr_disk_cache_path(key):
     ny, nx = image_shape
     base = os.environ.get('ROMAN_APCORR_CACHE_DIR')
     if not base:
-        base = os.path.join(os.path.expanduser('~'), '.cache',
-                            'roman-mast-tools', 'apcorr')
+        base = os.path.join(roman_env.cache_dir(), 'apcorr')
     fname = (f'{filt}_{det}_r{r_pix:.3f}_g{grid_size}_'
              f's{ny}x{nx}_o{oversample}_f{fov_pixels}.npz')
     return os.path.join(base, fname)

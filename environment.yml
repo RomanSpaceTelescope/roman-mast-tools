@@ -1,4 +1,4 @@
-name: roman-mast-tools
+name: roman-wfi-tools
 channels:
   - conda-forge
 dependencies:

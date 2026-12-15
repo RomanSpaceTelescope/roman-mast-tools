@@ -694,7 +694,7 @@ def _mbtiles_metadata(name, title, w, h, zmax, ext):
                 center=f'{(b[0] + b[2]) / 2:.6f},{(b[1] + b[3]) / 2:.6f},'
                        f'{max(zmax - 3, 0)}',
                 description=title.replace('\n', ' | '),
-                attribution='roman-zoom (roman-mast-tools)')
+                attribution='roman-zoom (roman-wfi-tools)')
 
 
 # ---------------------------------------------------------------------------

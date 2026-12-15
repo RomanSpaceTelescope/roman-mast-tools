@@ -2,7 +2,7 @@
 """Roman attitude: Sun pitch, off-normal roll, yaw and V3PA for a pointing.
 
 The parts of roman-opup-tools' `roman_opup_tools.roman_attitude` that
-roman-mast-tools uses, ported so that pitch/roll in roman-phot, roman-sky,
+roman-wfi-tools uses, ported so that pitch/roll in roman-phot, roman-sky,
 roman-nea and roman-color, and the `roman-radec-to-pitchyaw` /
 `roman-pitchyaw-to-radec` commands, no longer need roman-opup-tools
 installed. The math is the same, step for step; `tests/test_roman_attitude.py`

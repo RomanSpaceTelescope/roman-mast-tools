@@ -42,7 +42,7 @@ def test_without_juliapkg(no_juliapkg):
         rcp.check_install(quiet=True)
     msg = str(e.value)
     assert 'juliapkg is not installed' in msg
-    assert 'roman-mast-tools[crowd]' in msg and 'roman-crowdphot-install' in msg
+    assert 'roman-wfi-tools[crowd]' in msg and 'roman-crowdphot-install' in msg
     with pytest.raises(RuntimeError, match='roman-crowdphot-install'):
         rcp.julia_cmd(rcp.RUNNER, 'job')
 

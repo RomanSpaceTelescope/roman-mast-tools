@@ -1,7 +1,7 @@
 # Attitude: pitch, roll, yaw and position angle
 
 `roman_attitude` computes where Roman points relative to the Sun. It is a
-port of the attitude functions of roman-opup-tools, so roman-mast-tools no
+port of the attitude functions of roman-opup-tools, so roman-wfi-tools no
 longer needs that package: roman-phot, `roman-mast --pitch-roll`,
 roman-sky, roman-nea and roman-color all use it. Worked examples on a real
 exposure: [workflows/telemetry.md](../workflows/telemetry.md#6-more-examples-on-one-real-exposure).

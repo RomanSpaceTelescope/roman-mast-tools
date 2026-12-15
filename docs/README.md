@@ -1,4 +1,4 @@
-# roman-mast-tools documentation
+# roman-wfi-tools documentation
 
 Start with the [README](../README.md) for installation, the token and every
 workflow in short. The pages here have the full detail. The examples use

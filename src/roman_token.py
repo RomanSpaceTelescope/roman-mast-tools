@@ -1,4 +1,4 @@
-"""Where every roman-mast-tools command finds your MAST token, if you have one.
+"""Where every roman-wfi-tools command finds your MAST token, if you have one.
 
 A token is optional. Roman data on MAST and the Roman Engineering DB
 telemetry are public, so every tool works without one (anonymous access).

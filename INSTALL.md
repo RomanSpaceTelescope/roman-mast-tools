@@ -1,6 +1,6 @@
 # Installation
 
-roman-mast-tools is a pip-installable package (`pyproject.toml`). The
+roman-wfi-tools is a pip-installable package (`pyproject.toml`). The
 Python modules live in `src/`. Installing it from the repository root puts
 the command-line tools (`roman-mast`, `roman-fits`, `roman-phot`,
 `roman-telem`, …) on your `PATH` and their modules on `sys.path`.
@@ -14,8 +14,8 @@ the command-line tools (`roman-mast`, `roman-fits`, `roman-phot`,
 ## venv + pip (recommended)
 
 ```bash
-git clone https://github.com/RomanSpaceTelescope/roman-mast-tools.git
-cd roman-mast-tools
+git clone https://github.com/RomanSpaceTelescope/roman-wfi-tools.git
+cd roman-wfi-tools
 python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
@@ -32,8 +32,8 @@ pip install -e ".[crowd]"        # roman-phot --crowdphot, then: roman-crowdphot
 ## conda / mamba
 
 ```bash
-mamba env create -f environment.yml      # creates "roman-mast-tools", installs the repo with -e
-mamba activate roman-mast-tools
+mamba env create -f environment.yml      # creates "roman-wfi-tools", installs the repo with -e
+mamba activate roman-wfi-tools
 # later: mamba env update -f environment.yml --prune
 ```
 
@@ -138,7 +138,7 @@ roman-mast --visit-id 0106201001001005001     # 2 exposures, F158, ~5 s
 
 ```bash
 pip install -e ".[dev]"
-python -m ipykernel install --user --name roman-mast-tools --display-name "Python (roman-mast-tools)"
+python -m ipykernel install --user --name roman-wfi-tools --display-name "Python (roman-wfi-tools)"
 jupyter lab notebooks/
 ```
 
@@ -152,6 +152,32 @@ For the others see [docs/reference/internals.md](docs/reference/internals.md#not
 Editable installs pick up code changes at once. If a new top-level module or
 console script was added (`py-modules` / `[project.scripts]` in
 `pyproject.toml`), run `pip install -e .` again so it can be found.
+
+## If you installed it as roman-mast-tools
+
+The repository was called roman-mast-tools until 2026-12-14. The commands
+(`roman-mast`, `roman-phot`, …) and Python modules keep their names. To switch
+an existing clone and environment:
+
+```bash
+git remote set-url origin https://github.com/RomanSpaceTelescope/roman-wfi-tools.git
+pip uninstall -y roman-mast-tools     # first: both packages install the same commands
+pip install -e .
+```
+
+An existing conda environment or Jupyter kernel named `roman-mast-tools`
+still works; `environment.yml` and the kernel command above now use
+`roman-wfi-tools`.
+
+Your files stay where they are: as long as only `~/.roman-mast-tools` exists
+(command log, zoo labels and model), the tools keep using it, and the same for
+`~/.cache/roman-mast-tools`. To use the new names, move them while no
+`roman-*` command is running:
+
+```bash
+mv ~/.roman-mast-tools ~/.roman-wfi-tools
+mv ~/.cache/roman-mast-tools ~/.cache/roman-wfi-tools
+```
 
 ## Troubleshooting
 

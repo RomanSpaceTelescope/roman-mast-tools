@@ -288,7 +288,7 @@ bright emission the detectors differ by a factor, not a constant. So:
 ### 5.4 The three filters on SLURM
 
 ```bash
-cd /path/to/roman-mast-tools
+cd /path/to/roman-wfi-tools
 PARTITION=hpc-big-mem-st MEM=300G ROMAN_SCRATCH=/scratch/$USER \
   slurm/submit_groups.sh roman-mosaic --program 1083 --execution-plan 3 \
     --group-by filter --groups 1-3 --grid-from grids/1083_p3_grid.json \

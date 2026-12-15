@@ -928,7 +928,7 @@ def _stitch_channels(sca_layers, limits, ref_hdrs, *, fits_dir=None,
                 )
             if fits_layout in ('mef', 'both'):
                 if mef is None:
-                    primary = {'ORIGIN': ('roman-mast-tools', 'roman-color stitched RGB mosaic')}
+                    primary = {'ORIGIN': ('roman-wfi-tools', 'roman-color stitched RGB mosaic')}
                     if meta:
                         primary['VISITID'] = (meta['visit_id'], 'Roman visit ID')
                     mef = SequentialFitsWriter(os.path.join(fits_dir, 'stitched_rgb.fits'), primary)

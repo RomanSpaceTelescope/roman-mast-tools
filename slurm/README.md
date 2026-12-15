@@ -134,7 +134,7 @@ disabled, use 4b. Then run `scrontab -e` and add:
 
 ```
 #SCRON --time=00:10:00 --job-name=roman-phot-cron
-0 */3 * * * ROMAN_PHOT_ENV=/shared/roman/env.sh /shared/roman-mast-tools/slurm/submit.sh --days 2 --no-dark -- --no-stpsf
+0 */3 * * * ROMAN_PHOT_ENV=/shared/roman/env.sh /shared/roman-wfi-tools/slurm/submit.sh --days 2 --no-dark -- --no-stpsf
 ```
 
 Add `#SCRON --partition=...` / `--account=...` lines if your site needs
@@ -186,7 +186,7 @@ done
   everything processed so far into CSVs in the output root.
 - `roman-cmdlog --failed --since YYYY-MM-DD` lists tasks that errored or
   were killed (timeout, OOM: no end record), with their SLURM job/task ids
-  (`--full`). Every task logs to `~/.roman-mast-tools/commands.jsonl`.
+  (`--full`). Every task logs to `~/.roman-wfi-tools/commands.jsonl`.
 
 Things to know:
 

@@ -19,7 +19,7 @@ the NIRCam correction and the "calendar day (Jan 1 = 0)" indexing.
 What is added for Roman images:
 
   * Band averaging with the CRDS photom effective area A(lambda)
-    (~/.roman-mast-tools/wfi_effective_area_0090.npz or $ROMAN_RBT_EFFAREA,
+    (~/.roman-wfi-tools/wfi_effective_area_0090.npz or $ROMAN_RBT_EFFAREA,
     made by build_effective_area_table; mean of the 18 SCAs, or one SCA via sca=):
     weights A/lambda (photon counting). Falls back to a top-hat between the
     half-maximum edges (as roman_zodi) if the table is missing.
@@ -27,7 +27,7 @@ What is added for Roman images:
     pixel-centre values are interpolated linearly (on a tangent plane) so the
     focal-plane maps have no steps at pixel edges; it equals rbt at the
     pixel centres. Downloaded cache files are kept on disk (ROMAN_RBT_CACHE,
-    default ~/.cache/roman-mast-tools/rbt).
+    default ~/.cache/roman-wfi-tools/rbt).
 
 Usage
 -----
@@ -49,6 +49,7 @@ import numpy as np
 
 from roman_zodi import ROMAN_BANDS
 import roman_cmdlog
+import roman_env
 
 CACHE_URL = 'https://archive.stsci.edu/missions/roman/simulations/straylight/sl_cache/'
 CACHE_VERSION = '2025.5'
@@ -77,7 +78,7 @@ def available():
 
 def cache_dir():
     d = os.environ.get('ROMAN_RBT_CACHE') or os.path.join(
-        os.path.expanduser('~'), '.cache', 'roman-mast-tools', 'rbt')
+        roman_env.cache_dir(), 'rbt')
     return os.path.join(d, CACHE_VERSION)
 
 
@@ -217,7 +218,7 @@ def calendar_day(obstime):
 # Optional: build it once with build_effective_area_table from the CRDS photom
 # files; without it the band average is a top hat. Kept outside the package.
 EFFAREA_FILE = os.environ.get('ROMAN_RBT_EFFAREA') or os.path.join(
-    os.path.expanduser('~'), '.roman-mast-tools', 'wfi_effective_area_0090.npz')
+    roman_env.state_dir(), 'wfi_effective_area_0090.npz')
 
 
 @functools.lru_cache(maxsize=None)

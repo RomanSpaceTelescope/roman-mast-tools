@@ -1,4 +1,4 @@
-"""FITS output layer for roman-mast-tools.
+"""FITS output layer for roman-wfi-tools.
 
 Builds on the streaming primitives in `roman_mast`. All entry points here
 take a streamed `{sca: AsdfFile}` dict (i.e. what `DataResults.stream()`

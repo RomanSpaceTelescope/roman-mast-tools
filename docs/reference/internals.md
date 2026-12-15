@@ -163,10 +163,16 @@ output_root = /data/phot
 | `MAST_TOKEN_FILE` | Read the token from this file instead of `~/.mast_token` |
 | `ROMAN_SUN_SOURCE` | `jpl`, `astropy` or `auto` (default): where `roman_attitude` gets the Sun for pitch/roll/yaw ([attitude.md](attitude.md)) |
 | `ROMAN_ATTITUDE_BACKEND` | `builtin` (default) or `opup`: `roman_mast.compute_pitch_roll` through `roman_attitude` or roman-opup-tools (if installed) |
-| `ROMAN_TEST_CACHE`, `ROMAN_TESTS_OFFLINE` | Tests: cache folder for the real-data (`network`) tests (default `~/.cache/roman-mast-tools-tests`); `1` skips them |
+| `ROMAN_TEST_CACHE`, `ROMAN_TESTS_OFFLINE` | Tests: cache folder for the real-data (`network`) tests (default `~/.cache/roman-wfi-tools-tests`); `1` skips them |
 | `AWS_PROFILE` | Not needed: public S3 data is read anonymously. Only s3fs/botocore read it |
 
 **Where things go**
+
+The tools keep their own files in `~/.roman-wfi-tools` (command log, digest,
+zoo labels and model) and `~/.cache/roman-wfi-tools` (downloads that can be
+rebuilt). If you only have the folders from before the rename
+(`~/.roman-mast-tools`, `~/.cache/roman-mast-tools`), those stay in use until
+you move them ([INSTALL.md](../../INSTALL.md#if-you-installed-it-as-roman-mast-tools)).
 
 | Variable | What it means |
 | --- | --- |
@@ -174,8 +180,8 @@ output_root = /data/phot
 | `ROMAN_PHOT_ENV` | The `env.sh` every `slurm/` script sources ([slurm/env.sh.example](../../slurm/env.sh.example)) |
 | `ROMAN_SCRATCH` | In `env.sh`: the SLURM group and L1 tasks set `TMPDIR` under it |
 | `TMPDIR` | Scratch: memmap accumulators of stacks and mosaics, L1 ramps |
-| `ROMAN_APCORR_CACHE_DIR` | STPSF aperture-correction grids (default `~/.cache/roman-mast-tools/apcorr`); `roman-phot-batch warm-cache` fills it |
-| `ROMAN_RBT_CACHE` | Downloaded Roman Background Tool sky files (default `~/.cache/roman-mast-tools/rbt`) |
+| `ROMAN_APCORR_CACHE_DIR` | STPSF aperture-correction grids (default `~/.cache/roman-wfi-tools/apcorr`); `roman-phot-batch warm-cache` fills it |
+| `ROMAN_RBT_CACHE` | Downloaded Roman Background Tool sky files (default `~/.cache/roman-wfi-tools/rbt`) |
 | `CRDS_PATH`, `CRDS_SERVER_URL` | CRDS reference files (zeropoints; every reference type for `roman-l1-batch`). Optional: every CLI (via `roman_cmdlog.logged`) and `roman_photometry` set `~/crds_cache` and `https://roman-crds.stsci.edu` when unset (`roman_env.py`); a value you set is kept |
 | `STPSF_PATH` | STPSF data files (aperture corrections). Needed by `roman-phot` unless stpsf finds its data by itself; `roman-phot` checks the data version at start and stops with how to fix it |
 | `ROMAN_TELEM_GROUPS` | Default groups file for `roman-telem GROUP ...` (before `./tlm_groups.yaml` and `config/tlm_groups.yaml`) |
@@ -185,7 +191,7 @@ output_root = /data/phot
 | Variable | What it means |
 | --- | --- |
 | `ROMAN_CMDLOG=0` | Turn the command log off |
-| `ROMAN_CMDLOG_DIR` | Folder of `commands.jsonl` (default `~/.roman-mast-tools`) |
+| `ROMAN_CMDLOG_DIR` | Folder of `commands.jsonl` (default `~/.roman-wfi-tools`) |
 | `ROMAN_CMDLOG_FOLDER_LOGS=0` | No `roman_commands.log` in output folders |
 | `ROMAN_CMDLOG_MAX_FILES` | List files one by one up to this many (20) |
 | `ROMAN_CMDLOG_IGNORE` | Extra folders that never count as outputs (`:`-separated) |
@@ -196,8 +202,8 @@ output_root = /data/phot
 
 | Variable | What it means |
 | --- | --- |
-| `ROMAN_ZOO_STORE` | `roman-zoo-trainer`'s label and model folder, whose `class_model.json` roman-phot uses by default (default `~/.roman-mast-tools/zoo`) |
-| `ROMAN_RBT_EFFAREA` | CRDS effective-area table for `roman-rbt` band averages (default `~/.roman-mast-tools/wfi_effective_area_0090.npz`; a top-hat band without it) |
+| `ROMAN_ZOO_STORE` | `roman-zoo-trainer`'s label and model folder, whose `class_model.json` roman-phot uses by default (default `~/.roman-wfi-tools/zoo`) |
+| `ROMAN_RBT_EFFAREA` | CRDS effective-area table for `roman-rbt` band averages (default `~/.roman-wfi-tools/wfi_effective_area_0090.npz`; a top-hat band without it) |
 | `ROMAN_CROWDPHOT_PROJECT`, `ROMAN_JULIA` | Julia project with CrowdPhot.jl, and the `julia` launcher, for `roman-phot --crowdphot` (default: the ones `roman-crowdphot-install` set up; [crowdphot.md](crowdphot.md)) |
 
 **Performance and debugging**
