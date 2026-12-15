@@ -254,8 +254,8 @@ which command made a folder. Setup, sizing and retries:
 You need Python 3.10 or newer (tested with 3.12) and git.
 
 ```bash
-git clone https://github.com/RomanSpaceTelescope/roman-mast-tools.git
-cd roman-mast-tools
+git clone https://github.com/RomanSpaceTelescope/roman-wfi-tools.git
+cd roman-wfi-tools
 python -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
