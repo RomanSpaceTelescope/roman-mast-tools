@@ -12,7 +12,7 @@ Python and Julia talk through a job folder (raw arrays + job.toml in,
 catalog.csv + run.toml out), one ``julia`` process per SCA running this
 package's driver script (``roman_crowdphot_jl/run_crowdphot.jl``) in a Julia
 project that has CrowdPhot. CrowdPhot is an optional dependency, not part of
-this repository: ``pip install "roman-mast-tools[crowd]"`` adds ``juliapkg``,
+this repository: ``pip install "roman-wfi-tools[crowd]"`` adds ``juliapkg``,
 and ``roman-crowdphot-install`` installs Julia (if needed) and the pinned
 CrowdPhot (``roman_crowdphot_jl/juliapkg.json``) into the Python
 environment's own Julia project. ``$ROMAN_CROWDPHOT_PROJECT`` (+
@@ -41,7 +41,7 @@ import numpy as np
 import roman_crowdphot_jl
 
 RUNNER = roman_crowdphot_jl.RUNNER          # driver script, shipped with the package
-INSTALL_HINT = ('CrowdPhot is optional: pip install "roman-mast-tools[crowd]", then '
+INSTALL_HINT = ('CrowdPhot is optional: pip install "roman-wfi-tools[crowd]", then '
                 'roman-crowdphot-install (installs Julia if needed and CrowdPhot); or set '
                 'ROMAN_CROWDPHOT_PROJECT to a Julia project that has CrowdPhot. '
                 'See docs/reference/crowdphot.md')
@@ -1014,11 +1014,11 @@ def _install_parser():
                     'Julia (only if no compatible one is found) and CrowdPhot at the pinned '
                     'commit (roman_crowdphot_jl/juliapkg.json), into this Python '
                     "environment's own Julia project (juliapkg), not into the repository. "
-                    'Needs the [crowd] extra: pip install "roman-mast-tools[crowd]". '
+                    'Needs the [crowd] extra: pip install "roman-wfi-tools[crowd]". '
                     'The first install downloads and compiles for several minutes '
                     '(about 1.5 GB in the Julia depot).',
         epilog='examples:\n'
-               '  pip install "roman-mast-tools[crowd]"\n'
+               '  pip install "roman-wfi-tools[crowd]"\n'
                '  roman-crowdphot-install            # install (or update to the pin) and check\n'
                '  roman-crowdphot-install --check    # only say whether CrowdPhot loads\n',
         formatter_class=argparse.RawDescriptionHelpFormatter)

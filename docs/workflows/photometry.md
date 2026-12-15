@@ -2,7 +2,7 @@
 
 Catalogs, background maps and zoo pages for one exposure, on real 1084
 F158 data (a deep field 7° from the north ecliptic pole). All numbers below
-are from a run on 2026-12-13 with roman-mast-tools 1.0.0, on a 16-CPU node
+are from a run on 2026-12-13 with roman-wfi-tools 1.0.0, on a 16-CPU node
 with 8 workers and **no MAST token**. Reference:
 [roman-phot.md](../reference/roman-phot.md).
 

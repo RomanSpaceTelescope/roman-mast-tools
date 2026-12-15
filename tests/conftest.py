@@ -12,7 +12,7 @@ per test session and shared.
 
 Tests marked `network` use real public data instead: MAST searches and
 metadata, the Engineering DB, JPL Horizons (no token needed), with small
-results cached in $ROMAN_TEST_CACHE (default ~/.cache/roman-mast-tools-tests).
+results cached in $ROMAN_TEST_CACHE (default ~/.cache/roman-wfi-tools-tests).
 They are skipped with `--offline`, with ROMAN_TESTS_OFFLINE=1, or when MAST
 can't be reached; `-m network` runs only them.
 """
@@ -68,7 +68,7 @@ def pytest_collection_modifyitems(config, items):
 def real_cache() -> Path:
     """Folder for small real-data downloads shared between test runs."""
     d = Path(os.environ.get('ROMAN_TEST_CACHE')
-             or Path.home() / '.cache' / 'roman-mast-tools-tests')
+             or Path.home() / '.cache' / 'roman-wfi-tools-tests')
     d.mkdir(parents=True, exist_ok=True)
     return d
 

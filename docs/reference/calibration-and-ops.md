@@ -546,7 +546,7 @@ roman-flat --program 1051 --observation 2 --scas 1-3 --out-dir flat_test
 The `roman-*` commands and the `plot_*.py` scripts log themselves, with no
 flags needed:
 
-- **Central log** `~/.roman-mast-tools/commands.jsonl` (folder:
+- **Central log** `~/.roman-wfi-tools/commands.jsonl` (folder:
   `$ROMAN_CMDLOG_DIR`): one line when a command starts (full command line,
   working folder, time, user, host, code version = git commit/branch and how
   many files had uncommitted changes, SLURM job/task) and one when it ends
@@ -590,7 +590,7 @@ roman-cmdlog --full                            # every output, code version, hos
 | Variable | What it means |
 | --- | --- |
 | `ROMAN_CMDLOG=0` | Turn logging off |
-| `ROMAN_CMDLOG_DIR` | Where `commands.jsonl` lives (default `~/.roman-mast-tools`) |
+| `ROMAN_CMDLOG_DIR` | Where `commands.jsonl` lives (default `~/.roman-wfi-tools`) |
 | `ROMAN_CMDLOG_FOLDER_LOGS=0` | No `roman_commands.log` in output folders |
 | `ROMAN_CMDLOG_MAX_FILES` | List each file up to this many (default 20), else folders only |
 | `ROMAN_CMDLOG_IGNORE` | Extra folders whose files never count as outputs (`:`-separated) |
@@ -623,7 +623,7 @@ exposure when the exposure is finished, or when it fails. No flags needed.
 Each record is one flat row with fixed fields, so the same data reads as a
 short summary or loads into a database:
 
-- **Central digest** `~/.roman-mast-tools/roman_phot_digest.jsonl` (next to
+- **Central digest** `~/.roman-wfi-tools/roman_phot_digest.jsonl` (next to
   [`commands.jsonl`](#roman-cmdlog-what-was-run-and-what-it-wrote); another
   file with `ROMAN_PHOT_DIGEST=FILE`), one JSON line per exposure.
 - **`{exp_label}_digest.json` in the exposure folder**: the same record, so

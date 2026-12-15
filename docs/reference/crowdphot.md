@@ -20,7 +20,7 @@ not needed.
 CrowdPhot.jl is written by **Chris Garling** ([github.com/cgarling](https://github.com/cgarling))
 and contributors, and released under the MIT license (parts derived from
 Bessels.jl, MIT, Michael Helton, Oscar Smith, Chris Geoga and
-contributors). roman-mast-tools does not include or redistribute it: it
+contributors). roman-wfi-tools does not include or redistribute it: it
 only runs it. If CrowdPhot photometry goes into a paper, credit CrowdPhot.jl
 and its developers; questions and bug reports about CrowdPhot itself go to
 its [issues](https://github.com/crowdphot/CrowdPhot.jl/issues).
@@ -34,7 +34,7 @@ needs it. It is installed outside this repository, into your Python
 environment's own Julia project, by [juliapkg](https://github.com/JuliaPy/pyjuliapkg):
 
 ```bash
-pip install "roman-mast-tools[crowd]"    # or, from a clone: pip install -e ".[crowd]"
+pip install "roman-wfi-tools[crowd]"    # or, from a clone: pip install -e ".[crowd]"
 roman-crowdphot-install                  # Julia (only if none is found) + CrowdPhot
 # [crowdphot] .../julia, CrowdPhot 0.1.0 (.../venv/julia_env)
 ```
@@ -50,7 +50,7 @@ that it finds on your `PATH`, or downloads one into the environment (about
 Julia and project roman-phot would use.
 
 The Julia scripts that drive CrowdPhot (`run_crowdphot.jl`,
-`epsf_seed.jl`, `build_epsf.jl`) are roman-mast-tools' own and ship with the
+`epsf_seed.jl`, `build_epsf.jl`) are roman-wfi-tools' own and ship with the
 Python package (`src/roman_crowdphot_jl/`).
 
 **Your own Julia project instead.** If you manage Julia yourself (juliaup, a

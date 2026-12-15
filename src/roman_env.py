@@ -1,4 +1,4 @@
-"""Safe defaults for the environment variables roman-mast-tools relies on.
+"""Safe defaults for the environment variables roman-wfi-tools relies on.
 
 Nothing here needs a site setup script: every `roman-*` CLI calls
 `apply_defaults()` at start (via `roman_cmdlog.logged`), and so does
@@ -16,6 +16,30 @@ import os
 
 CRDS_SERVER_DEFAULT = 'https://roman-crds.stsci.edu'
 CRDS_PATH_DEFAULT = os.path.join('~', 'crds_cache')
+
+PROJECT = 'roman-wfi-tools'
+OLD_PROJECT = 'roman-mast-tools'     # the repository's name until 2026-12-14
+
+
+def _new_or_old(*parent_and_prefix):
+    """The project's folder under ~: named after the project, or after its old
+    name when only that one exists, so nothing saved before the rename (zoo
+    labels and class model, command log, caches) is lost from view."""
+    *parent, prefix = parent_and_prefix
+    home = os.path.expanduser('~')
+    new = os.path.join(home, *parent, prefix + PROJECT)
+    old = os.path.join(home, *parent, prefix + OLD_PROJECT)
+    return old if os.path.isdir(old) and not os.path.exists(new) else new
+
+
+def state_dir():
+    """~/.roman-wfi-tools: command log, roman-phot digest, zoo store, ..."""
+    return _new_or_old('.')
+
+
+def cache_dir():
+    """~/.cache/roman-wfi-tools: downloads and grids that can be rebuilt."""
+    return _new_or_old('.cache', '')
 
 
 def apply_defaults():

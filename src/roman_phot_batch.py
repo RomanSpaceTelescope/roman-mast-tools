@@ -821,7 +821,7 @@ def cmd_warm_cache(argv):
 
     if not os.environ.get('ROMAN_APCORR_CACHE_DIR'):
         print('[batch] WARNING: ROMAN_APCORR_CACHE_DIR is not set; warming '
-              '~/.cache/roman-mast-tools/apcorr on this node only', file=sys.stderr)
+              '~/.cache/roman-wfi-tools/apcorr on this node only', file=sys.stderr)
     import roman_pointext_demo as rpd
     # photometer_points uses AP_RADIUS_FWHM (= --aper) x FWHM_POINT_PIX
     r_ap = args.aper * rpd.FWHM_POINT_PIX

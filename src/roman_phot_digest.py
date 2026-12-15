@@ -4,7 +4,7 @@
 Every exposure roman-phot (or roman-phot-batch) finishes, or fails, adds one
 flat record (fixed fields, see FIELDS) to
 
-  * the central digest `~/.roman-mast-tools/roman_phot_digest.jsonl` (folder:
+  * the central digest `~/.roman-wfi-tools/roman_phot_digest.jsonl` (folder:
     `$ROMAN_CMDLOG_DIR`; another file: `$ROMAN_PHOT_DIGEST`; `ROMAN_PHOT_DIGEST=0`
     turns recording off), one JSON line per exposure, and
   * `{exp_label}_digest.json` in the exposure's output folder, so a shared
@@ -90,7 +90,7 @@ FIELDS = [
     ('run_id', 'text', 'roman-cmdlog run id (roman-cmdlog --grep / --json)'),
     ('tool', 'text', 'roman-phot or roman-phot-batch'),
     ('command', 'text', 'full command line'),
-    ('code_version', 'text', 'roman-mast-tools version'),
+    ('code_version', 'text', 'roman-wfi-tools version'),
     ('code_commit', 'text', 'git commit of the code'),
     ('code_branch', 'text', 'git branch of the code'),
     ('code_modified_files', 'integer', 'files with uncommitted changes in that code'),

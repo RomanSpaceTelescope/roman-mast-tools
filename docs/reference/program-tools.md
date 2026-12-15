@@ -2004,11 +2004,11 @@ roman-zoo-trainer serve <root>          one app, all programs
         │  batch of 60 stamps: random program (or the one you pick),
         │  random rows until there is a model, then 70 % "least sure" + 30 % random
         ▼
-you click artifact / star / galaxy / unsure  ──►  ~/.roman-mast-tools/zoo/zoo_labels.csv   (one file, append-only)
+you click artifact / star / galaxy / unsure  ──►  ~/.roman-wfi-tools/zoo/zoo_labels.csv   (one file, append-only)
         │                                                  │
         │  every 25 labels                                 │
         ▼                                                  ▼
-refit (roman_zoo_label's logistic model)  ──►  ~/.roman-mast-tools/zoo/class_model.json + report + history.csv
+refit (roman_zoo_label's logistic model)  ──►  ~/.roman-wfi-tools/zoo/class_model.json + report + history.csv
         │
         ▼
 roman-phot (default --class-model when the file exists): extended rows it doubts get ext_flag model_doubt
@@ -2018,7 +2018,7 @@ roman-phot (default --class-model when the file exists): extended rows it doubts
 roman-zoo-trainer serve /data/phot                    # all programs under the root; open http://127.0.0.1:8235/
 roman-zoo-trainer serve /data/phot --program 1062     # start on one program (the app can switch)
 roman-zoo-trainer train                               # refit from the store without the app + learning curve
-cp -r ~/.roman-mast-tools/zoo /path/to/shared/      # share it: copy the store folder
+cp -r ~/.roman-wfi-tools/zoo /path/to/shared/      # share it: copy the store folder
 ```
 
 ### The app
@@ -2053,24 +2053,24 @@ keeps seeing the whole population and not only its own boundary. Each
 batch comes from `--pages-per-batch` (2) random exposures. Only 2 pages
 stay in memory: a full-exposure page can hold tens of thousands of stamps.
 
-### The store (`~/.roman-mast-tools/zoo/`, or `--store DIR`)
+### The store (`~/.roman-wfi-tools/zoo/`, or `--store DIR`)
 
 | File | What |
 | --- | --- |
-| `zoo_labels.csv` | Every click, appended, with the object's exposure, program, SCA, position, mag, flags and the classifier's numbers. The newest label per object wins; an empty label is an erase. Same columns as a page's `*_zoo_labels.csv` (+ `program`, `page`), so `roman-zoo-label train/collect` and `roman-phot --zoo-labels ~/.roman-mast-tools/zoo` read it too. |
+| `zoo_labels.csv` | Every click, appended, with the object's exposure, program, SCA, position, mag, flags and the classifier's numbers. The newest label per object wins; an empty label is an erase. Same columns as a page's `*_zoo_labels.csv` (+ `program`, `page`), so `roman-zoo-label train/collect` and `roman-phot --zoo-labels ~/.roman-wfi-tools/zoo` read it too. |
 | `class_model.json` | The model. roman-phot's default `--class-model` when the store is the default one (or `$ROMAN_ZOO_STORE`) |
 | `class_model_report.*`, `class_model_labels.csv` | The last refit's report, plot, per-label predictions |
 | `history.csv` | One row per refit: number of labels, cross-validated galaxies kept / non-galaxies removed |
 | `learning_curve.png/.json` | From `train` or the app's button |
 
-The store lives outside the repository (default `~/.roman-mast-tools/zoo/`,
+The store lives outside the repository (default `~/.roman-wfi-tools/zoo/`,
 or `$ROMAN_ZOO_STORE`). To share the labels, copy or share the store
 folder, and point `$ROMAN_ZOO_STORE` or `--store` at the copy. Older per-exposure label files can join
 the training with `--labels PATH` (repeatable).
 
 ### roman-phot uses it
 
-When `~/.roman-mast-tools/zoo/class_model.json` (or `$ROMAN_ZOO_STORE`'s)
+When `~/.roman-wfi-tools/zoo/class_model.json` (or `$ROMAN_ZOO_STORE`'s)
 exists and is good enough, roman-phot applies it to every run as if
 `--class-model` with that file were given. The run
 log says so. `--no-class-model` turns it off for one run; `--class-model
@@ -2085,7 +2085,7 @@ until you train one.
 | --- | --- | --- |
 | `roots` | the `roman-phot` output root | Output roots, program folders or single `*_zoo.html` pages |
 | `--program P` | random | Program to start on |
-| `--store DIR` | `~/.roman-mast-tools/zoo` (or `$ROMAN_ZOO_STORE`) | Labels + model folder |
+| `--store DIR` | `~/.roman-wfi-tools/zoo` (or `$ROMAN_ZOO_STORE`) | Labels + model folder |
 | `--labels PATH` | | Extra label CSVs/folders to learn from (repeatable) |
 | `--batch N` | 60 | Stamps per batch |
 | `--retrain-every N` | 25 | Refit after N new labels (0 = only with the button) |

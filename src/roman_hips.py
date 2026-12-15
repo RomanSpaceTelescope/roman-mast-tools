@@ -486,7 +486,7 @@ def _base_properties(*, title, did, order, width, formats, ra, dec, fov,
         'obs_title': title,
         'dataproduct_type': 'image',
         'hips_version': '1.4',
-        'hips_builder': 'roman-hips (roman-mast-tools)',
+        'hips_builder': 'roman-hips (roman-wfi-tools)',
         'hips_release_date': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%MZ'),
         'hips_status': 'private master unclonable',
         'hips_frame': 'equatorial',
@@ -641,7 +641,7 @@ def export_mosaic(path, *, out_dir=None, name=None, order=None,
     start, end = mp.times()
     props = _base_properties(
         title=f'{mp.label} {mp.filter}', order=order, width=width,
-        did=(f"ivo://roman-mast-tools/P/roman/{_did_part(mp.header.get('PROGRAM', 'x'))}"
+        did=(f"ivo://roman-wfi-tools/P/roman/{_did_part(mp.header.get('PROGRAM', 'x'))}"
              f"/{_did_part(name)}"),
         formats=_ordered_formats(formats), ra=float(ra[0]), dec=float(dec[0]),
         fov=fov, ntiles=len(deepest), extra={
@@ -793,7 +793,7 @@ def export_rgb(blue, green, red, *, out_dir=None, name=None, fmt='png',
              f"B {props['blue'].get('roman_filter')})")
     out = _base_properties(
         title=title, order=order, width=width,
-        did=f"ivo://roman-mast-tools/P/roman/rgb/{_did_part(name)}",
+        did=f"ivo://roman-wfi-tools/P/roman/rgb/{_did_part(name)}",
         formats=[fmt], ra=float(b['hips_initial_ra']),
         dec=float(b['hips_initial_dec']), fov=float(b['hips_initial_fov']),
         ntiles=len(deepest), extra={
@@ -915,7 +915,7 @@ def export_color(scheme, roots, *, out_dir=None, name=None, fmt='png',
         title=f"{name.replace('_', ' ')} (Pixel Clarity colour, "
               f"{', '.join(filters)})",
         order=order, width=width,
-        did=f"ivo://roman-mast-tools/P/roman/color/{_did_part(name)}",
+        did=f"ivo://roman-wfi-tools/P/roman/color/{_did_part(name)}",
         formats=[fmt], ra=float(b['hips_initial_ra']),
         dec=float(b['hips_initial_dec']), fov=float(b['hips_initial_fov']),
         ntiles=len(deepest), extra={

@@ -231,7 +231,7 @@ two ways to schedule it:
 ```bash
 # With scrontab (`scrontab -e`): every 3 hours, the last 2 days of data
 #SCRON --time=00:10:00 --job-name=roman-phot-cron
-0 */3 * * * ROMAN_PHOT_ENV=/shared/roman/env.sh /path/to/roman-mast-tools/slurm/submit.sh --days 2
+0 */3 * * * ROMAN_PHOT_ENV=/shared/roman/env.sh /path/to/roman-wfi-tools/slurm/submit.sh --days 2
 
 # Without scrontab: a job that queues its own next run, then runs one cycle
 sbatch --export=ALL,ROMAN_PHOT_ENV=/shared/roman/env.sh slurm/watch.sbatch --days 2
@@ -240,7 +240,7 @@ scancel --name=roman-phot-watch                        # stop it
 
 `INTERVAL` (default `3hours`) sets the time between `watch.sbatch` runs.
 Every `roman-*` command logs what it ran and what it wrote to
-`~/.roman-mast-tools/commands.jsonl`. `roman-cmdlog --find PATH` tells you
+`~/.roman-wfi-tools/commands.jsonl`. `roman-cmdlog --find PATH` tells you
 which command made a folder. Setup, sizing and retries:
 [slurm/README.md](slurm/README.md),
 [reference/calibration-and-ops.md](docs/reference/calibration-and-ops.md).
@@ -444,7 +444,7 @@ token: MAST searches on program 1062, Engineering DB telemetry for one of
 its exposures, and the JPL Horizons Sun. They check that independent real
 sources agree, for example the attitude quaternion in the telemetry
 against MAST's pointing. Results are cached in `$ROMAN_TEST_CACHE`
-(default `~/.cache/roman-mast-tools-tests`); without network they are
+(default `~/.cache/roman-wfi-tools-tests`); without network they are
 skipped. The workflow tests stay synthetic: they need full-size L2 files
 (about 130 MB per SCA) and a known truth (injected stars, trends, ice and
 non-linearity) to check against.

@@ -20,7 +20,7 @@
 #
 # Continuous mode via scrontab (`scrontab -e`):
 #   #SCRON --time=00:10:00 --job-name=roman-phot-cron
-#   0 */3 * * * ROMAN_PHOT_ENV=/shared/roman/env.sh /shared/roman-mast-tools/slurm/submit.sh --days 2
+#   0 */3 * * * ROMAN_PHOT_ENV=/shared/roman/env.sh /shared/roman-wfi-tools/slurm/submit.sh --days 2
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${ROMAN_PHOT_ENV:?set ROMAN_PHOT_ENV to your env.sh (see env.sh.example)}"

@@ -10,7 +10,7 @@ one row per exposure, and offers loaders plus an ipywidgets browser on top.
 
 Only needs numpy, pandas, matplotlib, ipywidgets and s3fs, all of which ship
 with the Roman Research Nexus kernels, so it runs without installing
-roman-mast-tools.
+roman-wfi-tools.
 
     from phot_browser import PhotArchive, ProductBrowser
     arc = PhotArchive()                       # DEFAULT_ROOT or $ROMAN_PHOT_ROOT

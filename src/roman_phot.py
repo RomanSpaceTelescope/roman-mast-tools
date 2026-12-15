@@ -5516,7 +5516,7 @@ def build_parser():
                          "scores below its threshold get ext_flag 'model_doubt' (see "
                          '--class-model-action); every row gets p_galaxy. Labels (--zoo-labels) '
                          'win over the model. Default: the roman-zoo-trainer store model '
-                         '~/.roman-mast-tools/zoo/class_model.json (or $ROMAN_ZOO_STORE) when it exists and is '
+                         '~/.roman-wfi-tools/zoo/class_model.json (or $ROMAN_ZOO_STORE) when it exists and is '
                          'good enough (roman-zoo-trainer writes it).')
     ap.add_argument('--no-class-model', action='store_true',
                     help='Do not apply any class model (not even the roman-zoo-trainer store\'s class_model.json).')
@@ -5597,7 +5597,7 @@ def build_parser():
                     help='Skip the STScI Roman Background Tool prediction (rbt_mosaic.png, '
                          'bkg_over_rbt_mosaic.png, rbt_* CSV columns). It downloads ~0.6 MB '
                          'per 0.46-deg sky pixel the first time (cache: $ROMAN_RBT_CACHE, '
-                         'default ~/.cache/roman-mast-tools/rbt)')
+                         'default ~/.cache/roman-wfi-tools/rbt)')
 
     # Histogram generation
     ap.add_argument('--no-hist', action='store_true',
@@ -5739,7 +5739,7 @@ def exposure_output_dir(job, output_root):
 
 def _class_model_from_args(args):
     """--class-model path; None with --no-class-model. Without either, the
-    roman-zoo-trainer store's model (~/.roman-mast-tools/zoo/class_model.json, issue
+    roman-zoo-trainer store's model (~/.roman-wfi-tools/zoo/class_model.json, issue
     #235) if it exists and is good enough for a default
     (roman_zoo_trainer.default_model_status), else None."""
     if getattr(args, 'no_class_model', False):

@@ -1,9 +1,20 @@
 # Changelog
 
+## Unreleased (issue #250: renamed to roman-wfi-tools)
+
+- **The project is now roman-wfi-tools** (was roman-mast-tools): package and
+  conda environment name, clone URL, docs, notebooks, FITS `ORIGIN` of
+  roman-color mosaics, HiPS `creator_did` / `hips_builder`. Commands and
+  Python modules keep their names. How to switch an existing install:
+  [INSTALL.md](INSTALL.md#if-you-installed-it-as-roman-mast-tools).
+- **Your own files are still found.** The default folders are now
+  `~/.roman-wfi-tools` and `~/.cache/roman-wfi-tools`; if only the old
+  `~/.roman-mast-tools` or `~/.cache/roman-mast-tools` exists, it stays in use.
+
 ## Unreleased (issue #247: audit of the public branch)
 
 - **CrowdPhot.jl is an optional dependency, installed outside the
-  repository.** `pip install "roman-mast-tools[crowd]"`, then
+  repository.** `pip install "roman-wfi-tools[crowd]"`, then
   `roman-crowdphot-install` (Julia too, if needed; ~2 min, ~1.1 GB). The
   Julia driver scripts ship as package data (`src/roman_crowdphot_jl/`), so
   non-editable installs work. Without it, `roman-phot --crowdphot auto|on`
@@ -18,10 +29,10 @@
     given (MAST's reprocessed L2s, romancal 1.2.0 + CRDS roman_0102 or
     later, never need it, so results on public data do not change);
   - roman-mosaic has no default L-flat (`--flat-correction PATH`);
-  - roman-zoo-trainer's labels and model live in `~/.roman-mast-tools/zoo`
+  - roman-zoo-trainer's labels and model live in `~/.roman-wfi-tools/zoo`
     (`$ROMAN_ZOO_STORE`), roman-phot's default class model is read there;
   - roman-rbt's optional effective-area table is
-    `~/.roman-mast-tools/wfi_effective_area_0090.npz` (`$ROMAN_RBT_EFFAREA`).
+    `~/.roman-wfi-tools/wfi_effective_area_0090.npz` (`$ROMAN_RBT_EFFAREA`).
 - **Examples on real public data only.** The simulated tutorial examples
   and synthetic figures are gone from the README and docs; new figures from
   real runs: roman-view-sca on 1084, the 18-SCA ePSF mosaic, a CrowdPhot run

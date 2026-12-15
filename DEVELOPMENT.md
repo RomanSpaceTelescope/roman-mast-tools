@@ -63,7 +63,7 @@ the other scripts are in [docs/reference/internals.md](docs/reference/internals.
 - `roman_crowdphot_jl/` (package) — the Julia driver scripts (`run_crowdphot.jl`, `epsf_seed.jl`, `build_epsf.jl`) and `juliapkg.json`, the pinned optional CrowdPhot.jl dependency (`pip install ".[crowd]"` + `roman-crowdphot-install`; not vendored).
 - `roman_zp_correct.py`, `roman_phot_rezp.py` — WFI flux-scale correction table (default in roman-phot/mosaic) and in-place fix of finished outputs; pre-2026-10-21 zeropoint fix.
 - `roman_zoo_label.py`, `roman_zoo_stamps.py` — clickable zoo page, labels, class model; zoo-stamp FITS.
-- `roman_zoo_trainer.py` — `roman-zoo-trainer`: one labelling app over every program's zoo pages; labels + model in `~/.roman-mast-tools/zoo/` (`$ROMAN_ZOO_STORE`, `--store DIR`; roman-phot's default `--class-model` once good enough).
+- `roman_zoo_trainer.py` — `roman-zoo-trainer`: one labelling app over every program's zoo pages; labels + model in `~/.roman-wfi-tools/zoo/` (`$ROMAN_ZOO_STORE`, `--store DIR`; roman-phot's default `--class-model` once good enough).
 - `roman_phot_batch.py` + `slurm/` — roman-phot as a SLURM array.
 
 **Bright-star wings** (`psf-grating.md`, `grating-spec.md`, `halo.md`)
@@ -135,7 +135,7 @@ instead of the MAST options.
 - No data files in the repository that a tool reads by default: a pip
   (non-editable) install has no repository folder. Package data goes in a
   package under `src/` with `[tool.setuptools.package-data]` (like
-  `src/roman_crowdphot_jl/`); user state goes under `~/.roman-mast-tools/`.
+  `src/roman_crowdphot_jl/`); user state goes under `~/.roman-wfi-tools/`.
 - Optional heavy dependencies (CrowdPhot.jl, gaiaxpy, tifffile) are extras
   in `pyproject.toml`; import them lazily and fail with the install command.
 - Never commit a MAST token, on-orbit images, or outputs; outputs go under

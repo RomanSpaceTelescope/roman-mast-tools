@@ -12,7 +12,7 @@ them:
       batches of candidate extended sources: from the program you pick in
       the app, or from a random program. You click artifacts / stars /
       galaxies; every click goes to ONE label file (the store, by default
-      ~/.roman-mast-tools/zoo/, or $ROMAN_ZOO_STORE). Every --retrain-every labels the model is
+      ~/.roman-wfi-tools/zoo/, or $ROMAN_ZOO_STORE). Every --retrain-every labels the model is
       refitted and the next batches favour the objects it is least sure
       about (uncertainty sampling), with a share of random ones so it keeps
       seeing the whole population.
@@ -31,7 +31,7 @@ them:
 The model is roman_zoo_label's: class-balanced logistic regression (galaxy
 vs not) on the classifier's PSF-relative numbers, fitted on labelled rows
 of the extended table only. Labels from the store can also be applied
-object by object with roman-phot --zoo-labels ~/.roman-mast-tools/zoo.
+object by object with roman-phot --zoo-labels ~/.roman-wfi-tools/zoo.
 
 See docs/reference/program-tools.md (roman-zoo-trainer).
 """
@@ -51,12 +51,13 @@ from collections import OrderedDict
 import numpy as np
 
 import roman_cmdlog
+import roman_env
 import roman_zoo_label as zl
 
 # The label/model store lives with the command log, outside the repository
-# (a pip-installed package has no repo folder): ~/.roman-mast-tools/zoo, or
+# (a pip-installed package has no repo folder): ~/.roman-wfi-tools/zoo, or
 # $ROMAN_ZOO_STORE.
-STORE_DIR = os.environ.get('ROMAN_ZOO_STORE') or os.path.join(os.path.expanduser('~'), '.roman-mast-tools', 'zoo')
+STORE_DIR = os.environ.get('ROMAN_ZOO_STORE') or os.path.join(roman_env.state_dir(), 'zoo')
 LABELS_NAME = 'zoo_labels.csv'       # *zoo_labels*.csv: roman-phot --zoo-labels DIR finds it
 MODEL_NAME = 'class_model.json'      # roman-phot's default --class-model
 HISTORY_NAME = 'history.csv'
@@ -290,7 +291,7 @@ class Pool:
 # ---------------------------------------------------------------------------
 
 class Store:
-    """~/.roman-mast-tools/zoo/ (or --store): zoo_labels.csv (append-only, newest label
+    """~/.roman-wfi-tools/zoo/ (or --store): zoo_labels.csv (append-only, newest label
     per object wins, '' = erased), class_model.json + report, history.csv."""
 
     def __init__(self, folder=STORE_DIR):
@@ -798,7 +799,7 @@ def _build_parser():
     for p in (s, sub.add_parser('train', help='Refit the model from the store; report + '
                                 'learning curve')):
         p.add_argument('--store', default=STORE_DIR,
-                       help='Label/model folder (default: ~/.roman-mast-tools/zoo or $ROMAN_ZOO_STORE, '
+                       help='Label/model folder (default: ~/.roman-wfi-tools/zoo or $ROMAN_ZOO_STORE, '
                             'which roman-phot reads by default)')
         p.add_argument('--labels', action='append', default=[], metavar='PATH',
                        help='Also learn from these label CSVs / folders (e.g. per-exposure '

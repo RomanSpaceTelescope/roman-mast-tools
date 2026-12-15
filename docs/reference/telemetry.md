@@ -29,7 +29,7 @@ roman-telem -m WFI_MCE_SRCS_PD1_V WFI_MCE_SRCS_PD2_V \
 # Group names as positional arguments (looked up in $ROMAN_TELEM_GROUPS, else
 # ./tlm_groups.yaml, else the repository's config/tlm_groups.yaml); default
 # time range is the last day; shows the plot
-export ROMAN_TELEM_GROUPS=/path/to/roman-mast-tools/config/tlm_groups.yaml
+export ROMAN_TELEM_GROUPS=/path/to/roman-wfi-tools/config/tlm_groups.yaml
 roman-telem rcs_pd
 roman-telem bank1_leds bank2_leds --days 7 --plot-output leds.png
 

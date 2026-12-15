@@ -1,6 +1,6 @@
 """Roman MAST tools — clean foundation for streaming Roman WFI data.
 
-This module is the starting point for the rewritten roman-mast-tools stack.
+This module is the starting point for the rewritten roman-wfi-tools stack.
 Every future tool (streaming, plotting, export, ...) should build on the
 primitives here rather than re-implementing them.
 
