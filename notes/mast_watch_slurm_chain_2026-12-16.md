@@ -67,3 +67,12 @@ flowchart LR
 
 The next job is queued *before* the poll, so a crash does not stop the chain.
 `--days 3` covers a missed slot.
+
+## Follow-up: incomplete L3 picture (1091 pass 8)
+
+The 4000 px canvas cap made `merge_cells` drop whole projection cells (state:
+`n_pasted 283, n_left_out 153`; straight cut edges). Now a too-large merged
+canvas is resampled onto a coarser grid (`MAX_CANVAS_PX`, cells dropped only
+if the grid would be > 3.3x coarser, `MIN_MERGE_SCALE`). Job 94949 (state's L3
+entries cleared, `--days 7`): `n_pasted 436, n_left_out 0`, peak 3.4 GB.
+Only 4 of 16 visits have L3 on MAST yet, so gaps remain.

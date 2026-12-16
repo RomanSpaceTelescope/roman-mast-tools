@@ -821,6 +821,7 @@ def fetch_previews(tiles, cache_dir, size='thumb', workers=8):
 
 MAX_CANVAS_PX = 4000      # side of a merged L3 canvas (thumbs: ~0.12 deg per 400 px); 8000 px
                           # x 4 threads + reproject temporaries took > 12 GB (job 94892)
+MIN_MERGE_SCALE = 0.3         # below this the cells are too far apart to merge
 _PLOT_LOCK = threading.Lock()   # one L3 picture at a time: canvases are the memory peak
 
 
@@ -843,25 +844,33 @@ def merge_cells(parts):
         ys += list(y)
     x0, y0 = int(np.floor(min(xs))), int(np.floor(min(ys)))
     nx, ny = int(np.ceil(max(xs))) - x0 + 1, int(np.ceil(max(ys))) - y0 + 1
-    if max(nx, ny) > MAX_CANVAS_PX:          # cells far apart: keep the main one
+    f = min(1.0, MAX_CANVAS_PX / max(nx, ny))   # too big: coarser grid, all cells kept
+    if f < MIN_MERGE_SCALE:                  # cells far apart: keep the main one
         return main, wcs0, 1
     wcs = wcs0.deepcopy()
-    wcs.wcs.crpix = [wcs0.wcs.crpix[0] - x0, wcs0.wcs.crpix[1] - y0]
+    if f < 1:
+        wcs.wcs.cdelt = wcs0.wcs.cdelt / f
+        wcs.wcs.crpix = [((wcs0.wcs.crpix[0] - 1) - x0 + 0.5) * f + 0.5,
+                         ((wcs0.wcs.crpix[1] - 1) - y0 + 0.5) * f + 0.5]
+        nx, ny = int(np.ceil(nx * f)), int(np.ceil(ny * f))
+    else:
+        wcs.wcs.crpix = [wcs0.wcs.crpix[0] - x0, wcs0.wcs.crpix[1] - y0]
     wcs.wcs.set()
     out = np.zeros((ny, nx, 4), np.uint8)
     def resample(a, w):
         return reproject_interp((a.astype(np.float32), w), wcs, shape_out=(ny, nx),
                                 order='nearest-neighbor', return_footprint=False)
 
-    for c, w, _ in parts[:0:-1]:             # smallest first; the main cell last
+    for c, w, _ in (parts[::-1] if f < 1 else parts[:0:-1]):   # smallest first; main last
         alpha = resample(c[..., 3], w)
         m = np.isfinite(alpha) & (alpha > 0)
         for k in range(3):
             out[..., k][m] = resample(c[..., k], w)[m].astype(np.uint8)
         out[..., 3][m] = 255
-    sub = out[-y0:-y0 + main.shape[0], -x0:-x0 + main.shape[1]]
-    m = main[..., 3] > 0
-    sub[m] = main[m]
+    if f >= 1:
+        sub = out[-y0:-y0 + main.shape[0], -x0:-x0 + main.shape[1]]
+        m = main[..., 3] > 0
+        sub[m] = main[m]
     return out, wcs, len(parts)
 
 
