@@ -699,13 +699,80 @@ def assemble_tiles(tiles, images):
     cx = np.round(x0 - ox).astype(int)
     cy = np.round(y0 - oy).astype(int)
     nx, ny = int(cx.max() + w), int(cy.max() + h)
-    canvas = np.zeros((ny, nx, 4), np.uint8)
-    for img, i, j in zip(images, cx, cy):
-        img = img[::-1]                      # row 0 = south, as the canvas
-        sub = canvas[j:j + h, i:i + w]
-        m = img[..., 3] > 0
-        sub[m] = img[m]
+    images = [img[::-1] for img in images]   # row 0 = south, as the canvas
+    if L3_MATCH:
+        images = match_levels(images, cx, cy)
+    if L3_AVERAGE:                           # mean of the tiles that have data
+        tot = np.zeros((ny, nx, 3), np.float32)
+        cnt = np.zeros((ny, nx), np.float32)
+        for img, i, j in zip(images, cx, cy):
+            m = img[..., 3] > 0
+            tot[j:j + h, i:i + w][m] += img[..., :3][m]
+            cnt[j:j + h, i:i + w][m] += 1
+        canvas = np.zeros((ny, nx, 4), np.uint8)
+        has = cnt > 0
+        canvas[..., :3][has] = np.round(tot[has] / cnt[has, None]).astype(np.uint8)
+        canvas[..., 3][has] = 255
+    else:                                    # later tiles on top
+        canvas = np.zeros((ny, nx, 4), np.uint8)
+        for img, i, j in zip(images, cx, cy):
+            sub = canvas[j:j + h, i:i + w]
+            m = img[..., 3] > 0
+            sub[m] = img[m]
     return canvas, canvas_wcs(tiles, s, ox, oy)
+
+
+L3_PER_POINTING = 2      # visits kept per pointing (0: all)
+L3_AVERAGE = False       # average tiles where they overlap (False: later on top)
+L3_MATCH = False         # level each tile to its neighbors before pasting
+MATCH_MAX = 40.0         # largest brightness change applied to one tile (of 255)
+MATCH_MIN_PIX = 400      # overlap pixels needed for a pair to count
+
+
+def match_levels(images, cx, cy):
+    """Tiles with a brightness step against their neighbors: MAST stretches
+    each preview on its own. Per pair of overlapping tiles take the median
+    brightness difference over the pixels both have, then solve for one offset
+    per tile that makes the pairs agree (least squares; the mean offset is 0)
+    and add it to R, G, B (clipped to +-MATCH_MAX). Returns new images."""
+    from scipy.sparse import coo_matrix, vstack, identity
+    from scipy.sparse.linalg import lsqr
+    n = len(images)
+    h, w = images[0].shape[:2]
+    lum = [np.where(im[..., 3] > 0, im[..., :3].mean(axis=2), np.nan).astype(np.float32)
+           for im in images]
+    rows, cols, vals, rhs = [], [], [], []
+    k = 0
+    for a in range(n):
+        near = np.nonzero((np.abs(cx - cx[a]) < w) & (np.abs(cy - cy[a]) < h))[0]
+        for b in near[near > a]:
+            dx, dy = cx[b] - cx[a], cy[b] - cy[a]
+            xa0, xa1 = max(0, dx), min(w, w + dx)
+            ya0, ya1 = max(0, dy), min(h, h + dy)
+            la = lum[a][ya0:ya1, xa0:xa1]
+            lb = lum[b][ya0 - dy:ya1 - dy, xa0 - dx:xa1 - dx]
+            ok = np.isfinite(la) & np.isfinite(lb)
+            if ok.sum() < MATCH_MIN_PIX:
+                continue
+            wt = min(1.0, float(ok.sum()) / 5000.0)
+            rows += [k, k]
+            cols += [a, b]
+            vals += [wt, -wt]
+            rhs.append(wt * float(np.median(lb[ok] - la[ok])))    # want d_a - d_b = L_b - L_a
+            k += 1
+    if k == 0:
+        return images
+    A = coo_matrix((vals, (rows, cols)), shape=(k, n)).tocsr()
+    A = vstack([A, 1e-3 * identity(n, format='csr')])
+    d = lsqr(A, np.r_[rhs, np.zeros(n)], atol=1e-8, btol=1e-8)[0]
+    d = np.clip(d - d.mean(), -MATCH_MAX, MATCH_MAX)
+    out = []
+    for im, di in zip(images, d):
+        im = im.copy()
+        m = im[..., 3] > 0
+        im[..., :3][m] = np.clip(im[..., :3][m].astype(np.float32) + di, 0, 255).astype(np.uint8)
+        out.append(im)
+    return out
 
 
 def canvas_wcs(tiles, s, ox, oy):
@@ -774,6 +841,38 @@ def select_tiles(tiles, visit_order, max_tiles):
             first[t['skycell']] = t
     chosen = list(first.values()) + rest[:max(0, max_tiles - len(first))]
     return order_tiles(chosen, visit_order)
+
+
+def visit_pointings(g):
+    """{visit_id: (ra_v1, dec_v1, pa_v3)} of the group's visits, from its first
+    exposure with a real pointing (None where MAST has only the placeholder)."""
+    out = {}
+    for key, e in sorted(g['exposures'].items()):
+        v = key[:19]
+        if out.get(v) is None:
+            out[v] = None if placeholder_pointing(e) else (e['ra_v1'], e['dec_v1'], e['pa_v3'])
+    return out
+
+
+def thin_tiles(tiles, g, n, tol_deg=0.02, tol_pa=2.0):
+    """Drop the tiles of visits beyond the `n` latest at one pointing (same V1
+    to 0.02 deg and PA_V3 to 2 deg): a repeated pointing adds depth, not area,
+    and eats the tile budget. Visits without a known pointing are kept.
+    n = 0: no thinning."""
+    if not n:
+        return tiles
+    pts = visit_pointings(g)
+    have = {t['visit_id'] for t in tiles}
+    groups = {}
+    for v in g['visit_ids']:                          # time order
+        p = pts.get(v)
+        if p is None or v not in have:
+            continue
+        key = (round(p[0] * np.cos(np.radians(p[1])) / tol_deg), round(p[1] / tol_deg),
+               round(p[2] / tol_pa))
+        groups.setdefault(key, []).append(v)
+    drop = {v for vs in groups.values() for v in vs[:-n]}
+    return [t for t in tiles if t['visit_id'] not in drop]
 
 
 def pick_filters(by_filter, n):
@@ -975,7 +1074,7 @@ def do_l3(g, gs, missions, out, cache, size, now, max_filters=1, max_tiles=400):
             l3[filt] = {'png': None, 'n_tiles': len(by_filter[filt]), 'skipped': True}
     made = False
     for filt in show:
-        ft = select_tiles(by_filter[filt], g['visit_ids'], max_tiles)
+        ft = select_tiles(thin_tiles(by_filter[filt], g, L3_PER_POINTING), g['visit_ids'], max_tiles)
         key = ','.join(sorted(t['fileset'] for t in ft))
         prev = l3.get(filt) or {}
         if prev.get('png') and prev.get('tiles_key') == hashlib.sha1(key.encode()).hexdigest():
@@ -1392,12 +1491,20 @@ def main(argv=None):
     ap.add_argument('--max-l3', type=int, default=40,
                     help='At most this many groups checked for L3 tiles per poll, newest '
                          'first (default 40; the rest on later polls)')
+    ap.add_argument('--l3-average', action='store_true',
+                    help='Average L3 previews where tiles overlap (default: latest on top)')
+    ap.add_argument('--l3-match', action='store_true',
+                    help='Level each L3 preview to its neighbors (MAST stretches each on its own)')
+    ap.add_argument('--l3-per-pointing', type=int, default=2,
+                    help='Visits shown per pointing in the L3 picture, latest first (0 = all)')
     ap.add_argument('--login', action='store_true',
                     help='Log in with MAST_API_TOKEN (proprietary data); default anonymous')
     ap.add_argument('--rebuild', action='store_true',
                     help='Rewrite the pages from state.json and exit (no MAST)')
     ap.add_argument('--quiet', action='store_true', help='Less output')
     args = ap.parse_args(argv)
+    global L3_AVERAGE, L3_MATCH, L3_PER_POINTING
+    L3_AVERAGE, L3_MATCH, L3_PER_POINTING = args.l3_average, args.l3_match, args.l3_per_pointing
     if args.l3_days is None:
         args.l3_days = args.days
     VERBOSE = not args.quiet

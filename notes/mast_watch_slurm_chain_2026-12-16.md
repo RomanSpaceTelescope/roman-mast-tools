@@ -76,3 +76,20 @@ canvas is resampled onto a coarser grid (`MAX_CANVAS_PX`, cells dropped only
 if the grid would be > 3.3x coarser, `MIN_MERGE_SCALE`). Job 94949 (state's L3
 entries cleared, `--days 7`): `n_pasted 436, n_left_out 0`, peak 3.4 GB.
 Only 4 of 16 visits have L3 on MAST yet, so gaps remain.
+
+## L3 picture options tried (1091 pass 8, F087; job 94961)
+
+`scripts/mastwatch/l3_compare.py GROUP FILTER OUTDIR` renders the picture four
+ways into `mast-watch/l3_compare/` (`crop_compare.png` = zoom of three).
+Command: `sbatch -p cpun-2xlg -c 4 --mem=24G --wrap 'python scripts/mastwatch/l3_compare.py 0109101008001001001 F087 mast-watch/l3_compare'` (peak 4.2 GB).
+
+| Variant | Option | Result |
+|---|---|---|
+| 0 current | (default) | later tile on top; per-tile stretch gives a patchwork |
+| 1 average | `--l3-average` | looks nearly the same; softer overlaps |
+| 2 + level matching | `--l3-average --l3-match` | some brightness steps removed, but a washed, ghosted look where different-depth visits overlap |
+| 3 + thinning | `--l3-per-pointing 2` (default) | no effect here: only 4 of 16 visits have L3, one per pointing |
+
+Verdict: modest. The off-by-default switches stay; the patchwork is mostly
+MAST's per-tile stretch, which only the real data (a coadd's `data` array,
+8.8 MB of 44 MB, lz4 in independent 4 MiB chunks) can fix.
