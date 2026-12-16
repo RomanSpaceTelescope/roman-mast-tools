@@ -85,8 +85,18 @@ ERR, NEXP) of a `roman-mosaic` folder. One worker per tile:
 - The zeropoint comes from the pixel area in the WCS:
   `zp = −2.5 log10(1e6 Ω) + 8.90` for MJy/sr pixels. CRDS is not used.
 - The aperture correction is one value per tile: STPSF's value at the centre
-  of `WFI10`, which stands in for the missing detector. The ePSF is built
-  from each tile's own stars, as for an SCA.
+  of `WFI10`, which stands in for the missing detector (`--mosaic-apcorr stpsf`,
+  the default). On the 1084 deep mosaics this matches the single-exposure
+  roman-phot catalogues (romancal 1.2.0) to ±0.04 mag. `--mosaic-apcorr measured`
+  instead takes EE(r_ap)/EE(4.95″) from a median stack of each tile's isolated
+  stars (STPSF for the tail; under 30 stars falls back to STPSF). Do not use it
+  on deep 1084 tiles: they carry ~15 % extra light 0.4–1.1″ round stars that the
+  single exposures don't have, so it makes them 0.1–0.2 mag too bright
+  (notes/phot1084_deep_2026-12-11.md). Summary columns `ap_corr_used`,
+  `ap_corr_stpsf`, `ap_corr_source`, `ap_corr_n_stars`. The aperture radius is
+  `--aper` × `--fwhm` (default 2.5 × 1.5 = 3.75 px), not the measured FWHM.
+  The ePSF is built from each tile's own stars, as for an SCA.
+- `--gaia` has no effect on tiles.
 - Tiles are numbered 1…N in name order. That number goes in the `sca`
   column and the `sca{NN}` file names. Extra columns: `tile` (`x01y03`),
   `x_mosaic`/`y_mosaic` (0-based mosaic grid pixel) and `nexp` (exposures

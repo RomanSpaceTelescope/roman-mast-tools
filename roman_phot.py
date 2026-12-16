@@ -398,6 +398,7 @@ DEFAULT_PHOT_PARAMS = dict(
     # Bright-star / classification fixes A-D from
     # notebooks/bright_stars_extended_sources.ipynb (roman_pointext_demo).
     sat_dilate=8,                  # px grown around DQ SATURATED pixels
+    mosaic_apcorr='stpsf',         # --mosaic-dir: stpsf (default) or measured (stacked tile stars)
     hot_pixel_mask=True,           # A: mask single hot pixels, not everything > 100 sigma
     bright_stars=True,             # B: bright-star ring/spike fragments -> artifact table
     windowed_size=True,            # C: fwhm_win_pix column (not used to classify)
@@ -592,6 +593,11 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
         bkgd = build_masks_and_background(
             img, sat_dilate=int(phot_kwargs.get('sat_dilate', d['sat_dilate'])),
             hot_pixels=fixes['hot_pixel_mask'], crowded=fixes['crowded'])
+    if phot_kwargs.get('mosaic_nexp') is not None:
+        # --mosaic-dir: bright-star seeds at 100 sigma of one input, not of the
+        # coadd (else deep tiles turn bright galaxies into bright stars).
+        bkgd['bs_peak_scale'] = _np.sqrt(_np.maximum(
+            _np.asarray(phot_kwargs['mosaic_nexp'], float), 1.0))
     diag['bkg_level'] = bkgd['bkg_level_med']
     for k, v in (bkgd['crowd_info'] or {}).items():
         diag[k] = v
@@ -735,10 +741,53 @@ def _run_pointext_photometry(data, err, dq, detector, filter_name, start_time,
             # --mosaic-dir: tile pixels aren't detector pixels (STPSF refuses
             # > 4095), and the mosaic mixes every SCA position anyway. Use
             # one correction, the stand-in detector's centre value.
-            def _mosaic_ap_corr(filter_name, detector_name, r_ap, **kw):
+            _apc_mode = phot_kwargs.get('mosaic_apcorr', 'stpsf')
+            _apc_cache = {}
+
+            def _stpsf_centre(filter_name, detector_name, r, **kw):
                 kw['image_shape'] = (4088, 4088)
-                f = _orig_ap_corr(filter_name, detector_name, r_ap, **kw)
-                c = float(f(2043.5, 2043.5)[0])
+                return float(_orig_ap_corr(filter_name, detector_name, r, **kw)(2043.5, 2043.5)[0])
+
+            def _mosaic_ap_corr(filter_name, detector_name, r_ap, **kw):
+                key = round(float(r_ap), 4)
+                if key not in _apc_cache:
+                    c = _stpsf_centre(filter_name, detector_name, r_ap, **kw)
+                    diag['ap_corr_stpsf'] = c
+                    diag['ap_corr_source'] = 'stpsf'
+                    if True:
+                        # Always measure EE(r_ap)/EE(4.95") on the tile's own
+                        # stars (STPSF only for the tail): used with
+                        # --mosaic-apcorr measured, else recorded as the
+                        # systematic ap_corr_sys_mag (multi-epoch 1084: PSF and
+                        # jitter changed over months, so STPSF is uncertain).
+                        xs = _np.asarray(pts_tbl['x' if 'x' in pts_tbl.colnames else 'x_centroid'], float)
+                        ys = _np.asarray(pts_tbl['y' if 'y' in pts_tbl.colnames else 'y_centroid'], float)
+                        if 'bs_flag' in pts_tbl.colnames:
+                            keep = _np.array([not str(b) or str(b) in ('', '--', 'nan', 'None')
+                                              for b in _np.asarray(pts_tbl['bs_flag'])])
+                            xs, ys = xs[keep], ys[keep]
+                        r_norm = 45.0
+                        from roman_photometry import measure_aperture_correction as _mac
+                        meas = _mac(
+                            bkgd['data_sub'], xs, ys, float(r_ap), bad_mask=bkgd['full_bad'],
+                            r_norm_pix=r_norm, rms=bkgd.get('rms_med'))
+                        diag['ap_corr_n_stars'] = meas['n_stars']
+                        diag['ap_corr_ee_rel'] = meas['ee_rel']
+                        if meas['ok']:
+                            tail = _stpsf_centre(filter_name, detector_name, r_norm, **kw)
+                            c_meas = tail / meas['ee_rel']
+                            diag['ap_corr_measured'] = c_meas
+                            diag['ap_corr_sys_mag'] = float(2.5 * _np.log10(c_meas / c))
+                            if _apc_mode == 'measured':
+                                c = c_meas
+                                diag['ap_corr_source'] = 'measured'
+                        elif _apc_mode == 'measured':
+                            print(f'[roman_phot] WARNING: {detector}: measured aperture '
+                                  f'correction failed ({meas["reason"]}); using STPSF',
+                                  file=sys.stderr)
+                    diag['ap_corr_used'] = c
+                    _apc_cache[key] = c
+                c = _apc_cache[key]
                 return lambda x, y: _np.full(_np.shape(_np.atleast_1d(x)), c)
             _rpd.make_aperture_correction = _mosaic_ap_corr
         try:
@@ -4061,7 +4110,7 @@ def phot_one_mosaic_tile(tiles, index, sca_num, *, pad, phot_kwargs, quiet=False
         with timer.stage('load'):
             data, err, dq, nexp, wcs_hdr = load_mosaic_tile(tiles, index, pad)
         pixel_area = _mosaic_pixel_area(wcs_hdr)
-        kw = dict(phot_kwargs, zp_ab_fixed=mosaic_zp_ab(pixel_area))
+        kw = dict(phot_kwargs, zp_ab_fixed=mosaic_zp_ab(pixel_area), mosaic_nexp=nexp)
         res = _phot_sca_core(
             data, dq, err, MOSAIC_DETECTOR, sca_num,
             phot_kwargs=kw, bkg_kwargs=None, image_mosaic=False, quiet=quiet,
@@ -4077,6 +4126,13 @@ def phot_one_mosaic_tile(tiles, index, sca_num, *, pad, phot_kwargs, quiet=False
             res[key] = _crop_to_tile(res[key], pad, nx, ny, x0, y0, name, nexp)
         res['tile'] = name
         res['diag']['tile'] = name
+        # Per-row systematic from the tile's measured-vs-STPSF aperture
+        # correction (mag); NaN where too few stars to measure.
+        _sys = abs(float(res['diag'].get('ap_corr_sys_mag', float('nan'))))
+        for key in ('point_table', 'bright_star_table'):
+            t = res.get(key)
+            if t is not None and len(t):
+                t['ap_corr_sys_mag'] = np.full(len(t), _sys)
         res['diag']['n_point_final'] = len(res['point_table'] or [])
         res['diag']['n_extended_final'] = len(res['ext_table'] or [])
         return _finish_timing(res, timer, sca_num)
@@ -4259,6 +4315,16 @@ def build_summary(results, sca_maps_full_fit=None):
                 'epsf_ellip':  float(diag.get('epsf_ellipticity', float('nan'))),
                 'epsf_n_stars': int(_v) if (_v := diag.get('epsf_n_stars')) and _v == _v else 0,
                 'epsf_reason': str(diag.get('epsf_reason', '')),
+                # Aperture correction actually used (--mosaic-dir: measured
+                # on the tile's stars or STPSF); NaN for SCAs.
+                'ap_corr_used': float(diag.get('ap_corr_used', float('nan'))),
+                'ap_corr_stpsf': float(diag.get('ap_corr_stpsf', float('nan'))),
+                'ap_corr_source': str(diag.get('ap_corr_source', '')),
+                'ap_corr_n_stars': int(diag.get('ap_corr_n_stars', 0)),
+                # Measured-vs-STPSF difference in mag (+ = measured brighter):
+                # a systematic error bar on the aperture/PSF magnitudes.
+                'ap_corr_measured': float(diag.get('ap_corr_measured', float('nan'))),
+                'ap_corr_sys_mag': float(diag.get('ap_corr_sys_mag', float('nan'))),
                 # ePSF photometry: aperture-corrected / ePSF flux factor and
                 # the stars behind it; rows fitted from < 10 % of their flux.
                 'psf_flux_scale': float(diag.get('psf_flux_scale', float('nan'))),
@@ -5217,6 +5283,14 @@ def build_parser():
     )
     ap.add_argument('--mosaic-pad', type=int, default=128, metavar='PX',
                     help='--mosaic-dir: neighbour pixels around each tile (default 128)')
+    ap.add_argument('--mosaic-apcorr', choices=('stpsf', 'measured'), default='stpsf',
+                    help='--mosaic-dir aperture correction: stpsf (default) = one STPSF '
+                         'value (WFI10 centre); measured = EE(r_ap)/EE(4.95") from a '
+                         'median stack of the tile\'s own isolated stars, times STPSF '
+                         'for the tail. On the 1084 deep mosaics STPSF matches the '
+                         'single-exposure catalogues and measured does not (deep tiles '
+                         'carry extra light 0.4-1.1" round stars): '
+                         'notes/phot1084_deep_2026-12-11.md')
     ap.add_argument('--mosaic-tiles', metavar='LIST',
                     help='--mosaic-dir: comma-separated tile names (x03y04) or '
                          '1-based tile numbers to run (default: all)')
@@ -5718,6 +5792,7 @@ def phot_kwargs_from_args(args):
         deblend_max_area=args.deblend_max_area,
         bkg_only=args.bkg_only,
         sat_dilate=args.sat_dilate,
+        mosaic_apcorr=getattr(args, 'mosaic_apcorr', 'stpsf'),
         hot_pixel_mask=not (args.no_hotpix_mask or args.legacy_classify),
         bright_stars=not (args.no_bright_stars or args.legacy_classify),
         windowed_size=not args.legacy_classify,

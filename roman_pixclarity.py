@@ -205,7 +205,7 @@ class ColorScheme:
 
     # -- pixels ---------------------------------------------------------
 
-    def render(self, pixels):
+    def render(self, pixels, usm=None):
         """RGB uint8 (..., 3) and the "has colour" mask for `pixels` = one
         list per channel of one float array per input (all the same
         shape). Pixel Clarity's pipeline, step for step (module doc)."""
@@ -219,6 +219,15 @@ class ColorScheme:
             for c in range(3):
                 if ch.mix[c] != 0.0:
                     acc[..., c] += ch.mix[c] * y
+        if usm is not None:
+            # unsharp mask on the display luminance (as roman-mosaic 1084
+            # colour products): Y2 = Y + amount (Y - blur(Y, sigma)), colour
+            # ratios kept; `pixels` must carry >= 6 sigma of margin.
+            from scipy.ndimage import gaussian_filter
+            sig, amt = usm
+            Y = np.clip(acc, 0.0, 1.0) @ np.asarray(LUMA)
+            Y2 = np.clip(Y + amt * (Y - gaussian_filter(Y, sig)), 0.0, None)
+            acc = acc * (Y2 / np.maximum(Y, 1e-6))[..., None]
         out = np.floor(255.0 * np.clip(acc, 0.0, 1.0) + 0.5)
         if self.look is not None:
             out = apply_look(out, **self.look)

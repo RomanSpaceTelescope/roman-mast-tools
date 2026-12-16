@@ -71,3 +71,66 @@ Then size the full arrays: 131 blocks over the 5 filters.
   `patterns/filter_<label>/`. All filters except F087 (none by design) now have their own patterns.
 - Pilot 90441: 1239 L2 corrected onto NVMe in **4.6 min** (the 12-09 run spent most of its 3.4 h on S3 I/O); MosaicPipeline on the
   9 cells (3 at a time) is running, no cell finished after 1 h 44 min.
+
+### Pilot result and full run (2026-12-12)
+- Pilot 90441 finished: 9 cells, rc=0, 143-164 min each (3 at a time), max RSS 6.5 GB. Cell 261p72x37y67 vs the 12-09 `rc_ours`: median difference 1.3e-4 MJy/sr (0.1 % of the 0.119 sky), MAD 2.2e-4, weights identical.
+- Full run (everything but the done F158 block 11), `scripts/rc1084deep/block_array.sh FILTER LABEL`, one array task per block, pilot settings
+  (`--partition=mem-big-st --exclusive --ntasks=1 --cpus-per-task=48 --mem=0`, `run_block.py ... --par 3 --workers 24 --scratch /scratch`):
+
+| job | filter | array | time limit |
+|---|---|---|---|
+| 90872 | F158 | 0-10,12-28 %4 | 12 h |
+| 90873 | F184 | 0-28 %3 | 8 h |
+| 90874 | F129 | 0-25 %2 | 4 h |
+| 90875 | F106 | 0-27 %2 | 3 h |
+| 90876 | F087 | 0-18 %2 | 3 h |
+- Estimate ~111 node-hours. `run_block.py` now subtracts no pattern when the pattern file is missing (F087 has none).
+- 2026-12-12: jobs 90872-90876 CANCELLED before doing any work (user wants the drizzle over the whole field, not the 60'x60' box). The deep-box plans, offsets and patterns do not cover the outer area; wait for the full-area satjump mosaic run (`mosaics_full_satjump_20261212`, array 90866, report 90867) to write `mosaic_inputs.csv` + patterns, then re-plan with `plan_cells.py` over the full footprint and rerun `block_array.sh`. F158 block 11 of the deep box stays as the pilot.
+
+## Full-field run (2026-12-13)
+Inputs are now the full-coverage satjump mosaics (`mosaics_full_satjump_20261212`, array 90866, all 5 filters ok) and their
+patterns. Work folder `W=$R/rc_full_satjump`. `plan_array.sh` / `block_array.sh` now take `M`, `W`, `BOX` from the environment
+(defaults = deep-box run). A 1000'×1000' box keeps every skycell any input touches.
+
+```mermaid
+flowchart LR
+  P[plan 91850: plan_array.sh x5 filters<br/>cpun-2xlg 16 CPU 48G] -->|afterok| S[submit 91851: submit_blocks.sh<br/>counts blocks in plan_F.json]
+  S --> A[one block_array.sh array per filter<br/>mem-big-st --exclusive 48 CPU, same limits/throttles as 90872-90876]
+```
+```bash
+source ~/env.sh; export MAST_API_TOKEN="$(cat mast_api_token.txt)"
+export M=$R/mosaics_full_satjump_20261212 W=$R/rc_full_satjump BOX="264.15836 73.12373 1000 1000"
+sbatch --partition=cpun-2xlg --array=0-4 --ntasks=1 --cpus-per-task=16 --mem=48G --time=4:00:00 \
+  --output=$W/logs/plan-%A_%a.out --export=ALL scripts/rc1084deep/plan_array.sh                 # → 91850
+sbatch --partition=cpun-2xlg --ntasks=1 --cpus-per-task=1 --mem=2G --time=0:10:00 --dependency=afterok:91850 \
+  --output=$W/logs/submit-%j.out --export=ALL scripts/rc1084deep/submit_blocks.sh              # → 91851
+```
+Throttles: F158 %4, F184 %3, the others %2; time limits 12/8/4/3/3 h. Logs: `$W/logs/rc-<F>-<array>_<task>.out`.
+
+### 2026-12-13: full run held; 20-cell F158 test first (user request)
+Submitter 91851 cancelled before it ran. Plan 91850 finished (F158: 81 blocks). Test = cells x36–40, y66–69 (deepest F158, 380–490 inputs),
+`run_block.py ... --cells <list>` on plan blocks 20/21/27/28 → jobs **91857–91860** (mem-big-st exclusive, 48 CPU, 12 h, `--par 3 --workers 24`),
+out `rc_full_satjump/F158/`. 9 of the cells = pilot block 11 → compare with `--ref rc_deep1deg2/F158`.
+
+Comparison script `scripts/rc1084deep/compare_cells.py RC_DIR MOSAIC_BIN1 APCORR OUT [--ref DIR]`: per cell 5σ depth from 3000 random
+r = 0.33″ apertures on source-free sky (both images, same apcorr), r = 0.44″ star fluxes drizzle/mosaic, sky, and new−ref pixel diff.
+Tested on the 11 existing pilot cells vs the full-field roman-mosaic (job 91861, 4 CPU 48G):
+![](figures/rc1084full/compare_pilot.png)
+- Fluxes agree: median star drizzle/mosaic − 1 = +0.12 % (7715 stars); deep cells +0.1…+0.27 %, two edge cells (x32y60/61) −0.4/−0.5 %.
+- Drizzle is **0.13 mag shallower** at r = 0.33″ (random apertures include correlated noise), at every depth.
+
+### 2026-12-14: the 20 test cells pasted into one FITS for Pixel Clarity
+All 20 test cells finished (rc = 0, 112–166 min, ≤ 6.5 GB). Skycells of one projection region (261p72) share a tangent plane, so
+`scripts/rc1084deep/paste_cells.py` puts each cell on the first cell's pixel grid at a whole-pixel offset (asserted; x36y67 sits at
++4800 px in y), weight-averages the overlaps, and writes SCI/WHT/ERR with the shifted WCS. No resampling.
+
+```mermaid
+flowchart LR
+  C[20 × *_coadd.asdf<br/>rc_full_satjump/F158/] --> O[offset of pixel 0,0 through ref WCS<br/>must be whole] --> P[weight-average overlaps] --> F[F158_test20_paste.fits<br/>SCI WHT ERR]
+```
+```bash
+source ~/env.sh; W=$R/rc_full_satjump
+sbatch --partition=cpun-2xlg --ntasks=1 --cpus-per-task=4 --mem=128G --time=2:00:00 --job-name=paste-rc \
+  --output=$W/logs/paste-%j.out --export=ALL --wrap "python scripts/rc1084deep/paste_cells.py $W/F158 $W/F158_test20_paste.fits"
+# 93312 failed: gwcs returns NaN outside the reference cell's bounding box → with_bounding_box=False; rerun = 93313
+```

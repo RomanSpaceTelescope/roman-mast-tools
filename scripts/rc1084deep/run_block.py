@@ -42,7 +42,8 @@ def correct(job):
     from roman_destripe import destripe_kwargs
     if os.path.exists(outf):
         return dict(file=os.path.basename(f), status='exists')
-    p = fits.getdata(pat_path).astype(np.float32)
+    # F087 has no selfcal pattern by design (same as roman-mosaic): no pattern = subtract nothing
+    p = fits.getdata(pat_path).astype(np.float32) if os.path.exists(pat_path) else np.zeros((4088, 4088), np.float32)
     p = np.where(np.isfinite(p), p, 0.0).astype(np.float32)
     with rdm.open(f) as dm:
         d = np.asarray(dm.data, dtype=np.float32) - p

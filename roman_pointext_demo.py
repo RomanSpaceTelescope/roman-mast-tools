@@ -161,6 +161,7 @@ BS_SPIKE_ANGLE_TOL  = 20.0    # deg: major axis within this of the direction to 
 BS_STREAK_MIN_ELLIP = 0.6     # in the spike zone, this elongated + diffuse -> spike
 BS_CORE_MATCH_PIX   = 3.0     # min radius for matching a detection to a star's core
 BS_RESCUE_RADIUS    = 40      # px: for seeds the 2-px ring test rejects, walk out this far to find a bright unsaturated pixel
+BS_MOSAIC_FWHM_FACTOR = 1.2  # --mosaic-dir: seed core FWHM <= this x the most compact seeds' (stars)
 BS_RESCUE_MIN_SAT   = 6       # only rescue seeds with at least this many saturated pixels
 # Crowded fields (LMC, program 1028 F146): the annulus 90th percentile never
 # falls to 3 sigma because neighbouring stars fill it, so every halo ran to
@@ -1168,7 +1169,8 @@ def _annulus_pctl_below(vals, rbin, R, pctl, thr, min_n=5):
     return below & (n >= min_n)
 
 
-def find_bright_stars(data_sub, dq, rms, hot_mask=None, adaptive=True, crowd_level=None):
+def find_bright_stars(data_sub, dq, rms, hot_mask=None, adaptive=True, crowd_level=None,
+                      peak_scale=None):
     """Fix B: bright stars and the reach of their halos.
 
     Seeds are DQ SATURATED pixels (not reference-file defects) or pixels
@@ -1195,6 +1197,11 @@ def find_bright_stars(data_sub, dq, rms, hot_mask=None, adaptive=True, crowd_lev
     # Single-pixel events are never star seeds, masked for detection or not.
     notstar = notstar | (hot_pixel_mask(data_sub, rms) if hot_mask is None else hot_mask)
     thr = BS_PEAK_NSIGMA * rms
+    if peak_scale is not None:
+        # Coadds (roman-phot --mosaic-dir): rms is the coadd's, N inputs deep,
+        # so 100 x rms catches ordinary galaxies. Scale per pixel to "100 sigma
+        # of one input": peak_scale = sqrt(NEXP).
+        thr = thr * np.asarray(peak_scale, float)
     if crowd_level is not None:
         thr = thr + _mesh_to_pixels(crowd_level['level'], data_sub.shape, crowd_level['box'])
     seed = (sat | (data_sub > thr)) & ~notstar
@@ -1212,6 +1219,32 @@ def find_bright_stars(data_sub, dq, rms, hot_mask=None, adaptive=True, crowd_lev
     peak_near = ndi.maximum(np.where(ring, data_sub - thr, -np.inf), lab2, np.arange(1, n2 + 1))
     peak_ok = peak_near[ndi.maximum(lab2, lab, idx).astype(int) - 1] > 0
     cy, cx = np.array(ndi.center_of_mass(seed, lab, idx)).T
+    if peak_scale is not None and n > 0:
+        # Coadds: a deep tile puts bright compact galaxies above any peak
+        # threshold. Keep a seed only if its core is about as compact as the
+        # tile's most compact seeds (the stars): second-moment FWHM in a
+        # 7x7 box <= BS_MOSAIC_FWHM_FACTOR x the median of the most compact
+        # 30 %. Saturated seeds (DQ) always pass.
+        fw = np.full(n, np.nan)
+        yy0, xx0 = np.mgrid[-3:4, -3:4]
+        for k in range(n):
+            yi, xi = int(round(cy[k])), int(round(cx[k]))
+            if yi < 3 or xi < 3 or yi > ny - 4 or xi > nx - 4:
+                continue
+            c = np.array(data_sub[yi - 3:yi + 4, xi - 3:xi + 4], float)
+            c = np.where(np.isfinite(c), np.clip(c, 0, None), 0)
+            tot = c.sum()
+            if tot <= 0:
+                continue
+            mx, my = (c * xx0).sum() / tot, (c * yy0).sum() / tot
+            var = (c * ((xx0 - mx) ** 2 + (yy0 - my) ** 2)).sum() / tot / 2
+            fw[k] = 2.3548 * np.sqrt(max(var, 0))
+        ok = np.isfinite(fw)
+        if ok.sum() >= 5:
+            ref = np.nanmedian(np.sort(fw[ok])[:max(3, int(0.3 * ok.sum()))])
+            compact = np.isfinite(fw) & (fw <= BS_MOSAIC_FWHM_FACTOR * ref)
+            peak_ok = peak_ok & (compact | (nsat > 0))
+            nsat = np.where(compact | (nsat > 0), nsat, 0)
     finite = np.isfinite(data_sub)
     good = finite & ~notstar & ~sat
     p90 = float(np.percentile(data_sub[good][::7], 90)) if good.any() else 0.0
@@ -2521,6 +2554,7 @@ def detect_and_classify(bkgd, err, dq, *, bright_stars=True, measure_fwhm=True,
         with stage('bright_stars'):
             stars = find_bright_stars(data_sub, dq, bkgd['rms_med'],
                                       hot_mask=bkgd.get('hot_mask'),
+                                      peak_scale=bkgd.get('bs_peak_scale'),
                                       adaptive=locus and measure_fwhm,
                                       crowd_level=bkgd.get('crowd_level') if crowded else None)
 

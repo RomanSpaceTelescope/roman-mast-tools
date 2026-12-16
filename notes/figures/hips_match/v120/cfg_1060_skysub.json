@@ -1,0 +1,12 @@
+{
+ "name": "ngc1316_v120_skysub",
+ "pro": "/home/mrizzo/roman-mast-tools/s3-nexus/scratch2/mosaics/ngc1316_hips/ngc1316_composite",
+ "ra0": 50.6817,
+ "dec0": -37.2472,
+ "ours": {
+  "F062": "/home/mrizzo/roman-mast-tools/s3-nexus/scratch2/mosaics/sky-anchor-plane-v120/skysub/filter_F062_n36_hips",
+  "F146": "/home/mrizzo/roman-mast-tools/s3-nexus/scratch2/mosaics/sky-anchor-plane-v120/skysub/filter_F146_n18_hips",
+  "F158": "/home/mrizzo/roman-mast-tools/s3-nexus/scratch2/mosaics/sky-anchor-plane-v120/skysub/filter_F158_n18_hips",
+  "F213": "/home/mrizzo/roman-mast-tools/s3-nexus/scratch2/mosaics/sky-anchor-plane-v120/skysub/filter_F213_n18_hips"
+ }
+}

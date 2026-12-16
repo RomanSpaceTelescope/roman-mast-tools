@@ -123,8 +123,8 @@ def main():
             med = np.nanmedian(E, 0)
             lo, hi, _ = g.band(f)
             ok = np.isfinite(med) & (grid > lo + 0.02) & (grid < hi - 0.02) & (med > 0)
-            if not (f == 'F062' and feat == 'A'):
-                allx += list(grid[ok]); ally += list(med[ok])
+            # y-range from the trace spread in band (5-95 %), every filter, so nothing is clipped
+            ally += list(np.nanpercentile(E[:, ok], 5, 0)) + list(np.nanpercentile(E[:, ok], 95, 0))
             ax.plot(grid, med, c=FC[f], lw=2,
                     label=f'{f}: arm contrast {feat_tab.loc[(f, feat), "C_arm_median"]:.2e}'
                           + (' (saturated, red half)' if (f == 'F062' and feat == 'A') else ''))
@@ -143,7 +143,8 @@ def main():
         ax.set_xscale('log'); ax.set_yscale('log')
         ax.set_xticks([0.5, 0.6, 0.8, 1.0, 1.2, 1.5, 2.0]); ax.set_xticklabels(['0.5', '0.6', '0.8', '1.0', '1.2', '1.5', '2.0'])
         ax.set_xlim(0.45, 2.1)
-        ax.set_ylim(np.nanpercentile(ally, 1) / 4, np.nanpercentile(ally, 99) * 4)
+        ally = np.array(ally); ally = ally[np.isfinite(ally) & (ally > 0)]
+        ax.set_ylim(ally.min() / 1.5, ally.max() * 1.5)
         ax.set_xlabel('λ (µm)'); ax.set_ylabel('η(λ): fraction of Vega\'s light per arm')
         ax.set_title(f'feature {feat}: efficiency η(λ) per arm', fontsize=10)
         ax.legend(fontsize=7.5, loc='lower left'); ax.grid(alpha=0.3, which='both')

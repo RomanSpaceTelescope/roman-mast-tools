@@ -180,3 +180,233 @@ New options: `--rot`, `--fp-corner bl|br|tl|tr` (WFI in a corner), `--small-corn
 the picture (so tilted 30° from their true roll).
 
 ![rot30](figures/snapshot1083/snapshot_figure_script_largest_rot30.png)
+
+## Update 8 (2026-12-06): full mosaic on its own grid + colour file v2 (job 78261)
+
+The whole bin8 mosaic (6912 × 7228 px, 0.88″/px, ≈ 101′ × 106′) is shown on its own pixel grid: no
+reprojection and no crop. On this grid N points up-right (≈ 30° from up), E up-left. This is the
+orientation of the Pixel Clarity screenshot. Colour: `snapshot_mosaic_color2.json` (version 2, asinh curves,
+look saturation 2.5, floor 0.11; read by `roman_pixclarity` as is).
+
+```mermaid
+flowchart LR
+  F[5 x filter_*_bin8.fits<br/>same 6912x7228 grid] -->|--native: no reprojection| S[ColorScheme color2.json]
+  S --> C[cache _native_c2.npz]
+  C --> P[WCSAxes on the mosaic WCS:<br/>compass top-right; WFI bottom-right;<br/>20' bar just above WFI; ACS/NIRCam left of WFI]
+```
+
+```bash
+O=s3-nexus/01083/mosaics_clean
+sbatch -p mem-med --mem=60G -c 4 -t 60 -o scripts/fig1083/snapshot-%j.out -J snap1083N --wrap \
+ "cd $PWD && python scripts/fig1083/snapshot_figure.py --png --native --color-json $O/snapshot_mosaic_color2.json \
+  --bar 20 --bar-corner br --compass-corner tr --ra-tick 1 --dec-tick 20 \
+  --rgb-cache $O/snapshot_rgb_cache_native_c2.npz --out $O/snapshot_figure_script_native.pdf"
+# replots from the cache run on the login node in seconds (same command, no sbatch)
+```
+New options: `--native` (ignores `--center/--size/--rot`) and `--compass-corner tl|tr|bl|br`. In the corner
+layout, the 20′ bar now sits just above the WFI, so the two don't overlap. The ACS/NIRCam gap is wider, and the
+"Roman WFI" label sits above the left end of the WFI. 92.7 % of the frame has data; the stepped mosaic
+edges are left black. The axes are tilted against the grid, so WCSAxes puts only a few labels on the edges.
+
+![native](figures/snapshot1083/snapshot_figure_script_native.png)
+
+### Update 8b: footprints top-left (`--fp-corner tl`, login node, from the cache)
+
+`--fp-corner` now also works in the corner layout (default `br`). With `tl`, the WFI sits in the top-left corner,
+ACS and then NIRCam are stacked downward to its right, and the "Roman WFI" label goes below the WFI. The 20′ bar
+goes back to the bottom-right corner on its own.
+```bash
+python scripts/fig1083/snapshot_figure.py --png --native --color-json $O/snapshot_mosaic_color2.json --bar 20 \
+  --bar-corner br --compass-corner tr --fp-corner tl --ra-tick 1 --dec-tick 20 \
+  --rgb-cache $O/snapshot_rgb_cache_native_c2.npz --out $O/snapshot_figure_script_native_fptl.pdf
+```
+![top-left](figures/snapshot1083/snapshot_figure_script_native_fptl.png)
+
+### Update 8c: the real top-left exposure, traced on the mosaic edge (`--fp-true tl`)
+
+The WFI is now drawn where a real exposure fell, not as a shape placed in a corner. The mosaic's stepped
+top-left edge *is* one WFI pointing, so the outline lies right on it.
+
+```mermaid
+flowchart LR
+  R[mosaic_footprint.csv<br/>18 SCA corners, reference exposure, full-res px] --> S
+  I[mosaic_inputs.csv<br/>x0,y0 of every exposure x SCA tile] -->|pick exposure with max mean -x0+y0| S[shift each SCA by its own Δx0,Δy0]
+  S -->|full-res → bin8 px → RA/Dec → frame px| P[outline at true place and angle]
+```
+- Chosen exposure: visit 0108303005001002004, exposure 3 (all 18 SCAs). All five filters use the same
+  pointing at this corner. The F062 tables are used.
+- Check: the footprint table's RA/Dec, put through the bin8 WCS, agree with its full-res x/8 to 0.44 px
+  (the bin-centre offset; corrected in the code).
+- ACS and NIRCam are stacked to the right of the WFI. The "Roman WFI" label goes below the middle of its lowest row.
+```bash
+python scripts/fig1083/snapshot_figure.py --png --native --color-json $O/snapshot_mosaic_color2.json --bar 20 \
+  --bar-corner br --compass-corner tr --fp-true tl --ra-tick 1 --dec-tick 20 \
+  --rgb-cache $O/snapshot_rgb_cache_native_c2.npz --out $O/snapshot_figure_script_native_fptrue.pdf
+```
+![true](figures/snapshot1083/snapshot_figure_script_native_fptrue.png)
+
+### Update 8d: ACS / NIRCam in the bottom-right corner (`--small-corner br`)
+
+`--small-corner br|tr` now also works without the horizontal layout (default: none = next to the WFI). With `br` and the
+bar in `br`, the ACS/NIRCam row sits 9 % of the height above the bottom edge, over the 20′ bar. The real WFI stays on the top-left mosaic edge.
+```bash
+python scripts/fig1083/snapshot_figure.py --png --native --color-json $O/snapshot_mosaic_color2.json --bar 20 \
+  --bar-corner br --compass-corner tr --fp-true tl --small-corner br --ra-tick 1 --dec-tick 20 \
+  --rgb-cache $O/snapshot_rgb_cache_native_c2.npz --out $O/snapshot_figure_script_native_fptrue.pdf
+```
+(The figure above, `snapshot_figure_script_native_fptrue.png`, is this version.)
+
+### Update 8e: 9-pt text at print size, RA/Dec on the right axes, slanted tick marks
+
+- **Font size.** All text (axis labels, tick labels, compass, bar, footprint labels) = `--font` (9 pt). The
+  figure is drawn at `--figw 7` in (two-column page width), so at print size it really is 9 pt. If it is printed
+  at a different width, set `--figw` to that width.
+- **RA vs Dec.** The old code put RA on the left axis, which is right only for the rotated frames. On the
+  native grid, N = (+20, +35) px and E = (−35, +20) px per 0.01°. So **Dec changes mostly along y (left axis)
+  and RA mostly along x (bottom axis)**. `--native` now puts RA on the bottom and Dec on the left. Check with the mosaic
+  corners: bottom-left 84.149, −6.603 (5h36m36s); bottom-right 82.677 (5h30m42s); top-left Dec −5.071. These match the
+  labels (5h36m … 31m at the bottom, −6°30′ … −5°10′ on the left). The Trapezium (83.819, −5.390) falls at pixel
+  (3640, 3636), the bright core.
+- **Tick marks.** These are black, point outward and have 5 minor ticks per label. Each tick lies along its grid line, so it is slanted ≈ 30°
+  and shows the angle of the RA/Dec grid. Note that a label gives the coordinate where the tilted grid line meets the edge,
+  not the coordinate straight above or beside it.
+- In the bottom-right row, the gap between NIRCam and ACS is 0.15 of the width when `--figw` < 8, so their labels no longer touch.
+```bash
+python scripts/fig1083/snapshot_figure.py --png --native --figw 7 --font 9 --color-json $O/snapshot_mosaic_color2.json \
+  --bar 20 --bar-corner br --compass-corner tr --fp-true tl --small-corner br --ra-tick 1 --dec-tick 10 \
+  --rgb-cache $O/snapshot_rgb_cache_native_c2.npz --out $O/snapshot_figure_script_native_fptrue.pdf
+```
+
+### Update 8f: 600 dpi export (`--dpi 600 --png-dpi 600`)
+
+The old export was 150 dpi PNG (1030 px) and 300 dpi PDF (embedded image 1805 × 1888). Both are now 600 dpi, twice the usual
+300 dpi print standard: the PNG is 4120 × 4108 px (19 MB) and the PDF embeds a 3611 × 3777 image (17 MB). That is about half the
+6912 × 7228 mosaic pixels along each side. New option `--png-dpi` (default 150); add `--dpi 600 --png-dpi 600` to the 8e command.
+The PNG in `notes/figures/` stays the small 150 dpi copy for viewing.
+Reverted to 300 dpi for both (`--dpi 300 --png-dpi 300`) at the user's request.
+
+### Update 9 (2026-12-07): GigaViewer-matched colour, star-core fill and unsharp mask
+
+The colour file and two display steps come from the GigaViewer comparison (notes/orion1083_gigaviewer_color_match_2026-12-07.md §3, §6):
+
+```mermaid
+flowchart LR
+  B[bin8 x5] -->|--core-fill| H[fill 1-px holes in<br>saturated cores]
+  H --> C[orion1083_match_gigaviewer.json<br>log stretch + mix + saturation 5]
+  C -->|cache| U["--unsharp 22 1.0<br>L += 1.0 (L − G_22″ L)"]
+  U --> F[figure]
+```
+
+New options in `scripts/fig1083/snapshot_figure.py`:
+
+| option | what it means |
+|---|---|
+| `--core-fill` | display only: fills holes inside bright plateaus (filled > 500 MJy/sr and > 2× original). Saturated stars in the bin8 mosaics have a 1-px dip in the middle that shows as a dark dot. Fills 1–39 px per filter in the full mosaic. Before the colour step; part of the cache key. |
+| `--unsharp SIGMA_ARCSEC AMOUNT` | unsharp mask on the 8-bit display luminance, added to all three channels (the colour is kept). `22 1.0` (= 25 bin8 px) matches the pro image's contrast on all scales below ~1′. Applied after the cache, so it is cheap to change. |
+
+Command (job 80350, `scripts/fig1083/snapshot_gv.sbatch`: cpu-lg, 4 CPU, 32 GB, ~3 min):
+```bash
+python scripts/fig1083/snapshot_figure.py --png --native --figw 7 --font 9 \
+  --color-json notes/figures/orion1083/orion1083_match_gigaviewer.json --core-fill --unsharp 22 1.0 \
+  --bar 20 --bar-corner br --compass-corner tr --fp-true tl --small-corner br --ra-tick 1 --dec-tick 10 \
+  --dpi 300 --png-dpi 300 \
+  --rgb-cache $O/snapshot_rgb_cache_native_gv.npz --out $O/snapshot_figure_script_native_gv.pdf
+```
+Outputs: `s3-nexus/01083/mosaics_clean/snapshot_figure_script_native_gv.{pdf,png}` (300 dpi; the old `_fptrue` version is untouched).
+
+![GigaViewer-matched snapshot](figures/snapshot1083/snapshot_figure_script_native_gv.png)
+
+Checked: the blotchy look south of the core is nebular structure, not banding. The cache has 160–190 levels per channel there,
+and the row profiles are smooth (`notes/figures/orion1083/snapshot_band_check.png`).
+Differences from GigaViewer that remain: our core is a little pink-white (theirs is white), and our stars are smaller and less coloured.
+
+### Update 10 (2026-12-07): colour rendered at full resolution, then binned
+
+Why the PNG looked coarse: (1) colour was computed on the bin8 mosaic, so the non-linear stretch saw 8×8 means (fine structure and star
+cores were averaged *before* the stretch); (2) the 6912 px image was drawn into ~1800 figure pixels with `interpolation='nearest'`,
+which drops pixels instead of averaging them (jagged edges, salt-and-pepper noise, square stars).
+
+The bin1 mosaics were not kept, but every filter's HiPS has **order-12 float FITS tiles (0.101″/px)** made from them. So:
+
+```mermaid
+flowchart LR
+  H[HiPS order 12 FITS<br>5 filters, ~13 890 tiles each] -->|nearest HEALPix cell<br>onto native 0.11″ grid = bin8 WCS ×8| N[55301 × 57824 px]
+  N --> C[core fill<br>saturated cores = 15 px holes at native]
+  C --> R[Pixel Clarity colour<br>per native pixel]
+  R --> A[block mean 4×4<br>16 bands in parallel]
+  A --> M[merge → bin8 grid<br>unsharp σ 22″, amount 1]
+  M --> F[snapshot_figure.py<br>--interp antialiased, 300 + 600 dpi]
+```
+
+- Check (job 80366): 8×8 means of the native samples / bin8 FITS (F158, 400² bin8 px near the Trapezium): median 1.0000, 16–84 % 0.9996–1.0005,
+  so the reconstructed grid matches the mosaic.
+- Core fill at native: saturated stars are a ~15 px hole (~100 MJy/sr) inside a 4000–6000 MJy/sr ring (the bin8 "1-px dip" is its mean).
+  22 200 px filled in total, all in the central bands.
+- New option `--interp` in `snapshot_figure.py` (default `nearest` = old behaviour; `antialiased` averages when downsampling).
+
+Commands (repo root, `source ~/env.sh; export MAST_API_TOKEN="$(cat mast_api_token.txt)"`):
+```bash
+sbatch scripts/fig1083/native_check.sbatch                    # job 80366: grid check (cpu-lg, 2 CPU, 16 GB)
+J=$(sbatch --parsable scripts/fig1083/native_band.sbatch)     # job 80373: --array=0-15, cpu-lg, 4 CPU, 40 GB, 27-45 min per band
+sbatch --dependency=afterok:$J scripts/fig1083/native_merge.sbatch   # job 80374: cpu-lg, 8 CPU, 60 GB, ~3 min
+#  = python scripts/fig1083/native_rgb.py band --ntasks 16 --bin 4          (per array task; writes mosaics_clean/native_rgb/band_NN.npz)
+#    python scripts/fig1083/native_rgb.py merge --ntasks 16 --bin 4 --fig-bin 8 --unsharp 22 1.0 --cache $O/snapshot_rgb_cache_native_full.npz
+#    python scripts/fig1083/snapshot_figure.py <Update 9 options> --interp antialiased --dpi D --png-dpi D \
+#        --rgb-cache $O/snapshot_rgb_cache_native_full.npz --out $O/snapshot_figure_script_native_full_${D}dpi.pdf   (D = 300, 600)
+```
+Outputs in `s3-nexus/01083/mosaics_clean/`: `snapshot_figure_script_native_full_{300,600}dpi.{pdf,png}` (PNG 2060² / 4120², PDF 4 / 15 MB).
+The bin4 colour bands (`native_rgb/band_*.npz`, 13826 × 14456 px together) are kept for zoom figures.
+
+![full-res snapshot](figures/snapshot1083/snapshot_figure_script_native_full.png)
+
+![before / after](figures/snapshot1083/native_full_compare.png)
+Same regions of the PNGs: stars are round instead of square pixels, the dark lanes lose their pixel noise, and the filaments are smooth.
+At 600 dpi the M43 rim and the OMC-2 knots keep their finest structure.
+
+Caveat: the stretch is now applied to noisier native pixels before averaging. The faint sky in this field is far above the noise,
+so nothing visible changes, but in a faint field this would lift the sky slightly (mean of log ≠ log of mean).
+
+### Update 11 (2026-12-07): roman-zoom version with the same colour and fixes
+
+**Correction to Update 10:** the bin1 mosaics *do* exist: every `filter_*_n24/` folder has `tiles/` (204 FITS tiles of 4096², 30 GB per
+filter; I missed them because my listing hid folders). Update 10 used the HiPS order-12 tiles instead, which matched the mosaic to
+0.05 %, so the figure stands. The zoom below reads the real tiles.
+
+`roman-zoom --color-json` applies only the colour file (no core fill, no unsharp mask), so `scripts/fig1083/zoom_native.py` renders
+the picture itself and hands `roman_zoom.export` a small "source" object (`NativeRGBSource`: rows from the band files, the native
+grid WCS, the F158 mosaic's SCA outlines). The page therefore keeps the RA/Dec readout, the go-to box, the SCA outlines and the Aladin panel.
+
+```mermaid
+flowchart LR
+  B4[bin4 colour bands<br>Update 10] -->|native_rgb.py g4| G[G = luminance blurred σ 22″<br>bin4 grid, 14456×13826]
+  T[mosaic tiles/<br>5 filters, native 0.11″] -->|native_rgb.py fullband<br>16 tasks| N[core fill → colour JSON<br>→ + 1.0·(L − G↑4)]
+  G --> N
+  N --> F[full_NN.npy<br>uint8, top-down rows]
+  F -->|zoom_native.py| Z[roman_zoom.export<br>html, 256-px JPEG q90, zoom 0–8]
+```
+
+- Unsharp at native: the detail term L − G uses the native luminance, and G (22″ blur, smooth) is computed at bin4 and
+  interpolated ×4 (`map_coordinates`, linear). Crop test (job 80519, `zoom_unsharp_test.png`): no visible noise gain; smoothing the
+  detail by 1 px first made no visible difference, so it is not used.
+- Blank pixels (no data in a filter) are drawn in roman-zoom's background grey.
+
+Commands (repo root, `source ~/env.sh; export MAST_API_TOKEN="$(cat mast_api_token.txt)"`):
+```bash
+sbatch scripts/fig1083/zoom_g4_test.sbatch                     # job 80519 (cpu-lg, 4 CPU, 48 GB): G_bin4.npy + crop test
+J=$(sbatch --parsable scripts/fig1083/zoom_band.sbatch)        # job 80557: --array=0-15, cpu-lg, 4 CPU, 40 GB, ~17 min per band
+sbatch --dependency=afterok:$J scripts/fig1083/zoom_export.sbatch   # job 80558: cpu-lg, 16 CPU, 60 GB, 2.6 min
+#  = python scripts/fig1083/native_rgb.py fullband --ntasks 16 --bin 4 --unsharp 22 1.0     (writes native_rgb/full_NN.npy, 9.6 GB total)
+#    python scripts/fig1083/zoom_native.py --formats html --workers 14                     (scratch in /tmp, tar to mosaics_clean)
+```
+
+Result: `s3-nexus/01083/mosaics_clean/orion1083_gigaviewer_native_zoom.tar` (737 MB; 65 593 tiles, 55301 × 57824 px, zoom 0–8;
+Aladin layer 3457 × 3614 px). The colour JSON is copied next to it (`orion1083_gigaviewer_native_pixel_clarity_color.json`).
+To view: `tar -xf orion1083_gigaviewer_native_zoom.tar`, then open `orion1083_gigaviewer_native_zoom/index.html` (works from
+file://; `python3 -m http.server` in that folder if the browser blocks local files). `--formats html,tiff` in `zoom_native.py` would add a
+pyramidal BigTIFF for QuPath/GDAL.
+
+![tile check](figures/snapshot1083/zoom_tiles_check.png)
+Left: zoom level 3 (56 tiles). Right: four by four full-resolution tiles on the Trapezium.
+
+Caveat: at 0.11″ the inner Trapezium is close to white: the brightest nebula is at the top of the colour curve. A highlight shoulder
+(soft roll-off to white) for F146/F213 would keep colour there; not done.

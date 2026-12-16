@@ -379,6 +379,19 @@ def cmd_run(argv):
 
     cmd = [sys.executable, '-m', TOOLS[tool][0], *tool_args,
            '--groups', str(number), *_split_args(header, args.stage, part)]
+    # Each task runs one group, so roman-mosaic would write every group's
+    # selfcal patterns into the same --selfcal-save folder (no filter in the
+    # file name: the last group to finish wins). Give each group its own
+    # sub-folder <DIR>/<out_name>, and read --selfcal-from <DIR>/<out_name>
+    # when that exists (2026-12-11, 1084 deep run lost 3 of 4 filters).
+    if tool == 'roman-mosaic' and header.get('n_groups', 1) > 1 \
+            and item.get('out_name'):
+        for opt in ('--selfcal-save', '--selfcal-from'):
+            val = _opt_value(tool_args, opt)
+            if isinstance(val, str):
+                sub = os.path.join(val, item['out_name'])
+                if opt == '--selfcal-save' or os.path.isdir(sub):
+                    cmd += [opt, sub]
     out_root = group_out_root(header, item)
     if out_root:
         cmd += ['--out-dir', out_root]

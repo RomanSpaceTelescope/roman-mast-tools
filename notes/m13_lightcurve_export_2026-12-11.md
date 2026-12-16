@@ -161,3 +161,66 @@ Summary: every MSOS eclipse is real in our data. 4 objects are new cross-epoch c
 ![p1](figures/m13_export/msos/msos_p01.png)
 ![p2](figures/m13_export/msos/msos_p02.png)
 ![p3](figures/m13_export/msos/msos_p03.png)
+
+## Update 2026-12-14: fainter stars (`--fmin 50`)
+
+User: "the EP1 v2, v3 and EP2 [exports] look like they have a cut of stars less than 200 DN/s. Can we lower that limit?"
+
+Why the floor was there: 200 DN/s is the **transit-search** floor (`search_v2.py`). The DIA light curves
+(`lightcurves.npz`) already exist for *every* master star, so nothing is re-measured; only the export selection changes.
+
+```mermaid
+flowchart LR
+    N["lightcurves.npz<br/>(all ~1e6 master stars)"] --> S{"flux_ref > FMIN<br/>(was 200, now --fmin 50)<br/>+ same other cuts"}
+    S --> E["m13_&lt;version&gt;_f146_lightcurves_fmin50.fits<br/>new column in_search"]
+    T["transit_search_clean.csv<br/>(only > 200 DN/s)"] -->|"search_*, cand_rank<br/>NaN / 0 below 200"| E
+    E --> X["m13_xmatch_ep1_ep2_fmin50.fits"]
+```
+
+Code: `scripts/m13_export/export_lc.py` takes `--fmin N` (default 200 = old behaviour, old file names); with another value
+the files get a `_fmin<N>` suffix, so the 200 DN/s files are untouched. New STARS column `in_search` (True = was in the
+transit search; for stars below 200 DN/s, `search_*` = NaN, `cand_rank` = 0). The sbatch forwards extra options.
+
+```bash
+cd /home/mrizzo/roman-mast-tools && source ~/env.sh
+sbatch --parsable --partition=mem-lg --array=0-2 scripts/m13_export/export_lc.sbatch --fmin 50            # job 93430
+sbatch --parsable --partition=mem-lg --dependency=afterok:93430 scripts/m13_export/export_lc.sbatch xmatch --fmin 50   # job 93431
+python -I scripts/m13_export/plot_rms_fmin.py      # login node, reads STARS HDUs only
+```
+SLURM as before (mem-lg, 4 CPU, 120 GB, 3 h); each task took ~1 min.
+
+| version | stars > 200 (old) | new 50–200 | total | file |
+|---|---|---|---|---|
+| ep1_v2A | 88 116 | 78 202 | 166 318 | 1.93 GB |
+| ep1_v2B | 88 127 | 78 209 | 166 336 | 1.93 GB |
+| ep2_v3B | 112 368 | 102 408 | 214 776 | 2.52 GB |
+
+EP1 ↔ EP2 matches < 0.05″: 137 280 (was 76 343).
+
+Median robust rms (relative): 50–100 DN/s 2.6 % (all three); 100–200 DN/s 1.6–1.7 %; 200–400 DN/s 1.0–1.1 %.
+The rms runs smoothly through 200 DN/s (no step), so the faint stars come from the same photometry.
+
+![rms vs flux](figures/m13_export/rms_vs_flux_fmin50.png)
+
+Not done: the transit search / candidate vetting was not rerun below 200 DN/s (the external list's 13802934-type
+stars, see above, would need it).
+
+## Update 2026-12-14 (b): no threshold at all (`--all`)
+
+User: "don't do any threshold. export all the light curves". `export_lc.py --all` keeps every master star: no flux,
+saturation or coverage cut. New STARS columns `saturated`, `near_saturated` (with `n_obs`, `flux_ref`, `in_search`) let a
+reader make any cut later. Stars with no measurement have all-NaN rows (`flux_median` = NaN).
+
+```bash
+sbatch --parsable --partition=mem-lg --array=0-2 scripts/m13_export/export_lc.sbatch --all                    # job 93438
+sbatch --parsable --partition=mem-lg --dependency=afterok:93438 scripts/m13_export/export_lc.sbatch xmatch --all   # job 93439
+```
+
+| file | stars | size |
+|---|---|---|
+| m13_ep1_v2A_f146_lightcurves_all.fits | 997 005 | 11.6 GB |
+| m13_ep1_v2B_f146_lightcurves_all.fits | 997 005 | 11.6 GB |
+| m13_ep2_v3B_f146_lightcurves_all.fits | 862 026 | 10.1 GB |
+| m13_xmatch_ep1_ep2_all.fits | 377 503 matched < 0.05″ | 8 MB |
+
+Read rows with `memmap=True` and `h['FLUX'].section[i, :]`; don't load the whole 2.9 GB array per HDU unless needed.

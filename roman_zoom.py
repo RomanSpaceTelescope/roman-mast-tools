@@ -65,7 +65,7 @@ TILE = 256
 STRIP_TILES = 4                 # full-resolution rows per read: 4 tiles
 HALF_IN_RAM = 1_500_000_000     # bytes; bigger half levels go to TMPDIR
 BG = 26                         # roman_color._GRAY_BG, '#1a1a1a'
-FORMATS = ('html', 'mbtiles', 'tiff')
+FORMATS = ('html', 'mbtiles', 'tiff', 'png')
 LEAFLET = 'https://unpkg.com/leaflet@1.9.4/dist'
 # "What is this?" in the html viewer: Aladin Lite (CDS, loaded only when
 # the preview is opened) and SIMBAD's TAP service (both answer file:// pages).
@@ -398,8 +398,11 @@ class ColorMosaicSource:
     bands = 3
     MAX_PIX = 2_000_000          # pixels rendered at a time (float64 work)
 
-    def __init__(self, scheme, paths, *, near=None, radius_arcmin=0.0):
+    def __init__(self, scheme, paths, *, near=None, radius_arcmin=0.0,
+                 all_overlap=False, usm=None):
         import roman_pixclarity as pc
+        self.all_overlap = all_overlap
+        self.usm = usm              # (sigma_px, amount) unsharp mask or None
         self.scheme = (scheme if isinstance(scheme, pc.ColorScheme)
                        else pc.ColorScheme.load(scheme))
         _log(self.scheme.describe())
@@ -440,18 +443,20 @@ class ColorMosaicSource:
         self.wcs = ref.grid.wcs
 
     def read(self, r0, r1):
-        x0, x1, _, y1 = self.box
-        gy0, gy1 = y1 - r1, y1 - r0
+        x0, x1, by0, y1 = self.box
+        # rows r0..r1 plus a 6-sigma margin for the unsharp mask blur
+        m = int(6 * self.usm[0]) if self.usm else 0
+        p0, p1 = max(r0 - m, 0), min(r1 + m, y1 - by0)
+        gy0, gy1 = y1 - p1, y1 - p0
         pix = [[np.flipud(o.load(x0, x1, gy0, gy1)) for o in objs]
                for objs in self.inputs]
-        out = np.empty((r1 - r0, x1 - x0, 3), np.uint8)
-        step = max(1, self.MAX_PIX // max(1, x1 - x0))
-        for a in range(0, r1 - r0, step):
-            b = min(a + step, r1 - r0)
-            rgb, ok = self.scheme.render([[p[a:b] for p in ps] for ps in pix])
-            rgb[~ok] = BG
-            out[a:b] = rgb
-        return out
+        rgb, ok = self.scheme.render(pix, usm=self.usm)
+        if self.all_overlap:
+            for ps in pix:
+                for p in ps:
+                    ok = ok & np.isfinite(p)
+        rgb[~ok] = BG
+        return rgb[r0 - p0:r1 - p0]
 
     def colorbar(self):
         return None
@@ -1582,6 +1587,25 @@ def write_html(path, src, *, zmax, ext, tool, overlay=None, hips=()):
 # One input, end to end
 # ---------------------------------------------------------------------------
 
+def write_png(src, path, bins=()):
+    """Full-resolution RGB PNG of a colour source (strips of rows, so the
+    unsharp-mask margin works), plus `<path>_bin<N>.png` per N in `bins`
+    (block-reduced from the finished colours)."""
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = None
+    h, w = src.height, src.width
+    img = np.empty((h, w, 3), np.uint8)
+    for r0 in range(0, h, 1024):
+        r1 = min(r0 + 1024, h)
+        img[r0:r1] = src.read(r0, r1)
+        _log(f"png: rows {r1}/{h}")
+    im = Image.fromarray(img)
+    base = path[:-4] if path.lower().endswith('.png') else path
+    im.save(base + '.png', compress_level=3); _log(f"wrote {base}.png")
+    for b in bins:
+        im.reduce(b).save(f'{base}_bin{b}.png'); _log(f"wrote {base}_bin{b}.png")
+
+
 def parse_formats(spec) -> list:
     fmts = [s.strip().lower() for s in str(spec).split(',') if s.strip()]
     bad = [f for f in fmts if f not in FORMATS]
@@ -1925,6 +1949,16 @@ Examples:
         'flags.')
     pc.add_argument('--color-json', default=None, metavar='JSON',
                     help='Pixel Clarity colour-settings file.')
+    pc.add_argument('--usm', default=None, metavar='SIGMA[,AMOUNT]',
+                    help='--color-json: unsharp mask on the display '
+                    'luminance, Gaussian sigma in native pixels, amount '
+                    'default 1 (1084 colour products: 15).')
+    pc.add_argument('--png-bin', default='', metavar='N[,N]',
+                    help='--format png: also write block-reduced PNGs '
+                    '(<name>_binN.png).')
+    pc.add_argument('--all-overlap', action='store_true',
+                    help='--color-json: blank every pixel that is not '
+                    'valid in all input mosaics.')
     add_zoom_args(p)
     add_display_args(p, 'display (mosaics and FITS; image files are used as is)')
     args = p.parse_args()
@@ -1932,16 +1966,29 @@ Examples:
         formats = parse_formats(args.format)
     except ValueError as e:
         p.error(str(e))
+    usm = None
+    if args.usm:
+        v = [float(x) for x in args.usm.split(',')]
+        usm = (v[0], v[1] if len(v) > 1 else 1.0)
     if args.color_json:
         if args.rgb or args.clip_to_scas or args.hdu:
             p.error('--color-json does not combine with --rgb, '
                     '--clip-to-scas or --hdu')
         try:
             src = ColorMosaicSource(args.color_json, args.paths,
-                                    near=args.near, radius_arcmin=args.radius)
-            export(src, formats=formats, out_dir=args.out_dir, name=args.name,
-                   tile_format=args.tile_format, quality=args.quality,
-                   workers=args.zoom_workers, **stage_kwargs(args))
+                                    near=args.near, radius_arcmin=args.radius,
+                                    all_overlap=args.all_overlap,
+                                    usm=usm)
+            if 'png' in formats:
+                od = args.out_dir or src.out_dir
+                os.makedirs(od, exist_ok=True)
+                write_png(src, os.path.join(od, (args.name or src.name) + '.png'),
+                          [int(x) for x in args.png_bin.split(',') if x])
+                formats = [f for f in formats if f != 'png']
+            if formats:
+                export(src, formats=formats, out_dir=args.out_dir, name=args.name,
+                       tile_format=args.tile_format, quality=args.quality,
+                       workers=args.zoom_workers, **stage_kwargs(args))
         except (ValueError, FileNotFoundError, RuntimeError, OSError,
                 json.JSONDecodeError) as e:
             _log(f"color: {e}")

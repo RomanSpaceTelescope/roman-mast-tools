@@ -912,6 +912,69 @@ def _apcorr_disk_cache_path(key):
     return os.path.join(base, fname)
 
 
+def measure_aperture_correction(data_sub, x, y, aperture_radius_pix, *, bad_mask=None,
+                                r_norm_pix=45.0, half=60, isolation_pix=12.0,
+                                snr_min=300.0, snr_max=3000.0, rms=None, max_stars=800,
+                                min_stars=30):
+    """EE(r_ap) / EE(r_norm) measured on the image's own stars (median stack).
+
+    For coadds (roman-mosaic tiles) whose PSF is not one SCA's STPSF. Stamps
+    (2*half+1)^2 around isolated stars with snr_min < SNR < snr_max are
+    recentred (cubic shift), each loses its own sky (median at r > r_norm),
+    is divided by its own r_ap aperture flux, and the median of the stack
+    (which rejects neighbours) gives the growth curve.
+
+    Returns dict(ee_rel, n_stars, ok, reason); ee_rel = EE(r_ap)/EE(r_norm).
+    """
+    from scipy.ndimage import shift as _shift
+    from scipy.spatial import cKDTree
+    x = np.asarray(x, float); y = np.asarray(y, float)
+    out = dict(ee_rel=float('nan'), n_stars=0, ok=False, reason='')
+    ny, nx = data_sub.shape
+    if len(x) < min_stars:
+        out['reason'] = f'{len(x)} sources < {min_stars}'
+        return out
+    d, _ = cKDTree(np.column_stack([x, y])).query(np.column_stack([x, y]), k=2)
+    m = 2
+    inside = (x > half + m) & (y > half + m) & (x < nx - half - m) & (y < ny - half - m)
+    yy, xx = np.mgrid[-half:half + 1, -half:half + 1]
+    rr = np.hypot(xx, yy)
+    in_ap = rr <= aperture_radius_pix
+    if rms is None:
+        rms = 1.4826 * np.nanmedian(np.abs(data_sub[::7, ::7] - np.nanmedian(data_sub[::7, ::7])))
+    noise = rms * np.sqrt(in_ap.sum())
+    stamps = []
+    for i in np.flatnonzero(inside & (d[:, 1] > isolation_pix)):
+        ix, iy = int(round(x[i])), int(round(y[i]))
+        sl = (slice(iy - half, iy + half + 1), slice(ix - half, ix + half + 1))
+        c = np.array(data_sub[sl], float)
+        if bad_mask is not None and bad_mask[sl][rr <= 2 * aperture_radius_pix].any():
+            continue
+        if not np.isfinite(c[rr <= r_norm_pix]).all():
+            continue
+        c = c - np.nanmedian(c[rr > r_norm_pix])
+        c = _shift(c, (iy - y[i], ix - x[i]), order=3, mode='nearest')
+        f = c[in_ap].sum()
+        if not (snr_min * noise < f < snr_max * noise):
+            continue
+        stamps.append(c / f)
+        if len(stamps) >= max_stars:
+            break
+    out['n_stars'] = len(stamps)
+    if len(stamps) < min_stars:
+        out['reason'] = f'{len(stamps)} stars < {min_stars}'
+        return out
+    med = np.nanmedian(np.array(stamps), axis=0)
+    med = med - np.nanmedian(med[rr > r_norm_pix])
+    tot = med[rr <= r_norm_pix].sum()
+    ee = med[in_ap].sum() / tot if tot > 0 else float('nan')
+    if not (0.2 < ee <= 1.05):
+        out['reason'] = f'EE ratio {ee:.3f} out of range'
+        return out
+    out.update(ee_rel=float(ee), ok=True)
+    return out
+
+
 def make_aperture_correction(filter_name, detector_name, aperture_radius_pix,
                               grid_size=3, image_shape=(4088, 4088),
                               oversample=4, fov_pixels=101,

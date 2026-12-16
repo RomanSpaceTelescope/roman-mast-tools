@@ -1,0 +1,9 @@
+{
+ "label": "match",
+ "sky_resid_rms": 0.0017161275545812622,
+ "sky_plane_across_crop": 0.028541257144536755,
+ "sky_level": 0.1978622484955741,
+ "spearman_pro_Y": 0.8590651258604042,
+ "med_abs_Y_about_curve": 8.224599999999995,
+ "n_px": 7436527
+}

@@ -233,6 +233,9 @@ roman-mast --program 1062 --pass 1 --observation 5 --detector WFI04
 # Last two days, darks excluded, saved as CSV (one row per exposure)
 roman-mast --days 2 --no-dark --csv recent.csv
 
+# Only which programs / plans / passes ran (one line per pass, no exposure list)
+roman-mast --days 2 --top
+
 # Level 1 (uncal) files of one visit
 roman-mast --visit-id 0106201001001005001 --data-level 1
 

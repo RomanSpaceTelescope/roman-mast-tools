@@ -1,0 +1,7 @@
+{"name": "a3128", "pro": "/home/mrizzo/roman-mast-tools/s3-nexus/scratch3/mosaics/sky_anchor_plane/abell3128_hips/abell3128_composite", "ra0": 52.649709, "dec0": -52.591594,
+ "ours": {"F062": "/home/mrizzo/roman-mast-tools/s3-nexus/scratch3/mosaics/sky_anchor_plane/filter_F062_n36/filter_F062_n36_hips",
+          "F106": "/home/mrizzo/roman-mast-tools/s3-nexus/scratch3/mosaics/sky_anchor_plane/filter_F106_n18/filter_F106_n18_hips",
+          "F146": "/home/mrizzo/roman-mast-tools/s3-nexus/scratch3/mosaics/sky_anchor_plane/filter_F146_n18/filter_F146_n18_hips",
+          "F158": "/home/mrizzo/roman-mast-tools/s3-nexus/scratch3/mosaics/filter_F158_n18/filter_F158_n18_hips",
+          "F213": "/home/mrizzo/roman-mast-tools/s3-nexus/scratch3/mosaics/filter_F213_n18/filter_F213_n18_hips"},
+ "_note": "F158/F213 from the sky=keep folder: sky_anchor_plane ones are truncated (11-18 04:57) and have no HiPS"}

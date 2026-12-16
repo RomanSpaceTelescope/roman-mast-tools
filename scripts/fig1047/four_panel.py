@@ -47,6 +47,19 @@ def overlays(ax, w, shape, gap=250, L=450):
             va='bottom', path_effects=OUT)
 
 
+def dispersion(ax, up, x=3700, L=700, ymid=2000):
+    """Vertical arrow along the dispersion axis, pointing to increasing wavelength
+    (up for the grism, down for the prism; image y runs up), labelled 'λ'."""
+    from matplotlib.patches import FancyArrow
+    y0, dy = (ymid - L / 2, L) if up else (ymid + L / 2, -L)
+    for fc, ec, lw, z in [('k', 'k', 2.0, 5), ('w', 'none', 0, 6)]:
+        ax.add_patch(FancyArrow(x, y0, 0, dy, width=22, head_width=85, head_length=110,
+                                length_includes_head=True, fc=fc, ec=ec, lw=lw,
+                                joinstyle='miter', alpha=0.85 if fc == 'k' else 1, zorder=z))
+    ax.text(x - 90, y0 + dy / 2, 'λ', color='w', fontsize=12, ha='right', va='center',
+            zorder=7, path_effects=OUT)
+
+
 D = 's3-nexus/01047/'
 F = [('r0104701001001001001_0002_wfi02_grism', 'WFI02 grism'),
      ('r0104701001001003001_0002_wfi02_f062', 'WFI02 F062'),
@@ -64,6 +77,10 @@ for ax, (stem, lab) in zip(axs.flat, F):
             color='w', fontsize=11, bbox=dict(fc='k', alpha=0.5, lw=0))
     if 'F062' in lab:        # compass + scale bar only in the F062 panel
         overlays(ax, m.meta.wcs, m.data.shape)
+    if 'grism' in lab:       # wavelength increases up in the grism, down in the prism
+        dispersion(ax, up=True)
+    elif 'prism' in lab:
+        dispersion(ax, up=False)
     m.close()
 for ax in axs[1]: ax.set_xlabel('x (pixels)')
 for ax in axs[:, 0]: ax.set_ylabel('y (pixels)')

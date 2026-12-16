@@ -60,6 +60,7 @@ import keyring
 import keyring.backends.null
 keyring.set_keyring(keyring.backends.null.Keyring())
 
+import fnmatch
 import os
 import re
 import sys
@@ -120,6 +121,7 @@ DEFAULT_COLUMNS = [
     'ra_v1', 'dec_v1',  # V1 (telescope) axis pointing (degrees, ICRS)
     'pa_v3',            # position angle of V3 axis E of N (degrees)
     'investigator_name', 'program_title',  # proposal metadata
+    'ma_table_name',    # multi-accumulation table, e.g. IM_135_8; DEFOCUS_* = defocused
 ]
 
 # Every Roman WFI product kind we know how to build a filename for. A "kind"
@@ -448,6 +450,7 @@ class Exposure:
     # the columns; None otherwise).
     pi: Optional[str] = None            # Principal Investigator, e.g. "Doe, Jane"
     program_title: Optional[str] = None # Free-form program title
+    ma_table_name: Optional[str] = None # MA table, e.g. 'IM_135_8' (regular imaging) or 'DEFOCUS_*'
 
     def __post_init__(self):
         try:
@@ -780,6 +783,7 @@ def _group_exposures(results, data_level, filtered=None):
                 # Proposal metadata from MAST
                 pi=_get(row, 'investigator_name'),
                 program_title=_get(row, 'program_title'),
+                ma_table_name=_str_or_none(_get(row, 'ma_table_name')),
             )
         exp = exposures[key]
         if sca not in exp.scas:
@@ -788,6 +792,23 @@ def _group_exposures(results, data_level, filtered=None):
             exp.filenames.append(filename)
 
     return sorted(exposures.values(), key=lambda e: (e.visit_id, e.exposure))
+
+
+def _str_or_none(v):
+    return None if v is None or str(v).strip() in ('', '--', 'None', 'nan') else str(v).strip()
+
+
+def _ma_table_ok(name, patterns):
+    """Client-side --ma-table filter. `patterns`: comma-separated, case-insensitive globs
+    (e.g. 'IM_*'); a leading '!' drops matches instead ('!DEFOCUS*'). A row with no MA
+    table is dropped by a positive pattern and kept by a '!' one."""
+    name = (name or '').upper()
+    pats = [q.strip().upper() for q in str(patterns).split(',') if q.strip()]
+    pos = [q for q in pats if not q.startswith('!')]
+    neg = [q[1:] for q in pats if q.startswith('!')]
+    if any(fnmatch.fnmatch(name, q) for q in neg):
+        return False
+    return not pos or any(fnmatch.fnmatch(name, q) for q in pos)
 
 
 def _group_coadds(results, filenames):
@@ -1459,6 +1480,7 @@ def list_data(
     l2_dir=None,
     exclude_visit_id=None,
     plans=None,
+    ma_table=None,
 ):
     """Query MAST for Roman WFI data matching the given filters.
 
@@ -1517,6 +1539,10 @@ def list_data(
         see `list_local`.
     exclude_visit_id : str, optional
         Comma-separated visit_id wildcards to drop, client-side.
+    ma_table : str, optional
+        Keep only exposures whose MA table name matches these comma-separated
+        globs, e.g. 'IM_*' (regular imaging); a leading '!' drops matches
+        ('!DEFOCUS*'). Client-side, on the `ma_table_name` column.
 
     Returns
     -------
@@ -1538,7 +1564,7 @@ def list_data(
             visit=visit, detector=detector, visit_id=visit_id,
             exposure=exposure, optical_element=optical_element,
             exposure_type=exposure_type, days=days, start_date=start_date,
-            exclude_visit_id=exclude_visit_id, plans=plans)
+            exclude_visit_id=exclude_visit_id, plans=plans, ma_table=ma_table)
 
     if missions is None:
         with _timed("Authenticating with MAST"):
@@ -1677,6 +1703,12 @@ def list_data(
         results = results[[not _visit_excluded(_row_visit_id(r), exclude_visit_id)
                            for r in results]]
         _log(f"--exclude-visit-id {exclude_visit_id!r}: kept {len(results)} of {n_before} rows")
+    if ma_table and len(results) > 0:
+        n_before = len(results)
+        if 'ma_table_name' not in results.colnames:
+            raise ValueError("--ma-table: this MAST server returns no ma_table_name column")
+        results = results[[_ma_table_ok(_str_or_none(r['ma_table_name']), ma_table) for r in results]]
+        _log(f"--ma-table {ma_table!r}: kept {len(results)} of {n_before} rows")
     _log(f"query_criteria returned {len(results)} rows")
 
     if len(results) == 0:
@@ -1875,6 +1907,7 @@ def _local_meta(path):
             'exposure_start_time': _time(_get(meta, 'exposure', 'start_time')),
             'exposure_end_time': _time(_get(meta, 'exposure', 'end_time')),
             'exposure_time': _get(meta, 'exposure', 'exposure_time'),
+            'ma_table_name': _get(meta, 'exposure', 'ma_table_name'),
             'ra_v1': _get(meta, 'pointing', 'ra_v1'),
             'dec_v1': _get(meta, 'pointing', 'dec_v1'),
             'pa_v3': _get(meta, 'pointing', 'pa_v3'),
@@ -1887,7 +1920,7 @@ def list_local(paths, *, program=None, execution_plan=None, pass_=None,
                segment=None, observation=None, visit=None, detector=None,
                visit_id=None, exposure=None, optical_element=None,
                exposure_type=None, days=None, start_date=None, max_workers=8,
-               exclude_visit_id=None, plans=None):
+               exclude_visit_id=None, plans=None, ma_table=None):
     """`list_data` for local L2 `_cal.asdf` files: a DataResults whose
     `missions` is a `LocalMissions`, so streaming reads the local files.
 
@@ -1961,6 +1994,8 @@ def list_local(paths, *, program=None, execution_plan=None, pass_=None,
         meta = metas[(m.group('visit_id'), m.group('exposure'))]
         if exposure_type is not None and meta.get('exposure_type') != exposure_type:
             continue
+        if ma_table and not _ma_table_ok(_str_or_none(meta.get('ma_table_name')), ma_table):
+            continue
         rows.append({'fileSetName': m.group('fileset'), 'visit_id': m.group('visit_id'),
                      'detector': f"WFI{m.group('sca')}",
                      'optical_element': m.group('filter').upper(),
@@ -1968,7 +2003,7 @@ def list_local(paths, *, program=None, execution_plan=None, pass_=None,
     cols = ['fileSetName', 'visit_id', 'detector', 'optical_element',
             'exposure_type', 'exposure_start_time', 'exposure_end_time',
             'exposure_time', 'ra_v1', 'dec_v1', 'pa_v3',
-            'investigator_name', 'program_title', 'filename']
+            'investigator_name', 'program_title', 'ma_table_name', 'filename']
     results = Table(rows=[[r.get(c) for c in cols] for r in rows], names=cols,
                     dtype=[object] * len(cols)) if rows else Table(names=cols, dtype=[object] * len(cols))
     if len(results) and (days is not None or start_date is not None):
@@ -2265,6 +2300,9 @@ def _c_pi(exp, ctx):
 def _c_title(exp, ctx):
     return _truncate(exp.program_title or '—', ctx['title_width'])
 
+def _c_ma(exp, ctx):
+    return exp.ma_table_name or '—'
+
 def _c_start(exp, ctx):
     return _fmt_time(exp.exposure_start_time)
 def _c_end(exp, ctx):
@@ -2292,6 +2330,7 @@ _COLUMNS = [
     ('pitch',        'Pitch',         7,  '>',   _c_float('pitch',  '7.3f'),     'pitch_roll'),
     ('roll',         'Roll',          7,  '>',   _c_float('roll',   '7.3f'),     'pitch_roll'),
     ('pi',           'PI',           22,  '<',   _c_pi,                          'proposal'),
+    ('ma_table',     'MA table',     14,  '<',   _c_ma,                          'ma_table'),
     ('start',        'Start (UTC)',  19,  '<',   _c_start,                       None),
     ('end',          'End (UTC)',    19,  '<',   _c_end,                         None),
 ]
@@ -2381,6 +2420,8 @@ def print_summary(res: DataResults, max_rows: int = 100, show_files: bool = Fals
             if group == 'pitch_roll' and not show_pitch_roll:
                 continue
             if group == 'proposal' and not show_proposal:
+                continue
+            if group == 'ma_table' and not any(e.ma_table_name for e in res.exposures):
                 continue
             # Override width for proposal columns if caller specified it
             if key == 'pi':
@@ -2636,6 +2677,10 @@ def add_list_data_args(parser):
                         help='Drop exposures whose visit ID matches any of these '
                              'comma-separated wildcards (client-side, after the MAST '
                              "query), e.g. '0105501001001003*'")
+    parser.add_argument('--ma-table', dest='ma_table', default=None, metavar='GLOBS',
+                        help="Keep only exposures whose MA table matches these comma-separated "
+                             "globs, e.g. 'IM_*' (regular imaging); '!DEFOCUS*' drops defocused "
+                             "ones (client-side, case-insensitive)")
     parser.add_argument('--exposure',        type=int, default=None,
                         help='Exposure number (last 4 digits of observation_id)')
     parser.add_argument('--optical-element', '--filter', dest='optical_element',
@@ -2744,6 +2789,7 @@ def list_data_from_args(args, missions=None):
         start_date=getattr(args, 'start_date', None),
         l2_dir=getattr(args, 'l2_dir', None),
         exclude_visit_id=getattr(args, 'exclude_visit_id', None),
+        ma_table=getattr(args, 'ma_table', None),
         missions=missions,
     )
 
@@ -2777,6 +2823,38 @@ def _parse_data_level(s):
     return int(s)
 
 
+def print_top(exposures):
+    """One line per (program, execution plan, pass): which passes were run."""
+    groups = {}
+    for e in exposures:
+        groups.setdefault((e.program or 0, e.execution_plan or 0,
+                           e.pass_ or 0), []).append(e)
+    if not groups:
+        print('No exposures found.')
+        return
+    rows = []
+    for (prog, plan, pas), exps in sorted(groups.items()):
+        times = sorted(str(e.exposure_start_time)[:16] for e in exps
+                       if e.exposure_start_time)
+        filt = ','.join(sorted({e.optical_element for e in exps
+                                if e.optical_element}))
+        title = next((e.program_title for e in exps if e.program_title), '') or ''
+        rows.append((f'{prog:05d}', f'{plan:02d}', f'{pas:03d}',
+                     str(len({e.visit_id for e in exps})), str(len(exps)),
+                     filt, times[0] if times else '', times[-1] if times else '',
+                     _truncate(title, 40)))
+    hdr = ('Prog', 'Plan', 'Pass', 'Visits', 'Exps', 'Filters', 'First', 'Last',
+           'Title')
+    w = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(hdr)]
+    fmt = '  '.join(f'{{:<{x}}}' for x in w)
+    print(fmt.format(*hdr))
+    for r in rows:
+        print(fmt.format(*r))
+    progs = sorted({r[0] for r in rows})
+    print(f'\n{len(progs)} program(s), {len(rows)} pass(es), '
+          f'{len(exposures)} exposures: {", ".join(progs)}')
+
+
 def _export_csv(res: DataResults, path: str, *, pitch_roll: bool = False) -> None:
     """Write one row per exposure to a CSV file."""
     import csv
@@ -2785,7 +2863,7 @@ def _export_csv(res: DataResults, path: str, *, pitch_roll: bool = False) -> Non
         'segment', 'observation', 'visit', 'optical_element',
         'exposure_start_time', 'exposure_end_time', 'exposure_time',
         'ra', 'dec', 'ra_v1', 'dec_v1', 'pa_v3',
-        'n_scas', 'pi', 'program_title', 'filenames',
+        'n_scas', 'pi', 'program_title', 'ma_table_name', 'filenames',
     ]
     if pitch_roll:
         fields = fields[:-1] + ['pitch', 'roll'] + [fields[-1]]
@@ -2847,6 +2925,11 @@ docs/reference/data-access.md.
                    help='Max width of the PI column (default 22).')
     p.add_argument('--title-width',     type=int, default=40,
                    help='Max width of the Program Title column (default 40).')
+    p.add_argument('--top',             action='store_true',
+                   help='Print only one line per program / execution plan / '
+                        'pass (exposure count, filters, first and last start '
+                        'time, title) instead of the exposure list. '
+                        'Example: roman-mast --days 2 --top')
     p.add_argument('--pitch-roll',      action='store_true',
                    help='Compute sun-relative pitch and off-normal roll for each '
                         'exposure (requires roman_opup_tools)')
@@ -2861,6 +2944,12 @@ docs/reference/data-access.md.
 
     # Sort by exposure start time (ascending)
     res.exposures.sort(key=lambda e: e.exposure_start_time or '')
+
+    if getattr(args, 'top', False):
+        print_top(res.exposures)
+        if args.csv:
+            _export_csv(res, args.csv)
+        return
 
     if getattr(args, 'pitch_roll', False):
         for exp in res.exposures:
