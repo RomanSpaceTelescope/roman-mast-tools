@@ -59,6 +59,7 @@ import html
 import json
 import math
 import os
+import threading
 import re
 import sys
 import time
@@ -206,11 +207,18 @@ def query_coadd_tiles(missions, visit_ids):
     import roman_mast as rm
 
     def search(vids):
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore')      # astroquery's NoResults / MaxResults
+        import logging
+        aq = logging.getLogger('astroquery')     # NoResults/MaxResults come through this
+        old_level = aq.level                     # logger, not `warnings`
+        aq.setLevel(logging.ERROR)
+        try:
+          with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
             return rm._query_criteria_retry(missions, product_type='p_visit_coadd',
                                             fileSetName=coadd_fileset_pattern(vids),
                                             select_cols=COADD_COLUMNS)
+        finally:
+            aq.setLevel(old_level)
 
     t = search(visit_ids)
     rows = list(t) if t is not None else []
@@ -811,7 +819,9 @@ def fetch_previews(tiles, cache_dir, size='thumb', workers=8):
         return list(ex.map(one, tiles))
 
 
-MAX_CANVAS_PX = 8000      # side of a merged L3 canvas (thumbs: ~0.12 deg per 400 px)
+MAX_CANVAS_PX = 4000      # side of a merged L3 canvas (thumbs: ~0.12 deg per 400 px); 8000 px
+                          # x 4 threads + reproject temporaries took > 12 GB (job 94892)
+_PLOT_LOCK = threading.Lock()   # one L3 picture at a time: canvases are the memory peak
 
 
 def merge_cells(parts):
@@ -964,7 +974,8 @@ def do_l3(g, gs, missions, out, cache, size, now, max_filters=1, max_tiles=400):
         images = fetch_previews(ft, os.path.join(cache, 'l3'), size=size)
         rel = os.path.join('img', f'{g["id"]}_l3_{filt.lower()}.png')
         try:
-            n, left_out = plot_l3(g, filt, ft, images, os.path.join(out, g['week'], rel))
+            with _PLOT_LOCK:
+                n, left_out = plot_l3(g, filt, ft, images, os.path.join(out, g['week'], rel))
         except Exception as exc:            # noqa: BLE001 - one picture, keep going
             _log(f'L3 picture {g["id"]} {filt} failed: {exc}')
             continue
@@ -1285,7 +1296,7 @@ def poll(args, missions=None, now=None):
         cand = cand[:args.max_l3]
         if cand:
             _log(f'checking MAST for L3 tiles of {len(cand)} group(s)')
-        with ThreadPoolExecutor(4) as ex:
+        with ThreadPoolExecutor(2) as ex:      # 4 threads hit MAST HTTP 429
             made = list(ex.map(lambda g: do_l3(g, gstate[g['id']], missions, out, cache,
                                                args.l3_size, now,
                                                max_filters=args.l3_filters,

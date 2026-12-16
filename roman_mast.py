@@ -1246,7 +1246,9 @@ def _query_criteria_retry(missions, **kwargs):
                     e = e2
             if attempt == _QUERY_RETRIES:
                 raise e
-            _log(f"query_criteria failed ({type(e).__name__}), attempt {attempt}/"
+            resp = getattr(e, 'response', None)
+            code = f' {resp.status_code}' if getattr(resp, 'status_code', None) else ''
+            _log(f"query_criteria failed ({type(e).__name__}{code}), attempt {attempt}/"
                  f"{_QUERY_RETRIES}; retrying in {wait:.0f}s")
             time.sleep(wait)
             wait *= 2

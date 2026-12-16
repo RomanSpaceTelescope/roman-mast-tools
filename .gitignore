@@ -42,3 +42,6 @@ _runs/
 # roman-zoo-trainer's repo-wide label store (issue #235): labels + refit history are shared
 !calib/zoo/zoo_labels.csv
 !calib/zoo/history.csv
+
+# roman-mast-watch output (local, so VS Code previews can load its images)
+/mast-watch/

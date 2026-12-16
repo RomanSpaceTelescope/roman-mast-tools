@@ -26,6 +26,25 @@ nohup roman-mast-watch --out ~/roman-watch > ~/roman-watch/watch.log 2>&1 &
 # Then open ~/roman-watch/README.md (one line per week) and click a week
 ```
 
+### As a SLURM chain (twice a day)
+
+```bash
+cd ~/roman-mast-tools && source ~/env.sh
+sbatch slurm/mast_watch.sbatch            # polls now, then at 11:00 and 23:00 UTC, forever
+squeue -u $USER -n mast-watch -o "%i %T %S"   # job, state, scheduled start
+scancel --name=mast-watch                 # stop
+```
+
+Each job queues the next one (`sbatch --begin=<next slot>`) before it polls,
+so a failed poll does not end the chain, then runs
+`roman-mast-watch --out <repo>/mast-watch --once --quiet --days 3`.
+Resources: `cpun-2xlg`, 4 CPUs, 12 GB, 2 h. Knobs: `HOURS_UTC="05 17"`,
+`OUT=DIR`; extra options after the script name go to the tool. Details and
+what went wrong while setting it up: `notes/mast_watch_slurm_chain_2026-12-16.md`.
+Put the output **inside the repo** (or any VS Code workspace folder), not
+behind the `s3-nexus` symlink: the Markdown preview will not show images
+from outside the workspace.
+
 ## What a poll does
 
 ```mermaid
