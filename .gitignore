@@ -45,3 +45,10 @@ _runs/
 
 # roman-mast-watch output (local, so VS Code previews can load its images)
 /mast-watch/
+
+# Local scratch, deep-field products and watch outputs (not code)
+/_scratch/
+/DeepField1084/
+/DeepField1084_20261214.zip
+/com-dev
+/roman-mast-watch/
