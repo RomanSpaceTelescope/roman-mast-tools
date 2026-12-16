@@ -29,6 +29,7 @@ tool on master.
 | Page | Tools |
 | --- | --- |
 | [data-access.md](reference/data-access.md) | `roman-mast`, `roman-fits` (incl. L3 `--coadd`), `roman-asdf`, `roman-diff`/`roman-ratio`, `roman-metadata`, `roman-view-sca`, `--l2-dir`; selecting data; Python API; MAST quirks |
+| [mast-watch.md](reference/mast-watch.md) | `roman-mast-watch`: what ran recently on MAST, a weekly Markdown log with DSS and L3 pictures (watchdog or `--once`) |
 | [stacks-and-mosaics.md](reference/stacks-and-mosaics.md) | `roman-fits --stack` (repeats, reprojected dithers, drizzle, destripe), `roman-mosaic` (+ `--selfcal` detector pattern), `roman-stack-depth`, `roman-zoom`, `roman-hips`, `roman-group-batch` |
 | [roman-color.md](reference/roman-color.md) | `roman-color` (RGB and grayscale; single SCA, focal plane, stacks, mosaic folders) |
 | [roman-phot.md](reference/roman-phot.md) | `roman-phot`, `roman-phot-rezp` (fix older zeropoints), `roman-zp-correct` (WFI zp correction on finished outputs), `roman-zodi`, `roman-rbt`, grism/prism sky |
