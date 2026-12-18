@@ -2224,7 +2224,7 @@ def _rbt_summary(results, info):
 def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
                                  pitch=None, roll=None, pa_v3=None, exp_label=None,
                                  zodi=None, rbt=None, footprint=None, exp_end=None,
-                                 nea=None, quiet=False):
+                                 nea=None, yaw=None, quiet=False):
     """Write a small per-exposure metadata CSV: RA/DEC, ecliptic, galactic, time,
     pitch, roll, PA_V3, the guiding NEA (`nea`, roman_nea.nea_stats), the
     focal-plane zodi and rbt predictions (`zodi`, `rbt`,
@@ -2238,6 +2238,7 @@ def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
            'ecl_lon_deg': None, 'ecl_lat_deg': None,
            'gal_l_deg': None, 'gal_b_deg': None,
            'pitch_deg': pitch, 'roll_deg': roll, 'pa_v3_deg': pa_v3,
+           'yaw_deg': yaw,
            'exp_end': str(exp_end).split('.')[0] if exp_end is not None else '',
            'nea_epsilon_mas': None, 'nea_delta_mas': None, 'nea_zeta_mas': None,
            'nea_n_samples': None,
@@ -4644,7 +4645,7 @@ def _render_sca_overlay(thumb, pt, ext, out_path, *, art=None, bs=None, gaia=Non
 def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                       ra=None, dec=None, exp_start=None, pitch=None, roll=None,
                       pa_v3=None, exp_end=None, nea=None, program_dir=None, unit='MJy/sr',
-                      pool=None, timer=None, l4_paths=None):
+                      pool=None, timer=None, l4_paths=None, yaw=None):
     """Write CSV/PNG outputs from a completed photometry results list.
 
     Shared by both the MAST and URI-file code paths so the output logic
@@ -4852,7 +4853,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
             p(f'{exp_label}_metadata.csv'),
             ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll, pa_v3=pa_v3,
             exp_label=exp_label, zodi=zodi_meta, rbt=rbt_meta, footprint=footprint,
-            exp_end=exp_end, nea=nea_stats, quiet=args.quiet,
+            exp_end=exp_end, nea=nea_stats, yaw=yaw, quiet=args.quiet,
         )
         if nea is not None:
             import roman_nea
@@ -5970,12 +5971,12 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                         local=(missions if getattr(missions, 'is_local', False)
                                else None), **common)
 
-            # Compute pitch/roll if roman_opup_tools is available
+            # Pitch/roll/yaw (roman_attitude: JPL Horizons Sun, astropy offline)
             with timer.stage('pitch_roll'):
                 try:
                     from roman_mast import compute_pitch_roll
                     pitch_deg, roll_deg = compute_pitch_roll(exp)
-                except (ImportError, Exception) as e:
+                except Exception as e:      # noqa: BLE001 - bad metadata
                     if not args.quiet:
                         print(f'[roman_phot] WARNING: could not compute pitch/roll: {e}',
                               file=sys.stderr)
@@ -6035,6 +6036,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
             pa_v3=pa_v3, exp_end=exp_end, nea=nea, program_dir=program_dir,
             unit='DN/s' if args.DN else 'MJy/sr',
             pool=pool, timer=timer, l4_paths=l4_paths,
+            yaw=getattr(job.exp, 'yaw', None),
         )
 
     timer.freeze()

@@ -227,7 +227,7 @@ Optional, used when present:
 | `botocore` (comes with s3fs) | Route-table lookup in `roman-s3-check` |
 | `tifffile` (`pip install -e .[zoom]`) | `roman-zoom --format tiff` |
 | `py-spy`, `snakeviz` (`.[profile]`) | Profiling `roman-phot` |
-| `roman_opup_tools` | Sun pitch/roll (`roman-mast --pitch-roll`, mosaic titles) |
+| `roman_opup_tools` | Not needed: `roman_attitude` replaces it. `ROMAN_ATTITUDE_BACKEND=opup` uses it for a side-by-side check |
 | `jdaviz` | `notebooks/imviz.ipynb` |
 
 After pulling a version that adds a module, re-run `pip install -e .`:

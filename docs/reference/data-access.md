@@ -273,7 +273,7 @@ sorted by start time.
 | `--csv PATH` | Also write one row per exposure: visit fields, filter, start/end, exposure time, RA/Dec, V1 RA/Dec, PA_V3, number of SCAs, PI, title, file names |
 | `--show-files` | Also print the flat file list |
 | `--no-proposal`, `--pi-width N`, `--title-width N` | Hide the PI and program-title columns, or set their width (22 / 40) |
-| `--pitch-roll` | Sun pitch and roll per exposure (also in `--csv`). Needs `roman_opup_tools`, which is not installed by default. |
+| `--pitch-roll` | Sun pitch, roll and yaw per exposure (also in `--csv`), from `roman_attitude` ([attitude.md](attitude.md)); no extra package |
 
 `program_title` is `WFI_IMAGING` for every commissioning program, and no MAST
 column carries the CAR number. Map a CAR to its APT program and pass from the

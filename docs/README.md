@@ -29,6 +29,7 @@ tool on master.
 | Page | Tools |
 | --- | --- |
 | [data-access.md](reference/data-access.md) | `roman-mast`, `roman-fits` (incl. L3 `--coadd`), `roman-asdf`, `roman-diff`/`roman-ratio`, `roman-metadata`, `roman-view-sca`, `--l2-dir`; selecting data; Python API; MAST quirks |
+| [attitude.md](reference/attitude.md) | `roman-radec-to-pitchyaw`, `roman-pitchyaw-to-radec`, pitch/roll/yaw (`roman_attitude`, from roman-opup-tools) |
 | [mast-watch.md](reference/mast-watch.md) | `roman-mast-watch`: what ran recently on MAST, a weekly Markdown log with DSS and L3 pictures (watchdog or `--once`) |
 | [stacks-and-mosaics.md](reference/stacks-and-mosaics.md) | `roman-fits --stack` (repeats, reprojected dithers, drizzle, destripe), `roman-mosaic` (+ `--selfcal` detector pattern), `roman-stack-depth`, `roman-zoom`, `roman-hips`, `roman-group-batch` |
 | [roman-color.md](reference/roman-color.md) | `roman-color` (RGB and grayscale; single SCA, focal plane, stacks, mosaic folders) |
@@ -80,7 +81,6 @@ recommend.
 | `roman-telem` | `--mnemonics` is read as `--mnemonics-file`, and the error text still suggests `--mnemonics`; *new* `python -m roman_telem_plot` can't read Parquet/HDF5 | Use `-m`; save CSV |
 | `roman-telem --ice-monitor` | *new* 1039 passes 71–73 (from 2026-10-06) jump by up to 10 % with PD1 and PD2 disagreeing; not a known reset | `--ice-reset-after 11 57` |
 | `roman-cmdlog` | *new* `roman-l1-batch`, `roman-zoom`, `roman-s3-check`, `roman_telem_plot` and `plot_prism_bkg_vs_pitch.py` are not logged | — |
-| `roman-phot`, `roman-color` | *new* Every run prints `could not compute pitch/roll: roman_opup_tools is required for --pitch-roll` even without asking for it | Harmless; the title just has no pitch/roll |
 | `download_all_scas.sh` | *new* Uses macOS `stat -f%z`; on Linux the "already cached" check fails and everything is downloaded again | — |
 
 ## External references

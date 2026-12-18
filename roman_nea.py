@@ -463,8 +463,8 @@ def _float(x):
 def collect(paths, programs=None, fill_pitch_roll=True):
     """One record per exposure with the NEA in its metadata (else summary):
     program, exp_label, filter, exp_start, pitch/roll, nea_*. Pitch/roll
-    missing from the metadata are computed with roman_opup_tools when
-    installed (roman_sky.fill_pitch_roll; needs V1 + PA_V3)."""
+    missing from the metadata are computed with roman_attitude
+    (roman_sky.fill_pitch_roll; needs V1 + PA_V3)."""
     import roman_sky
     exps = find_exposures(paths)
     if programs:
@@ -491,7 +491,7 @@ def collect(paths, programs=None, fill_pitch_roll=True):
     with ThreadPoolExecutor(8) as ex:
         rows = list(ex.map(one, exps))
     if fill_pitch_roll:
-        # opup takes ~0.2 s per exposure: only where there is an NEA to place.
+        # ~0.2 s per exposure (one JPL Horizons query): only where there is an NEA.
         roman_sky.fill_pitch_roll([r for r in rows if np.isfinite(r['nea_epsilon_mas'])])
     return rows
 
@@ -831,7 +831,7 @@ def run_map(args):
     except ValueError as e:
         _log(str(e))
         return 2
-    rows = collect(args.paths, args.programs, fill_pitch_roll=not args.no_opup)
+    rows = collect(args.paths, args.programs, fill_pitch_roll=not args.no_pitch_roll)
     if not rows:
         _log('no roman-phot exposure folders found')
         return 1
@@ -845,8 +845,8 @@ def run_map(args):
              f'`roman-nea fill` on them first')
     if len(have_pr) < len(have_nea):
         _log(f'{len(have_nea) - len(have_pr)} exposure(s) without pitch/roll (no '
-             f'pitch_deg/roll_deg in the metadata and roman_opup_tools not installed, '
-             f'no V1/PA_V3, or MAST\'s placeholder pointing): left out')
+             f'pitch_deg/roll_deg in the metadata and no V1/PA_V3/start time, '
+             f'--no-pitch-roll, or MAST\'s placeholder pointing): left out')
     out_dir = args.out_dir or os.path.join(os.path.normpath(args.paths[0]), 'analysis', 'nea')
     os.makedirs(out_dir, exist_ok=True)
     cols = ['program', 'exp_label', 'filter', 'exp_start', 'pitch_deg', 'roll_deg',
@@ -976,8 +976,9 @@ def _build_parser():
     m.add_argument('--stat', choices=['median', 'mean', 'max'], default='median',
                    help='NEA statistic per cell (default median)')
     m.add_argument('--min-n', type=int, default=1, help='fewest exposures per cell (default 1)')
-    m.add_argument('--no-opup', action='store_true',
-                   help='do not compute missing pitch/roll with roman_opup_tools')
+    m.add_argument('--no-pitch-roll', '--no-opup', dest='no_pitch_roll', action='store_true',
+                   help='do not compute pitch/roll missing from the metadata (roman_attitude; '
+                        '--no-opup is the old name)')
     m.add_argument('--split', default=DEFAULT_SPLITS, metavar='SPLITS',
                    help='also one map per category, comma-separated splits from '
                         f'{", ".join(SPLIT_KEYS)} (element = imaging/grism/prism, date = '

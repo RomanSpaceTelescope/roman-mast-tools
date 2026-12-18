@@ -121,7 +121,7 @@ Every file in the folder starts with `{exp_label}_`:
 | `artifacts.csv` | always | Rows screened out as not real (`psf_flag` / `bs_flag` say why) |
 | `sources.csv` | always | Point + extended, the columns they share |
 | `summary.csv` | always | One row per SCA: counts, background, sky models, `zp_ab`, PSF width, ePSF stats, 5σ depth, screen counts, guiding NEA (`nea_*_mas`, same on every row) |
-| `metadata.csv` | always | Exposure: V1 pointing, ecliptic and galactic coordinates, start/end time, pitch/roll (needs `roman_opup_tools`), guiding NEA, focal-plane sky-model medians |
+| `metadata.csv` | always | Exposure: V1 pointing, ecliptic and galactic coordinates, start/end time, pitch/roll/yaw (`roman_attitude`), guiding NEA, focal-plane sky-model medians |
 | `nea.csv`, `nea.png` | MAST/`--l2-dir` input, unless `--no-nea` | Fine-guidance attitude error (ε, δ, ζ in mas) during the exposure and its noise-equivalent angle ([telemetry.md](telemetry.md#guiding-noise-equivalent-angle-nea-roman-phot-and-roman-nea)) |
 | `l4.csv`, `l4/r…_cat.parquet` | MAST/`--l2-dir` input, unless `--no-l4` | MAST's own (L4) source catalog of each SCA file, as MAST gives it (`l4/`) and as one CSV with the roman-phot row each L4 source matched ([below](#masts-own-catalogs-next-to-roman-phots-l4)) |
 | `psf_fit.csv` | when the PSF fit ran | How well the ePSF fits this exposure's stars, per SCA zone ([epsf-library.md](epsf-library.md#fit-quality-in-every-run)) |

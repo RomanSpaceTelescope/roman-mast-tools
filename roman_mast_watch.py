@@ -13,7 +13,7 @@ it writes:
     visits and exposures and their exposure times, first and last start time,
     when it first showed up on MAST, and the list of visits;
   - where: field center (RA/Dec, galactic l/b), PA_V3 and the Sun angle
-    (pitch and roll as well when roman_opup_tools is installed), with a link
+    and pitch and roll (roman_attitude), with a link
     to Aladin Lite;
   - a DSS2 color picture of the sky around the field (CDS hips2fits) with the
     18 SCAs of every pointing drawn on it;
@@ -540,7 +540,8 @@ def unique_pointings(exps, tol_arcsec=2.0):
 
 def attitude(g):
     """Sun angle (deg, V1 to Sun) of the first pointed exposure, plus pitch and
-    roll when roman_opup_tools is installed. {} without a pointing."""
+    roll (roman_attitude; one JPL Horizons query, else astropy's Sun). {}
+    without a pointing."""
     pts = unique_pointings(g['exposures'].values())
     if not pts:
         return {}
@@ -556,7 +557,6 @@ def attitude(g):
     except Exception:                       # noqa: BLE001 - optional numbers
         pass
     try:
-        import roman_opup_tools  # noqa: F401
         from types import SimpleNamespace
         from roman_mast import compute_pitch_roll
         p, r = compute_pitch_roll(SimpleNamespace(
@@ -564,7 +564,7 @@ def attitude(g):
             exposure_start_time=e['start'].rstrip('Z')))
         if p is not None:
             out['pitch'], out['roll'] = float(p), float(r)
-    except Exception:                       # noqa: BLE001 - not installed / bad time
+    except Exception:                       # noqa: BLE001 - bad time / pointing
         pass
     return out
 

@@ -37,6 +37,7 @@ One line per module; details in `docs/reference/module-notes.md` (same groups an
 - `roman_metadata.py`, `roman_view_sca.py` — meta tree → CSV; one SCA in DS9/matplotlib.
 - `roman_asdf.py` — `roman-asdf`: download MAST files as-is to `<root>/<program>/l1|l2|l3/` or into exposure folders.
 - `roman_mast_watch.py` — `roman-mast-watch`: MAST watchdog (anonymous); weekly Markdown log of new visits grouped per program segment + field, DSS2 cutout with SCA outlines, L3 picture pasted from MAST's skycell `_thumb.png` previews (`docs/reference/mast-watch.md`).
+- `roman_attitude.py` — `roman-radec-to-pitchyaw` / `roman-pitchyaw-to-radec` and every tool's pitch/roll/yaw (`roman_mast.compute_pitch_roll`); port of roman-opup-tools, which is no longer needed (`docs/reference/attitude.md`).
 - `roman_gdps.py` — `roman-gdps`: grism spectral traces (x, y, λ per order) from the SSC GDPS optical model (`~/GDPS_optical_model`, `pip install -e`); pointing from an L2; overlay on the image (`docs/reference/gdps.md`).
 - `roman_ssc_spec.py` — `roman-ssc-spec`: list, plot, export SSC prism `*_spec.asdf` spectra, mask-aware re-extraction + `--diversity` plot (`docs/reference/ssc-spec.md`).
 - `roman_diff.py` — `roman-diff` / `roman-ratio`: A − B, A / B of two selections on the detector grid.
