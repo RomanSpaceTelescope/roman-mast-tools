@@ -67,7 +67,6 @@ skipped, usually with a warning.
 | `pyarrow` | `pip install pyarrow` | No MAST L4 catalog overlay in `roman-fits --to ds9`; no Parquet output in `roman-telem` |
 | `tables` | `pip install tables` | No HDF5 output in `roman-telem` |
 | `openpyxl` | `pip install openpyxl` | `extract_car_info.py` can't read the CAST spreadsheet |
-| `roman_opup_tools` | from its repository | No sun pitch/roll (`roman-mast --pitch-roll`, mosaic titles) |
 
 ## Windows
 

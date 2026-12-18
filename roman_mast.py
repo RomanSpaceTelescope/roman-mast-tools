@@ -435,6 +435,7 @@ class Exposure:
     pa_v3: Optional[float] = None       # V3 position angle E of N (deg)
     pitch: Optional[float] = None       # sun_angle − 90° (deg); filled by compute_pitch_roll
     roll: Optional[float] = None        # off-normal roll (deg); filled by compute_pitch_roll
+    yaw: Optional[float] = None         # yaw about the Sun line (deg); filled by compute_pitch_roll
     scas: list = field(default_factory=list)         # sorted list of SCA ints
     filenames: list = field(default_factory=list)    # filenames for this exposure
 
@@ -976,46 +977,61 @@ def close_streams(asdf_files):
 # Pitch / roll computation
 # ---------------------------------------------------------------------------
 
-def compute_pitch_roll(exp: 'Exposure') -> tuple:
+ATTITUDE_BACKENDS = ('builtin', 'opup')
+
+
+def _opup_pitch_roll(ra_v1, dec_v1, pa_v3, t_str):
+    """(pitch, roll) with roman-opup-tools' RomanPointing (optional package),
+    the recipe roman_attitude.pitch_roll ports."""
+    from astropy.coordinates import SkyCoord
+    from astropy import units as u
+    from roman_opup_tools.roman_attitude import RomanPointing
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        p = RomanPointing(observation_date=t_str)
+        p.set_target(SkyCoord(ra=ra_v1 * u.deg, dec=dec_v1 * u.deg, frame='icrs'), roll=0.0)
+        pa_nominal = p.get_position_angle().value % 360
+        return p.get_pitch_angle().value, -((pa_v3 - pa_nominal + 180) % 360 - 180)
+
+
+def compute_pitch_roll(exp: 'Exposure', backend=None) -> tuple:
     """Compute sun-relative pitch and off-normal roll for an exposure.
 
     Requires ``ra_v1``, ``dec_v1``, ``pa_v3``, and ``exposure_start_time``
-    to be set on *exp*.  Also populates ``exp.pitch`` and ``exp.roll`` in-place
-    and returns ``(pitch_deg, roll_deg)``.
+    to be set on *exp*.  Also populates ``exp.pitch``, ``exp.roll`` and
+    ``exp.yaw`` in-place and returns ``(pitch_deg, roll_deg)``; ``(None,
+    None)`` when a field is missing.
 
     Pitch = sun_angle − 90° (zero = boresight perpendicular to Sun).
     Roll  = off-normal rotation about the boresight (Roman OPUP sign convention).
 
-    Raises ``ImportError`` if ``roman_opup_tools`` is not installed.
+    `backend`: 'builtin' (default; `roman_attitude`, ported from
+    roman-opup-tools, no extra package) or 'opup' (roman-opup-tools'
+    RomanPointing, which must be installed). Default: $ROMAN_ATTITUDE_BACKEND,
+    else 'builtin'. Both take the Sun from JPL Horizons as seen from Roman.
     """
-    try:
-        from astropy.coordinates import SkyCoord
-        from astropy import units as u
-        from roman_opup_tools.roman_attitude import RomanPointing
-    except ImportError as exc:
-        raise ImportError(
-            "roman_opup_tools is required for --pitch-roll. "
-            "Install it with: pip install -e <path-to-roman-opup-tools>"
-        ) from exc
-
+    backend = (backend or os.environ.get('ROMAN_ATTITUDE_BACKEND') or 'builtin').lower()
+    if backend not in ATTITUDE_BACKENDS:
+        raise ValueError(f"attitude backend {backend!r}: use one of {ATTITUDE_BACKENDS}")
     if exp.ra_v1 is None or exp.dec_v1 is None or exp.pa_v3 is None:
         return None, None
     t_str = str(exp.exposure_start_time) if exp.exposure_start_time else None
     if t_str is None:
         return None, None
-
-    import warnings
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        p = RomanPointing(observation_date=t_str)
-        boresight = SkyCoord(ra=exp.ra_v1 * u.deg, dec=exp.dec_v1 * u.deg, frame='icrs')
-        p.set_target(boresight, roll=0.0)
-        pa_nominal = p.get_position_angle().value % 360
-        roll_deg = -((exp.pa_v3 - pa_nominal + 180) % 360 - 180)
-        pitch_deg = p.get_pitch_angle().value
-
+    ra, dec, pa = float(exp.ra_v1), float(exp.dec_v1), float(exp.pa_v3)
+    if backend == 'opup':
+        pitch_deg, roll_deg = _opup_pitch_roll(ra, dec, pa, t_str)
+        yaw_deg = None
+    else:
+        import roman_attitude
+        pitch_deg, roll_deg, yaw_deg = roman_attitude.pitch_roll_yaw(ra, dec, pa, t_str)
     exp.pitch = pitch_deg
     exp.roll  = roll_deg
+    try:
+        exp.yaw = yaw_deg
+    except AttributeError:                       # a frozen/slotted stand-in
+        pass
     return pitch_deg, roll_deg
 
 
@@ -2329,6 +2345,7 @@ _COLUMNS = [
     ('pa_v3',        'PA(V3)',        7,  '>',   _c_float('pa_v3',  '7.3f'),     None),
     ('pitch',        'Pitch',         7,  '>',   _c_float('pitch',  '7.3f'),     'pitch_roll'),
     ('roll',         'Roll',          7,  '>',   _c_float('roll',   '7.3f'),     'pitch_roll'),
+    ('yaw',          'Yaw',           7,  '>',   _c_float('yaw',    '7.2f'),     'pitch_roll'),
     ('pi',           'PI',           22,  '<',   _c_pi,                          'proposal'),
     ('ma_table',     'MA table',     14,  '<',   _c_ma,                          'ma_table'),
     ('start',        'Start (UTC)',  19,  '<',   _c_start,                       None),
@@ -2866,7 +2883,7 @@ def _export_csv(res: DataResults, path: str, *, pitch_roll: bool = False) -> Non
         'n_scas', 'pi', 'program_title', 'ma_table_name', 'filenames',
     ]
     if pitch_roll:
-        fields = fields[:-1] + ['pitch', 'roll'] + [fields[-1]]
+        fields = fields[:-1] + ['pitch', 'roll', 'yaw'] + [fields[-1]]
     with open(path, 'w', newline='') as fh:
         w = csv.DictWriter(fh, fieldnames=fields)
         w.writeheader()
@@ -2931,8 +2948,10 @@ docs/reference/data-access.md.
                         'time, title) instead of the exposure list. '
                         'Example: roman-mast --days 2 --top')
     p.add_argument('--pitch-roll',      action='store_true',
-                   help='Compute sun-relative pitch and off-normal roll for each '
-                        'exposure (requires roman_opup_tools)')
+                   help='Compute sun-relative pitch, off-normal roll and yaw for '
+                        'each exposure (roman_attitude; the Sun from JPL Horizons, '
+                        'else astropy offline). $ROMAN_ATTITUDE_BACKEND=opup uses '
+                        'roman-opup-tools instead, if installed')
 
     args = p.parse_args()
 

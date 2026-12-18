@@ -1525,7 +1525,7 @@ def _pointing_lines(exp, *, start=None):
     try:
         from roman_mast import compute_pitch_roll
         pitch, roll = compute_pitch_roll(exp)
-    except Exception as e:  # optional roman_opup_tools, or missing metadata
+    except Exception as e:  # noqa: BLE001 - missing metadata, bad time
         print(f'[rgb] WARNING: could not compute pitch/roll: {e}',
               file=sys.stderr)
     if start is None and exp.exposure_start_time:

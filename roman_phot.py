@@ -2224,7 +2224,7 @@ def _rbt_summary(results, info):
 def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
                                  pitch=None, roll=None, pa_v3=None, exp_label=None,
                                  zodi=None, rbt=None, footprint=None, exp_end=None,
-                                 nea=None, quiet=False):
+                                 nea=None, yaw=None, quiet=False):
     """Write a small per-exposure metadata CSV: RA/DEC, ecliptic, galactic, time,
     pitch, roll, PA_V3, the guiding NEA (`nea`, roman_nea.nea_stats), the
     focal-plane zodi and rbt predictions (`zodi`, `rbt`,
@@ -2238,6 +2238,7 @@ def _write_exposure_metadata_csv(out_path, *, ra=None, dec=None, exp_start=None,
            'ecl_lon_deg': None, 'ecl_lat_deg': None,
            'gal_l_deg': None, 'gal_b_deg': None,
            'pitch_deg': pitch, 'roll_deg': roll, 'pa_v3_deg': pa_v3,
+           'yaw_deg': yaw,
            'exp_end': str(exp_end).split('.')[0] if exp_end is not None else '',
            'nea_epsilon_mas': None, 'nea_delta_mas': None, 'nea_zeta_mas': None,
            'nea_n_samples': None,
@@ -4644,7 +4645,7 @@ def _render_sca_overlay(thumb, pt, ext, out_path, *, art=None, bs=None, gaia=Non
 def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
                       ra=None, dec=None, exp_start=None, pitch=None, roll=None,
                       pa_v3=None, exp_end=None, nea=None, program_dir=None, unit='MJy/sr',
-                      pool=None, timer=None, l4_paths=None):
+                      pool=None, timer=None, l4_paths=None, yaw=None):
     """Write CSV/PNG outputs from a completed photometry results list.
 
     Shared by both the MAST and URI-file code paths so the output logic
@@ -4852,7 +4853,7 @@ def _run_phot_results(args, results, *, exp_label, exp_title, out_dir, p,
             p(f'{exp_label}_metadata.csv'),
             ra=ra, dec=dec, exp_start=exp_start, pitch=pitch, roll=roll, pa_v3=pa_v3,
             exp_label=exp_label, zodi=zodi_meta, rbt=rbt_meta, footprint=footprint,
-            exp_end=exp_end, nea=nea_stats, quiet=args.quiet,
+            exp_end=exp_end, nea=nea_stats, yaw=yaw, quiet=args.quiet,
         )
         if nea is not None:
             import roman_nea
@@ -5600,8 +5601,9 @@ def build_parser():
                          'Needs MAST_API_TOKEN and pandas; skipped with a warning without them')
     ap.add_argument('--no-l4', action='store_true',
                     help="Skip MAST's own (L4) source catalogs. By default (MAST and --l2-dir "
-                         'runs) each SCA\'s r..._cat.parquet is put in <exposure>/l2/ (from '
-                         '<program>/l2/ or next to the local _cal.asdf if there, else '
+                         'runs) each SCA\'s r..._cat.parquet is put in <exposure>/l4/ (from '
+                         '<exposure>/l2/ (older outputs), <program>/l2/ or next to the '
+                         'local _cal.asdf if there, else '
                          'downloaded), matched to every catalog row (l4_* columns: L4 label, '
                          'separation, class, PSF/aperture/Kron AB mags, flags), written whole '
                          'to {exp}_l4.csv with the roman-phot row each L4 source matched, and '
@@ -5969,12 +5971,12 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                         local=(missions if getattr(missions, 'is_local', False)
                                else None), **common)
 
-            # Compute pitch/roll if roman_opup_tools is available
+            # Pitch/roll/yaw (roman_attitude: JPL Horizons Sun, astropy offline)
             with timer.stage('pitch_roll'):
                 try:
                     from roman_mast import compute_pitch_roll
                     pitch_deg, roll_deg = compute_pitch_roll(exp)
-                except (ImportError, Exception) as e:
+                except Exception as e:      # noqa: BLE001 - bad metadata
                     if not args.quiet:
                         print(f'[roman_phot] WARNING: could not compute pitch/roll: {e}',
                               file=sys.stderr)
@@ -5986,7 +5988,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
                 with timer.stage('nea'):
                     nea = exposure_nea(exp_start, exp_end, server=getattr(args, 'server', None),
                                        quiet=args.quiet)
-            # MAST's own (L4) source catalogs of the same SCA files, into <exp>/l2/.
+            # MAST's own (L4) source catalogs of the same SCA files, into <exp>/l4/.
             if not getattr(args, 'no_l4', False) and results:
                 with timer.stage('l4_fetch'):
                     l4_paths = exposure_l4(exp, [r['sca'] for r in results], out_dir,
@@ -6034,6 +6036,7 @@ def process_exposure(args, job, *, pool, n_workers, output_root, phot_kwargs,
             pa_v3=pa_v3, exp_end=exp_end, nea=nea, program_dir=program_dir,
             unit='DN/s' if args.DN else 'MJy/sr',
             pool=pool, timer=timer, l4_paths=l4_paths,
+            yaw=getattr(job.exp, 'yaw', None),
         )
 
     timer.freeze()
@@ -6079,9 +6082,11 @@ def exposure_nea(exp_start, exp_end, *, server=None, quiet=False):
 def exposure_l4(exp, scas, out_dir, *, missions=None, program_dir=None, server=None,
                 quiet=False):
     """{sca: path} of MAST's L4 source catalogs (roman_l4) of the exposure's
-    SCA files, put in <out_dir>/l2/: already there, else copied from
-    <program>/l2/ (roman-l4 fetch / roman-asdf) or from next to a local
-    `_cal.asdf` (--l2-dir), else downloaded. None when that can't be done
+    SCA files, put in <out_dir>/l4/: already there, else copied from
+    <out_dir>/l2/ (where they went before issue #242, and where roman-asdf
+    puts them in an exposure folder), <program>/l2/ (roman-l4 fetch /
+    roman-asdf) or from next to a local `_cal.asdf` (--l2-dir), else
+    downloaded. None when that can't be done
     (no pyarrow, no token, MAST down: a warning, the run goes on)."""
     try:
         import pyarrow  # noqa: F401 - roman_l4 reads the catalogs with it
@@ -6091,14 +6096,16 @@ def exposure_l4(exp, scas, out_dir, *, missions=None, program_dir=None, server=N
         return None
     names = {s: roman_l4.l4_filename(exp.visit_id, exp.exposure, s, exp.optical_element)
              for s in scas}
-    search = [os.path.join(program_dir, 'l2')] if program_dir else []
+    dest, search = roman_l4.exposure_l4_dirs(out_dir)
+    if program_dir:
+        search.append(os.path.join(program_dir, 'l2'))
     local = getattr(missions, 'is_local', False)
     if local:
         prefix = f'r{exp.visit_id}_{int(exp.exposure):04d}_'
         search += sorted({os.path.dirname(p) for fn, p in missions.paths.items()
                           if fn.startswith(prefix)})
     try:
-        return roman_l4.find_or_fetch(names, os.path.join(out_dir, 'l2'), search_dirs=search,
+        return roman_l4.find_or_fetch(names, dest, search_dirs=search,
                                       missions=None if local else missions, server=server,
                                       attempts=2, wait_s=5, quiet=quiet)
     except Exception as exc:                   # noqa: BLE001

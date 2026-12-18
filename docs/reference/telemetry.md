@@ -426,8 +426,9 @@ cell (2° by default), with the number of exposures in each cell. The
 colour scale is logarithmic over the 2nd–98th percentile of the exposures.
 The field of regard (|pitch| ≤ 36°, |roll| ≤ 15°) is dashed. Pitch and roll
 come from `pitch_deg` / `roll_deg` in the metadata. Where those are empty
-they are computed with `roman_opup_tools` (as in `roman-sky`), from the
-metadata's V1 + `pa_v3_deg`. Without opup those exposures are left out.
+they are computed with `roman_attitude` (as in `roman-sky`), from the
+metadata's V1 + `pa_v3_deg` + start time (`--no-pitch-roll` skips this;
+`--no-opup` is the old name). Exposures without those are left out.
 Outputs: `nea_pitch_roll_{stat}.png`, `nea_pitch_roll_{stat}.csv` (one row
 per axis and cell) and `nea_exposures.csv` (with each exposure's `element`
 and `period`, see below).

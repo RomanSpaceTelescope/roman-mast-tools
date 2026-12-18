@@ -381,7 +381,7 @@ G: ...
 B: ...
 RA: ...  |  DEC: ...  |  Start: ...
 Ecl l/b: ...  |  Gal l/b: ...
-Pitch / Roll line (only when roman_opup_tools is installed)
+Pitch / Roll line
 ```
 
 The pointing lines are the blue exposure's (the alignment reference). RA/DEC
@@ -534,5 +534,5 @@ as `UNK`.
   exposure, so it overwrites that exposure's PNG.
 - **Without a roman-phot summary, `--gray` ignores the `--gray-*` limit
   flags** (MAST source only; see the stretch table).
-- **Pitch/roll** appear in titles only when `roman_opup_tools` is installed.
+- **Pitch/roll** in titles come from `roman_attitude` (the JPL Sun, else astropy's offline); roman-opup-tools is not needed.
 - **DS9** needs `pyds9` (not a declared dependency) and a running `ds9 &`.

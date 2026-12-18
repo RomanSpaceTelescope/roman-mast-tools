@@ -72,7 +72,7 @@ flowchart LR
 4. **Where.** The 18 SCAs of each distinct pointing are placed from V1 and
    PA_V3 with roman-sky's SCA offsets (≤ 4″), moved onto MAST's own WFI01
    position. The page gives the field center, galactic l/b, PA_V3, the Sun
-   angle (pitch and roll too when `roman_opup_tools` is installed) and an
+   angle, pitch and roll (`roman_attitude`) and an
    Aladin Lite link. The DSS picture is a DSS2 color cutout from CDS
    (hips2fits, 1–10° wide) with the SCAs drawn on it; the first pointing is
    bold and numbered.

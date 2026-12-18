@@ -8,7 +8,9 @@ EXP = '/mnt/smdc-rom-com-ops/rrn-ops/mrizzo/01085/exposures'
 rows = []
 for p in sorted(glob.glob(os.path.join(out, 'cache', '*.json'))):
     m = json.load(open(p)); vis, f, sca = m['visit'], m['filter'].lower(), m['sca']
-    cat = glob.glob(f'{EXP}/{vis}_0001_{f}/l2/r{vis}_0001_wfi{sca:02d}_{f}_cat.parquet')
+    # roman-phot keeps the L4 catalogs in <exp>/l4/ (in <exp>/l2/ before issue #242)
+    cat = [c for sub in ('l4', 'l2') for c in glob.glob(
+        f'{EXP}/{vis}_0001_{f}/{sub}/r{vis}_0001_wfi{sca:02d}_{f}_cat.parquet')]
     if not cat:
         print('no catalog', vis); continue
     t = pd.read_parquet(cat[0], columns=['x_centroid', 'y_centroid', 'ra_centroid', 'dec_centroid'])

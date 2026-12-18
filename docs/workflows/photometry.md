@@ -50,7 +50,6 @@ is normal for this field.
 Warnings you can expect:
 
 - `stpsf not available`: no STPSF aperture correction (factor 1.0).
-- `roman_opup_tools is required`: no pitch/roll in the titles.
 - The CRDS zeropoint lookup failing: `zp_ab` = 27.5 (see below).
 
 With 18 SCAs on a small machine, workers can be killed for memory. On the
